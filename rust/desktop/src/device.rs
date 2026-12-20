@@ -1344,7 +1344,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 )),
         );
     if d.auto_convert {
-        card_el = card_el.child(button(
+        card_el = card_el.child(row().child(button(
             "ask-before-device-conversion",
             "Ask before converting books for a reader",
             p,
@@ -1356,7 +1356,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
                     Ok(Update::AutoConvertChanged(false))
                 });
             },
-        ));
+        )));
     }
     if let Some(w) = &d.wireless {
         let mut active = col().key("wireless-active-body").w_full().gap(10.);
@@ -1382,17 +1382,19 @@ fn wireless_card(s: &State, p: Palette) -> El {
             .build(kit)
             .key("wireless-copy-address");
         active = active.child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.)
-                .child(
-                    muted(format!("Connect from your reader to {addresses}"), p)
-                        .grow(1.)
-                        .min_w(0.)
-                        .wrap_anywhere(),
-                )
-                .child(copy_addr),
+            crate::theme::inset_panel(p).padding(10.).child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(
+                        muted(format!("Connect from your reader to {addresses}"), p)
+                            .grow(1.)
+                            .min_w(0.)
+                            .wrap_anywhere(),
+                    )
+                    .child(copy_addr),
+            ),
         );
         if d.password.text.is_empty() {
             active = active.child(muted(
@@ -1586,9 +1588,15 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 active = active.child(
                     row()
                         .key("wireless-no-matches")
+                        .w_full()
                         .gap(8.)
                         .center_y()
-                        .child(muted("No matching books on this reader.", p))
+                        .flex_wrap()
+                        .child(
+                            muted("No matching books on this reader.", p)
+                                .grow(1.)
+                                .min_w(0.),
+                        )
                         .child(button(
                             "wireless-clear-filter",
                             "Clear filter",
@@ -1607,7 +1615,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 .key("wireless-waiting"),
             );
         }
-        active = active.child(danger_button(
+        active = active.child(row().child(danger_button(
             "stop-wireless",
             "Stop wireless connection",
             p,
@@ -1617,7 +1625,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 s.devices.disconnect();
                 s.sync_on_device_filter();
             },
-        ));
+        )));
         card_el = card_el.child(active);
     } else {
         let network_fields = row()
@@ -1946,6 +1954,7 @@ fn folder_card(s: &State, p: Palette) -> El {
         card_el = card_el.child(
             row()
                 .key("mounted-storage-edit-row")
+                .w_full()
                 .gap(8.)
                 .items_end()
                 .flex_wrap()
@@ -1967,22 +1976,27 @@ fn folder_card(s: &State, p: Palette) -> El {
                             },
                         ))
                         .build(kit)
-                        .w(200.),
+                        .grow(1.)
+                        .min_w(160.),
                 )
-                .child(button(
-                    "mounted-cancel-name",
-                    "Cancel",
-                    p,
-                    !s.busy,
-                    |s, _| s.devices.storage_edit = None,
-                ))
-                .child(filled_button(
-                    "mounted-save-name",
-                    "Save name",
-                    p,
-                    !s.busy && !edit.text.trim().is_empty(),
-                    |s, _| s.rename_mounted(),
-                )),
+                .child(
+                    row()
+                        .gap(8.)
+                        .child(button(
+                            "mounted-cancel-name",
+                            "Cancel",
+                            p,
+                            !s.busy,
+                            |s, _| s.devices.storage_edit = None,
+                        ))
+                        .child(filled_button(
+                            "mounted-save-name",
+                            "Save name",
+                            p,
+                            !s.busy && !edit.text.trim().is_empty(),
+                            |s, _| s.rename_mounted(),
+                        )),
+                ),
         );
     }
     let mut send_row = row().w_full().gap(8.).flex_wrap();
@@ -2042,10 +2056,20 @@ fn folder_card(s: &State, p: Palette) -> El {
             ));
         }
     }
-    if selected.is_some_and(|b| b.kobo.as_ref().is_none_or(|k| k.available_file)) {
-        card_el = card_el.child(
-            row()
-                .gap(8.)
+    let can_copy = selected.is_some_and(|b| b.kobo.as_ref().is_none_or(|k| k.available_file));
+    let removable = selected.filter(|book| {
+        book.kobo
+            .as_ref()
+            .is_none_or(|k| k.sideloaded && k.available_file)
+    });
+    let confirm_path = removable.map(|book| (book, folder.join(&book.path)));
+    let confirming = confirm_path
+        .as_ref()
+        .is_some_and(|(_, path)| d.confirm_mounted.as_ref() == Some(path));
+    if can_copy || (confirm_path.is_some() && !confirming) {
+        let mut book_actions = row().w_full().gap(8.).flex_wrap();
+        if can_copy {
+            book_actions = book_actions
                 .child(button(
                     "mounted-save",
                     "Save copy…",
@@ -2059,37 +2083,13 @@ fn folder_card(s: &State, p: Palette) -> El {
                     p,
                     !s.busy && s.library.is_some(),
                     |s, tx| s.receive_mounted(tx, true),
-                )),
-        );
-    }
-    if let Some(book) = selected
-        && book
-            .kobo
-            .as_ref()
-            .is_none_or(|k| k.sideloaded && k.available_file)
-    {
-        let path = folder.join(&book.path);
-        if d.confirm_mounted.as_ref() == Some(&path) {
-            card_el = card_el.child(
-                crate::theme::confirmation(
-                    format!("Remove “{}” from reader?", book.title),
-                    button("mounted-keep", "Cancel", p, !s.busy, |s, _| {
-                        s.devices.confirm_mounted = None
-                    }),
-                    danger_button(
-                        "mounted-confirm-remove",
-                        "Remove",
-                        p,
-                        !s.busy,
-                        true,
-                        |s, _| s.remove_mounted(),
-                    ),
-                    p,
-                )
-                .key("mounted-confirm-remove-box"),
-            );
-        } else {
-            card_el = card_el.child(danger_button(
+                ));
+        }
+        if let Some((_, path)) = &confirm_path
+            && !confirming
+        {
+            let path = path.clone();
+            book_actions = book_actions.child(danger_button(
                 "mounted-remove",
                 "Remove from reader…",
                 p,
@@ -2098,6 +2098,29 @@ fn folder_card(s: &State, p: Palette) -> El {
                 move |s, _| s.devices.confirm_mounted = Some(path.clone()),
             ));
         }
+        card_el = card_el.child(book_actions);
+    }
+    if let Some((book, _)) = confirm_path
+        && confirming
+    {
+        card_el = card_el.child(
+            crate::theme::confirmation(
+                format!("Remove “{}” from reader?", book.title),
+                button("mounted-keep", "Cancel", p, !s.busy, |s, _| {
+                    s.devices.confirm_mounted = None
+                }),
+                danger_button(
+                    "mounted-confirm-remove",
+                    "Remove",
+                    p,
+                    !s.busy,
+                    true,
+                    |s, _| s.remove_mounted(),
+                ),
+                p,
+            )
+            .key("mounted-confirm-remove-box"),
+        );
     }
     if let Some(controls) = kobo::view(s, p) {
         card_el = card_el.child(controls);
@@ -2137,12 +2160,28 @@ fn folder_card(s: &State, p: Palette) -> El {
                 s.devices.confirm_mounted = None;
             });
         if !b.collections.is_empty() {
-            row_el = row_el.badge(b.collections.join(", "));
+            let first: String = b.collections[0].chars().take(18).collect();
+            let first = if b.collections[0].chars().count() > 18 {
+                format!("{first}…")
+            } else {
+                first
+            };
+            let badge_text = if b.collections.len() > 1 {
+                format!("{first} +{}", b.collections.len() - 1)
+            } else {
+                first
+            };
+            row_el = row_el.badge(badge_text);
         }
+        let help_text = if b.collections.is_empty() {
+            b.path.clone()
+        } else {
+            format!("{} — Shelves: {}", b.path, b.collections.join(", "))
+        };
         card_el = card_el.child(
             row_el
                 .build(kit)
-                .help(&b.path)
+                .help(help_text)
                 .key(format!("mounted-book-{i}")),
         );
     }
@@ -2153,9 +2192,11 @@ fn folder_card(s: &State, p: Palette) -> El {
         card_el = card_el.child(
             row()
                 .key("mounted-no-matches")
+                .w_full()
                 .gap(8.)
                 .center_y()
-                .child(muted("No matching books found.", p))
+                .flex_wrap()
+                .child(muted("No matching books found.", p).grow(1.).min_w(0.))
                 .child(button(
                     "mounted-clear-filter",
                     "Clear filter",
@@ -2296,6 +2337,7 @@ fn advanced_device_settings_card(s: &State, p: Palette) -> El {
         .child(drivers_section);
     card(p).child(
         Collapsible::new("Advanced device settings", d.advanced_open)
+            .title_with(move |_, _| heading("Advanced device settings", 17., p))
             .arrow_always()
             .arrow_end()
             .on_toggle(|s: &mut State| s.devices.advanced_open = !s.devices.advanced_open)
@@ -2321,7 +2363,7 @@ fn handle_devices_key(s: &mut State, k: &rune::KeyEvent, _: &mut Tx) -> bool {
     false
 }
 
-pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
+pub(crate) fn view(s: &State, p: Palette, width: f32, overlays: &mut Vec<El>) -> El {
     let kit = crate::theme::kit_ref(p);
     let d = &s.devices;
     if let Some(prompt) = &d.conversion {
@@ -2343,25 +2385,34 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             .child(headline("Devices & e-readers", p)),
     );
 
-    let left_col = col()
-        .grow(1.)
-        .min_w(0.)
-        .gap(16.)
-        .child(wireless_card(s, p))
-        .child(mtp::view(s, p));
+    let cards = if width < 920. {
+        col()
+            .w_full()
+            .gap(16.)
+            .child(wireless_card(s, p))
+            .child(folder_card(s, p))
+            .child(mtp::view(s, p))
+            .child(xteink::view(s, p))
+    } else {
+        let left_col = col()
+            .grow(1.)
+            .min_w(0.)
+            .gap(16.)
+            .child(wireless_card(s, p))
+            .child(mtp::view(s, p));
 
-    let right_col = col()
-        .grow(1.)
-        .min_w(0.)
-        .gap(16.)
-        .child(folder_card(s, p))
-        .child(xteink::view(s, p));
+        let right_col = col()
+            .grow(1.)
+            .min_w(0.)
+            .gap(16.)
+            .child(folder_card(s, p))
+            .child(xteink::view(s, p));
+
+        row().w_full().gap(16.).child(left_col).child(right_col)
+    };
 
     page_viewport
-        .child(
-            page.child(row().w_full().gap(16.).child(left_col).child(right_col))
-                .child(advanced_device_settings_card(s, p)),
-        )
+        .child(page.child(cards).child(advanced_device_settings_card(s, p)))
         .scroll_bar(kit)
         .key_layer(handle_devices_key)
 }
@@ -2467,7 +2518,12 @@ mod wireless_storage_tests {
                 state,
                 |s, cx| {
                     let mut overlays = Vec::new();
-                    let base = view(s, crate::theme::palette(cx.system_dark()), &mut overlays);
+                    let base = view(
+                        s,
+                        crate::theme::palette(cx.system_dark()),
+                        cx.window_size().0,
+                        &mut overlays,
+                    );
                     rune_kit::root(base, overlays)
                 },
                 (1000., 700.),

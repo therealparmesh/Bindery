@@ -345,6 +345,7 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
         .map(|ext| rune_kit::ComboboxOption::new(ext, ext.to_uppercase()))
         .collect();
     let current_fmt = st.output_format.to_ascii_lowercase();
+    let current_fmt_label = current_fmt.to_uppercase();
     let output_picker = rune_kit::Combobox::new(
         "pref-output-format",
         &st.output_format_combo,
@@ -355,6 +356,16 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
     .current(Some(current_fmt.as_str()))
     .search_placeholder(format!("Search {} output formats…", output_options.len()))
     .width(240.)
+    .trigger(theme::combobox_trigger(theme::ComboboxTriggerSpec {
+        key: "pref-output-format",
+        current: Some(current_fmt_label.as_str()),
+        placeholder: "Choose output format…",
+        label: "Preferred output format",
+        width: Some(240.),
+        fill: false,
+        disabled: !ready,
+        p,
+    }))
     .disabled(!ready)
     .on_choose(|s: &mut State, picked: &str, _| {
         s.prefs_loader.cancel();

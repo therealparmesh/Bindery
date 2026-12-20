@@ -148,7 +148,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bindery"
-version = "0.2.0"
+version = "0.0.1"
 dependencies = [
  "bindery-catalogue",
  "bindery-devices",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "bindery-catalogue"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "bindery-formats",
  "bindery-protected",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "bindery-devices"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
  "bindery-catalogue",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "bindery-formats"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "bindery-providers"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "chrono",
  "dirs",
@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "bindery-repair"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "bindery-catalogue",
  "bindery-formats",

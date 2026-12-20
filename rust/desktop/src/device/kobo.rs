@@ -103,7 +103,7 @@ pub(crate) struct CoverEditor {
 fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
     use bindery_devices::kobo_covers::Preferences;
     let Some(editor) = s.devices.kobo_cover.as_ref().filter(|e| e.legacy == legacy) else {
-        return button(
+        return row().child(button(
             "kobo-cover-settings",
             "Cover settings",
             p,
@@ -119,7 +119,7 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
                 }
                 Err(e) => s.set_error(e.to_string()),
             },
-        );
+        ));
     };
     let options = &editor.options;
     let toggle = |key: &str,
@@ -139,7 +139,7 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
         .gap(8.)
         .child(
             row()
-                .gap(6.)
+                .gap(14.)
                 .flex_wrap()
                 .child(toggle(
                     "kobo-cover-upload",
@@ -160,7 +160,7 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
         controls = controls
             .child(
                 row()
-                    .gap(6.)
+                    .gap(14.)
                     .flex_wrap()
                     .child(toggle(
                         "kobo-cover-aspect",
@@ -179,7 +179,7 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
             )
             .child(
                 row()
-                    .gap(6.)
+                    .gap(14.)
                     .flex_wrap()
                     .child(toggle(
                         "kobo-cover-dither",
@@ -286,7 +286,7 @@ pub(super) fn view(s: &State, p: Palette) -> Option<El> {
 fn visibility(s: &State, p: Palette) -> El {
     use bindery_devices::kobo_catalogue::Visibility;
     let Some(options) = s.devices.kobo_visibility else {
-        return button(
+        return row().child(button(
             "kobo-show-visibility",
             "Kobo store visibility",
             p,
@@ -295,7 +295,7 @@ fn visibility(s: &State, p: Palette) -> El {
                 Ok(options) => s.devices.kobo_visibility = Some(options),
                 Err(error) => s.set_error(error.to_string()),
             },
-        );
+        ));
     };
     let mut panel = crate::theme::inset_panel(p)
         .key("kobo-visibility-editor")
@@ -360,13 +360,13 @@ fn shelves(s: &State, p: Palette) -> Option<El> {
     let model = d.model.as_ref().filter(|m| m.profile.kobo())?;
     if model.storage == Storage::CardA && model.profile.main_storage.is_none() {
         let model = model.clone();
-        return Some(tonal_button(
+        return Some(row().child(tonal_button(
             "kobo-main-storage",
             "Connect main Kobo drive…",
             p,
             !s.busy,
             move |s, tx| s.kobo_main_volume(tx, model.clone()),
-        ));
+        )));
     }
     let book = d.mounted_selected.and_then(|i| d.books.get(i))?;
     if book
@@ -391,11 +391,12 @@ fn shelves(s: &State, p: Palette) -> Option<El> {
             |s: &mut State| &mut s.devices.kobo_shelf,
         ))
         .build(kit)
-        .w(210.);
+        .grow(1.)
+        .min_w(160.);
     let ready = !s.busy && !d.kobo_shelf.text.trim().is_empty();
     Some(
         col()
-            .gap(6.)
+            .gap(8.)
             .child(
                 row()
                     .w_full()
@@ -403,20 +404,24 @@ fn shelves(s: &State, p: Palette) -> Option<El> {
                     .items_end()
                     .flex_wrap()
                     .child(input)
-                    .child(tonal_button(
-                        "kobo-add-shelf",
-                        "Add to shelf",
-                        p,
-                        ready,
-                        |s, _| s.edit_kobo_shelf(Action::Add),
-                    ))
-                    .child(button(
-                        "kobo-create-shelf",
-                        "Create & add",
-                        p,
-                        ready,
-                        |s, _| s.edit_kobo_shelf(Action::CreateAndAdd),
-                    )),
+                    .child(
+                        row()
+                            .gap(8.)
+                            .child(tonal_button(
+                                "kobo-add-shelf",
+                                "Add to shelf",
+                                p,
+                                ready,
+                                |s, _| s.edit_kobo_shelf(Action::Add),
+                            ))
+                            .child(button(
+                                "kobo-create-shelf",
+                                "Create & add",
+                                p,
+                                ready,
+                                |s, _| s.edit_kobo_shelf(Action::CreateAndAdd),
+                            )),
+                    ),
             )
             .child(
                 row()

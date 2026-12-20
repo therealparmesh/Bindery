@@ -3,18 +3,10 @@ use super::*;
 use bindery_devices::kobo_send::Settings;
 use rune_kit::{NumberField, NumberFieldState};
 const LIMITS: [(&str, &str, u32); 4] = [
-    ("kobo-hyphen-word", "Minimum word length (0 for off)", 0),
-    (
-        "kobo-hyphen-before",
-        "Minimum characters before a hyphen",
-        2,
-    ),
-    ("kobo-hyphen-after", "Minimum characters after a hyphen", 2),
-    (
-        "kobo-hyphen-lines",
-        "Maximum consecutive hyphenated lines (0 for off)",
-        0,
-    ),
+    ("kobo-hyphen-word", "Min word length (0 = off)", 0),
+    ("kobo-hyphen-before", "Min chars before hyphen", 2),
+    ("kobo-hyphen-after", "Min chars after hyphen", 2),
+    ("kobo-hyphen-lines", "Max consecutive hyphens (0 = off)", 0),
 ];
 
 pub(crate) struct Editor {
@@ -122,7 +114,7 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
         } else {
             model.profile.main_storage.clone()
         };
-        return button(
+        return row().child(button(
             "kobo-epub-settings",
             "EPUB transfer settings",
             p,
@@ -137,7 +129,7 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                     Ok(Update::KoboEpubLoaded(Box::new(editor)))
                 });
             },
-        );
+        ));
     };
     let opts = &e.options;
     let toggle =
@@ -154,7 +146,7 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
         .gap(8.)
         .child(
             row()
-                .gap(6.)
+                .gap(14.)
                 .flex_wrap()
                 .child(toggle(
                     "kobo-kepubify",
@@ -195,11 +187,11 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
     if opts.kepubify {
         controls = controls.child(
             rune_kit::Field::new()
-                .label("Only convert matching books (optional template)")
+                .label("Conversion filter template (optional)")
                 .control(text_field(
                     &e.condition,
                     "kobo-convert-condition",
-                    "Only convert matching books (optional template)",
+                    "Conversion filter template (optional)",
                     "Leave blank to convert all EPUBs",
                     p,
                     !s.busy,

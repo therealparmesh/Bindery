@@ -251,6 +251,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         content = content.child(
             col()
                 .w_full()
+                .grow(1.)
                 .center()
                 .py(36.)
                 .gap(6.)
@@ -265,16 +266,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         );
     }
 
-    if !s.message.is_empty() {
-        content = content.child(row().key("fulltext-status").w_full().child(status_banner(
-            &s.message,
-            s.message_level,
-            s.busy,
-            p,
-        )));
-    }
-
-    col()
+    let mut root = col()
         .key("screen-fulltext")
         .fill(p.surface)
         .w_full()
@@ -300,5 +292,16 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                 .child(rune::el().grow(1.))
                 .child(content)
                 .child(rune::el().grow(1.)),
-        )
+        );
+    if !s.message.is_empty() {
+        root = root.child(
+            row()
+                .key("fulltext-status")
+                .w_full()
+                .px(20.)
+                .pb(12.)
+                .child(status_banner(&s.message, s.message_level, s.busy, p)),
+        );
+    }
+    root
 }

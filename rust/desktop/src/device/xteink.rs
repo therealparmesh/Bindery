@@ -443,6 +443,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         ))
         .child(
             row()
+                .w_full()
                 .gap(8.)
                 .items_end()
                 .flex_wrap()
@@ -459,7 +460,8 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                             |s: &mut State| &mut s.devices.xteink.address,
                         ))
                         .build(kit)
-                        .w(210.),
+                        .grow(2.)
+                        .min_w(180.),
                 )
                 .child(
                     rune_kit::Field::new()
@@ -474,7 +476,8 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                             |s: &mut State| &mut s.devices.xteink.directory,
                         ))
                         .build(kit)
-                        .w(140.),
+                        .grow(1.)
+                        .min_w(120.),
                 )
                 .child(if x.state.is_some() {
                     tonal_button(
@@ -745,6 +748,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         .min_w(0.),
     );
     let panel = rune_kit::Collapsible::new("XTEINK X4 (PC Transfer)", x.expanded)
+        .title_with(move |_, _| heading("XTEINK X4 (PC Transfer)", 17., p))
         .arrow_always()
         .arrow_end()
         .on_toggle(|s: &mut State| {

@@ -568,10 +568,10 @@ fn bulk_field_with_picker(
 
     let mut hdr = row()
         .w_full()
-        .min_h(32.)
+        .min_h(theme::ACTION_HEIGHT)
         .center_y()
         .gap(8.)
-        .child(field_label(label, p).grow(1.));
+        .child(field_label(label, p).grow(1.).min_w(0.).truncate());
     if !values.is_empty() {
         let options: Vec<rune_kit::ComboboxOption> = values
             .iter()
@@ -790,7 +790,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             .child(
                 row()
                     .w_full()
-                    .min_h(32.)
+                    .min_h(theme::ACTION_HEIGHT)
                     .center_y()
                     .child(field_label(label, p)),
             )
@@ -922,9 +922,12 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 .w_full()
                 .gap(12.)
                 .child(
-                    Field::new()
-                        .label("Start numbering at")
-                        .control(
+                    col()
+                        .w_full()
+                        .min_w(0.)
+                        .gap(4.)
+                        .child(field_label("Start numbering at", p))
+                        .child(
                             NumberField::new(&bulk.series_start)
                                 .label("Start numbering at")
                                 .placeholder("1")
@@ -942,14 +945,15 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                                 .build(kit)
                                 .key("bulk-series-start"),
                         )
-                        .build(kit)
-                        .grow(1.)
-                        .min_w(0.),
+                        .grow(1.),
                 )
                 .child(
-                    Field::new()
-                        .label("Increment by")
-                        .control(
+                    col()
+                        .w_full()
+                        .min_w(0.)
+                        .gap(4.)
+                        .child(field_label("Increment by", p))
+                        .child(
                             NumberField::new(&bulk.series_step)
                                 .label("Increment by")
                                 .placeholder("1")
@@ -967,9 +971,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                                 .build(kit)
                                 .key("bulk-series-step"),
                         )
-                        .build(kit)
-                        .grow(1.)
-                        .min_w(0.),
+                        .grow(1.),
                 ),
         );
     }
@@ -1141,14 +1143,31 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 .build(kit)
                 .key("toggle-bulk-clear-fields")
         })
-        .child(Field::new().label("Rating").control(rating_row).build(kit))
         .child(
-            Field::new()
-                .label("Change title case")
-                .control(case_row)
-                .build(kit),
+            col()
+                .w_full()
+                .gap(4.)
+                .child(field_label("Rating", p))
+                .child(rating_row),
         )
-        .child(Field::new().label("Covers").control(cover_row).build(kit))
+        .child(
+            row()
+                .w_full()
+                .gap(12.)
+                .flex_wrap()
+                .child(
+                    col()
+                        .gap(4.)
+                        .child(field_label("Change title case", p))
+                        .child(case_row),
+                )
+                .child(
+                    col()
+                        .gap(4.)
+                        .child(field_label("Covers", p))
+                        .child(cover_row),
+                ),
+        )
 }
 
 fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
@@ -1191,7 +1210,7 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             .w_full()
             .center_y()
             .gap(8.)
-            .child(field_label(&col_info.name, p).grow(1.))
+            .child(field_label(&col_info.name, p).grow(1.).min_w(0.).truncate())
             .child(badge(
                 crate::tools::custom_column_type_label(&col_info.kind),
                 BadgeTone::Subtle,
@@ -1384,6 +1403,10 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
         .collect();
     let mut dest_options = vec![rune_kit::ComboboxOption::new("__same__", "Same as search")];
     dest_options.extend(field_options.iter().cloned());
+    let field_current_label = field_options
+        .iter()
+        .find(|o| o.id == bulk.sr_field)
+        .map(|o| o.label.as_str());
     let field_picker = rune_kit::Combobox::new(
         "bulk-sr-field",
         &bulk.sr_field_combo,
@@ -1393,7 +1416,17 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
     .label("Search field")
     .current(Some(bulk.sr_field.as_str()))
     .search_placeholder("Filter fields…")
-    .width(240.)
+    .fill()
+    .trigger(theme::combobox_trigger(theme::ComboboxTriggerSpec {
+        key: "bulk-sr-field",
+        current: field_current_label,
+        placeholder: "Choose field…",
+        label: "Search field",
+        width: None,
+        fill: true,
+        disabled: !ready,
+        p,
+    }))
     .disabled(!ready)
     .on_choose(|s: &mut State, picked: &str, _| {
         s.tools.bulk.sr_field = picked.to_owned();
@@ -1401,6 +1434,10 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
     })
     .build(kit, overlays);
     let dest_current = bulk.sr_dest.as_deref().unwrap_or("__same__");
+    let dest_current_label = dest_options
+        .iter()
+        .find(|o| o.id == dest_current)
+        .map(|o| o.label.as_str());
     let dest_picker = rune_kit::Combobox::new(
         "bulk-sr-dest",
         &bulk.sr_dest_combo,
@@ -1410,7 +1447,17 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
     .label("Destination field")
     .current(Some(dest_current))
     .search_placeholder("Filter destination…")
-    .width(240.)
+    .fill()
+    .trigger(theme::combobox_trigger(theme::ComboboxTriggerSpec {
+        key: "bulk-sr-dest",
+        current: dest_current_label,
+        placeholder: "Choose destination…",
+        label: "Destination field",
+        width: None,
+        fill: true,
+        disabled: !ready,
+        p,
+    }))
     .disabled(!ready)
     .on_choose(|s: &mut State, picked: &str, _| {
         s.tools.bulk.sr_dest = if picked == "__same__" {
@@ -1453,28 +1500,29 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
         .child(
             row()
                 .w_full()
-                .gap(16.)
+                .gap(12.)
                 .flex_wrap()
                 .child(
                     Field::new()
                         .label("Search field")
                         .control(field_picker)
                         .build(kit)
-                        .w(240.),
+                        .grow(1.)
+                        .min_w(200.),
                 )
                 .child(
                     Field::new()
                         .label("Destination field")
                         .control(dest_picker)
                         .build(kit)
-                        .w(240.),
+                        .grow(1.)
+                        .min_w(200.),
                 )
                 .child(
                     Field::new()
                         .label("Write mode")
                         .control(mode_ctrl)
-                        .build(kit)
-                        .w(240.),
+                        .build(kit),
                 ),
         )
         .child(
@@ -1604,7 +1652,7 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let custom_count = s.library.as_ref().map_or(0, |l| {
         l.custom_columns.iter().filter(|c| c.editable).count()
     });
-    let custom_tab_label = format!("Custom metadata ({custom_count})");
+    let custom_tab_label = format!("Custom ({custom_count})");
     let tab_idx = match bulk.tab {
         BulkTab::Basic => 0,
         BulkTab::Custom => 1,
@@ -1613,11 +1661,7 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let tabs = row().child(segmented_tabs(
         "bulk-tabs",
         "Bulk metadata sections",
-        &[
-            "Basic metadata",
-            custom_tab_label.as_str(),
-            "Search & replace",
-        ],
+        &["Basic", custom_tab_label.as_str(), "Search & replace"],
         tab_idx,
         p,
         ready,
@@ -1685,7 +1729,7 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
 
     card(p)
         .key("bulk-editor-card")
-        .padding(18.)
+        .padding(20.)
         .gap(12.)
         .child(
             row()
@@ -1693,7 +1737,7 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 .center_y()
                 .flex_wrap()
                 .gap(8.)
-                .child(heading("Bulk metadata edit", 17., p).grow(1.))
+                .child(heading("Bulk metadata edit", 18., p).grow(1.))
                 .child(badge(scope_label, BadgeTone::Neutral, p)),
         )
         .child(tabs)

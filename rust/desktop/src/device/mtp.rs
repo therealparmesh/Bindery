@@ -381,13 +381,13 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     }
     for (i, (serial, name)) in panel.ignored.iter().enumerate() {
         let serial = serial.clone();
-        section_ui = section_ui.child(button(
+        section_ui = section_ui.child(row().child(button(
             &format!("mtp-restore-{i}"),
             &format!("Stop ignoring {name}"),
             p,
             !s.busy,
             move |s, _| s.ignore_mtp(serial.clone(), false),
-        ));
+        )));
     }
     for (i, device) in panel.usb.iter().enumerate() {
         section_ui = section_ui.child(muted(&device.label, p));
@@ -450,25 +450,25 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     );
                     section_ui = section_ui.child(drive_row);
                 }
-                section_ui = section_ui.child(button(
+                section_ui = section_ui.child(row().child(button(
                     &format!("mount-{i}-{j}-{slot}"),
                     &format!("Choose {label} for {}", profile.gui_name),
                     p,
                     !s.busy,
                     move |_, tx| State::open_mounted(Some(model.clone()), tx),
-                ));
+                )));
             }
         }
     }
     for device in &panel.devices {
         let id = device.location;
-        section_ui = section_ui.child(filled_button(
+        section_ui = section_ui.child(row().child(filled_button(
             &format!("mtp-reader-{id}"),
             &format!("Connect to {}", device.label),
             p,
             !s.busy,
             move |s, _| s.open_mtp(id),
-        ));
+        )));
     }
     let Some(browser) = &panel.live else {
         return section_ui;
@@ -503,20 +503,24 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     }
     section_ui = section_ui.child(conn_actions);
     let Some(volume) = &browser.volume else {
-        for volume in &browser.volumes {
-            let volume = volume.clone();
-            let mut next = browser.clone();
-            next.volume = Some(volume.clone());
-            section_ui = section_ui.child(tonal_button(
-                &format!("mtp-volume-{}", volume.id),
-                &volume.label,
-                p,
-                !s.busy,
-                move |s, _| {
-                    let next = next.clone();
-                    s.run("Reading storage…", move || next.reload());
-                },
-            ));
+        if !browser.volumes.is_empty() {
+            let mut vol_row = row().w_full().gap(8.).flex_wrap();
+            for volume in &browser.volumes {
+                let volume = volume.clone();
+                let mut next = browser.clone();
+                next.volume = Some(volume.clone());
+                vol_row = vol_row.child(tonal_button(
+                    &format!("mtp-volume-{}", volume.id),
+                    &volume.label,
+                    p,
+                    !s.busy,
+                    move |s, _| {
+                        let next = next.clone();
+                        s.run("Reading storage…", move || next.reload());
+                    },
+                ));
+            }
+            section_ui = section_ui.child(vol_row);
         }
         return section_ui;
     };
@@ -559,46 +563,51 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                                 },
                             ))
                             .build(kit)
-                            .w(200.),
+                            .grow(1.)
+                            .min_w(160.),
                     )
-                    .child(button("mtp-cancel-name", "Cancel", p, !s.busy, |s, _| {
-                        s.devices.mtp.rename = None
-                    }))
-                    .child(filled_button(
-                        "mtp-save-name",
-                        "Save name",
-                        p,
-                        !s.busy && !edit.text.trim().is_empty(),
-                        |s, _| {
-                            let (Some(next), Some(edit)) =
-                                (s.devices.mtp.live.clone(), s.devices.mtp.rename.as_ref())
-                            else {
-                                return;
-                            };
-                            let Some(id) = next.volume.as_ref().map(|v| v.id) else {
-                                return;
-                            };
-                            let name = edit.text.clone();
-                            s.run("Saving reader storage name…", move || {
-                                next.device
-                                    .rename_storage(id, &name)
-                                    .map_err(|e| e.to_string())?;
-                                next.reload_with_notice(Some(format!(
-                                    "Renamed storage to “{}”.",
-                                    name.trim()
-                                )))
-                            })
-                        },
-                    )),
+                    .child(
+                        row()
+                            .gap(8.)
+                            .child(button("mtp-cancel-name", "Cancel", p, !s.busy, |s, _| {
+                                s.devices.mtp.rename = None
+                            }))
+                            .child(filled_button(
+                                "mtp-save-name",
+                                "Save name",
+                                p,
+                                !s.busy && !edit.text.trim().is_empty(),
+                                |s, _| {
+                                    let (Some(next), Some(edit)) =
+                                        (s.devices.mtp.live.clone(), s.devices.mtp.rename.as_ref())
+                                    else {
+                                        return;
+                                    };
+                                    let Some(id) = next.volume.as_ref().map(|v| v.id) else {
+                                        return;
+                                    };
+                                    let name = edit.text.clone();
+                                    s.run("Saving reader storage name…", move || {
+                                        next.device
+                                            .rename_storage(id, &name)
+                                            .map_err(|e| e.to_string())?;
+                                        next.reload_with_notice(Some(format!(
+                                            "Renamed storage to “{}”.",
+                                            name.trim()
+                                        )))
+                                    })
+                                },
+                            )),
+                    ),
             );
         } else if volume.writable {
-            section_ui = section_ui.child(button(
+            section_ui = section_ui.child(row().child(button(
                 "mtp-rename",
                 "Rename storage",
                 p,
                 !s.busy,
                 move |s, _| s.devices.mtp.rename = Some(TextEdit::new(name.clone())),
-            ));
+            )));
         }
     }
 
@@ -667,60 +676,57 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         } else {
             "Send to reader"
         };
-        section_ui = section_ui
-            .child(super::selected_book_row(&book.title, p))
-            .child(filled_button(
-                "mtp-send",
-                dest_label,
+        let mut send_row = row().w_full().gap(8.).flex_wrap().child(filled_button(
+            "mtp-send",
+            dest_label,
+            p,
+            !s.busy && !book.formats.is_empty(),
+            |s, _| s.send_mtp_default(),
+        ));
+        if !browser.device.is_kindle() && !browser.path.is_empty() {
+            send_row = send_row.child(tonal_button(
+                "mtp-send-folder",
+                "Send to this folder",
                 p,
                 !s.busy && !book.formats.is_empty(),
-                |s, _| s.send_mtp_default(),
+                |s, _| {
+                    let (Some(browser), Some(root), Some(id)) =
+                        (s.devices.mtp.live.clone(), s.root(), s.selected)
+                    else {
+                        return;
+                    };
+                    let Some(volume_id) = browser.volume.as_ref().map(|v| v.id) else {
+                        return;
+                    };
+                    let formats_device = browser.device.clone();
+                    let title = s.book().map(|b| b.title.clone()).unwrap_or_default();
+                    s.device_send(
+                        move || formats_device.formats(),
+                        super::convert::SendTarget::Mtp,
+                        "Sending book to selected folder…",
+                        move || {
+                            let book = browser
+                                .device
+                                .library_book(&root, id)
+                                .map_err(|e| e.to_string())?;
+                            browser
+                                .device
+                                .send(volume_id, browser.parent(), &book)
+                                .map_err(|e| e.to_string())?;
+                            let notice = if title.trim().is_empty() {
+                                "Sent book to folder.".into()
+                            } else {
+                                format!("Sent “{title}” to folder.")
+                            };
+                            browser.reload_with_notice(Some(notice))
+                        },
+                    );
+                },
             ));
-    }
-    if volume.writable
-        && !browser.device.is_kindle()
-        && !browser.path.is_empty()
-        && s.book().is_some()
-    {
-        section_ui = section_ui.child(tonal_button(
-            "mtp-send-folder",
-            "Send to this folder",
-            p,
-            !s.busy && s.book().is_some_and(|b| !b.formats.is_empty()),
-            |s, _| {
-                let (Some(browser), Some(root), Some(id)) =
-                    (s.devices.mtp.live.clone(), s.root(), s.selected)
-                else {
-                    return;
-                };
-                let Some(volume_id) = browser.volume.as_ref().map(|v| v.id) else {
-                    return;
-                };
-                let formats_device = browser.device.clone();
-                let title = s.book().map(|b| b.title.clone()).unwrap_or_default();
-                s.device_send(
-                    move || formats_device.formats(),
-                    super::convert::SendTarget::Mtp,
-                    "Sending book to selected folder…",
-                    move || {
-                        let book = browser
-                            .device
-                            .library_book(&root, id)
-                            .map_err(|e| e.to_string())?;
-                        browser
-                            .device
-                            .send(volume_id, browser.parent(), &book)
-                            .map_err(|e| e.to_string())?;
-                        let notice = if title.trim().is_empty() {
-                            "Sent book to folder.".into()
-                        } else {
-                            format!("Sent “{title}” to folder.")
-                        };
-                        browser.reload_with_notice(Some(notice))
-                    },
-                );
-            },
-        ));
+        }
+        section_ui = section_ui
+            .child(super::selected_book_row(&book.title, p))
+            .child(send_row);
     }
 
     if let Some(sel_idx) = browser.selected
@@ -775,19 +781,19 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         let id = entry.id;
         let name = entry.name.clone();
         if entry.folder {
-            section_ui = section_ui.child(button(
-                &format!("mtp-dir-{id}"),
-                &format!("{name} /"),
-                p,
-                !s.busy,
-                move |s, _| {
-                    let Some(mut next) = s.devices.mtp.live.clone() else {
-                        return;
-                    };
-                    next.path.push((id, name.clone()));
-                    s.run("Reading folder…", move || next.reload());
-                },
-            ));
+            section_ui = section_ui.child(
+                rune_kit::SidebarRow::new(format!("{name} /"))
+                    .on_select(move |s: &mut State, _| {
+                        if !s.busy
+                            && let Some(mut next) = s.devices.mtp.live.clone()
+                        {
+                            next.path.push((id, name.clone()));
+                            s.run("Reading folder…", move || next.reload());
+                        }
+                    })
+                    .build(kit)
+                    .key(format!("mtp-dir-{id}")),
+            );
         } else {
             let (title, detail) = if let Some(book) = browser.books.get(index) {
                 (book.title.as_str(), book.authors.join(" & "))

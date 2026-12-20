@@ -7,8 +7,7 @@ use crate::{
     },
 };
 use bindery_repair::{Mode, Preview};
-use rune::{El, Image, ScrollSpec, SurfaceFit, TextEdit, col, el, row};
-use rune_kit::ScrollBar;
+use rune::{El, Image, SurfaceFit, TextEdit, col, el, row};
 use std::{
     path::PathBuf,
     sync::{
@@ -280,7 +279,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             "Optional. Google Books works without a key, though an API key helps avoid rate limits."
         };
         return card(p)
-            .child(heading("Repair settings", 17., p))
+            .padding(20.)
+            .gap(12.)
+            .child(heading("Repair settings", 18., p))
             .child(muted(status, p))
             .child(super::tool_field(
                 "tools-google-api-key",
@@ -320,13 +321,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     )),
             );
     }
-    let outer = card(p)
-        .key("repair-scroll")
-        .grow(1.)
-        .min_h(0.)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
+    let outer = card(p).key("repair-scroll").padding(20.).gap(12.);
     let mut panel = col().w_full().gap(10.).shrink_by(0.).child(
         row()
             .w_full()
@@ -384,7 +379,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         } else {
             "Wipe and rebuild replaces verified book details and clears personal notes, ratings, and tags."
         };
-        let checked_label = format!("Selected books ({checked_count})");
+        let checked_label = format!("Checked ({checked_count})");
         let (scope_options, scope_selected): (Vec<&str>, usize) = if checked_count > 0 {
             let idx = match effective_scope {
                 RepairScope::Selected => 0,
@@ -403,7 +398,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             (vec!["Selected book", "Matching books"], idx)
         };
         let has_checked_seg = checked_count > 0;
-        let selection = row().child(segmented_control(
+        let selection = row().w_full().child(crate::theme::segmented_control_scroll(
             "repair-scope",
             "Repair scope",
             &scope_options,
@@ -460,7 +455,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     )),
             );
         if pane.cancel.is_some() {
-            setup = setup.child(danger_button(
+            setup = setup.child(row().child(danger_button(
                 "repair-stop",
                 "Cancel lookup",
                 p,
@@ -472,7 +467,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     }
                     s.set_info("Canceling lookup…");
                 },
-            ));
+            )));
         }
         panel = panel.child(setup);
     } else {
@@ -559,11 +554,22 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             results = results.child(muted(description, p).min_w(0.).wrap_anywhere());
         }
         if let Some((old, new)) = &pane.artwork {
-            let picture = |i: &Image| el().w(110.).h(128.).pixels_fit(i.pixels(), SurfaceFit::Fit);
-            let library = old
-                .as_ref()
-                .map(picture)
-                .unwrap_or_else(|| muted("No cover", p));
+            let picture = |i: &Image| {
+                el().w(110.)
+                    .h(128.)
+                    .radius(6.)
+                    .fill(p.surface_container_highest)
+                    .pixels_fit(i.pixels(), SurfaceFit::Fit)
+            };
+            let library = old.as_ref().map(picture).unwrap_or_else(|| {
+                col()
+                    .w(110.)
+                    .h(128.)
+                    .radius(6.)
+                    .fill(p.surface_container_high)
+                    .center()
+                    .child(muted("No cover", p))
+            });
             results = results.child(
                 row()
                     .gap(16.)
@@ -590,7 +596,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         }
         panel = panel.child(results);
     }
-    outer.child(panel).scroll_bar(crate::theme::kit_ref(p))
+    outer.child(panel)
 }
 
 #[cfg(test)]

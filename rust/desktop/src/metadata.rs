@@ -1764,10 +1764,10 @@ fn metadata_header(
     let (key, label) = FIELDS[i];
     let mut header = row()
         .w_full()
-        .min_h(32.)
+        .min_h(theme::ACTION_HEIGHT)
         .center_y()
         .gap(8.)
-        .child(field_label(label, p).grow(1.));
+        .child(field_label(label, p).grow(1.).min_w(0.).truncate());
 
     if key != "tags"
         && field_supports_picker(key)
@@ -1863,7 +1863,7 @@ fn tag_manager(editor: &Editor, p: Palette, ready: bool) -> El {
         .key("toggle-tag-manager")
 }
 
-const RATING_LABELS: &[&str] = &["None", "1 ★", "2 ★", "3 ★", "4 ★", "5 ★"];
+const RATING_LABELS: &[&str] = &["Off", "1 ★", "2 ★", "3 ★", "4 ★", "5 ★"];
 
 fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
     let current = editor.value("rating").trim().parse::<f64>().unwrap_or(0.0);
@@ -2178,9 +2178,10 @@ fn custom_field_row(
     let field_key = || format!("custom-{key}");
     let mut header = row()
         .w_full()
+        .min_h(theme::ACTION_HEIGHT)
         .center_y()
         .gap(8.)
-        .child(field_label(name, p).grow(1.));
+        .child(field_label(name, p).grow(1.).min_w(0.).truncate());
     let mut supports_suggestions = false;
 
     let input = match cf.kind.as_str() {

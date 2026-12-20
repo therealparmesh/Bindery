@@ -184,6 +184,14 @@ fn build_kit(dark: bool, high_contrast: bool) -> Kit {
         ..Default::default()
     }]);
 
+    base.radius = rune_kit::Radius {
+        xs: 4.0,
+        sm: 6.0,
+        md: 10.0,
+        lg: 12.0,
+        xl: 14.0,
+    };
+
     let mut checkbox = CheckboxColors::kit(&base);
     checkbox.fill = p.primary;
     checkbox.border = p.primary;
@@ -202,9 +210,26 @@ fn build_kit(dark: bool, high_contrast: bool) -> Kit {
         large: bm(ACTION_HEIGHT, 12.0, 10.0, 16.0),
         extra_large: bm(36.0, 16.0, 18.0, 16.0),
     });
-    let mut icons = rune_kit::IconButtonMetrics::kit(&base);
-    icons.regular.size = ACTION_HEIGHT;
-    base.metrics.icon_button = Some(icons);
+    let ibm = |size, radius, icon| rune_kit::IconButtonMetrics { size, radius, icon };
+    base.metrics.icon_button = Some(BySize {
+        mini: ibm(20.0, 6.0, 12.0),
+        small: ibm(24.0, 8.0, 14.0),
+        regular: ibm(ACTION_HEIGHT, 10.0, 16.0),
+        large: ibm(36.0, 10.0, 18.0),
+        extra_large: ibm(40.0, 12.0, 20.0),
+    });
+    base.metrics.badge = Some(rune_kit::BadgeMetrics {
+        radius: 9.0,
+        ..rune_kit::BadgeMetrics::kit(&base)
+    });
+    base.metrics.dialog = Some(rune_kit::DialogMetrics {
+        radius: 16.0,
+        padding: 18.0,
+        border_width: 1.0,
+        border_color: Some(p.outline_variant),
+        close_button_size: Some(ControlSize::Small),
+        ..rune_kit::DialogMetrics::kit(&base)
+    });
     base.metrics.field = Some(FieldMetrics {
         height: ACTION_HEIGHT,
         large_height: ACTION_HEIGHT,
@@ -387,6 +412,7 @@ pub fn badge(label: impl Into<String>, tone: BadgeTone, p: Palette) -> El {
 
 pub(crate) fn metadata_list(rows: Vec<(String, String)>, p: Palette) -> El {
     let mut list = rune_kit::DescriptionList::new()
+        .control_size(ControlSize::Small)
         .label_width(92.)
         .column_gap(8.)
         .row_gap(6.);
@@ -394,7 +420,7 @@ pub(crate) fn metadata_list(rows: Vec<(String, String)>, p: Palette) -> El {
         list = list.item_el(
             format!("{label}:"),
             text(value)
-                .font(TextStyle::new(12., 440.))
+                .font(TextStyle::new(12., 440.).lh(16.))
                 .color(p.on_surface)
                 .wrap()
                 .wrap_anywhere()
@@ -570,11 +596,42 @@ pub fn switch_control(
     on_toggle: impl Fn(&mut State) + 'static,
 ) -> El {
     Switch::new(checked)
+        .standard()
         .label(label)
         .disabled(!enabled)
         .on_toggle(on_toggle)
         .build(kit_ref(p))
         .key(key.into())
+}
+
+/// Spec for [`combobox_trigger`].
+pub struct ComboboxTriggerSpec<'a> {
+    pub key: &'a str,
+    pub current: Option<&'a str>,
+    pub placeholder: &'a str,
+    pub label: &'a str,
+    pub width: Option<f32>,
+    pub fill: bool,
+    pub disabled: bool,
+    pub p: Palette,
+}
+
+/// Full-height (`ACTION_HEIGHT`) field trigger for [`rune_kit::Combobox`].
+pub fn combobox_trigger(spec: ComboboxTriggerSpec<'_>) -> El {
+    let mut s = rune_kit::Select::new::<&str>(format!("{}-value", spec.key), &[])
+        .current(spec.current)
+        .placeholder(spec.placeholder)
+        .label(spec.label)
+        .appearance(rune_kit::SelectAppearance::Field)
+        .control_size(ControlSize::Large)
+        .disabled(spec.disabled);
+    if let Some(w) = spec.width {
+        s = s.width(w);
+    }
+    if spec.fill {
+        s = s.fill();
+    }
+    s.trigger(kit_ref(spec.p))
 }
 
 /// Parse a Calibre/ISO date (`YYYY-MM-DD…`, `YYYY-MM`, or `YYYY`) into a [`rune_kit::DateValue`].
@@ -611,6 +668,7 @@ struct SegmentedSpec<'a> {
     options: &'a [&'a str],
     selected: usize,
     as_tabs: bool,
+    scrolls: bool,
     p: Palette,
     enabled: bool,
 }
@@ -626,6 +684,9 @@ fn segmented_choice(
     if spec.as_tabs {
         ctrl = ctrl.as_tabs();
     }
+    if spec.scrolls {
+        ctrl = ctrl.scrolls(true);
+    }
     if !spec.enabled {
         for i in 0..spec.options.len() {
             ctrl = ctrl.segment_state(i, rune_kit::State::Disabled);
@@ -634,6 +695,7 @@ fn segmented_choice(
     ctrl.build(kit_ref(spec.p))
         .fill(spec.p.surface_container)
         .radius(10.)
+        .max_w_full()
         .key(spec.key)
 }
 
@@ -654,6 +716,32 @@ pub fn segmented_control(
             options,
             selected,
             as_tabs: false,
+            scrolls: false,
+            p,
+            enabled,
+        },
+        on_pick,
+    )
+}
+
+/// Exclusive segmented choice control that scrolls horizontally when options exceed the container.
+pub fn segmented_control_scroll(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    options: &[&str],
+    selected: usize,
+    p: Palette,
+    enabled: bool,
+    on_pick: impl Fn(&mut State, usize, &mut Tx) + Clone + 'static,
+) -> El {
+    segmented_choice(
+        SegmentedSpec {
+            key: key.into(),
+            label: label.into(),
+            options,
+            selected,
+            as_tabs: false,
+            scrolls: true,
             p,
             enabled,
         },
@@ -678,6 +766,7 @@ pub fn segmented_tabs(
             options,
             selected,
             as_tabs: true,
+            scrolls: true,
             p,
             enabled,
         },

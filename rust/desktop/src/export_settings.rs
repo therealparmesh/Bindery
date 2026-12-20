@@ -512,6 +512,8 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
                 row()
                     .w_full()
                     .gap(12.)
+                    .items_start()
+                    .flex_wrap()
                     .child(
                         rune_kit::Field::new()
                             .label("Format")
@@ -532,32 +534,36 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
                             ))
                             .build(kit)
                             .grow(1.)
-                            .min_w(0.),
+                            .min_w(220.),
                     )
                     .child(
-                        rune_kit::Field::new()
-                            .label("Destination")
-                            .control(text_field(
-                                &e.target[1],
-                                "rule-target-1",
-                                "Destination",
-                                "e.g. Save to disk, Wireless reader, or Any reader",
-                                p,
-                                !busy,
-                                |s: &mut State| {
-                                    if let Some(ed) = s.export_editor.as_mut() {
-                                        &mut ed.target[1]
-                                    } else {
-                                        &mut s.scratch_edit
-                                    }
-                                },
-                            ))
-                            .build(kit)
+                        col()
                             .grow(1.)
-                            .min_w(0.),
+                            .min_w(220.)
+                            .gap(8.)
+                            .child(
+                                rune_kit::Field::new()
+                                    .label("Destination")
+                                    .control(text_field(
+                                        &e.target[1],
+                                        "rule-target-1",
+                                        "Destination",
+                                        "e.g. Save to disk, Wireless reader, or Any reader",
+                                        p,
+                                        !busy,
+                                        |s: &mut State| {
+                                            if let Some(ed) = s.export_editor.as_mut() {
+                                                &mut ed.target[1]
+                                            } else {
+                                                &mut s.scratch_edit
+                                            }
+                                        },
+                                    ))
+                                    .build(kit),
+                            )
+                            .child(dest_presets),
                     ),
             )
-            .child(dest_presets)
             .child(row().child(tonal_button(
                 "edit-rules",
                 "Edit rules",

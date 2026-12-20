@@ -118,19 +118,19 @@ impl State {
 pub fn view(s: &State, p: Palette) -> El {
     let ready = !s.busy;
     let Some(edit) = &s.conversion_editor else {
-        return button(
+        return row().child(button(
             "conversion-options",
             "Conversion settings",
             p,
             ready,
             |s, _| s.open_conversion_settings(),
-        );
+        ));
     };
     let lf = &edit.prefs.look_and_feel;
     let mut pane = col()
         .key("conversion-editor")
         .w_full()
-        .gap(8.)
+        .gap(10.)
         .child(heading("Conversion settings", 16., p));
 
     type Toggle = fn(&mut Defaults) -> &mut bool;
@@ -157,21 +157,22 @@ pub fn view(s: &State, p: Palette) -> El {
             |p| &mut p.look_and_feel.optimize_epub,
         ),
     ] {
-        pane = pane.child(crate::theme::switch_control(
-            key,
-            label,
-            enabled,
-            p,
-            ready,
-            move |s| {
-                if let Some(edit) = s.conversion_editor.as_mut() {
-                    let v = field(&mut edit.prefs);
-                    *v = !*v;
-                }
-            },
-        ));
+        let toggle = crate::theme::switch_control(key, label, enabled, p, ready, move |s| {
+            if let Some(edit) = s.conversion_editor.as_mut() {
+                let v = field(&mut edit.prefs);
+                *v = !*v;
+            }
+        });
         if let Some(hint) = hint {
-            pane = pane.child(crate::theme::muted(hint, p).w_full().min_w(0.));
+            pane = pane.child(
+                col()
+                    .w_full()
+                    .gap(4.)
+                    .child(toggle)
+                    .child(crate::theme::muted(hint, p).w_full().min_w(0.)),
+            );
+        } else {
+            pane = pane.child(toggle);
         }
     }
 
@@ -204,7 +205,11 @@ pub fn view(s: &State, p: Palette) -> El {
             pdf_presets_ctrl = pdf_presets_ctrl.segment_state(i, rune_kit::State::Disabled);
         }
     }
-    let pdf_presets = pdf_presets_ctrl.build(kit).key("conv-pdf-preset");
+    let pdf_presets = pdf_presets_ctrl
+        .build(kit)
+        .fill(p.surface_container_high)
+        .radius(10.)
+        .key("conv-pdf-preset");
 
     struct PtFieldSpec {
         key: &'static str,
@@ -243,7 +248,7 @@ pub fn view(s: &State, p: Palette) -> El {
             .control(nf.build(kit).key(key))
             .build(kit)
             .grow(1.)
-            .min_w(96.)
+            .min_w(104.)
     };
 
     pane.child(
@@ -327,7 +332,7 @@ pub fn view(s: &State, p: Palette) -> El {
             )),
     )
     .child({
-        let mut sr_box = col().key("conv-sr-box").w_full().gap(6.).child(
+        let mut sr_box = col().key("conv-sr-box").w_full().gap(8.).child(
             row()
                 .w_full()
                 .center_y()
@@ -350,8 +355,12 @@ pub fn view(s: &State, p: Palette) -> El {
                     .key(format!("conv-sr-row-{idx}"))
                     .flex_wrap()
                     .w_full()
+                    .padding(10.)
+                    .radius(8.)
+                    .fill(p.surface_container_low)
+                    .border(1., p.outline_variant)
                     .items_end()
-                    .gap(6.)
+                    .gap(8.)
                     .child(
                         Field::new()
                             .label("Find")

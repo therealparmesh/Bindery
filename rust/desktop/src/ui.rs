@@ -80,7 +80,7 @@ fn window(s: &State, p: Palette, (width, height): (f32, f32), overlays: &mut Vec
         .fill(p.surface)
         .key_layer(handle_library_key)
         .child(navigation_bar(s, p, width))
-        .child(workspace(s, p, height, overlays));
+        .child(workspace(s, p, width, height, overlays));
 
     if !s.message.is_empty() {
         root = root.child(
@@ -350,7 +350,7 @@ fn switch_library(s: &mut State, tx: &mut rune::Tx) {
     );
 }
 
-fn workspace(s: &State, p: Palette, height: f32, overlays: &mut Vec<El>) -> El {
+fn workspace(s: &State, p: Palette, width: f32, height: f32, overlays: &mut Vec<El>) -> El {
     let pane = |key: &'static str, child: El| {
         col()
             .key(key)
@@ -364,7 +364,7 @@ fn workspace(s: &State, p: Palette, height: f32, overlays: &mut Vec<El>) -> El {
     if s.tools_visible {
         pane("pane-tools", crate::tools::view(s, p, overlays))
     } else if s.devices.visible {
-        pane("pane-devices", crate::device::view(s, p, overlays))
+        pane("pane-devices", crate::device::view(s, p, width, overlays))
     } else if s.protected.visible && s.library.is_some() {
         pane("pane-protected", crate::protected::view(s, p))
     } else if let Some(lib) = &s.library {
@@ -386,7 +386,7 @@ fn library_pane(
     let center_and_right = if s.details_visible {
         rune_kit::SplitPane::horizontal(s.details_split, cat_el, details(s, lib, p, overlays))
             .key("split-details")
-            .min_sizes(320.0, 280.0)
+            .min_sizes(280.0, 260.0)
             .label("Resize catalogue and book details")
             .tab_stop(true)
             .on_change(|s: &mut State, r| s.details_split = r)
@@ -398,7 +398,7 @@ fn library_pane(
     let split_body = if s.tag_browser_open {
         rune_kit::SplitPane::horizontal(s.tag_split, tag_browser(s, lib, p), center_and_right)
             .key("split-tags")
-            .min_sizes(190.0, 420.0)
+            .min_sizes(180.0, 360.0)
             .label("Resize tag browser")
             .tab_stop(true)
             .on_change(|s: &mut State, r| s.tag_split = r)
@@ -413,6 +413,7 @@ fn library_pane(
         .grow(1.)
         .min_h(0.)
         .padding(16.)
+        .gap(10.)
         .fill(p.surface)
         .on_drop_hover(|s: &mut State, over, _| s.drop_hover_library = over)
         .on_drop_files(|s: &mut State, files, _| {
@@ -801,9 +802,12 @@ fn mount_cover_preview(
     );
     let caption = row()
         .center_y()
+        .h(theme::ACTION_HEIGHT)
+        .max_w(((win_w - 220.) * 0.5).max(160.))
+        .min_w(0.)
+        .shrink()
         .gap(8.)
         .px(12.)
-        .py(6.)
         .radius(10.)
         .fill(p.surface_container_low)
         .border(1., p.outline_variant)
@@ -812,9 +816,10 @@ fn mount_cover_preview(
                 .font(TextStyle::new(12.5, 560.))
                 .color(p.on_surface)
                 .min_w(0.)
+                .shrink()
                 .truncate(),
         )
-        .child(muted(&authors, p).min_w(0.).truncate());
+        .child(muted(&authors, p).min_w(0.).shrink().truncate());
     let image_el = el()
         .key("cover-lightbox")
         .role("img")
@@ -828,9 +833,6 @@ fn mount_cover_preview(
             image_el,
         )
         .leading(caption)
-        .trailing(button("close-cover-lightbox", "Close", p, true, |s, _| {
-            s.cover_lightbox = false
-        }))
         .on_close(|s: &mut State, _| s.cover_lightbox = false)
         .build(&s.cover_zoom, kit, window, reduced_motion),
     );
@@ -1033,7 +1035,7 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
         .w_full()
         .center_y()
         .gap(6.)
-        .child(section("Tag browser", p).grow(1.));
+        .child(section("Tag browser", p).grow(1.).min_w(0.).truncate());
     if !s.tag_filters.is_empty() {
         header = header.child(
             rune_kit::Button::new(format!("Clear ({})", s.tag_filters.len()))
@@ -1057,7 +1059,7 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
         .child(segmented_control(
             "tb-sort",
             "Sort categories",
-            &["A–Z", "By count"],
+            &["A–Z", "Count"],
             usize::from(s.tag_browser_sort_count),
             p,
             !s.busy,
@@ -1091,7 +1093,7 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
 
     let mut sidebar = rune_kit::Sidebar::new()
         .label("Tag browser")
-        .inset(6.)
+        .inset(4.)
         .header_gap(8.)
         .header_padding(0., 8.)
         .row_gap(4.)
@@ -1159,24 +1161,27 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
         sidebar = sidebar.child(empty);
     }
 
-    row()
-        .key("tag-browser")
+    col()
         .w_full()
         .h_full()
         .grow(1.)
         .min_w(0.)
         .min_h(0.)
-        .radius(12.)
-        .fill(p.surface_container_low)
+        .pr(6.)
         .child(
             col()
+                .key("tag-browser")
+                .w_full()
+                .h_full()
                 .grow(1.)
                 .min_w(0.)
-                .h_full()
-                .padding(8.)
+                .min_h(0.)
+                .padding(6.)
+                .radius(14.)
+                .fill(p.surface_container_low)
+                .border(1., p.outline_variant)
                 .child(sidebar.build(kit).grow(1.)),
         )
-        .child(Divider::vertical().build(kit).opacity(0.55))
 }
 
 fn open_columns_menu(s: &State, anchor: impl Into<rune::PopupAnchor>, tx: &mut rune::Tx) {
@@ -1401,10 +1406,10 @@ fn open_book_context_menu(id: i64, s: &mut State, press: rune::PointerPress, tx:
 
 fn book_grid_card(s: &State, i: usize, p: Palette) -> El {
     let Some(lib) = &s.library else {
-        return el().size(140., 248.);
+        return el().size(140., 256.);
     };
     let Some(&idx) = s.page_items().get(i) else {
-        return el().size(140., 248.);
+        return el().size(140., 256.);
     };
     let kit = theme::kit_ref(p);
     let book = &lib.books[idx];
@@ -1426,6 +1431,7 @@ fn book_grid_card(s: &State, i: usize, p: Palette) -> El {
             .padding(10.)
             .fill(p.surface_container_high)
             .center()
+            .clip_rounded(8.)
             .child(
                 text(&book.title)
                     .font(TextStyle::new(11.5, 620.))
@@ -1443,6 +1449,8 @@ fn book_grid_card(s: &State, i: usize, p: Palette) -> El {
     };
     let mut content = col()
         .w_full()
+        .h_full()
+        .justify_start()
         .gap(6.)
         .child(cover_el)
         .child(
@@ -1491,7 +1499,9 @@ fn book_grid_card(s: &State, i: usize, p: Palette) -> El {
         } else {
             author_line
         })
+        .items_start()
         .w(140.)
+        .h(256.)
         .padding(10.)
         .radius(12.)
         .fill(if chosen {
@@ -1535,7 +1545,7 @@ fn catalogue_grid(s: &State, _lib: &crate::Library, page_items: &[usize], p: Pal
                 .gap(12.)
                 .virtual_grid(
                     page_items.len(),
-                    (140., 248.),
+                    (140., 256.),
                     |s: &State, i: usize| {
                         if let Some(lib) = &s.library
                             && let Some(&idx) = s.page_items().get(i)
@@ -1724,7 +1734,7 @@ fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
     .fit_on_double_click(true)
     .keyboard_resize(true)
     .style(rune_kit::TableStyle {
-        row_height: 54.0,
+        row_height: 62.0,
         header_height: 34.0,
         selected: p.primary_container,
         ..rune_kit::TableStyle::from_kit(kit)
@@ -1870,7 +1880,7 @@ fn catalogue_sort(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         .current(Some(s.order.names().0))
         .appearance(rune_kit::SelectAppearance::Field)
         .control_size(rune_kit::ControlSize::Large)
-        .width(108.)
+        .width(130.)
         .open_state(&s.sort_select, |s: &mut State| &mut s.sort_select)
         .disabled(s.busy)
         .on_choose(|s: &mut State, picked: &str, _| {
@@ -2042,7 +2052,9 @@ fn catalogue_bulk_bar(
         .px(14.)
         .py(8.)
         .gap(8.)
-        .fill(p.secondary_container.alpha(0.55));
+        .radius(12.)
+        .fill(p.secondary_container.alpha(0.55))
+        .border(1., p.outline_variant);
     let active_panel = match s.bulk_panel {
         Some(BulkPanel::Merge) => s.selected_books.len() >= 2,
         Some(BulkPanel::Convert) => s.any_selected_book_convertible(),
@@ -2148,7 +2160,7 @@ fn bulk_actions(s: &State, p: Palette) -> El {
             |s, _| open_devices_for_bulk_selection(s),
         ));
     }
-    actions_row
+    let left_actions = actions_row
         .child(button(
             "bulk-more-actions",
             "More…",
@@ -2163,8 +2175,14 @@ fn bulk_actions(s: &State, p: Palette) -> El {
             !s.busy,
             false,
             |s, _| s.toggle_bulk_panel(BulkPanel::Remove),
-        ))
-        .child(el().key("bulk-bar-spacer").grow(1.))
+        ));
+    row()
+        .w_full()
+        .center_y()
+        .gap(8.)
+        .flex_wrap()
+        .justify_between()
+        .child(left_actions)
         .child(button(
             "bulk-clear-selection",
             "Clear selection",
@@ -2230,6 +2248,16 @@ fn bulk_conversion(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     .placeholder("Choose target format…")
     .search_placeholder(format!("Search {} formats…", options.len()))
     .width(220.)
+    .trigger(theme::combobox_trigger(theme::ComboboxTriggerSpec {
+        key: "bulk-convert-target",
+        current: None,
+        placeholder: "Choose target format…",
+        label: "Bulk conversion target format",
+        width: Some(220.),
+        fill: false,
+        disabled: s.busy,
+        p,
+    }))
     .disabled(s.busy)
     .on_choose(|s: &mut State, picked: &str, _| {
         if let Some(&ext) = bindery_formats::OUTPUT_FORMATS
@@ -2540,7 +2568,7 @@ fn catalogue(
     let max_filter_height = if s.selected_books.is_empty() {
         height * 0.4
     } else {
-        height * 0.2
+        (height * 0.3).max(150.)
     };
     let filter_scroll = col()
         .key("catalogue-filters-scroll")
@@ -2615,10 +2643,12 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
             let a = author.clone();
             authors_row = authors_row.child(
                 crate::theme::value_button(author)
+                    .control_size(ControlSize::Mini)
                     .variant(rune_kit::ButtonVariant::GhostMuted)
                     .disabled(s.busy)
                     .on_press(move |s: &mut State| s.filter_by_field("authors", &a))
                     .build(kit)
+                    .px(2.)
                     .max_w_full()
                     .key(format!("detail-author-{i}"))
                     .label(format!("Filter by author {author}")),
@@ -2632,10 +2662,12 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
         hero_meta = hero_meta.child(
             row().w_full().child(
                 crate::theme::value_button(series_label)
+                    .control_size(ControlSize::Mini)
                     .variant(rune_kit::ButtonVariant::Ghost)
                     .disabled(s.busy)
                     .on_press(move |s: &mut State| s.filter_by_field("series", &sr))
                     .build(kit)
+                    .px(2.)
                     .max_w_full()
                     .key("detail-series")
                     .label(format!("Filter by series {series_raw}")),
@@ -2647,10 +2679,12 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
         hero_meta = hero_meta.child(
             row().w_full().child(
                 crate::theme::value_button(pub_name)
+                    .control_size(ControlSize::Mini)
                     .variant(rune_kit::ButtonVariant::GhostMuted)
                     .disabled(s.busy)
                     .on_press(move |s: &mut State| s.filter_by_field("publisher", &pn))
                     .build(kit)
+                    .px(2.)
                     .max_w_full()
                     .key("detail-publisher")
                     .label(format!("Filter by publisher {pub_name}")),
@@ -2822,21 +2856,25 @@ fn details_formats_section(
     if !book.formats.is_empty() {
         let fmt_idx = s.format.min(book.formats.len().saturating_sub(1));
         let fmt_labels: Vec<&str> = book.formats.iter().map(|f| f.name.as_str()).collect();
-        let formats = segmented_control(
-            "detail-formats",
-            "Book format",
-            &fmt_labels,
-            fmt_idx,
-            p,
-            !s.busy,
-            |s, idx, _| {
-                s.format = idx;
-                if !s.selected_format_convertible() {
-                    s.conversion_editor = None;
-                    s.convert_target_combo.close();
-                }
-            },
-        );
+        let formats =
+            row()
+                .key("detail-formats-row")
+                .w_full()
+                .child(theme::segmented_control_scroll(
+                    "detail-formats",
+                    "Book format",
+                    &fmt_labels,
+                    fmt_idx,
+                    p,
+                    !s.busy,
+                    |s, idx, _| {
+                        s.format = idx;
+                        if !s.selected_format_convertible() {
+                            s.conversion_editor = None;
+                            s.convert_target_combo.close();
+                        }
+                    },
+                ));
         let selected_fmt = book
             .formats
             .get(fmt_idx)
@@ -2847,6 +2885,7 @@ fn details_formats_section(
         items.push(formats);
         items.push(
             row()
+                .key("detail-convert-row")
                 .w_full()
                 .gap(8.)
                 .flex_wrap()
@@ -2911,7 +2950,17 @@ fn details_formats_section(
             .label("Target format")
             .placeholder("Choose target format…")
             .search_placeholder(format!("Search {} output formats…", options.len()))
-            .width(220.)
+            .fill()
+            .trigger(theme::combobox_trigger(theme::ComboboxTriggerSpec {
+                key: "convert-target",
+                current: None,
+                placeholder: "Choose target format…",
+                label: "Target format",
+                width: None,
+                fill: true,
+                disabled: s.busy,
+                p,
+            }))
             .disabled(s.busy)
             .on_choose(move |s: &mut State, picked: &str, _| {
                 if let Some(&ext) = bindery_formats::OUTPUT_FORMATS
@@ -2961,26 +3010,16 @@ fn details_formats_section(
                         .grow(1.),
                     ),
                 )
-                .child(
-                    Card::new()
-                        .accent(p.error)
-                        .title("Confirm format change", Some(&glyphs::WARNING))
-                        .description(change.question())
-                        .action(button("format-cancel", "Cancel", p, !s.busy, |s, _| {
-                            s.format_change = None
-                        }))
-                        .action(danger_button(
-                            "format-confirm",
-                            confirm_label,
-                            p,
-                            !s.busy,
-                            true,
-                            |s, _| s.finish_format_change(),
-                        ))
-                        .build(kit)
-                        .fill(p.surface_container)
-                        .border(1., p.error.alpha(0.45)),
-                ),
+                .child(theme::confirmation(
+                    change.question(),
+                    button("format-cancel", "Cancel", p, !s.busy, |s, _| {
+                        s.format_change = None
+                    }),
+                    danger_button("format-confirm", confirm_label, p, !s.busy, true, |s, _| {
+                        s.finish_format_change()
+                    }),
+                    p,
+                )),
         );
     } else {
         let mut fmt_row = row()
@@ -3105,16 +3144,25 @@ fn details_files_section(s: &State, book: &crate::Book, p: Palette) -> Vec<El> {
 fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) -> El {
     let kit = theme::kit_ref(p);
     let wrap_sidebar = |inner: El| {
-        row()
+        col()
             .w_full()
             .h_full()
             .grow(1.)
             .min_w(0.)
             .min_h(0.)
-            .radius(12.)
-            .fill(p.surface_container_low)
-            .child(Divider::vertical().build(kit).opacity(0.55))
-            .child(inner)
+            .pl(6.)
+            .child(
+                col()
+                    .w_full()
+                    .h_full()
+                    .grow(1.)
+                    .min_w(0.)
+                    .min_h(0.)
+                    .radius(14.)
+                    .fill(p.surface_container_low)
+                    .border(1., p.outline_variant)
+                    .child(inner),
+            )
     };
     if let Some(pane) = &s.attachments {
         return wrap_sidebar(crate::attachments::view(s, pane, p));
@@ -3169,7 +3217,7 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
             .child(row().w_full().child(
                 tonal_button("metadata", "Edit metadata", p, !s.busy, |s, _| s.edit()).grow(1.),
             ))
-            .child(muted("No ebook formats attached yet.", p));
+            .child(muted("No ebook formats attached yet.", p).key("detail-no-formats-note"));
     }
     if let Some(dev_name) = s.devices.connected_label() {
         let on_dev = s.on_device_book_ids.contains(&book.id);
@@ -3179,7 +3227,7 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
             format!("Send to {dev_name}")
         };
         panel = panel.child(
-            row().w_full().child(
+            row().key("detail-send-device-row").w_full().child(
                 tonal_button(
                     "detail-send-device",
                     &send_label,
@@ -3208,38 +3256,40 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
         .child(Divider::horizontal().build(kit).opacity(0.5));
     panel = if s.confirming_removal {
         panel.child(
-            Card::new()
-                .accent(p.error)
-                .title("Remove book?", Some(&glyphs::WARNING))
-                .description(format!(
+            theme::confirmation(
+                format!(
                     "Move “{}” and its formats to the library trash?",
                     book.title
-                ))
-                .action(button("cancel-remove", "Cancel", p, !s.busy, |s, _| {
+                ),
+                button("cancel-remove", "Cancel", p, !s.busy, |s, _| {
                     s.confirming_removal = false
-                }))
-                .action(danger_button(
+                }),
+                danger_button(
                     "confirm-remove",
                     "Move to trash",
                     p,
                     !s.busy,
                     true,
                     |s, _| s.remove_book(),
-                ))
-                .build(kit)
-                .fill(p.surface_container)
-                .border(1., p.error.alpha(0.45))
-                .key("detail-confirm-remove"),
+                ),
+                p,
+            )
+            .key("detail-confirm-remove"),
         )
     } else {
-        panel.child(row().key("detail-remove-btn").child(danger_button(
-            "remove",
-            "Remove from library…",
-            p,
-            !s.busy,
-            false,
-            |s, _| s.confirming_removal = true,
-        )))
+        panel.child(
+            row().key("detail-remove-btn").w_full().child(
+                danger_button(
+                    "remove",
+                    "Remove from library…",
+                    p,
+                    !s.busy,
+                    false,
+                    |s, _| s.confirming_removal = true,
+                )
+                .grow(1.),
+            ),
+        )
     };
     wrap_sidebar(outer_panel.child(panel).scroll_bar(kit))
 }

@@ -115,9 +115,9 @@ const MACOS_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.0</string>
+	<string>0.0.1</string>
 	<key>CFBundleVersion</key>
-	<string>2</string>
+	<string>1</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_calibresmartdeviceapp._tcp</string>
@@ -1206,6 +1206,21 @@ mod tests {
         assert!(
             MACOS_INFO_PLIST.contains("<string>io.github.therealparmesh.bindery</string>"),
             "missing reverse-DNS CFBundleIdentifier"
+        );
+        let desktop_toml = fs::read_to_string(rust_dir().join("desktop/Cargo.toml")).unwrap();
+        let desktop_version = desktop_toml
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("version = \"")
+                    .and_then(|rest| rest.strip_suffix('"'))
+            })
+            .expect("version in desktop/Cargo.toml");
+        assert!(
+            MACOS_INFO_PLIST.contains(&format!(
+                "<key>CFBundleShortVersionString</key>\n\t<string>{desktop_version}</string>"
+            )),
+            "MACOS_INFO_PLIST CFBundleShortVersionString must match desktop/Cargo.toml ({desktop_version})"
         );
         for ext in [
             "epub", "kepub", "kfx", "kfx-zip", "azw3", "mobi", "pdf", "fb2", "cbz",

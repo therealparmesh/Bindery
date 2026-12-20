@@ -135,11 +135,11 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                 ),
         );
     } else {
-        el = el.child(section("Files", p));
+        let mut list = rune::col().w_full().gap(4.);
         for (i, file) in pane.entries.iter().enumerate() {
             let name = file.name.clone();
             let active = pane.selected.as_deref() == Some(file.name.as_str());
-            el = el.child(
+            list = list.child(
                 rune_kit::SidebarRow::new(&file.name)
                     .detail(crate::ui::format_file_size(file.size))
                     .selected(active)
@@ -156,6 +156,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                     .key(format!("data-row-{i}")),
             );
         }
+        el = el.child(section("Files", p)).child(list);
     }
 
     el = el

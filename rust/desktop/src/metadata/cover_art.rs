@@ -5,10 +5,7 @@ use crate::{
     actions::{self, Result},
     cover, dialog,
     theme::{self, Palette},
-    ui::{
-        BadgeTone, badge, button, card, danger_button, muted, section, segmented_control,
-        text_field, tonal_button,
-    },
+    ui::{BadgeTone, badge, button, card, danger_button, muted, section, text_field, tonal_button},
 };
 use rune::{El, Tx, col, el, row};
 use rune_kit::{Collapsible, Divider, Field};
@@ -408,7 +405,7 @@ fn format_source(editor: &Editor, p: Palette, ready: bool) -> El {
         .iter()
         .map(|(n, _)| n.as_str())
         .collect();
-    let fmt_picker = segmented_control(
+    let fmt_picker = row().w_full().child(theme::segmented_control_scroll(
         "meta-formats",
         "Source format",
         &fmt_labels,
@@ -422,7 +419,7 @@ fn format_source(editor: &Editor, p: Palette, ready: bool) -> El {
                 ed.selected_format = idx;
             }
         },
-    );
+    ));
     col()
         .key("metadata-from-format")
         .w_full()
