@@ -541,6 +541,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         if let Some(reason) = &preview.skipped {
             results = results.child(
                 row()
+                    .key("repair-skipped")
                     .w_full()
                     .center_y()
                     .gap(8.)
@@ -548,10 +549,16 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .child(muted(reason, p).min_w(0.).wrap_anywhere().grow(1.)),
             );
         } else if !preview.actionable() {
-            results = results.child(badge("Up to date", BadgeTone::Success, p));
+            results =
+                results.child(badge("Up to date", BadgeTone::Success, p).key("repair-up-to-date"));
         }
-        for description in preview.descriptions() {
-            results = results.child(muted(description, p).min_w(0.).wrap_anywhere());
+        for (i, description) in preview.descriptions().into_iter().enumerate() {
+            results = results.child(
+                muted(description, p)
+                    .key(format!("repair-desc-{i}"))
+                    .min_w(0.)
+                    .wrap_anywhere(),
+            );
         }
         if let Some((old, new)) = &pane.artwork {
             let picture = |i: &Image| {
@@ -572,6 +579,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             });
             results = results.child(
                 row()
+                    .key("repair-artwork")
                     .gap(16.)
                     .child(
                         crate::theme::inset_panel(p)
@@ -591,8 +599,13 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     ),
             );
         }
-        for note in &preview.notes {
-            results = results.child(muted(note, p).min_w(0.).wrap_anywhere());
+        for (i, note) in preview.notes.iter().enumerate() {
+            results = results.child(
+                muted(note, p)
+                    .key(format!("repair-note-{i}"))
+                    .min_w(0.)
+                    .wrap_anywhere(),
+            );
         }
         panel = panel.child(results);
     }

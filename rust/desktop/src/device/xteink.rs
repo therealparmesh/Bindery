@@ -763,7 +763,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     card(p).child(panel)
 }
 
-pub(crate) fn confirm_remove_box(dir: &str, e: &Entry, busy: bool, p: Palette) -> El {
+fn confirm_remove_box(dir: &str, e: &Entry, busy: bool, p: Palette) -> El {
     let dir = dir.to_owned();
     let entry = e.clone();
     crate::theme::confirmation(

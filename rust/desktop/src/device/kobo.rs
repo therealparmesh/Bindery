@@ -466,9 +466,7 @@ mod tests {
     }
 
     fn click(rt: &mut Runtime<State>, key: &str) {
-        for _ in 0..30 {
-            rt.frame(1. / 60.);
-        }
+        rt.frame(0.5);
         let (x, y) = rt
             .find(key)
             .unwrap_or_else(|| panic!("missing Kobo control {key}"));

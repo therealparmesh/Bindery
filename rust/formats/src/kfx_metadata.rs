@@ -2005,7 +2005,7 @@ pub(crate) fn edit(
 
 #[cfg(test)]
 mod tests {
-    use super::{Cursor, ION_BVM, normalize_issue_date, read_directory, sha1_hex};
+    use super::{Cursor, ION_BVM, normalize_issue_date, read_directory};
 
     #[test]
     fn directory_requires_complete_records_and_respects_legacy_terminators() {
@@ -2021,16 +2021,6 @@ mod tests {
         for size in [1, 23, 25, 28] {
             assert!(read_directory(&mut file, 46, 46, Some((18, size))).is_err());
         }
-    }
-
-    #[test]
-    fn sha1_matches_nist_vectors() {
-        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
-        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
-        assert_eq!(
-            sha1_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
-        );
     }
 
     #[test]

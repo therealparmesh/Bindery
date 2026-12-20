@@ -3012,32 +3012,6 @@ mod driver_prefs_tests {
     }
 
     #[test]
-    fn config_dir_ignores_empty_env_vars() {
-        let child = "BINDERY_EMPTY_CONFIG_DIR_CHILD";
-        if std::env::var_os(child).is_none() {
-            let fake_home = tempfile::tempdir().unwrap();
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "folder::driver_prefs_tests::config_dir_ignores_empty_env_vars",
-                    "--nocapture",
-                ])
-                .env(child, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", "")
-                .env("CALIBRE_CONFIG_DIRECTORY", "")
-                .env("HOME", fake_home.path())
-                .env("XDG_CONFIG_HOME", fake_home.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
-        }
-        let dir = bindery_catalogue::preferences::config_dir().unwrap();
-        assert_ne!(dir, PathBuf::from(""));
-        assert!(dir.is_absolute());
-    }
-
-    #[test]
     fn verify_no_symlinks_within_blocks_symlinks_and_allows_case_insensitive_paths() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("Reader");

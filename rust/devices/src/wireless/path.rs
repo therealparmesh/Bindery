@@ -81,7 +81,6 @@ mod tests {
         let s = "日本語タイトルの長いブック名テスト";
         let out = crate::folder::fit_name(s, 10).unwrap();
         assert!(out.len() < s.len());
-        assert!(out.is_char_boundary(out.len()));
     }
 
     #[test]

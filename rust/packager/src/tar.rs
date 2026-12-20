@@ -137,6 +137,22 @@ mod tests {
         let hdr = &raw[512..1024];
         assert_eq!(&hdr[257..263], b"ustar\0");
         assert!(hdr.starts_with(b"pkg/hello.txt\0"));
+        let stored_octal = std::str::from_utf8(&hdr[148..156])
+            .unwrap()
+            .trim_matches(|c| c == '\0' || c == ' ');
+        let stored = u32::from_str_radix(stored_octal, 8).unwrap();
+        let computed: u32 = hdr
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| {
+                if (148..156).contains(&i) {
+                    u32::from(b' ')
+                } else {
+                    u32::from(b)
+                }
+            })
+            .sum();
+        assert_eq!(stored, computed, "ustar header checksum mismatch");
         assert_eq!(&raw[1024..1024 + 13], b"pure rust tar");
     }
 

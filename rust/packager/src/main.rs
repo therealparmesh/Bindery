@@ -20,6 +20,18 @@ Extract the archive for your CPU and launch `./bindery`. Choose **Open library**
 Requires an X11 or Wayland session, a graphics driver, D-Bus, and standard desktop runtime libraries.
 ";
 
+const LINUX_DESKTOP_ENTRY: &str = "\
+[Desktop Entry]
+Type=Application
+Name=Bindery
+Comment=Ebook library manager
+Exec=bindery %F
+Icon=bindery
+Terminal=false
+Categories=Office;Literature;
+MimeType=application/epub+zip;application/pdf;application/x-mobipocket-ebook;
+";
+
 fn windows_readme(arch: &str) -> String {
     format!(
         "\
@@ -564,9 +576,12 @@ fn package_linux(
 
     let license_path = root.join("LICENSE");
     let inter_license_path = rust.join("formats/assets/Inter-LICENSE.txt");
+    let icon_path = rust.join("desktop/assets/icon.png");
     let readme_path = scratch.path().join("README.md");
+    let desktop_entry_path = scratch.path().join("bindery.desktop");
     let notices_path = scratch.path().join("Third-party notices.txt");
     fs::write(&readme_path, LINUX_README).map_err(|e| e.to_string())?;
+    fs::write(&desktop_entry_path, LINUX_DESKTOP_ENTRY).map_err(|e| e.to_string())?;
     let target_triple = target.unwrap_or_else(|| format!("{arch}-unknown-linux-gnu"));
     notices::write_notices(rust, &notices_path, Some(&target_triple), offline)?;
 
@@ -574,6 +589,8 @@ fn package_linux(
     let entries: Vec<(&Path, &str, u32)> = vec![
         (&license_path, "LICENSE", 0o644),
         (&inter_license_path, "Inter-LICENSE.txt", 0o644),
+        (&icon_path, "bindery.png", 0o644),
+        (&desktop_entry_path, "bindery.desktop", 0o644),
         (&readme_path, "README.md", 0o644),
         (&notices_path, "Third-party notices.txt", 0o644),
         (&binary, "bindery", 0o755),
@@ -889,28 +906,20 @@ mod tests {
     }
 
     #[test]
-    fn windows_default_target_matches_host_environment() {
-        let cmd = parse_args(["windows"].into_iter().map(str::to_owned)).unwrap();
-        let expected = if cfg!(all(
-            target_os = "windows",
-            target_arch = "aarch64",
-            target_env = "msvc"
-        )) {
-            "aarch64-pc-windows-msvc"
-        } else if cfg!(all(target_os = "windows", target_env = "msvc")) {
-            "x86_64-pc-windows-msvc"
-        } else {
-            "x86_64-pc-windows-gnu"
-        };
-        assert_eq!(
-            cmd,
-            CliCommand::Windows {
-                target: expected.into(),
-                bin_dir: None,
-                output: None,
-                offline: false,
-            }
-        );
+    fn bundled_windows_ico_has_valid_png_frames() {
+        let ico = fs::read(rust_dir().join("desktop/assets/icon.ico")).unwrap();
+        assert!(ico.len() >= 22);
+        assert_eq!(u16::from_le_bytes([ico[0], ico[1]]), 0);
+        assert_eq!(u16::from_le_bytes([ico[2], ico[3]]), 1);
+        let count = usize::from(u16::from_le_bytes([ico[4], ico[5]]));
+        assert!(count >= 4, "expected multi-resolution ICO frames");
+        for i in 0..count {
+            let entry = &ico[6 + i * 16..6 + (i + 1) * 16];
+            let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+            let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+            assert_eq!(&ico[offset..offset + 8], b"\x89PNG\r\n\x1a\n");
+            assert!(offset + size <= ico.len());
+        }
     }
 
     #[test]

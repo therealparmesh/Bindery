@@ -826,7 +826,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     section_ui
 }
 
-pub(crate) fn confirm_remove_box(id: u64, display_name: &str, busy: bool, p: Palette) -> El {
+fn confirm_remove_box(id: u64, display_name: &str, busy: bool, p: Palette) -> El {
     crate::theme::confirmation(
         format!("Remove “{display_name}” from reader?"),
         button(&format!("mtp-keep-{id}"), "Cancel", p, !busy, |s, _| {
