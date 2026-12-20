@@ -36,10 +36,6 @@ pub struct LookAndFeel {
 }
 
 impl LookAndFeel {
-    pub fn load() -> Result<Self> {
-        load_output("look_and_feel")
-    }
-
     pub fn save(&self) -> Result<()> {
         let remove: &[&str] = if self.extra_css.is_none() {
             &["extra_css"]
@@ -70,10 +66,6 @@ pub struct SearchAndReplace {
 }
 
 impl SearchAndReplace {
-    pub fn load() -> Result<Self> {
-        load_output("search_and_replace")
-    }
-
     pub fn save(&self) -> Result<()> {
         save_output("search_and_replace", self)
     }
@@ -256,7 +248,8 @@ impl PdfOutput {
         }
     }
 
-    pub fn load() -> Result<Self> {
+    #[cfg(test)]
+    fn load() -> Result<Self> {
         load_output("pdf_output")
     }
 

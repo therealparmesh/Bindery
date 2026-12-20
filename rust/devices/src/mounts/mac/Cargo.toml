@@ -11,6 +11,3 @@ path = "../macos.rs"
 core-foundation = "0.10"
 io-kit-sys = "0.5"
 libc = "0.2"
-
-[dev-dependencies]
-serde_json = "1"

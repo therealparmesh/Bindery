@@ -373,7 +373,8 @@ fn bool_word(q: &str) -> Option<bool> {
 }
 
 impl Search {
-    pub fn parse(query: &str) -> Self {
+    #[cfg(test)]
+    fn parse(query: &str) -> Self {
         Self::checked(query, &Fields::default(), &BTreeMap::new()).unwrap_or(Self::None)
     }
     pub(crate) fn checked(
