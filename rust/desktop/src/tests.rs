@@ -1441,13 +1441,32 @@ fn preferences_tabs_adding_conversion_and_metadata_render_and_toggle() {
         rt.state.tools.prefs.metadata.sources.get("Edelweiss"),
         Some(&!edel_before)
     );
-    let uk_idx = bindery_providers::preferences::AMAZON_DOMAINS
-        .iter()
-        .position(|&d| d == "uk")
-        .unwrap();
     click(&mut rt, "pref-amazon-domain-trigger");
-    click(&mut rt, &format!("option{uk_idx}"));
+    click(&mut rt, "pref-amazon-domain-option-uk");
     assert_eq!(rt.state.tools.prefs.metadata.amazon_domain, "uk");
+}
+
+#[test]
+fn table_column_toggle_preserves_hidden_state_and_high_contrast_kit_builds() {
+    let (_dir, lib_path) = make_library(2);
+    let mut state = State::default();
+    state.set_library(Library::open(&lib_path).unwrap());
+    assert!(!state.book_table.is_column_hidden("rating"));
+    assert!(state.book_table.is_column_hidden("date"));
+
+    state.book_table.set_column_width("rating", 160.0);
+    state.toggle_list_column("rating");
+    assert!(state.book_table.is_column_hidden("rating"));
+    state.toggle_list_column("rating");
+    assert!(!state.book_table.is_column_hidden("rating"));
+    assert_eq!(state.book_table.column_width("rating"), Some(160.0));
+
+    // Verify all 4 canonical Kit variants (light/dark × normal/high-contrast) build cleanly.
+    for (dark, hc) in [(false, false), (true, false), (false, true), (true, true)] {
+        let p = crate::theme::palette_with_contrast(dark, hc);
+        let kit = crate::theme::kit_ref(p);
+        assert_eq!(kit.c.page, p.surface);
+    }
 }
 
 #[test]
@@ -1997,7 +2016,7 @@ fn date_and_rating_sort_direction_matches_ui_sort_arrows() {
         },
     );
     rt.state.set_library(opened);
-    rt.state.list_columns.insert("date".into());
+    rt.state.toggle_list_column("date");
     rt.invalidate();
     rt.frame(0.5);
 
@@ -2692,7 +2711,7 @@ fn metadata_typed_custom_columns_and_series_index_render_and_round_trip() {
 
     // 4. enumeration custom column renders as Select with leading "(none)" + enum_values.
     click(&mut rt, "custom-#status-trigger");
-    click(&mut rt, "option2");
+    click(&mut rt, "custom-#status-option-Reading");
     assert_eq!(
         rt.state.editor.as_ref().unwrap().value("#status"),
         "Reading"
@@ -3002,7 +3021,8 @@ fn prefs_dirty_metadata_numbers_enum_escape_status_and_annotations_confirm() {
             .iter()
             .find(|c| c.key == "#status")
             .unwrap()
-            .select_open
+            .select_state
+            .is_open()
     );
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     rt.frame(0.5);
@@ -4025,9 +4045,9 @@ fn pass3b_tools_escape_categories_catalogue_and_devices_polish() {
     click(&mut rt, "catalogue");
     assert!(rt.find("tools-catalog-sort-trigger").is_some());
     click(&mut rt, "tools-catalog-sort-trigger");
-    assert!(rt.find("option1").is_some());
-    click(&mut rt, "option1");
-    assert!(rt.find("option1").is_none());
+    assert!(rt.find("tools-catalog-sort-option-title_sort").is_some());
+    click(&mut rt, "tools-catalog-sort-option-title_sort");
+    assert!(rt.find("tools-catalog-sort-option-title_sort").is_none());
 
     // 2. Manage Categories requires two-step inline confirmation before global delete, and Escape clears it first.
     click(&mut rt, "manage-categories");
@@ -4427,7 +4447,7 @@ fn round3_cmd_comma_with_open_bulk_popover_does_not_lock_tools_keys() {
     assert!(rt.find("prefs-adding-panel").is_some());
 
     // Even if a Bulk popover flag were set while on Preferences, mount gating prevents handle_tools_key lock.
-    rt.state.tools.bulk.case_select_open = true;
+    rt.state.tools.bulk.case_select.open();
     rt.key(rune::Key::Escape.into());
     rt.frame(0.5);
     assert!(

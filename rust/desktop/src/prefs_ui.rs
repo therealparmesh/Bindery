@@ -20,7 +20,7 @@ pub(crate) struct PrefsState {
     pub(crate) output_format_combo: rune_kit::ComboboxState,
     pub(crate) input_order: TextEdit,
     pub(crate) metadata: MetadataSourcePrefs,
-    pub(crate) amazon_domain_open: bool,
+    pub(crate) amazon_domain_select: rune_kit::SelectState,
     pub(crate) max_tags: NumberFieldState,
     pub(crate) calibre_dir: Option<PathBuf>,
     pub(crate) bindery_dir: Option<PathBuf>,
@@ -55,7 +55,7 @@ impl Default for PrefsState {
                 append_comments: false,
                 keep_dups: false,
             },
-            amazon_domain_open: false,
+            amazon_domain_select: rune_kit::SelectState::new(),
             max_tags: NumberFieldState::new(Some(20.0)),
             calibre_dir: None,
             bindery_dir: None,
@@ -470,29 +470,23 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
         ));
     }
 
-    let domain_labels: Vec<String> = AMAZON_DOMAINS
+    let domain_options: Vec<rune_kit::SelectOption> = AMAZON_DOMAINS
         .iter()
-        .map(|dom| format!("amazon.{dom}"))
+        .map(|&dom| rune_kit::SelectOption::new(dom, format!("amazon.{dom}")))
         .collect();
-    let current_domain = format!("amazon.{}", m.amazon_domain);
-    let region_select = rune_kit::Select::new("pref-amazon-domain", &domain_labels)
+    let region_select = rune_kit::Select::options("pref-amazon-domain", domain_options)
         .label("Amazon store region")
-        .current(Some(current_domain.as_str()))
+        .current(Some(m.amazon_domain.as_str()))
         .appearance(rune_kit::SelectAppearance::Field)
         .control_size(rune_kit::ControlSize::Large)
         .width(200.)
-        .open(s.tools.prefs.amazon_domain_open)
-        .disabled(!ready)
-        .on_toggle(|s: &mut State| {
-            s.tools.prefs.amazon_domain_open = !s.tools.prefs.amazon_domain_open
+        .open_state(&s.tools.prefs.amazon_domain_select, |s: &mut State| {
+            &mut s.tools.prefs.amazon_domain_select
         })
-        .on_close(|s: &mut State| s.tools.prefs.amazon_domain_open = false)
-        .on_choose(|s: &mut State, picked: &str, _| {
-            s.tools.prefs.amazon_domain_open = false;
-            if let Some(dom) = picked.strip_prefix("amazon.") {
-                s.mark_metadata_prefs_dirty();
-                s.tools.prefs.metadata.amazon_domain = dom.to_owned();
-            }
+        .disabled(!ready)
+        .on_choose(|s: &mut State, dom: &str, _| {
+            s.mark_metadata_prefs_dirty();
+            s.tools.prefs.metadata.amazon_domain = dom.to_owned();
         })
         .build(kit, overlays);
 

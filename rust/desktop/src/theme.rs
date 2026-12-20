@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub dark: bool,
+    pub high_contrast: bool,
     pub surface: Color,
     pub surface_container_lowest: Color,
     pub surface_container_low: Color,
@@ -44,10 +45,16 @@ pub struct Palette {
     pub shadow: Color,
 }
 
+#[cfg(test)]
 pub fn palette(dark: bool) -> Palette {
+    palette_with_contrast(dark, false)
+}
+
+pub fn palette_with_contrast(dark: bool, high_contrast: bool) -> Palette {
     if dark {
         Palette {
             dark: true,
+            high_contrast,
             surface: Color::srgb(0x121318),
             surface_container_lowest: Color::srgb(0x0D0E13),
             surface_container_low: Color::srgb(0x1A1B21),
@@ -77,6 +84,7 @@ pub fn palette(dark: bool) -> Palette {
     } else {
         Palette {
             dark: false,
+            high_contrast,
             surface: Color::srgb(0xFAF9FD),
             surface_container_lowest: Color::srgb(0xFFFFFF),
             surface_container_low: Color::srgb(0xF4F3FA),
@@ -106,29 +114,10 @@ pub fn palette(dark: bool) -> Palette {
     }
 }
 
-struct CachedKits {
-    base: Kit,
-    tonal: Kit,
-    danger_tonal: Kit,
-    danger_solid: Kit,
-    badge_neutral: Kit,
-    badge_primary: Kit,
-    badge_success: Kit,
-    badge_error: Kit,
-    badge_tertiary: Kit,
-}
-
-fn with_accent_pair(base: &Kit, bg: Color, fg: Color) -> Kit {
-    let mut k = base.clone();
-    k.c.bg_accent = bg;
-    k.c.text_contrast = fg;
-    k
-}
-
 pub(crate) const ACTION_HEIGHT: f32 = 34.;
 
-fn build_kits(dark: bool) -> CachedKits {
-    let p = palette(dark);
+fn build_kit(dark: bool, high_contrast: bool) -> Kit {
+    let p = palette_with_contrast(dark, high_contrast);
     let mut base = Kit::from_palette_focus(
         PaletteSeed {
             bg: p.surface,
@@ -238,55 +227,25 @@ fn build_kits(dark: bool) -> CachedKits {
     });
     base.metrics.disclosure_header_height = Some(30.0);
 
-    let mut tonal = base.clone();
-    tonal.c.text_base = p.on_secondary_container;
-
-    let mut danger_tonal = base.clone();
-    danger_tonal.c.bg_button_neutral = p.error_container;
-    danger_tonal.c.danger.fg = p.on_error_container;
-
-    let mut danger_solid = base.clone();
-    danger_solid.c.bg_contrast = p.error;
-    danger_solid.c.text_contrast = p.on_error;
-    danger_solid.c.icon_contrast = p.on_error;
-
-    let badge_neutral = with_accent_pair(&base, p.secondary_container, p.on_secondary_container);
-    let badge_primary = with_accent_pair(&base, p.primary_container, p.on_primary_container);
-    let badge_success = with_accent_pair(&base, p.success_container, p.on_success_container);
-    let badge_error = with_accent_pair(&base, p.error_container, p.on_error_container);
-    let badge_tertiary = with_accent_pair(&base, p.tertiary_container, p.on_tertiary_container);
-
-    CachedKits {
-        base,
-        tonal,
-        danger_tonal,
-        danger_solid,
-        badge_neutral,
-        badge_primary,
-        badge_success,
-        badge_error,
-        badge_tertiary,
-    }
-}
-
-fn cached_kits(dark: bool) -> &'static CachedKits {
-    static LIGHT: OnceLock<CachedKits> = OnceLock::new();
-    static DARK: OnceLock<CachedKits> = OnceLock::new();
-    if dark {
-        DARK.get_or_init(|| build_kits(true))
+    if high_contrast {
+        base.increased_contrast()
     } else {
-        LIGHT.get_or_init(|| build_kits(false))
+        base
     }
 }
 
 /// Borrow the cached [`rune_kit::Kit`] aligned with Bindery's Editorial Indigo palette `p`.
 pub fn kit_ref(p: Palette) -> &'static Kit {
-    &cached_kits(p.dark).base
-}
-
-/// Borrow the cached tonal [`rune_kit::Kit`] for medium-emphasis neutral buttons.
-pub(crate) fn tonal_kit_ref(p: Palette) -> &'static Kit {
-    &cached_kits(p.dark).tonal
+    static LIGHT: OnceLock<Kit> = OnceLock::new();
+    static DARK: OnceLock<Kit> = OnceLock::new();
+    static LIGHT_HC: OnceLock<Kit> = OnceLock::new();
+    static DARK_HC: OnceLock<Kit> = OnceLock::new();
+    match (p.dark, p.high_contrast) {
+        (false, false) => LIGHT.get_or_init(|| build_kit(false, false)),
+        (true, false) => DARK.get_or_init(|| build_kit(true, false)),
+        (false, true) => LIGHT_HC.get_or_init(|| build_kit(false, true)),
+        (true, true) => DARK_HC.get_or_init(|| build_kit(true, true)),
+    }
 }
 
 pub fn display(value: impl Into<String>, p: Palette) -> El {
@@ -413,17 +372,17 @@ pub enum BadgeTone {
 
 /// Status pill backed directly by [`rune_kit::Badge`].
 pub fn badge(label: impl Into<String>, tone: BadgeTone, p: Palette) -> El {
-    let kits = cached_kits(p.dark);
-    let (kit, variant) = match tone {
-        BadgeTone::Neutral => (&kits.badge_neutral, BadgeVariant::Accent),
-        BadgeTone::Subtle => (&kits.base, BadgeVariant::Subtle),
-        BadgeTone::Accent => (&kits.base, BadgeVariant::Accent),
-        BadgeTone::Primary => (&kits.badge_primary, BadgeVariant::Accent),
-        BadgeTone::Success => (&kits.badge_success, BadgeVariant::Accent),
-        BadgeTone::Error => (&kits.badge_error, BadgeVariant::Accent),
-        BadgeTone::Tertiary => (&kits.badge_tertiary, BadgeVariant::Accent),
+    let badge = Badge::new(label).standard();
+    let styled = match tone {
+        BadgeTone::Neutral => badge.colors(p.secondary_container, p.on_secondary_container, None),
+        BadgeTone::Subtle => badge.variant(BadgeVariant::Subtle),
+        BadgeTone::Accent => badge.variant(BadgeVariant::Accent),
+        BadgeTone::Primary => badge.colors(p.primary_container, p.on_primary_container, None),
+        BadgeTone::Success => badge.colors(p.success_container, p.on_success_container, None),
+        BadgeTone::Error => badge.colors(p.error_container, p.on_error_container, None),
+        BadgeTone::Tertiary => badge.colors(p.tertiary_container, p.on_tertiary_container, None),
     };
-    Badge::new(label).standard().variant(variant).build(kit)
+    styled.build(kit_ref(p))
 }
 
 pub(crate) fn metadata_list(rows: Vec<(String, String)>, p: Palette) -> El {
@@ -541,9 +500,13 @@ pub fn tonal_button(
 ) -> El {
     action_button(label)
         .variant(ButtonVariant::Neutral)
+        .skin_with(move |skin| {
+            skin.ink(p.on_secondary_container)
+                .icon(p.on_secondary_container)
+        })
         .disabled(!enabled)
         .on_press(action)
-        .build(&cached_kits(p.dark).tonal)
+        .build(kit_ref(p))
         .max_w_full()
         .key(key.to_owned())
 }
@@ -576,17 +539,23 @@ pub fn danger_button(
     solid: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let kits = cached_kits(p.dark);
-    let (k, variant) = if solid {
-        (&kits.danger_solid, ButtonVariant::Contrast)
+    let styled = if solid {
+        action_button(label)
+            .variant(ButtonVariant::Contrast)
+            .skin_with(move |skin| skin.fill(p.error).ink(p.on_error).icon(p.on_error))
     } else {
-        (&kits.danger_tonal, ButtonVariant::Danger)
+        action_button(label)
+            .variant(ButtonVariant::Danger)
+            .skin_with(move |skin| {
+                skin.fill(p.error_container)
+                    .ink(p.on_error_container)
+                    .icon(p.on_error_container)
+            })
     };
-    action_button(label)
-        .variant(variant)
+    styled
         .disabled(!enabled)
         .on_press(action)
-        .build(k)
+        .build(kit_ref(p))
         .max_w_full()
         .key(key.to_owned())
 }
@@ -769,6 +738,30 @@ pub fn multiline_field(
     enabled: bool,
     on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
 ) -> El {
+    multiline_field_inner(edit, key, label, p, enabled, false, on_edit)
+}
+
+/// Multi-line Outlined Text Area with OS spellcheck enabled for prose (descriptions, notes).
+pub fn prose_field(
+    edit: &TextEdit,
+    key: impl Into<String>,
+    label: impl Into<String>,
+    p: Palette,
+    enabled: bool,
+    on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
+) -> El {
+    multiline_field_inner(edit, key, label, p, enabled, true, on_edit)
+}
+
+fn multiline_field_inner(
+    edit: &TextEdit,
+    key: impl Into<String>,
+    label: impl Into<String>,
+    p: Palette,
+    enabled: bool,
+    spellcheck: bool,
+    on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
+) -> El {
     let key = key.into();
     let focus_key = key.clone();
     let mut area = TextArea::new(edit)
@@ -779,6 +772,9 @@ pub fn multiline_field(
         .disabled(!enabled)
         .on_edit(on_edit)
         .on_focus_change(move |s: &mut State, focused, _| s.set_input_focus(&focus_key, focused));
+    if spellcheck {
+        area = area.spellcheck(true);
+    }
     if edit.is_secure() {
         area = area.secure();
     }

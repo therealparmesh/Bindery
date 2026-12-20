@@ -80,6 +80,7 @@ pub(crate) struct Devices {
     pub(crate) mounted_filter: TextEdit,
     pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
     wireless: Option<Wireless>,
+    pub(crate) wireless_copy: rune_kit::CopyButtonState,
     stopping: Option<std::thread::JoinHandle<()>>,
     wireless_autostart: bool,
     pub(crate) ignore_reader_space: bool,
@@ -125,6 +126,7 @@ impl Default for Devices {
             mounted_filter: TextEdit::new(""),
             waker: None,
             wireless: None,
+            wireless_copy: rune_kit::CopyButtonState::new(),
             stopping: None,
             wireless_autostart: false,
             ignore_reader_space: false,
@@ -1364,11 +1366,33 @@ fn wireless_card(s: &State, p: Palette) -> El {
             .map(|ip| format!("{ip}:{}", w.port))
             .collect::<Vec<_>>()
             .join(", ");
+        let primary_address = w
+            .addresses
+            .first()
+            .map(|ip| format!("{ip}:{}", w.port))
+            .unwrap_or_else(|| addresses.clone());
+        let copy_addr = rune_kit::CopyButton::new(primary_address)
+            .bind(&d.wireless_copy, |s: &mut State| {
+                &mut s.devices.wireless_copy
+            })
+            .label("Copy wireless address")
+            .copied_label("Copied")
+            .help("Copy server address")
+            .copied_help("Address copied")
+            .build(kit)
+            .key("wireless-copy-address");
         active = active.child(
-            muted(format!("Connect from your reader to {addresses}"), p)
+            row()
                 .w_full()
-                .min_w(0.)
-                .wrap_anywhere(),
+                .center_y()
+                .gap(8.)
+                .child(
+                    muted(format!("Connect from your reader to {addresses}"), p)
+                        .grow(1.)
+                        .min_w(0.)
+                        .wrap_anywhere(),
+                )
+                .child(copy_addr),
         );
         if d.password.text.is_empty() {
             active = active.child(muted(

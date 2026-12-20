@@ -17,12 +17,12 @@ pub struct Tools {
     catalog_title: TextEdit,
     catalog_fields: TextEdit,
     catalog_sort: String,
-    catalog_sort_open: bool,
+    catalog_sort_select: rune_kit::SelectState,
     label: TextEdit,
     name: TextEdit,
     kind: String,
     col_extra: TextEdit,
-    kind_select_open: bool,
+    kind_select: rune_kit::SelectState,
     multiple: bool,
     confirm_delete_column: Option<String>,
     confirm_delete_category: Option<String>,
@@ -64,12 +64,12 @@ impl Default for Tools {
             catalog_title: TextEdit::new("My books"),
             catalog_fields: TextEdit::new("all"),
             catalog_sort: "id".into(),
-            catalog_sort_open: false,
+            catalog_sort_select: rune_kit::SelectState::new(),
             label: TextEdit::new(""),
             name: TextEdit::new(""),
             kind: "text".into(),
             col_extra: TextEdit::new(""),
-            kind_select_open: false,
+            kind_select: rune_kit::SelectState::new(),
             multiple: false,
             confirm_delete_column: None,
             confirm_delete_category: None,
@@ -101,9 +101,9 @@ impl Tools {
         self.repair.set_current_cover(book_id, image)
     }
     pub(crate) fn close_popovers(&mut self) {
-        self.catalog_sort_open = false;
-        self.kind_select_open = false;
-        self.prefs.amazon_domain_open = false;
+        self.catalog_sort_select.close();
+        self.kind_select.close();
+        self.prefs.amazon_domain_select.close();
         self.prefs.output_format_combo.close();
         self.bulk.close_popovers();
     }
@@ -704,26 +704,20 @@ const CATALOG_SORT_OPTIONS: [(&str, &str); 6] = [
 
 fn catalogue_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Vec<El>) -> El {
     let kit = theme::kit_ref(p);
-    let sort_labels: [&str; 6] = CATALOG_SORT_OPTIONS.map(|(_, label)| label);
-    let current_sort_label = CATALOG_SORT_OPTIONS
-        .iter()
-        .find_map(|&(key, label)| (key == s.tools.catalog_sort).then_some(label))
-        .unwrap_or("Book ID");
-    let sort_select = rune_kit::Select::new("tools-catalog-sort", &sort_labels)
+    let sort_options =
+        CATALOG_SORT_OPTIONS.map(|(key, label)| rune_kit::SelectOption::new(key, label));
+    let sort_select = rune_kit::Select::options("tools-catalog-sort", sort_options)
         .label("Sort by")
-        .current(Some(current_sort_label))
+        .current(Some(s.tools.catalog_sort.as_str()))
         .appearance(rune_kit::SelectAppearance::Field)
         .control_size(rune_kit::ControlSize::Large)
         .width(180.)
-        .open(s.tools.catalog_sort_open)
+        .open_state(&s.tools.catalog_sort_select, |s: &mut State| {
+            &mut s.tools.catalog_sort_select
+        })
         .disabled(!ready)
-        .on_toggle(|s: &mut State| s.tools.catalog_sort_open = !s.tools.catalog_sort_open)
-        .on_close(|s: &mut State| s.tools.catalog_sort_open = false)
         .on_choose(|s: &mut State, picked: &str, _| {
-            s.tools.catalog_sort_open = false;
-            if let Some(&(key, _)) = CATALOG_SORT_OPTIONS.iter().find(|&&(_, lbl)| lbl == picked) {
-                s.tools.catalog_sort = key.to_owned();
-            }
+            s.tools.catalog_sort = picked.to_owned();
         })
         .build(kit, overlays);
 
@@ -1437,30 +1431,26 @@ pub(crate) fn custom_column_type_label(kind: &str) -> &str {
 fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Vec<El>) -> Vec<El> {
     let kit = theme::kit_ref(p);
     let mut cards = Vec::new();
-    let col_labels: [&str; 10] = CUSTOM_COLUMN_TYPES.map(|(_, label)| label);
+    let type_options = CUSTOM_COLUMN_TYPES.map(|(k, label)| rune_kit::SelectOption::new(k, label));
     let current_kind = if s.tools.kind.trim().is_empty() {
         "text"
     } else {
         s.tools.kind.trim()
     };
-    let current_label = custom_column_type_label(current_kind);
-    let type_select = rune_kit::Select::new("col-type", &col_labels)
+    let type_select = rune_kit::Select::options("col-type", type_options)
         .label("Column type")
-        .current(Some(current_label))
+        .current(Some(current_kind))
         .appearance(rune_kit::SelectAppearance::Field)
         .control_size(rune_kit::ControlSize::Large)
         .width(176.)
-        .open(s.tools.kind_select_open)
+        .open_state(&s.tools.kind_select, |s: &mut State| {
+            &mut s.tools.kind_select
+        })
         .disabled(!ready)
-        .on_toggle(|s: &mut State| s.tools.kind_select_open = !s.tools.kind_select_open)
-        .on_close(|s: &mut State| s.tools.kind_select_open = false)
-        .on_choose(|s: &mut State, picked: &str, _| {
-            s.tools.kind_select_open = false;
-            if let Some(&(kind, _)) = CUSTOM_COLUMN_TYPES.iter().find(|&&(_, lbl)| lbl == picked) {
-                s.tools.kind = kind.to_owned();
-                if kind != "text" {
-                    s.tools.multiple = false;
-                }
+        .on_choose(|s: &mut State, kind: &str, _| {
+            s.tools.kind = kind.to_owned();
+            if kind != "text" {
+                s.tools.multiple = false;
             }
         })
         .build(kit, overlays);
@@ -1920,9 +1910,11 @@ fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool
     if s.busy
         || s.shortcuts_open
         || s.popup_menu.is_some()
-        || (s.library.is_some() && s.tools.tab == Tab::Columns && s.tools.kind_select_open)
-        || (s.library.is_some() && s.tools.tab == Tab::Catalogue && s.tools.catalog_sort_open)
-        || (s.tools.tab == Tab::MetadataPrefs && s.tools.prefs.amazon_domain_open)
+        || (s.library.is_some() && s.tools.tab == Tab::Columns && s.tools.kind_select.is_open())
+        || (s.library.is_some()
+            && s.tools.tab == Tab::Catalogue
+            && s.tools.catalog_sort_select.is_open())
+        || (s.tools.tab == Tab::MetadataPrefs && s.tools.prefs.amazon_domain_select.is_open())
         || (s.tools.tab == Tab::ConversionPrefs && s.tools.prefs.output_format_combo.is_open())
         || (s.library.is_some() && s.tools.tab == Tab::Bulk && s.tools.bulk.has_open_popover())
     {

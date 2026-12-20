@@ -5,8 +5,8 @@ use crate::{
     cover,
     theme::{self, Palette},
     ui::{
-        button, card, danger_button, field_label, filled_button, headline, multiline_field, muted,
-        section, segmented_control, status_banner, text_field, title_sm, top_bar,
+        button, card, danger_button, field_label, filled_button, headline, muted, section,
+        segmented_control, status_banner, text_field, title_sm, top_bar,
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, el, row};
@@ -136,7 +136,7 @@ pub(crate) struct CustomField {
     pub(crate) date: Option<DateFieldState>,
     pub(crate) number: Option<NumberFieldState>,
     number_synced: String,
-    pub(crate) select_open: bool,
+    pub(crate) select_state: rune_kit::SelectState,
 }
 
 impl CustomField {
@@ -168,7 +168,7 @@ impl CustomField {
             date,
             number,
             number_synced,
-            select_open: false,
+            select_state: rune_kit::SelectState::new(),
         }
     }
 
@@ -262,6 +262,7 @@ pub(crate) struct Editor {
     lookup_prev_cover: Option<Option<PathBuf>>,
     lookup_downloaded_cover: Option<PathBuf>,
     pub(super) cover_tools_open: bool,
+    pub(crate) copy_cover_state: rune_kit::CopyButtonState,
     pub(crate) confirm_discard: bool,
     drop_hover_cover: bool,
 }
@@ -541,7 +542,8 @@ impl Editor {
                 .values()
                 .any(rune_kit::ComboboxState::is_open)
             || self.custom.iter().any(|c| {
-                c.select_open || c.date.as_ref().is_some_and(DateFieldState::is_picker_open)
+                c.select_state.is_open()
+                    || c.date.as_ref().is_some_and(DateFieldState::is_picker_open)
             })
     }
 
@@ -761,6 +763,7 @@ impl Editor {
             lookup_prev_cover: None,
             lookup_downloaded_cover: None,
             cover_tools_open: false,
+            copy_cover_state: rune_kit::CopyButtonState::new(),
             confirm_discard: false,
             drop_hover_cover: false,
             scratch: None,
@@ -817,7 +820,7 @@ impl Editor {
         );
         for c in &mut self.custom {
             c.draft = TextEdit::new(c.original.as_str());
-            c.select_open = false;
+            c.select_state.close();
             if let Some(df) = c.date.as_mut() {
                 df.close_picker();
             }
@@ -1230,7 +1233,7 @@ impl State {
         e.preview = path.as_ref().and_then(|p| {
             self.images
                 .as_ref()
-                .and_then(|cache| Some(cache.load_scaled(std::fs::read(p).ok()?, 300., 2.)))
+                .map(|cache| cache.file_scaled(p, 300., 2.))
         });
         e.cover_path = path;
         true
@@ -1685,7 +1688,7 @@ fn metadata_input(
     let kit = theme::kit_ref(p);
     let field_key = format!("field-{i}");
     match key {
-        "comments" => multiline_field(&editor.fields[i], field_key, label, p, ready, move |s| {
+        "comments" => theme::prose_field(&editor.fields[i], field_key, label, p, ready, move |s| {
             s.metadata_text_mut(i)
         }),
         "series_index" => NumberField::new(&editor.series_index_field)
@@ -2266,9 +2269,11 @@ fn custom_field_row(
                 },
             ))
         }
-        "comments" => multiline_field(&cf.draft, field_key(), name.clone(), p, ready, move |s| {
-            s.custom_text_mut(i)
-        }),
+        "comments" => {
+            theme::prose_field(&cf.draft, field_key(), name.clone(), p, ready, move |s| {
+                s.custom_text_mut(i)
+            })
+        }
         "int" | "float" => custom_number(cf, i, p, ready),
         _ => {
             supports_suggestions = true;
@@ -2343,39 +2348,34 @@ fn custom_choice(
         "None"
     };
     let mut options = Vec::with_capacity(cf.enum_values.len() + 2);
-    options.push(none_label);
-    options.extend(cf.enum_values.iter().map(String::as_str));
+    options.push(rune_kit::SelectOption::new("", none_label));
+    options.extend(
+        cf.enum_values
+            .iter()
+            .map(|v| rune_kit::SelectOption::new(v.as_str(), v.as_str())),
+    );
     if !cf.draft.text.is_empty() && !cf.enum_values.iter().any(|v| v == &cf.draft.text) {
-        options.push(cf.draft.text.as_str());
+        options.push(rune_kit::SelectOption::new(
+            cf.draft.text.as_str(),
+            cf.draft.text.as_str(),
+        ));
     }
-    let current = if cf.draft.text.is_empty() {
-        none_label
-    } else {
-        cf.draft.text.as_str()
-    };
-    Select::new(field_key, &options)
+    Select::options(field_key, options)
         .appearance(SelectAppearance::Field)
         .control_size(rune_kit::ControlSize::Large)
         .fill()
         .label(cf.name.clone())
-        .current(Some(current))
-        .open(cf.select_open)
+        .current(Some(cf.draft.text.as_str()))
+        .open_state(&cf.select_state, move |s: &mut State| {
+            s.editor
+                .as_mut()
+                .and_then(|ed| ed.custom.get_mut(i))
+                .map_or(&mut s.scratch_select, |row| &mut row.select_state)
+        })
         .disabled(!ready)
-        .on_toggle(move |s: &mut State| {
+        .on_choose(move |s: &mut State, val: &str, _| {
             if let Some(row) = s.custom_field_mut(i) {
-                row.select_open = !row.select_open;
-            }
-        })
-        .on_close(move |s: &mut State| {
-            if let Some(row) = s.custom_field_mut(i) {
-                row.select_open = false;
-            }
-        })
-        .on_choose(move |s: &mut State, picked: &str, _| {
-            if let Some(row) = s.custom_field_mut(i) {
-                let val = if picked == none_label { "" } else { picked };
                 row.draft = TextEdit::new(val);
-                row.select_open = false;
             }
         })
         .build(kit, overlays)

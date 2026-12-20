@@ -320,13 +320,21 @@ fn cover_tools(editor: &Editor, p: Palette, ready: bool) -> El {
         .key("metadata-cover-tools")
         .gap(8.)
         .child(pair(
-            button(
-                "copy-cover",
-                "Copy",
-                p,
-                ready && editor.preview.is_some(),
-                |s, _| s.copy_cover_to_clipboard(),
-            ),
+            rune_kit::CopyButton::on_press_tx(|s: &mut State, _| s.copy_cover_to_clipboard())
+                .bind(&editor.copy_cover_state, |s: &mut State| {
+                    s.editor
+                        .as_mut()
+                        .map_or(&mut s.scratch_copy, |e| &mut e.copy_cover_state)
+                })
+                .show_label(true)
+                .label("Copy")
+                .copied_label("Copied")
+                .variant(rune_kit::ButtonVariant::Outline)
+                .control_size(rune_kit::ControlSize::Large)
+                .disabled(!(ready && editor.preview.is_some()))
+                .build(kit)
+                .max_w_full()
+                .key("copy-cover"),
             button("paste-cover", "Paste", p, ready, |_, tx| {
                 State::paste_cover_from_clipboard(tx)
             }),

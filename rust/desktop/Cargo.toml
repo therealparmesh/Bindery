@@ -10,8 +10,8 @@ bindery-providers = { path = "../providers" }
 bindery-formats = { path = "../formats" }
 bindery-catalogue = { path = "../catalogue" }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "aeb97cbef6b9739039a4cf810d470e254b9c757e", features = ["native-file-dialog"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "aeb97cbef6b9739039a4cf810d470e254b9c757e", default-features = false, features = ["table", "menu", "shell-layout", "zoom-pan", "extra-widgets"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "cd842ba4d8ebfe06e99ce02c7d44a562d170eea7", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "cd842ba4d8ebfe06e99ce02c7d44a562d170eea7", default-features = false, features = ["table", "menu", "shell-layout", "zoom-pan", "extra-widgets"] }
 bindery-devices = { path = "../devices" }
 tempfile = "3"
 serde_json = "1"

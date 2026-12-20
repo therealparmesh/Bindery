@@ -193,11 +193,13 @@ struct State {
     scratch_date: rune_kit::DateFieldState,
     scratch_number: rune_kit::NumberFieldState,
     scratch_combo: rune_kit::ComboboxState,
+    scratch_select: rune_kit::SelectState,
+    scratch_copy: rune_kit::CopyButtonState,
     query: TextEdit,
     focused_inputs: BTreeSet<String>,
     order: Sort,
     sort_desc: bool,
-    sort_select_open: bool,
+    sort_select: rune_kit::SelectState,
     book_table: rune_kit::TableState,
     convert_target_combo: rune_kit::ComboboxState,
     bulk_convert_combo: rune_kit::ComboboxState,
@@ -281,14 +283,19 @@ impl Default for State {
             scratch_date: rune_kit::DateFieldState::empty(),
             scratch_number: rune_kit::NumberFieldState::empty(),
             scratch_combo: rune_kit::ComboboxState::default(),
+            scratch_select: rune_kit::SelectState::new(),
+            scratch_copy: rune_kit::CopyButtonState::new(),
             query: TextEdit::new(""),
             focused_inputs: BTreeSet::new(),
             order: Sort::Title,
             sort_desc: false,
-            sort_select_open: false,
+            sort_select: rune_kit::SelectState::new(),
             book_table: {
                 let mut t = rune_kit::TableState::new().key("book-table");
                 t.set_sort("title", rune_kit::SortDir::Ascending);
+                for col in ["pubdate", "date", "publisher", "tags", "size"] {
+                    t.set_column_hidden(col, true);
+                }
                 t
             },
             convert_target_combo: rune_kit::ComboboxState::default(),
@@ -460,7 +467,7 @@ impl State {
             self.popup_menu = None;
             self.convert_target_combo.close();
             self.bulk_convert_combo.close();
-            self.sort_select_open = false;
+            self.sort_select.close();
             self.tag_filters.clear();
             self.tag_browser_filter = TextEdit::new("");
             self.tag_browser_show_all.clear();
@@ -549,6 +556,7 @@ impl State {
         self.all_categories = cats;
         self.scoped_categories = None;
         self.library = Some(lib);
+        self.sync_table_columns();
         self.grid_covers.clear();
         self.library_device_connections();
         self.refresh_on_device_ids();
@@ -1008,6 +1016,10 @@ impl State {
             Update::CoverClipboardReady(clip_img) => {
                 if let Some(tx) = tx {
                     tx.copy_rich(rune::ClipboardContent::default().with_image(clip_img));
+                    if let Some(ed) = self.editor.as_mut() {
+                        ed.copy_cover_state
+                            .trigger_tx(rune_kit::CopyButton::DEFAULT_DURATION, tx);
+                    }
                     self.set_success("Copied cover image to clipboard.");
                 }
             }
@@ -1094,8 +1106,37 @@ impl State {
         self.popup_menu = None;
         self.convert_target_combo.close();
         self.bulk_convert_combo.close();
-        self.sort_select_open = false;
+        self.sort_select.close();
         self.focused_inputs.clear();
+    }
+
+    pub(crate) fn sync_table_columns(&mut self) {
+        for col in [
+            "series",
+            "rating",
+            "format",
+            "pubdate",
+            "date",
+            "publisher",
+            "tags",
+            "size",
+        ] {
+            self.book_table
+                .set_column_hidden(col, !self.list_columns.contains(col));
+        }
+        if let Some(lib) = &self.library {
+            for c in &lib.custom_columns {
+                self.book_table
+                    .set_column_hidden(c.key.as_str(), !self.list_columns.contains(&c.key));
+            }
+        }
+    }
+
+    pub(crate) fn toggle_list_column(&mut self, key: &str) {
+        if !self.list_columns.remove(key) {
+            self.list_columns.insert(key.to_owned());
+        }
+        self.sync_table_columns();
     }
 
     pub(crate) fn toggle_details_pane(&mut self) {
@@ -2130,11 +2171,15 @@ fn main() {
         }),
         poll: Some(|s: &mut State, now, tx| {
             let zoom_changed = s.cover_lightbox && s.cover_zoom.poll(now, tx);
+            let copy_changed = s.devices.wireless_copy.poll(now)
+                | s.editor
+                    .as_mut()
+                    .is_some_and(|e| e.copy_cover_state.poll(now));
             let wireless_changed = s.poll_devices();
             let job_changed = s.poll_job(tx);
             let bg_changed = s.poll_background_loads();
             s.sync_window(tx);
-            zoom_changed || wireless_changed || job_changed || bg_changed
+            zoom_changed || copy_changed || wireless_changed || job_changed || bg_changed
         }),
         ..AppSpec::new(APP_NAME, (1180.0, 760.0), State::init, ui::view)
     };

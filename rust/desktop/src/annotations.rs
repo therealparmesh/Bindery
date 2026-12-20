@@ -4,9 +4,9 @@ use crate::{
     State, Update, dialog,
     theme::{self, Palette},
     ui::{
-        BadgeTone, badge, button, card, danger_button, filled_button, heading, headline,
-        multiline_field, muted, segmented_control, status_banner, text_field, text_input_control,
-        title_sm, tonal_button, top_bar,
+        BadgeTone, badge, button, card, danger_button, filled_button, heading, headline, muted,
+        segmented_control, status_banner, text_field, text_input_control, title_sm, tonal_button,
+        top_bar,
     },
 };
 use bindery_catalogue::annotations::{Annotation, NewAnnotation};
@@ -729,7 +729,7 @@ fn add_annotation_card(pane: &Pane, book: &crate::Book, ready: bool, p: Palette)
         .child(
             Field::new()
                 .label("Note")
-                .control(multiline_field(
+                .control(crate::theme::prose_field(
                     &pane.new_note,
                     "ann-new-note",
                     "Annotation note",

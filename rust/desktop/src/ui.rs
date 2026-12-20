@@ -47,7 +47,10 @@ fn mount_overlays(
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let p = theme::palette(s.theme_override.unwrap_or_else(|| cx.system_dark()));
+    let p = theme::palette_with_contrast(
+        s.theme_override.unwrap_or_else(|| cx.system_dark()),
+        cx.system_increased_contrast(),
+    );
     let mut overlays = Vec::new();
     let in_library = !s.tools_visible && !s.devices.visible;
     let (base, allow_preview) = if let Some(pane) = &s.full_text {
@@ -560,7 +563,7 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
             && !s.selected_books.is_empty()
             && s.any_selected_book_convertible()
             && s.bulk_convert_combo.is_open())
-        || s.sort_select_open
+        || s.sort_select.is_open()
     {
         return false;
     }
@@ -620,7 +623,7 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         }
         return false;
     }
-    if s.has_focused_library_input() {
+    if tx.text_focused() || s.has_focused_library_input() {
         return false;
     }
     if is_plain_cmd(k, 'a') {
@@ -1201,10 +1204,8 @@ fn open_columns_menu(s: &State, anchor: impl Into<rune::PopupAnchor>, tx: &mut r
         }
     }
     tx.popup_menu(menu, anchor, |s: &mut State, picked, _| {
-        if let Some(key) = picked
-            && !s.list_columns.remove(key)
-        {
-            s.list_columns.insert(key.to_owned());
+        if let Some(key) = picked {
+            s.toggle_list_column(key);
         }
     });
 }
@@ -1398,125 +1399,126 @@ fn open_book_context_menu(id: i64, s: &mut State, press: rune::PointerPress, tx:
     );
 }
 
-fn catalogue_grid(s: &State, lib: &crate::Library, page_items: &[usize], p: Palette) -> El {
+fn book_grid_card(s: &State, i: usize, p: Palette) -> El {
+    let Some(lib) = &s.library else {
+        return el().size(140., 248.);
+    };
+    let Some(&idx) = s.page_items().get(i) else {
+        return el().size(140., 248.);
+    };
     let kit = theme::kit_ref(p);
-    let mut grid = row()
-        .w_full()
-        .padding(14.)
-        .gap(12.)
-        .flex_wrap()
-        .shrink_by(0.);
-    for &i in page_items {
-        let book = &lib.books[i];
-        let id = book.id;
-        let chosen = s.selected == Some(id);
-        let checked = s.selected_books.contains(&id);
-        let on_dev = s.on_device_book_ids.contains(&id);
-        let cover_el = if let Some(img) = s.grid_covers.get(&id) {
-            el().w(120.)
-                .h(168.)
-                .radius(8.)
-                .fill(p.surface_container_highest)
-                .pixels_fit(img.pixels(), rune::SurfaceFit::Fit)
-        } else {
-            col()
-                .w(120.)
-                .h(168.)
-                .radius(8.)
-                .padding(10.)
-                .fill(p.surface_container_high)
-                .center()
-                .child(
-                    text(&book.title)
-                        .font(TextStyle::new(11.5, 620.))
-                        .color(p.on_surface_variant)
-                        .wrap()
-                        .min_w(0.)
-                        .wrap_anywhere()
-                        .align(rune::Align::Center),
-                )
-        };
-        let author_line = if book.authors.is_empty() {
-            "Unknown author".to_owned()
-        } else {
-            book.authors.join(" & ")
-        };
-        let mut content = col()
-            .w_full()
-            .gap(6.)
-            .child(cover_el)
+    let book = &lib.books[idx];
+    let id = book.id;
+    let chosen = s.selected == Some(id);
+    let checked = s.selected_books.contains(&id);
+    let on_dev = s.on_device_book_ids.contains(&id);
+    let cover_el = if let Some(img) = s.grid_covers.get(&id) {
+        el().w(120.)
+            .h(168.)
+            .radius(8.)
+            .fill(p.surface_container_highest)
+            .pixels_fit(img.pixels(), rune::SurfaceFit::Fit)
+    } else {
+        col()
+            .w(120.)
+            .h(168.)
+            .radius(8.)
+            .padding(10.)
+            .fill(p.surface_container_high)
+            .center()
             .child(
                 text(&book.title)
-                    .font(TextStyle::new(12.5, 600.))
-                    .color(if chosen {
-                        p.on_primary_container
-                    } else {
-                        p.on_surface
-                    })
-                    .truncate(),
+                    .font(TextStyle::new(11.5, 620.))
+                    .color(p.on_surface_variant)
+                    .wrap()
+                    .min_w(0.)
+                    .wrap_anywhere()
+                    .align(rune::Align::Center),
             )
-            .child(
-                text(&author_line)
-                    .font(TextStyle::new(11., 440.))
-                    .color(if chosen {
-                        p.on_primary_container.alpha(0.8)
-                    } else {
-                        p.on_surface_variant
-                    })
-                    .truncate(),
-            );
-        if on_dev {
-            content = content.child(badge("On device", BadgeTone::Success, p));
-        }
-        let card_item = rune_kit::ListRow::new(&book.title)
-            .key(format!("book-{id}"))
-            .selected(chosen || checked)
-            .title_with(move |_, _| content)
-            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                if !s.busy {
-                    let mods = tx.mods();
-                    if mods.shift {
-                        s.select_range_checked(id);
-                    } else if mods.cmd || mods.ctrl {
-                        s.toggle_book_checked(id);
-                    } else {
-                        s.select(Some(id));
-                    }
-                }
-            })
-            .build(kit)
-            .role("button")
-            .description(if on_dev {
-                format!("{author_line}, On device")
-            } else {
-                author_line
-            })
-            .w(140.)
-            .padding(10.)
-            .radius(12.)
-            .fill(if chosen {
-                p.primary_container
-            } else if checked {
-                p.secondary_container.alpha(0.55)
-            } else {
-                p.surface_container_low
-            })
-            .border(
-                if chosen { 2. } else { 1. },
-                if chosen { p.primary } else { p.outline_variant },
-            )
-            .on_double_press(move |s: &mut State, tx: &mut rune::Tx| {
-                if !s.busy {
-                    s.select(Some(id));
-                    s.view_book(tx);
-                }
-            })
-            .on_secondary_press(move |s: &mut State, press, tx: &mut rune::Tx| {
-                open_book_context_menu(id, s, press, tx);
-            })
-            .drag_out(move |s: &State| s.drag_item_for_book(id));
-        grid = grid.child(card_item);
+    };
+    let author_line = if book.authors.is_empty() {
+        "Unknown author".to_owned()
+    } else {
+        book.authors.join(" & ")
+    };
+    let mut content = col()
+        .w_full()
+        .gap(6.)
+        .child(cover_el)
+        .child(
+            text(&book.title)
+                .font(TextStyle::new(12.5, 600.))
+                .color(if chosen {
+                    p.on_primary_container
+                } else {
+                    p.on_surface
+                })
+                .truncate(),
+        )
+        .child(
+            text(&author_line)
+                .font(TextStyle::new(11., 440.))
+                .color(if chosen {
+                    p.on_primary_container.alpha(0.8)
+                } else {
+                    p.on_surface_variant
+                })
+                .truncate(),
+        );
+    if on_dev {
+        content = content.child(badge("On device", BadgeTone::Success, p));
     }
+    rune_kit::ListRow::new(&book.title)
+        .key(format!("book-{id}"))
+        .selected(chosen || checked)
+        .title_with(move |_, _| content)
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            if !s.busy {
+                let mods = tx.mods();
+                if mods.shift {
+                    s.select_range_checked(id);
+                } else if mods.cmd || mods.ctrl {
+                    s.toggle_book_checked(id);
+                } else {
+                    s.select(Some(id));
+                }
+            }
+        })
+        .build(kit)
+        .role("button")
+        .description(if on_dev {
+            format!("{author_line}, On device")
+        } else {
+            author_line
+        })
+        .w(140.)
+        .padding(10.)
+        .radius(12.)
+        .fill(if chosen {
+            p.primary_container
+        } else if checked {
+            p.secondary_container.alpha(0.55)
+        } else {
+            p.surface_container_low
+        })
+        .border(
+            if chosen { 2. } else { 1. },
+            if chosen { p.primary } else { p.outline_variant },
+        )
+        .on_double_press(move |s: &mut State, tx: &mut rune::Tx| {
+            if !s.busy {
+                s.select(Some(id));
+                s.view_book(tx);
+            }
+        })
+        .on_secondary_press(move |s: &mut State, press, tx: &mut rune::Tx| {
+            open_book_context_menu(id, s, press, tx);
+        })
+        .drag_out(move |s: &State| s.drag_item_for_book(id))
+}
+
+fn catalogue_grid(s: &State, _lib: &crate::Library, page_items: &[usize], p: Palette) -> El {
+    let kit = theme::kit_ref(p);
     col()
         .key(format!("books-{}-grid", s.page))
         .w_full()
@@ -1525,7 +1527,27 @@ fn catalogue_grid(s: &State, lib: &crate::Library, page_items: &[usize], p: Pale
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(col().w_full().shrink_by(0.).child(grid))
+        .child(
+            col()
+                .key("books-grid-virtual")
+                .w_full()
+                .padding(14.)
+                .gap(12.)
+                .virtual_grid(
+                    page_items.len(),
+                    (140., 248.),
+                    |s: &State, i: usize| {
+                        if let Some(lib) = &s.library
+                            && let Some(&idx) = s.page_items().get(i)
+                        {
+                            std::borrow::Cow::Owned(format!("book-{}", lib.books[idx].id))
+                        } else {
+                            std::borrow::Cow::Owned(format!("book-grid-row-{i}"))
+                        }
+                    },
+                    move |s: &State, i: usize| book_grid_card(s, i, p),
+                ),
+        )
         .scroll_bar(kit)
 }
 
@@ -1666,9 +1688,6 @@ fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
     } else {
         (152., 92., 96.)
     };
-    let show_series = s.list_columns.contains("series");
-    let show_rating = s.list_columns.contains("rating");
-    let show_format = s.list_columns.contains("format");
     let extra_cols: Vec<(String, String, f32)> = [
         ("pubdate", "Published", 92.),
         ("date", "Added", 92.),
@@ -1677,12 +1696,10 @@ fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
         ("size", "Size", 76.),
     ]
     .into_iter()
-    .filter(|(k, _, _)| s.list_columns.contains(*k))
     .map(|(k, l, w)| (k.to_owned(), l.to_owned(), w))
     .chain(
         lib.custom_columns
             .iter()
-            .filter(|c| s.list_columns.contains(&c.key))
             .map(|c| (c.key.clone(), c.name.clone(), 104.)),
     )
     .collect();
@@ -1704,6 +1721,8 @@ fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
     .name("Library books")
     .zebra(true)
     .scroll_bar(true)
+    .fit_on_double_click(true)
+    .keyboard_resize(true)
     .style(rune_kit::TableStyle {
         row_height: 54.0,
         header_height: 34.0,
@@ -1724,23 +1743,19 @@ fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
             .flex(2.4)
             .min(200.)
             .sortable(),
+    )
+    .column(
+        rune_kit::TableColumn::new("series", "Series")
+            .width(series_w)
+            .min(84.)
+            .sortable(),
+    )
+    .column(
+        rune_kit::TableColumn::new("rating", "Rating")
+            .width(rating_w)
+            .min(88.)
+            .sortable(),
     );
-    if show_series {
-        table = table.column(
-            rune_kit::TableColumn::new("series", "Series")
-                .width(series_w)
-                .min(84.)
-                .sortable(),
-        );
-    }
-    if show_rating {
-        table = table.column(
-            rune_kit::TableColumn::new("rating", "Rating")
-                .width(rating_w)
-                .min(88.)
-                .sortable(),
-        );
-    }
     for (col_key, col_label, col_w) in &extra_cols {
         let mut col_def = rune_kit::TableColumn::new(col_key.clone(), col_label.clone())
             .width(*col_w)
@@ -1753,15 +1768,13 @@ fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
         }
         table = table.column(col_def);
     }
-    if show_format {
-        table = table.column(
-            rune_kit::TableColumn::new("format", "Format")
-                .width(format_w)
-                .min(84.)
-                .align(rune::Align::End)
-                .sortable(),
-        );
-    }
+    table = table.column(
+        rune_kit::TableColumn::new("format", "Format")
+            .width(format_w)
+            .min(84.)
+            .align(rune::Align::End)
+            .sortable(),
+    );
     table
         .cell(move |s: &State, i: usize, col_id: &str| book_cell(s, i, col_id, p))
         .row(|s: &State, i: usize, r: El| {
@@ -1851,19 +1864,17 @@ fn catalogue_search(s: &State, p: Palette) -> El {
 }
 
 fn catalogue_sort(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
-    rune_kit::Select::new("sort-library", &Sort::ALL.map(Sort::label))
+    let options = Sort::ALL.map(|c| rune_kit::SelectOption::new(c.names().0, c.label()));
+    rune_kit::Select::options("sort-library", options)
         .label("Sort books by")
-        .current(Some(s.order.label()))
+        .current(Some(s.order.names().0))
         .appearance(rune_kit::SelectAppearance::Field)
         .control_size(rune_kit::ControlSize::Large)
         .width(108.)
-        .open(s.sort_select_open)
+        .open_state(&s.sort_select, |s: &mut State| &mut s.sort_select)
         .disabled(s.busy)
-        .on_toggle(|s: &mut State| s.sort_select_open = !s.sort_select_open)
-        .on_close(|s: &mut State| s.sort_select_open = false)
         .on_choose(|s: &mut State, picked: &str, _| {
-            s.sort_select_open = false;
-            if let Some(column) = Sort::ALL.into_iter().find(|c| c.label() == picked) {
+            if let Some(column) = Sort::ALL.into_iter().find(|c| c.names().0 == picked) {
                 s.set_sort(column, column.descending_by_default());
             }
         })
@@ -1903,7 +1914,11 @@ fn catalogue_filter_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &
         let btn = control(label).pressed(active).on_press(action);
         if active {
             btn.variant(rune_kit::ButtonVariant::Neutral)
-                .build(theme::tonal_kit_ref(p))
+                .skin_with(move |skin| {
+                    skin.ink(p.on_secondary_container)
+                        .icon(p.on_secondary_container)
+                })
+                .build(kit)
         } else {
             btn.build(kit)
         }
@@ -2887,15 +2902,6 @@ fn details_formats_section(
                     .collect();
             let existing_formats: Vec<String> =
                 book.formats.iter().map(|f| f.name.clone()).collect();
-            let trigger = rune_kit::Select::new::<&str>("convert-target-value", &[])
-                .placeholder("Choose target format…")
-                .label("Target format")
-                .appearance(rune_kit::SelectAppearance::Field)
-                .control_size(rune_kit::ControlSize::Large)
-                .fill()
-                .open(s.convert_target_combo.is_open())
-                .disabled(s.busy)
-                .trigger(kit);
             let combo = rune_kit::Combobox::new(
                 "convert-target",
                 &s.convert_target_combo,
@@ -2906,7 +2912,6 @@ fn details_formats_section(
             .placeholder("Choose target format…")
             .search_placeholder(format!("Search {} output formats…", options.len()))
             .width(220.)
-            .trigger(trigger)
             .disabled(s.busy)
             .on_choose(move |s: &mut State, picked: &str, _| {
                 if let Some(&ext) = bindery_formats::OUTPUT_FORMATS

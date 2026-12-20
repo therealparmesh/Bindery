@@ -49,9 +49,9 @@ pub(crate) struct BulkState {
     pub(crate) clear_fields_open: bool,
     pub(crate) swap_title_author: bool,
     pub(crate) title_case: Option<TitleCase>,
-    pub(crate) case_select_open: bool,
+    pub(crate) case_select: rune_kit::SelectState,
     pub(crate) cover: Option<CoverAction>,
-    pub(crate) cover_select_open: bool,
+    pub(crate) cover_select: rune_kit::SelectState,
     pub(crate) custom_values: BTreeMap<String, TextEdit>,
     pub(crate) custom_dates: BTreeMap<String, DateFieldState>,
     pub(crate) custom_clears: BTreeSet<String>,
@@ -99,9 +99,9 @@ impl Default for BulkState {
             clear_fields_open: false,
             swap_title_author: false,
             title_case: None,
-            case_select_open: false,
+            case_select: rune_kit::SelectState::new(),
             cover: None,
-            cover_select_open: false,
+            cover_select: rune_kit::SelectState::new(),
             custom_values: BTreeMap::new(),
             custom_dates: BTreeMap::new(),
             custom_clears: BTreeSet::new(),
@@ -129,8 +129,8 @@ impl BulkState {
         }
         match self.tab {
             BulkTab::Basic => {
-                self.case_select_open
-                    || self.cover_select_open
+                self.case_select.is_open()
+                    || self.cover_select.is_open()
                     || (!self.clear_pubdate && self.pubdate_field.is_picker_open())
                     || self.pick_combos.iter().any(|(k, c)| {
                         let cleared = match k.as_str() {
@@ -161,8 +161,8 @@ impl BulkState {
     }
 
     pub(crate) fn close_popovers(&mut self) {
-        self.case_select_open = false;
-        self.cover_select_open = false;
+        self.case_select.close();
+        self.cover_select.close();
         self.pubdate_field.close_picker();
         self.sr_field_combo.close();
         self.sr_dest_combo.close();
@@ -697,39 +697,36 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     ));
 
     let case_options = [
-        "Keep case",
-        "Title Case",
-        "Sentence case",
-        "UPPERCASE",
-        "lowercase",
+        rune_kit::SelectOption::new("keep", "Keep case"),
+        rune_kit::SelectOption::new("title", "Title Case"),
+        rune_kit::SelectOption::new("sentence", "Sentence case"),
+        rune_kit::SelectOption::new("upper", "UPPERCASE"),
+        rune_kit::SelectOption::new("lower", "lowercase"),
     ];
     let case_current = match bulk.title_case {
-        None => "Keep case",
-        Some(TitleCase::Title) => "Title Case",
-        Some(TitleCase::Sentence) => "Sentence case",
-        Some(TitleCase::Upper) => "UPPERCASE",
-        Some(TitleCase::Lower) => "lowercase",
+        None => "keep",
+        Some(TitleCase::Title) => "title",
+        Some(TitleCase::Sentence) => "sentence",
+        Some(TitleCase::Upper) => "upper",
+        Some(TitleCase::Lower) => "lower",
     };
     let case_row = row().child(
-        rune_kit::Select::new("bulk-case", &case_options)
+        rune_kit::Select::options("bulk-case", case_options)
             .label("Change title case")
             .current(Some(case_current))
             .appearance(rune_kit::SelectAppearance::Field)
             .control_size(rune_kit::ControlSize::Large)
             .width(200.)
-            .open(bulk.case_select_open)
-            .disabled(!ready)
-            .on_toggle(|s: &mut State| {
-                s.tools.bulk.case_select_open = !s.tools.bulk.case_select_open
+            .open_state(&bulk.case_select, |s: &mut State| {
+                &mut s.tools.bulk.case_select
             })
-            .on_close(|s: &mut State| s.tools.bulk.case_select_open = false)
+            .disabled(!ready)
             .on_choose(|s: &mut State, picked: &str, _| {
-                s.tools.bulk.case_select_open = false;
                 s.tools.bulk.title_case = match picked {
-                    "Title Case" => Some(TitleCase::Title),
-                    "Sentence case" => Some(TitleCase::Sentence),
-                    "UPPERCASE" => Some(TitleCase::Upper),
-                    "lowercase" => Some(TitleCase::Lower),
+                    "title" => Some(TitleCase::Title),
+                    "sentence" => Some(TitleCase::Sentence),
+                    "upper" => Some(TitleCase::Upper),
+                    "lower" => Some(TitleCase::Lower),
                     _ => None,
                 };
             })
@@ -737,39 +734,36 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     );
 
     let cover_options = [
-        "Keep covers",
-        "Generate covers",
-        "Extract from ebook",
-        "Trim borders",
-        "Remove covers",
+        rune_kit::SelectOption::new("keep", "Keep covers"),
+        rune_kit::SelectOption::new("generate", "Generate covers"),
+        rune_kit::SelectOption::new("extract", "Extract from ebook"),
+        rune_kit::SelectOption::new("trim", "Trim borders"),
+        rune_kit::SelectOption::new("remove", "Remove covers"),
     ];
     let cover_current = match bulk.cover {
-        None => "Keep covers",
-        Some(CoverAction::Generate) => "Generate covers",
-        Some(CoverAction::FromEbook) => "Extract from ebook",
-        Some(CoverAction::Trim) => "Trim borders",
-        Some(CoverAction::Remove) => "Remove covers",
+        None => "keep",
+        Some(CoverAction::Generate) => "generate",
+        Some(CoverAction::FromEbook) => "extract",
+        Some(CoverAction::Trim) => "trim",
+        Some(CoverAction::Remove) => "remove",
     };
     let cover_row = row().child(
-        rune_kit::Select::new("bulk-cover", &cover_options)
+        rune_kit::Select::options("bulk-cover", cover_options)
             .label("Cover action")
             .current(Some(cover_current))
             .appearance(rune_kit::SelectAppearance::Field)
             .control_size(rune_kit::ControlSize::Large)
             .width(200.)
-            .open(bulk.cover_select_open)
-            .disabled(!ready)
-            .on_toggle(|s: &mut State| {
-                s.tools.bulk.cover_select_open = !s.tools.bulk.cover_select_open
+            .open_state(&bulk.cover_select, |s: &mut State| {
+                &mut s.tools.bulk.cover_select
             })
-            .on_close(|s: &mut State| s.tools.bulk.cover_select_open = false)
+            .disabled(!ready)
             .on_choose(|s: &mut State, picked: &str, _| {
-                s.tools.bulk.cover_select_open = false;
                 s.tools.bulk.cover = match picked {
-                    "Generate covers" => Some(CoverAction::Generate),
-                    "Extract from ebook" => Some(CoverAction::FromEbook),
-                    "Trim borders" => Some(CoverAction::Trim),
-                    "Remove covers" => Some(CoverAction::Remove),
+                    "generate" => Some(CoverAction::Generate),
+                    "extract" => Some(CoverAction::FromEbook),
+                    "trim" => Some(CoverAction::Trim),
+                    "remove" => Some(CoverAction::Remove),
                     _ => None,
                 };
             })

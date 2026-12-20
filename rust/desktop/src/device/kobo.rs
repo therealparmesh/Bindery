@@ -197,27 +197,32 @@ fn cover_settings(s: &State, p: Palette, legacy: bool) -> El {
                     )),
             );
         if options.letterbox_fs_covers && options.keep_cover_aspect && options.upload_covers {
+            let hsv = rune_kit::Hsv::from_hex(&editor.color.text)
+                .unwrap_or_else(|| rune_kit::Hsv::new(0.0, 0.0, 0.0));
             controls = controls.child(
-                rune_kit::Field::new()
-                    .label("Padding color (hex, e.g. #000000)")
-                    .control(
-                        text_field(
-                            &editor.color,
-                            "kobo-cover-background",
-                            "Padding color (hex, e.g. #000000)",
-                            "#000000",
-                            p,
-                            !s.busy,
-                            |s: &mut State| {
-                                if let Some(ed) = s.devices.kobo_cover.as_mut() {
-                                    &mut ed.color
-                                } else {
-                                    &mut s.scratch_edit
-                                }
-                            },
-                        )
-                        .w(220.),
-                    )
+                rune_kit::ColorPicker::new(hsv)
+                    .label("Padding color")
+                    .size(220., 110.)
+                    .swatches([
+                        rune_kit::Hsv::from_srgb8([0x00, 0x00, 0x00]),
+                        rune_kit::Hsv::from_srgb8([0x22, 0x22, 0x22]),
+                        rune_kit::Hsv::from_srgb8([0x80, 0x80, 0x80]),
+                        rune_kit::Hsv::from_srgb8([0xe5, 0xe5, 0xe5]),
+                        rune_kit::Hsv::from_srgb8([0xff, 0xff, 0xff]),
+                    ])
+                    .hex_field(&editor.color, |s: &mut State| {
+                        if let Some(ed) = s.devices.kobo_cover.as_mut() {
+                            &mut ed.color
+                        } else {
+                            &mut s.scratch_edit
+                        }
+                    })
+                    .disabled(s.busy)
+                    .on_change(|s: &mut State, hsv, _| {
+                        if let Some(ed) = s.devices.kobo_cover.as_mut() {
+                            rune_kit::ColorPicker::sync_hex(&mut ed.color, hsv);
+                        }
+                    })
                     .build(crate::theme::kit_ref(p))
                     .key("kobo-cover-letterbox-color"),
             );
