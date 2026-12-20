@@ -2635,10 +2635,15 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
             .wrap_anywhere(),
     );
 
+    let mut meta_links = col()
+        .key("detail-meta-links")
+        .w_full()
+        .items_start()
+        .gap(0.);
     if book.authors.is_empty() {
-        hero_meta = hero_meta.child(muted("Unknown author", p));
+        meta_links = meta_links.child(muted("Unknown author", p).key("detail-author-empty"));
     } else {
-        let mut authors_row = row().w_full().gap(4.).flex_wrap();
+        let mut authors_row = row().key("detail-authors-row").w_full().gap(6.).flex_wrap();
         for (i, author) in book.authors.iter().enumerate() {
             let a = author.clone();
             authors_row = authors_row.child(
@@ -2647,25 +2652,27 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
                     .disabled(s.busy)
                     .on_press(move |s: &mut State| s.filter_by_field("authors", &a))
                     .build(kit)
-                    .px(2.)
+                    .h(22.)
+                    .px(0.)
                     .max_w_full()
                     .key(format!("detail-author-{i}"))
                     .label(format!("Filter by author {author}")),
             );
         }
-        hero_meta = hero_meta.child(authors_row);
+        meta_links = meta_links.child(authors_row);
     }
 
     if let (Some(series_raw), Some(series_label)) = (&book.series, format_series_label(book)) {
         let sr = series_raw.clone();
-        hero_meta = hero_meta.child(
-            row().w_full().child(
+        meta_links = meta_links.child(
+            row().key("detail-series-row").w_full().child(
                 crate::theme::value_button(series_label)
                     .variant(rune_kit::ButtonVariant::Ghost)
                     .disabled(s.busy)
                     .on_press(move |s: &mut State| s.filter_by_field("series", &sr))
                     .build(kit)
-                    .px(2.)
+                    .h(22.)
+                    .px(0.)
                     .max_w_full()
                     .key("detail-series")
                     .label(format!("Filter by series {series_raw}")),
@@ -2674,25 +2681,37 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
     }
     if let Some(pub_name) = book.extra.get("publisher").and_then(|v| v.first()) {
         let pn = pub_name.clone();
-        hero_meta = hero_meta.child(
-            row().w_full().child(
+        meta_links = meta_links.child(
+            row().key("detail-publisher-row").w_full().child(
                 crate::theme::value_button(pub_name)
                     .variant(rune_kit::ButtonVariant::GhostMuted)
                     .disabled(s.busy)
                     .on_press(move |s: &mut State| s.filter_by_field("publisher", &pn))
                     .build(kit)
-                    .px(2.)
+                    .h(22.)
+                    .px(0.)
                     .max_w_full()
                     .key("detail-publisher")
                     .label(format!("Filter by publisher {pub_name}")),
             ),
         );
     }
+    hero_meta = hero_meta.child(meta_links);
     if let Some(stars) = format_rating_stars(book) {
-        hero_meta = hero_meta.child(text(stars).font(TextStyle::new(13., 600.)).color(p.primary));
+        hero_meta = hero_meta.child(
+            text(stars)
+                .key("detail-rating")
+                .font(TextStyle::new(13., 600.))
+                .color(p.primary),
+        );
     }
     if !book.tags.is_empty() {
-        let mut tags = row().w_full().gap(4.).pt(2.).flex_wrap();
+        let mut tags = row()
+            .key("detail-tags-row")
+            .w_full()
+            .gap(4.)
+            .pt(3.)
+            .flex_wrap();
         let limit = if s.details_tags_expanded {
             book.tags.len()
         } else {
