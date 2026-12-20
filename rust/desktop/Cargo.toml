@@ -21,3 +21,7 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 
 [profile.dev]
 debug = 0
+
+# Keep debug and test unwind tables below the macOS linker's 16 MiB limit.
+[profile.dev.package."*"]
+opt-level = 1

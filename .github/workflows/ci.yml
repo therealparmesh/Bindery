@@ -125,7 +125,7 @@ jobs:
             (cd "rust/$crate" && cargo test --locked)
           done
 
-      - name: Test desktop and check Rune layout/key warnings
+      - name: Test desktop and check Rune warnings and unwind table size
         shell: bash
         working-directory: rust/desktop
         env:
@@ -135,8 +135,8 @@ jobs:
           log=$(mktemp)
           trap 'rm -f "$log"' EXIT
           cargo test --locked -- --nocapture 2>&1 | tee "$log"
-          if grep -i 'rune:' "$log"; then
-            echo "Unexpected Rune warnings"
+          if grep -Ei 'rune:|__eh_frame section too large' "$log"; then
+            echo "Unexpected Rune warning or oversized unwind table"
             exit 1
           fi
 
