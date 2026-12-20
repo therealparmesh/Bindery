@@ -3530,16 +3530,27 @@ fn desktop_controls_fit_small_and_regular_windows() {
         };
         check_row(&["add", "import-more", "refresh"]);
         check_row(&["toggle-theme", "toggle-shortcuts"]);
+        let nav = rect("primary-nav");
+        assert_eq!(
+            nav[1],
+            rect("toggle-theme")[1],
+            "primary-nav alignment at {width}"
+        );
+        assert_eq!(
+            nav[3],
+            crate::theme::ACTION_HEIGHT,
+            "primary-nav height at {width}"
+        );
         for tab in ["segment0", "segment1", "segment2"] {
             assert_eq!(
                 rect(tab)[1],
-                rect("toggle-theme")[1],
-                "{tab} alignment at {width}"
+                nav[1] + 3.0,
+                "{tab} inset alignment at {width}"
             );
             assert_eq!(
                 rect(tab)[3],
-                crate::theme::ACTION_HEIGHT,
-                "{tab} height at {width}"
+                crate::theme::ACTION_HEIGHT - 6.0,
+                "{tab} inset height at {width}"
             );
         }
         assert_eq!(rect("add")[1] > rect("toggle-theme")[1], width < 1120.);

@@ -178,39 +178,33 @@ pub fn view(s: &State, p: Palette) -> El {
     }
 
     let kit = theme::kit_ref(p);
-    let mut pdf_presets_ctrl =
-        rune_kit::SegmentedControl::new(&["Letter", "A4", "6×9"], edit.page_preset())
-            .width(None)
-            .label("PDF page size")
-            .on_pick(|s: &mut State, idx, _| {
-                if let Some(ed) = s.conversion_editor.as_mut() {
-                    match idx {
-                        0 => {
-                            ed.pdf_width.set_value(None);
-                            ed.pdf_height.set_value(None);
-                        }
-                        1 => {
-                            ed.pdf_width.set_value(Some(595.28));
-                            ed.pdf_height.set_value(Some(841.89));
-                        }
-                        2 => {
-                            ed.pdf_width.set_value(Some(432.0));
-                            ed.pdf_height.set_value(Some(648.0));
-                        }
-                        _ => {}
+    let pdf_presets = theme::segmented_control_opt(
+        "conv-pdf-preset",
+        "PDF page size",
+        &["Letter", "A4", "6×9"],
+        edit.page_preset(),
+        p,
+        ready,
+        |s: &mut State, idx, _| {
+            if let Some(ed) = s.conversion_editor.as_mut() {
+                match idx {
+                    0 => {
+                        ed.pdf_width.set_value(None);
+                        ed.pdf_height.set_value(None);
                     }
+                    1 => {
+                        ed.pdf_width.set_value(Some(595.28));
+                        ed.pdf_height.set_value(Some(841.89));
+                    }
+                    2 => {
+                        ed.pdf_width.set_value(Some(432.0));
+                        ed.pdf_height.set_value(Some(648.0));
+                    }
+                    _ => {}
                 }
-            });
-    if !ready {
-        for i in 0..3 {
-            pdf_presets_ctrl = pdf_presets_ctrl.segment_state(i, rune_kit::State::Disabled);
-        }
-    }
-    let pdf_presets = pdf_presets_ctrl
-        .build(kit)
-        .fill(p.surface_container_high)
-        .radius(10.)
-        .key("conv-pdf-preset");
+            }
+        },
+    );
 
     struct PtFieldSpec {
         key: &'static str,

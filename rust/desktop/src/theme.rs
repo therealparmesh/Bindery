@@ -253,7 +253,7 @@ fn build_kit(dark: bool, high_contrast: bool) -> Kit {
         height: ACTION_HEIGHT,
         padding_x: 12.0,
         radius: 10.0,
-        inset: 0.0,
+        inset: 3.0,
         gap: 2.0,
     });
     base.metrics.disclosure_header_height = Some(30.0);
@@ -688,7 +688,7 @@ struct SegmentedSpec<'a> {
     key: String,
     label: String,
     options: &'a [&'a str],
-    selected: usize,
+    selected: Option<usize>,
     as_tabs: bool,
     scrolls: bool,
     p: Palette,
@@ -699,7 +699,7 @@ fn segmented_choice(
     spec: SegmentedSpec<'_>,
     on_pick: impl Fn(&mut State, usize, &mut Tx) + Clone + 'static,
 ) -> El {
-    let mut ctrl = SegmentedControl::new(spec.options, Some(spec.selected))
+    let mut ctrl = SegmentedControl::new(spec.options, spec.selected)
         .fit()
         .label(spec.label)
         .on_pick(on_pick);
@@ -715,8 +715,8 @@ fn segmented_choice(
         }
     }
     ctrl.build(kit_ref(spec.p))
-        .fill(spec.p.surface_container)
-        .radius(10.)
+        .clip_rounded(10.)
+        .border(1., spec.p.outline_variant)
         .max_w_full()
         .key(spec.key)
 }
@@ -727,6 +727,19 @@ pub fn segmented_control(
     label: impl Into<String>,
     options: &[&str],
     selected: usize,
+    p: Palette,
+    enabled: bool,
+    on_pick: impl Fn(&mut State, usize, &mut Tx) + Clone + 'static,
+) -> El {
+    segmented_control_opt(key, label, options, Some(selected), p, enabled, on_pick)
+}
+
+/// Exclusive segmented choice control where none of the presets may currently be active.
+pub fn segmented_control_opt(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    options: &[&str],
+    selected: Option<usize>,
     p: Palette,
     enabled: bool,
     on_pick: impl Fn(&mut State, usize, &mut Tx) + Clone + 'static,
@@ -761,7 +774,7 @@ pub fn segmented_control_scroll(
             key: key.into(),
             label: label.into(),
             options,
-            selected,
+            selected: Some(selected),
             as_tabs: false,
             scrolls: true,
             p,
@@ -786,7 +799,7 @@ pub fn segmented_tabs(
             key: key.into(),
             label: label.into(),
             options,
-            selected,
+            selected: Some(selected),
             as_tabs: true,
             scrolls: true,
             p,
