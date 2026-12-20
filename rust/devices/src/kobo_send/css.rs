@@ -191,7 +191,11 @@ impl super::Settings {
         }
         let before = self.hyphenation_min_chars_before;
         let after = self.hyphenation_min_chars_after;
-        let lines = self.hyphenation_limit_lines;
+        let lines = if self.hyphenation_limit_lines == 0 {
+            "no-limit".to_owned()
+        } else {
+            self.hyphenation_limit_lines.to_string()
+        };
         format!(
             "* {{
     -webkit-hyphens: auto;
@@ -257,6 +261,10 @@ mod tests {
         let css = prefs.hyphenation();
         assert!(css.contains("hyphenate-limit-chars: 9 4 3;"));
         assert!(css.contains("-webkit-hyphenate-limit-lines: 2;"));
+        prefs.hyphenation_limit_lines = 0;
+        let unlimited = prefs.hyphenation();
+        assert!(unlimited.contains("-webkit-hyphenate-limit-lines: no-limit;"));
+        assert!(unlimited.contains("hyphenate-limit-lines: no-limit;"));
         prefs.disable_hyphenation = true;
         assert!(prefs.hyphenation().contains("none !important"));
         prefs.affect_hyphenation = false;

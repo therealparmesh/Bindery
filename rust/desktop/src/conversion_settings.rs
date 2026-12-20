@@ -131,7 +131,8 @@ pub fn view(s: &State, p: Palette) -> El {
         .key("conversion-editor")
         .w_full()
         .gap(10.)
-        .child(heading("Conversion settings", 16., p));
+        .child(heading("Default conversion settings", 16., p))
+        .child(crate::theme::muted("Applies to all future conversions.", p));
 
     type Toggle = fn(&mut Defaults) -> &mut bool;
     for (key, label, hint, enabled, field) in [

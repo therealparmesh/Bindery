@@ -2643,7 +2643,6 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
             let a = author.clone();
             authors_row = authors_row.child(
                 crate::theme::value_button(author)
-                    .control_size(ControlSize::Mini)
                     .variant(rune_kit::ButtonVariant::GhostMuted)
                     .disabled(s.busy)
                     .on_press(move |s: &mut State| s.filter_by_field("authors", &a))
@@ -2662,7 +2661,6 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
         hero_meta = hero_meta.child(
             row().w_full().child(
                 crate::theme::value_button(series_label)
-                    .control_size(ControlSize::Mini)
                     .variant(rune_kit::ButtonVariant::Ghost)
                     .disabled(s.busy)
                     .on_press(move |s: &mut State| s.filter_by_field("series", &sr))
@@ -2679,7 +2677,6 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
         hero_meta = hero_meta.child(
             row().w_full().child(
                 crate::theme::value_button(pub_name)
-                    .control_size(ControlSize::Mini)
                     .variant(rune_kit::ButtonVariant::GhostMuted)
                     .disabled(s.busy)
                     .on_press(move |s: &mut State| s.filter_by_field("publisher", &pn))

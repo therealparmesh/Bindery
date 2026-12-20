@@ -617,10 +617,21 @@ fn merge_json_object_file(src: &Path, dst: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-fn merge_conversion_file(src: &Path, dst: &Path) -> io::Result<bool> {
-    let incoming = read_conversion_map(src)?;
+fn merge_conversion_file(src: &Path, dst: &Path, convert_pdf_px: bool) -> io::Result<bool> {
+    let mut incoming = read_conversion_map(src)?;
     if incoming.is_empty() {
         return Ok(false);
+    }
+    if convert_pdf_px
+        && let Some(px) = incoming
+            .get("pdf_default_font_size")
+            .and_then(serde_json::Value::as_f64)
+        && px > 0.0
+    {
+        // Calibre stores `pdf_default_font_size` in CSS px (default 20px = 15pt),
+        // while Bindery renders PDF text in typographic points (1pt = 4/3 px).
+        let pt = (px * 0.75 * 10.0).round() / 10.0;
+        incoming.insert("pdf_default_font_size".into(), serde_json::json!(pt));
     }
     let parent = dst
         .parent()
@@ -720,6 +731,7 @@ pub fn migrate_calibre_preferences(
         if merge_conversion_file(
             &source_calibre_dir.join("conversion").join(name),
             &dest_bindery_dir.join("conversion").join(name),
+            name == "pdf_output.py",
         )? {
             files_migrated.push(rel);
         }
@@ -1225,7 +1237,8 @@ save_template_title_series_sorting = "strictly_alphabetic"
         assert_eq!(conv.search_replace[0].0, "foo");
         assert_eq!(conv.search_replace[0].1, "bar");
         assert_eq!(conv.pdf_margin, Some(0.0));
-        assert_eq!(conv.pdf_font_size, Some(32.0));
+        // Calibre stores pdf_default_font_size in CSS px (32px -> 24pt).
+        assert_eq!(conv.pdf_font_size, Some(24.0));
     }
 
     #[test]

@@ -555,17 +555,18 @@ mod tests {
                     assert_eq!(v[key], true, "{key}");
                 }
                 assert_eq!(v["letterbox_fs_covers_color"], "#123abc");
+                // Seed existing format_map & override_kobo_replace_existing to verify Kobo EPUB
+                // settings preserve them untouched while Transfer settings owns format priority.
+                let mut seeded: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                seeded.insert(
+                    "format_map".into(),
+                    serde_json::json!(["epub", "kepub", "pdf"]),
+                );
+                seeded.insert("override_kobo_replace_existing".into(), false.into());
+                fs::write(&path, serde_json::to_vec(&seeded).unwrap()).unwrap();
                 click(&mut rt, "kobo-epub-settings");
                 drain(&mut rt);
-                click(&mut rt, "kobo-format-order");
-                rt.key(rune::KeyEvent {
-                    key: rune::Key::Command('a'),
-                    mods: rune::Mods {
-                        cmd: true,
-                        ..Default::default()
-                    },
-                });
-                rt.paste("epub, kepub, pdf".to_string());
                 click(&mut rt, "kobo-affect-hyphenation");
                 click(&mut rt, "kobo-hyphen-word");
                 rt.key(rune::KeyEvent {
@@ -576,7 +577,6 @@ mod tests {
                     },
                 });
                 rt.paste("9".to_string());
-                click(&mut rt, "kobo-update-size");
                 click(&mut rt, "kobo-save-epub-settings");
                 drain(&mut rt);
                 let saved: serde_json::Value =

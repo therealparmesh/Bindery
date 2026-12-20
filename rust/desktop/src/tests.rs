@@ -3461,11 +3461,10 @@ fn pass3_audit_regressions() {
     assert!(s.pending_edit_book.is_none());
     assert_eq!(s.message_level, crate::theme::StatusLevel::Error);
 
-    // 3. AutoConvertChanged cancels in-flight prefs_loader.
+    // 3. ReplaceDuplicateFormats cancels in-flight prefs_loader.
     s.reload_prefs();
-    s.apply_update(Ok(crate::Update::AutoConvertChanged(true)), None);
-    assert!(s.devices.auto_convert);
-    assert!(s.tools.prefs.auto_convert);
+    s.apply_update(Ok(crate::Update::ReplaceDuplicateFormats(false)), None);
+    assert!(!s.tools.prefs.adding.replace_duplicate_formats);
     // Poll briefly to confirm cancelled prefs_loader produces no stale PrefsLoaded.
     std::thread::sleep(std::time::Duration::from_millis(30));
     assert!(s.prefs_loader.take().is_none());
@@ -5382,7 +5381,7 @@ fn round6_hidden_details_attachments_escape_and_format_switch() {
 }
 
 #[test]
-fn round6_close_devices_auto_convert_toast_and_kobo_noop_level() {
+fn round6_close_devices_and_kobo_noop_level() {
     let (_dir, lib_path) = make_library(1);
     let device_dir = tempfile::tempdir().unwrap();
     fs::write(device_dir.path().join("one.epub"), b"epub1").unwrap();
@@ -5442,23 +5441,7 @@ fn round6_close_devices_auto_convert_toast_and_kobo_noop_level() {
         "close_devices must clear armed mounted removal confirmation"
     );
 
-    // 2. AutoConvertChanged emits explicit Success status messages for both on and off.
-    rt.state
-        .apply_update(Ok(crate::Update::AutoConvertChanged(true)), None);
-    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Success);
-    assert_eq!(
-        rt.state.message,
-        "Automatic conversion before sending turned on."
-    );
-    rt.state
-        .apply_update(Ok(crate::Update::AutoConvertChanged(false)), None);
-    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Success);
-    assert_eq!(
-        rt.state.message,
-        "Bindery will ask before converting books for a reader."
-    );
-
-    // 3. Kobo shelf no-op uses StatusLevel::Info, actual edits use StatusLevel::Success.
+    // 2. Kobo shelf no-op uses StatusLevel::Info, actual edits use StatusLevel::Success.
     let (msg, level) = crate::device::kobo::shelf_edit_feedback(
         bindery_devices::kobo_shelves::Action::Remove,
         0,
@@ -9488,4 +9471,57 @@ fn table_selection_and_sort_stay_synced_on_busy_and_modifier_clicks() {
         Some(("title", rune_kit::SortDir::Ascending)),
         "header sort click while busy must resync TableState sort to (s.order, s.sort_desc)"
     );
+}
+
+#[test]
+fn ui_state_persists_view_choices_and_clamps_invalid_splits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui_state.json");
+
+    let mut s = State::default();
+    s.attach_ui_state(path.clone());
+    s.save_ui_state_if_changed();
+    assert!(!path.exists(), "unchanged defaults must not write disk");
+
+    s.theme_override = Some(true);
+    s.cover_grid = true;
+    s.details_visible = false;
+    s.tag_browser_open = true;
+    s.tag_browser_sort_count = true;
+    s.tag_browser_match_any = true;
+    s.set_sort(Sort::Date, true);
+    s.toggle_list_column("publisher");
+    s.toggle_list_column("series");
+    s.tag_split = 0.28;
+    s.details_split = 0.74;
+    s.save_ui_state_if_changed();
+    assert!(path.is_file());
+
+    let mut restored = State::default();
+    restored.attach_ui_state(path.clone());
+    assert_eq!(restored.theme_override, Some(true));
+    assert!(restored.cover_grid);
+    assert!(!restored.details_visible);
+    assert!(restored.tag_browser_open);
+    assert!(restored.tag_browser_sort_count);
+    assert!(restored.tag_browser_match_any);
+    assert!(restored.order == Sort::Date);
+    assert!(restored.sort_desc);
+    assert!(restored.list_columns.contains("publisher"));
+    assert!(!restored.list_columns.contains("series"));
+    assert_eq!(
+        restored.book_table.sort(),
+        Some(("date", rune_kit::SortDir::Descending))
+    );
+    assert!(!restored.book_table.is_column_hidden("publisher"));
+    assert!(restored.book_table.is_column_hidden("series"));
+    assert!((restored.tag_split - 0.28).abs() < 1e-4);
+    assert!((restored.details_split - 0.74).abs() < 1e-4);
+
+    // Out-of-range splits in a hand-edited file clamp safely to valid bounds.
+    fs::write(&path, r#"{"tag_split": 9.0, "details_split": -1.0}"#).unwrap();
+    let mut clamped = State::default();
+    clamped.attach_ui_state(path);
+    assert!((clamped.tag_split - 0.50).abs() < 1e-4);
+    assert!((clamped.details_split - 0.30).abs() < 1e-4);
 }

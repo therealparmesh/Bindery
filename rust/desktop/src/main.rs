@@ -106,7 +106,6 @@ enum Update {
     WirelessStarted(Box<bindery_devices::wireless::Wireless>),
     WirelessStorageCheck(bool),
     WirelessAutostart(bool),
-    AutoConvertChanged(bool),
     ReplaceDuplicateFormats(bool),
     BulkSrPreview(Vec<(i64, String, String)>),
     XteinkMatch(Option<i64>),
@@ -153,6 +152,131 @@ enum BulkPanel {
     Remove,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct UiState {
+    theme_override: Option<bool>,
+    cover_grid: bool,
+    details_visible: bool,
+    tag_browser_open: bool,
+    tag_browser_sort_count: bool,
+    tag_browser_match_any: bool,
+    sort_order: String,
+    sort_desc: bool,
+    list_columns: BTreeSet<String>,
+    tag_split: f32,
+    details_split: f32,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            theme_override: None,
+            cover_grid: false,
+            details_visible: true,
+            tag_browser_open: false,
+            tag_browser_sort_count: false,
+            tag_browser_match_any: false,
+            sort_order: Sort::Title.names().0.to_owned(),
+            sort_desc: false,
+            list_columns: ["series", "rating", "format"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            tag_split: 0.21,
+            details_split: 0.68,
+        }
+    }
+}
+
+impl UiState {
+    fn load(path: &Path) -> Option<Self> {
+        let bytes = std::fs::read(path).ok()?;
+        let obj = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+        let map = obj.as_object()?;
+        let mut st = Self::default();
+        if let Some(v) = map.get("theme_override") {
+            st.theme_override = v.as_bool();
+        }
+        if let Some(v) = map.get("cover_grid").and_then(serde_json::Value::as_bool) {
+            st.cover_grid = v;
+        }
+        if let Some(v) = map
+            .get("details_visible")
+            .and_then(serde_json::Value::as_bool)
+        {
+            st.details_visible = v;
+        }
+        if let Some(v) = map
+            .get("tag_browser_open")
+            .and_then(serde_json::Value::as_bool)
+        {
+            st.tag_browser_open = v;
+        }
+        if let Some(v) = map
+            .get("tag_browser_sort_count")
+            .and_then(serde_json::Value::as_bool)
+        {
+            st.tag_browser_sort_count = v;
+        }
+        if let Some(v) = map
+            .get("tag_browser_match_any")
+            .and_then(serde_json::Value::as_bool)
+        {
+            st.tag_browser_match_any = v;
+        }
+        if let Some(v) = map.get("sort_order").and_then(serde_json::Value::as_str) {
+            st.sort_order = v.to_owned();
+        }
+        if let Some(v) = map.get("sort_desc").and_then(serde_json::Value::as_bool) {
+            st.sort_desc = v;
+        }
+        if let Some(arr) = map
+            .get("list_columns")
+            .and_then(serde_json::Value::as_array)
+        {
+            st.list_columns = arr
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Some(v) = map.get("tag_split").and_then(serde_json::Value::as_f64) {
+            st.tag_split = v as f32;
+        }
+        if let Some(v) = map.get("details_split").and_then(serde_json::Value::as_f64) {
+            st.details_split = v as f32;
+        }
+        Some(st)
+    }
+
+    fn save(&self, path: &Path) {
+        let Some(parent) = path.parent() else { return };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let val = serde_json::json!({
+            "theme_override": self.theme_override,
+            "cover_grid": self.cover_grid,
+            "details_visible": self.details_visible,
+            "tag_browser_open": self.tag_browser_open,
+            "tag_browser_sort_count": self.tag_browser_sort_count,
+            "tag_browser_match_any": self.tag_browser_match_any,
+            "sort_order": self.sort_order,
+            "sort_desc": self.sort_desc,
+            "list_columns": self.list_columns,
+            "tag_split": self.tag_split,
+            "details_split": self.details_split,
+        });
+        let Ok(bytes) = serde_json::to_vec_pretty(&val) else {
+            return;
+        };
+        let tmp = parent.join(format!(".ui_state.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
 struct State {
     full_text: Option<full_text::Pane>,
     annotations: Option<annotations::Pane>,
@@ -184,6 +308,8 @@ struct State {
     last_document_edited: bool,
     last_color_scheme: rune::ColorScheme,
     last_announced_message: String,
+    ui_state_path: Option<PathBuf>,
+    last_saved_ui_state: Option<UiState>,
     popup_menu: Option<rune::PopupMenuRequest>,
     format: usize,
     conversion_visible: bool,
@@ -274,6 +400,8 @@ impl Default for State {
             last_document_edited: false,
             last_color_scheme: rune::ColorScheme::System,
             last_announced_message: String::new(),
+            ui_state_path: None,
+            last_saved_ui_state: None,
             popup_menu: None,
             format: 0,
             conversion_visible: false,
@@ -361,6 +489,9 @@ fn parse_library_arg(
 impl State {
     fn init() -> Self {
         let mut state = Self::default();
+        state.attach_ui_state(
+            bindery_catalogue::preferences::bindery_state_dir().join("ui_state.json"),
+        );
         state.tools.prefs.output_format = bindery_catalogue::preferences::output_format();
         state.recent_libraries = bindery_catalogue::preferences::recent_libraries();
         let cli_library = parse_library_arg(std::env::args_os().skip(1));
@@ -382,6 +513,69 @@ impl State {
             }
         }
         state
+    }
+
+    pub(crate) fn attach_ui_state(&mut self, path: PathBuf) {
+        if let Some(saved) = UiState::load(&path) {
+            self.apply_ui_state(saved);
+        }
+        self.last_saved_ui_state = Some(self.ui_state_snapshot());
+        self.ui_state_path = Some(path);
+    }
+
+    fn apply_ui_state(&mut self, saved: UiState) {
+        self.theme_override = saved.theme_override;
+        self.cover_grid = saved.cover_grid;
+        self.details_visible = saved.details_visible;
+        self.tag_browser_open = saved.tag_browser_open;
+        self.tag_browser_sort_count = saved.tag_browser_sort_count;
+        self.tag_browser_match_any = saved.tag_browser_match_any;
+        self.order = Sort::ALL
+            .into_iter()
+            .find(|c| c.names().0 == saved.sort_order)
+            .unwrap_or(Sort::Title);
+        self.sort_desc = saved.sort_desc;
+        self.list_columns = saved.list_columns;
+        self.tag_split = if saved.tag_split.is_finite() {
+            saved.tag_split.clamp(0.10, 0.50)
+        } else {
+            0.21
+        };
+        self.details_split = if saved.details_split.is_finite() {
+            saved.details_split.clamp(0.30, 0.90)
+        } else {
+            0.68
+        };
+        self.sync_table_columns();
+        self.sync_table_sort();
+    }
+
+    fn ui_state_snapshot(&self) -> UiState {
+        let round2 = |v: f32| (v * 100.0).round() / 100.0;
+        UiState {
+            theme_override: self.theme_override,
+            cover_grid: self.cover_grid,
+            details_visible: self.details_visible,
+            tag_browser_open: self.tag_browser_open,
+            tag_browser_sort_count: self.tag_browser_sort_count,
+            tag_browser_match_any: self.tag_browser_match_any,
+            sort_order: self.order.names().0.to_owned(),
+            sort_desc: self.sort_desc,
+            list_columns: self.list_columns.clone(),
+            tag_split: round2(self.tag_split.clamp(0.10, 0.50)),
+            details_split: round2(self.details_split.clamp(0.30, 0.90)),
+        }
+    }
+
+    pub(crate) fn save_ui_state_if_changed(&mut self) {
+        let Some(path) = self.ui_state_path.as_ref() else {
+            return;
+        };
+        let current = self.ui_state_snapshot();
+        if self.last_saved_ui_state.as_ref() != Some(&current) {
+            current.save(path);
+            self.last_saved_ui_state = Some(current);
+        }
     }
 
     pub(crate) fn set_info(&mut self, msg: impl Into<String>) {
@@ -946,16 +1140,6 @@ impl State {
                 });
             }
             Update::WirelessAutostart(desired) => self.apply_wireless_autostart(desired),
-            Update::AutoConvertChanged(enabled) => {
-                self.prefs_loader.cancel();
-                self.devices.auto_convert = enabled;
-                self.tools.prefs.auto_convert = enabled;
-                self.set_success(if enabled {
-                    "Automatic conversion before sending turned on."
-                } else {
-                    "Bindery will ask before converting books for a reader."
-                });
-            }
             Update::ReplaceDuplicateFormats(value) => {
                 self.prefs_loader.cancel();
                 self.tools.prefs.adding.replace_duplicate_formats = value;
@@ -1462,6 +1646,7 @@ impl State {
             };
             tx.announce(&self.message, region);
         }
+        self.save_ui_state_if_changed();
     }
 
     pub(crate) fn embed_metadata_for(&mut self, ids: Vec<i64>) {
@@ -2195,6 +2380,7 @@ fn main() {
             if !s.can_leave_editor() {
                 return rune::CloseResponse::Defer;
             }
+            s.save_ui_state_if_changed();
             rune::CloseResponse::Close
         });
     #[cfg(target_os = "macos")]

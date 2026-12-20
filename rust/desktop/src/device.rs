@@ -1315,49 +1315,29 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 .child(heading("Wireless reader", 17., p).grow(1.))
                 .child(badge(wireless_status, wireless_tone, p)),
         )
-        .child(
-            row()
-                .gap(14.)
-                .flex_wrap()
-                .child(crate::theme::switch_control(
-                    "wireless-autostart",
-                    "Start at launch",
-                    d.wireless_autostart,
-                    p,
-                    !s.busy,
-                    |s| s.toggle_wireless_startup(),
-                ))
-                .child(crate::theme::switch_control(
-                    "wireless-storage-check",
-                    "Check available storage before sending",
-                    !d.ignore_reader_space,
-                    p,
-                    !s.busy,
-                    |s| {
-                        let ignore = !s.devices.ignore_reader_space;
-                        s.run("Saving wireless storage setting…", move || {
-                            bindery_devices::wireless::preferences::set_ignore_free_space(ignore)
-                                .map_err(|e| e.to_string())?;
-                            Ok(Update::WirelessStorageCheck(ignore))
-                        });
-                    },
-                )),
-        );
-    if d.auto_convert {
-        card_el = card_el.child(row().child(button(
-            "ask-before-device-conversion",
-            "Ask before converting books for a reader",
+        .child(row().child(crate::theme::switch_control(
+            "wireless-autostart",
+            "Start at launch",
+            d.wireless_autostart,
             p,
             !s.busy,
-            |s, _| {
-                s.run("Saving conversion prompt preference…", || {
-                    bindery_devices::conversion::set_auto_confirm(false)
-                        .map_err(|e| e.to_string())?;
-                    Ok(Update::AutoConvertChanged(false))
-                });
-            },
+            |s| s.toggle_wireless_startup(),
         )));
-    }
+    let storage_check = row().child(crate::theme::switch_control(
+        "wireless-storage-check",
+        "Check available storage before sending",
+        !d.ignore_reader_space,
+        p,
+        !s.busy,
+        |s| {
+            let ignore = !s.devices.ignore_reader_space;
+            s.run("Saving wireless storage setting…", move || {
+                bindery_devices::wireless::preferences::set_ignore_free_space(ignore)
+                    .map_err(|e| e.to_string())?;
+                Ok(Update::WirelessStorageCheck(ignore))
+            });
+        },
+    ));
     if let Some(w) = &d.wireless {
         let mut active = col().key("wireless-active-body").w_full().gap(10.);
         let addresses = w
@@ -1615,64 +1595,82 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 .key("wireless-waiting"),
             );
         }
-        active = active.child(row().child(danger_button(
-            "stop-wireless",
-            "Stop wireless connection",
-            p,
-            !s.busy,
-            false,
-            |s, _| {
-                s.devices.disconnect();
-                s.sync_on_device_filter();
-            },
-        )));
+        active = active
+            .child(
+                Collapsible::new("Network settings", d.network_settings_open)
+                    .arrow_always()
+                    .arrow_end()
+                    .on_toggle(|s: &mut State| {
+                        s.devices.network_settings_open = !s.devices.network_settings_open
+                    })
+                    .child(col().w_full().pt(6.).child(storage_check))
+                    .build(kit)
+                    .key("wireless-network-settings"),
+            )
+            .child(row().child(danger_button(
+                "stop-wireless",
+                "Stop wireless connection",
+                p,
+                !s.busy,
+                false,
+                |s, _| {
+                    s.devices.disconnect();
+                    s.sync_on_device_filter();
+                },
+            )));
         card_el = card_el.child(active);
     } else {
-        let network_fields = row()
+        let network_fields = col()
             .w_full()
             .pt(6.)
             .gap(10.)
-            .items_start()
             .child(
-                Field::new()
-                    .label("Listen address")
-                    .control(text_field(
-                        &d.bind,
-                        "wireless-bind",
-                        "Listen address",
-                        "0.0.0.0",
-                        p,
-                        !s.busy,
-                        |s: &mut State| &mut s.devices.bind,
-                    ))
-                    .build(kit)
-                    .grow(2.)
-                    .min_w(0.),
-            )
-            .child(
-                Field::new()
-                    .label("Port (0 = auto)")
-                    .control(
-                        NumberField::new(&d.port)
-                            .label("Port")
-                            .placeholder("0")
-                            .integer()
-                            .range(0.0..=65535.0)
-                            .allow_empty(false)
-                            .step(1.0)
-                            .width(None)
-                            .caret_color(p.primary)
-                            .disabled(s.busy)
-                            .on_edit(|s: &mut State| &mut s.devices.port)
-                            .on_focus_change(|s: &mut State, focused, _| {
-                                s.set_input_focus("wireless-port", focused)
-                            })
+                row()
+                    .w_full()
+                    .gap(10.)
+                    .items_start()
+                    .child(
+                        Field::new()
+                            .label("Listen address")
+                            .control(text_field(
+                                &d.bind,
+                                "wireless-bind",
+                                "Listen address",
+                                "0.0.0.0",
+                                p,
+                                !s.busy,
+                                |s: &mut State| &mut s.devices.bind,
+                            ))
                             .build(kit)
-                            .key("wireless-port"),
+                            .grow(2.)
+                            .min_w(0.),
                     )
-                    .build(kit)
-                    .w(140.),
-            );
+                    .child(
+                        Field::new()
+                            .label("Port (0 = auto)")
+                            .control(
+                                NumberField::new(&d.port)
+                                    .label("Port")
+                                    .placeholder("0")
+                                    .integer()
+                                    .range(0.0..=65535.0)
+                                    .allow_empty(false)
+                                    .step(1.0)
+                                    .width(None)
+                                    .caret_color(p.primary)
+                                    .disabled(s.busy)
+                                    .on_edit(|s: &mut State| &mut s.devices.port)
+                                    .on_focus_change(|s: &mut State, focused, _| {
+                                        s.set_input_focus("wireless-port", focused)
+                                    })
+                                    .build(kit)
+                                    .key("wireless-port"),
+                            )
+                            .build(kit)
+                            .w(140.),
+                    ),
+            )
+            .child(storage_check);
         let idle = col()
             .key("wireless-idle-body")
             .w_full()
@@ -2533,6 +2531,10 @@ mod wireless_storage_tests {
                 },
             );
             ui.frame(0.);
+            let (nx, ny) = ui.find("wireless-network-settings").unwrap();
+            ui.pointer_down(nx, ny);
+            ui.pointer_up(nx, ny);
+            ui.frame(1. / 60.);
             let (x, y) = ui.find("wireless-storage-check").unwrap();
             ui.pointer_down(x, y);
             ui.pointer_up(x, y);

@@ -13,13 +13,12 @@ pub(crate) struct Editor {
     limits: [NumberFieldState; 4],
     options: Settings,
     condition: TextEdit,
-    formats: TextEdit,
     css: TextEdit,
     device_css: TextEdit,
     pid: u16,
 }
 impl Editor {
-    fn load(pid: u16, defaults: &[String]) -> Result<Self, String> {
+    fn load(pid: u16) -> Result<Self, String> {
         let options = Settings::load().map_err(|e| e.to_string())?;
         let map: serde_json::Value = serde_json::from_str(if options.per_device_css.is_empty() {
             "{}"
@@ -37,7 +36,6 @@ impl Editor {
             ]
             .map(|v| NumberFieldState::new(Some(f64::from(v)))),
             condition: TextEdit::new(&options.template_for_kepubify),
-            formats: TextEdit::new(options.format_map.as_deref().unwrap_or(defaults).join(", ")),
             css: edit("pid=-1"),
             device_css: edit(&format!("pid={pid}")),
             pid,
@@ -46,24 +44,6 @@ impl Editor {
     }
     fn prepared(&self) -> Result<Settings, String> {
         let mut options = self.options.clone();
-        let mut formats = Vec::new();
-        for token in self
-            .formats
-            .text
-            .split([',', ' '])
-            .filter(|s| !s.is_empty())
-        {
-            let fmt = token.trim().to_ascii_lowercase();
-            if fmt.is_empty() || !fmt.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                return Err("Enter book format extensions separated by commas.".into());
-            }
-            if !formats.contains(&fmt) {
-                formats.push(fmt);
-            }
-        }
-        if formats.is_empty() {
-            return Err("Choose at least one book format.".into());
-        }
         if options.kepubify && options.affect_hyphenation && !options.disable_hyphenation {
             let mut limits = [0; 4];
             for (i, (_, label, min)) in LIMITS.iter().enumerate() {
@@ -82,7 +62,6 @@ impl Editor {
                 options.hyphenation_limit_lines,
             ] = limits;
         }
-        options.format_map = Some(formats);
         options.template_for_kepubify = self.condition.text.clone();
         let mut map: std::collections::BTreeMap<String, String> =
             serde_json::from_str(if options.per_device_css.is_empty() {
@@ -108,7 +87,6 @@ impl Editor {
 pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
     let Some(e) = s.devices.kobo_epub.as_ref() else {
         let product = model.profile.usb_product;
-        let formats = model.profile.formats.clone();
         let main = if model.storage == Storage::Main {
             s.devices.folder.clone()
         } else {
@@ -121,11 +99,10 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
             !s.busy,
             move |s, _| {
                 let main = main.clone();
-                let formats = formats.clone();
                 s.run("Loading Kobo EPUB settings…", move || {
                     let pid =
                         bindery_devices::kobo_send::effective_product(product, main.as_deref());
-                    let editor = Editor::load(pid, &formats)?;
+                    let editor = Editor::load(pid)?;
                     Ok(Update::KoboEpubLoaded(Box::new(editor)))
                 });
             },
@@ -141,49 +118,17 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                 }
             })
         };
+    let kit = crate::theme::kit_ref(p);
     let mut controls = crate::theme::inset_panel(p)
         .key("kobo-epub-editor")
         .gap(8.)
-        .child(
-            row()
-                .gap(14.)
-                .flex_wrap()
-                .child(toggle(
-                    "kobo-kepubify",
-                    "Convert EPUB to Kobo format (KEPUB)",
-                    opts.kepubify,
-                    true,
-                    |o| &mut o.kepubify,
-                ))
-                .child(toggle(
-                    "kobo-update-size",
-                    "Update file size when replacing books",
-                    opts.override_kobo_replace_existing,
-                    true,
-                    |o| &mut o.override_kobo_replace_existing,
-                )),
-        );
-    let kit = crate::theme::kit_ref(p);
-    controls = controls.child(
-        rune_kit::Field::new()
-            .label("Send formats, in priority order")
-            .control(text_field(
-                &e.formats,
-                "kobo-format-order",
-                "Send formats, in order",
-                "kepub, epub, pdf",
-                p,
-                !s.busy,
-                |s: &mut State| {
-                    if let Some(ed) = s.devices.kobo_epub.as_mut() {
-                        &mut ed.formats
-                    } else {
-                        &mut s.scratch_edit
-                    }
-                },
-            ))
-            .build(kit),
-    );
+        .child(row().child(toggle(
+            "kobo-kepubify",
+            "Convert EPUB to Kobo format (KEPUB)",
+            opts.kepubify,
+            true,
+            |o| &mut o.kepubify,
+        )));
     if opts.kepubify {
         controls = controls.child(
             rune_kit::Field::new()
