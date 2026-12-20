@@ -164,6 +164,12 @@ fn build_kit(dark: bool, high_contrast: bool) -> Kit {
         border: p.primary.alpha(0.35),
         icon: p.primary,
     };
+    base.c.warning = StateColors {
+        bg: p.tertiary_container,
+        fg: p.on_tertiary_container,
+        border: p.on_tertiary_container.alpha(0.25),
+        icon: p.on_tertiary_container,
+    };
     base.c.danger = StateColors {
         bg: p.error_container,
         fg: p.on_error_container,
@@ -433,7 +439,15 @@ pub(crate) fn metadata_list(rows: Vec<(String, String)>, p: Palette) -> El {
 
 pub(crate) fn confirmation(message: String, cancel: El, confirm: El, p: Palette) -> El {
     rune_kit::Callout::danger()
-        .child(muted(message, p).w_full().min_w(0.).wrap_anywhere())
+        .child(
+            text(message)
+                .font(type_::BODY)
+                .color(p.on_error_container)
+                .wrap()
+                .w_full()
+                .min_w(0.)
+                .wrap_anywhere(),
+        )
         .action(cancel)
         .action(confirm)
         .build(kit_ref(p))
@@ -442,7 +456,15 @@ pub(crate) fn confirmation(message: String, cancel: El, confirm: El, p: Palette)
 
 pub(crate) fn reader_warning(message: &str, p: Palette) -> El {
     rune_kit::Callout::warning()
-        .child(muted(message, p).w_full().min_w(0.).wrap_anywhere())
+        .child(
+            text(message)
+                .font(type_::BODY)
+                .color(p.on_tertiary_container)
+                .wrap()
+                .w_full()
+                .min_w(0.)
+                .wrap_anywhere(),
+        )
         .build(kit_ref(p))
 }
 
@@ -998,6 +1020,37 @@ mod tests {
             ] {
                 let ratio = contrast_ratio(fg, bg);
                 assert!(ratio >= 4.5, "{mode}: {name} contrast = {ratio:.2}");
+            }
+            for (name, state, expected_bg, expected_fg) in [
+                (
+                    "info",
+                    k.c.info,
+                    p.primary_container,
+                    p.on_primary_container,
+                ),
+                (
+                    "warning",
+                    k.c.warning,
+                    p.tertiary_container,
+                    p.on_tertiary_container,
+                ),
+                (
+                    "danger",
+                    k.c.danger,
+                    p.error_container,
+                    p.on_error_container,
+                ),
+                (
+                    "success",
+                    k.c.success,
+                    p.success_container,
+                    p.on_success_container,
+                ),
+            ] {
+                assert_eq!(state.bg, expected_bg, "{mode}: kit {name} bg mismatch");
+                assert_eq!(state.fg, expected_fg, "{mode}: kit {name} fg mismatch");
+                let ratio = contrast_ratio(state.fg, state.bg);
+                assert!(ratio >= 4.5, "{mode}: kit {name} contrast = {ratio:.2}");
             }
         }
     }
