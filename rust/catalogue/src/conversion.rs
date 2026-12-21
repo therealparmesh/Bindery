@@ -153,44 +153,24 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
             )
         });
     let mut opts = crate::conversion_preferences::Defaults::load()?.convert_options()?;
-    let is_epub_family = |p: &Path| {
-        p.file_name()
-            .and_then(|v| v.to_str())
-            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".kepub.epub"))
-            || p.extension()
-                .and_then(|v| v.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("epub") || e.eq_ignore_ascii_case("kepub"))
-    };
-    let no_transforms = !opts.smarten_punctuation
-        && !opts.remove_paragraph_spacing
-        && opts.search_replace.is_empty()
-        && opts
-            .extra_css
-            .as_deref()
-            .is_none_or(|s| s.trim().is_empty())
-        && !opts.optimize_epub;
-    // Skip redundant title/author/cover rewrites when lossless EPUB/KEPUB conversion
-    // will immediately be followed by embed_export.
-    if !(embed_output && is_epub_family(source) && is_epub_family(dest) && no_transforms) {
-        if let Some(title) = m["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            opts.title = Some(title.to_owned());
+    if let Some(title) = m["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        opts.title = Some(title.to_owned());
+    }
+    if (staged.is_none() || !source_writes_authors)
+        && let Some(authors) = m["authors"].as_array()
+    {
+        let joined: Vec<&str> = authors
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !joined.is_empty() {
+            opts.author = Some(joined.join(" & "));
         }
-        if (staged.is_none() || !source_writes_authors)
-            && let Some(authors) = m["authors"].as_array()
-        {
-            let joined: Vec<&str> = authors
-                .iter()
-                .filter_map(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !joined.is_empty() {
-                opts.author = Some(joined.join(" & "));
-            }
-        }
-        if let Some(ref bytes) = cover {
-            opts.cover_image = Some((bytes.clone(), "jpg".into()));
-        }
+    }
+    if let Some(ref bytes) = cover {
+        opts.cover_image = Some((bytes.clone(), "jpg".into()));
     }
 
     if embed_output {

@@ -441,15 +441,6 @@ impl Defaults {
     }
 }
 
-/// KoboTouch uses the saved KEPUB output setting when converting on send.
-pub fn kepub_prefer_justification() -> Result<bool> {
-    let options: Map<String, Value> = load_output("kepub_output")?;
-    Ok(options
-        .get("kepub_prefer_justification")
-        .and_then(Value::as_bool)
-        .unwrap_or(false))
-}
-
 fn load_output<T>(name: &str) -> Result<T>
 where
     T: serde::de::DeserializeOwned + Default,

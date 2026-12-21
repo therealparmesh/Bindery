@@ -1,16 +1,13 @@
 //! KOBOTOUCH.upload_books preparation and post-transfer firmware updates.
-mod css;
 use crate::folder::{
     self, Profile, Storage, TransferBook, nullable_bool_false, nullable_bool_true, nullable_text,
 };
 use crate::kobo_covers::{self, KoboVersion, image_id, screen};
 use serde_json::Value;
 use std::{
-    fs::{self, File},
-    io::{self, Read, Write},
+    fs, io,
     path::{Path, PathBuf},
 };
-use zip::{ZipArchive, ZipWriter};
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -95,6 +92,41 @@ impl Settings {
             Ok(())
         })
     }
+
+    fn hyphenation(&self) -> String {
+        if !self.affect_hyphenation {
+            return String::new();
+        }
+        let disable = "-webkit-hyphens: none !important; hyphens: none !important;";
+        if self.disable_hyphenation {
+            return format!("* {{ {disable} }}");
+        }
+        let chars = self.hyphenation_min_chars;
+        if chars == 0 {
+            return String::new();
+        }
+        let before = self.hyphenation_min_chars_before;
+        let after = self.hyphenation_min_chars_after;
+        let lines = if self.hyphenation_limit_lines == 0 {
+            "no-limit".to_owned()
+        } else {
+            self.hyphenation_limit_lines.to_string()
+        };
+        format!(
+            "* {{
+    -webkit-hyphens: auto;
+    -webkit-hyphenate-limit-after: {after};
+    -webkit-hyphenate-limit-before: {before};
+    -webkit-hyphenate-limit-chars: {chars} {before} {after};
+    -webkit-hyphenate-limit-lines: {lines};
+    hyphens: auto;
+    hyphenate-limit-chars: {chars} {before} {after};
+    hyphenate-limit-lines: {lines};
+    hyphenate-limit-last: page;
+}}
+h1, h2, h3, h4, h5, h6, td {{ {disable} }}"
+        )
+    }
 }
 
 // Calibre selects CSS independently of the marketing name and screen size.
@@ -157,204 +189,9 @@ fn css_for(main: Option<&Path>, product: u16, prefs: &Settings) -> io::Result<St
     Ok(all.join("\n\n"))
 }
 
-fn is_html_entry(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".xhtml")
-        || lower.ends_with(".xhtm")
-        || lower.ends_with(".html")
-        || lower.ends_with(".htm")
-}
-
-fn manifest_html_entries(archive: &mut ZipArchive<File>) -> std::collections::HashSet<String> {
-    let mut entries = std::collections::HashSet::new();
-    let Ok(package) = bindery_formats::epub_package_path(archive) else {
-        return entries;
-    };
-    let Ok(mut entry) = archive.by_name(&package) else {
-        return entries;
-    };
-    let mut bytes = Vec::new();
-    if entry.read_to_end(&mut bytes).is_err() {
-        return entries;
-    }
-    let Ok(opf) = bindery_formats::decode_xml_text(&bytes, &package) else {
-        return entries;
-    };
-    let Ok(doc) = bindery_formats::parse_xml_dtd(&opf) else {
-        return entries;
-    };
-    for item in doc.descendants().filter(|n| n.has_tag_name("item")) {
-        if matches!(
-            item.attribute("media-type"),
-            Some("application/xhtml+xml" | "text/html")
-        ) && let Some(path) = item
-            .attribute("href")
-            .and_then(|h| bindery_formats::resolve_package_href(&package, h))
-        {
-            entries.insert(path);
-        }
-    }
-    entries
-}
-
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return None;
-    }
-    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
-}
-
-fn inject_head_style(html: &str, css: &str) -> Option<String> {
-    if css.trim().is_empty() {
-        return None;
-    }
-    if let Ok(doc) = bindery_formats::parse_xml_dtd(html) {
-        let head = doc
-            .descendants()
-            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("head"))?;
-        let range = head.range();
-        let raw = &html[range.clone()];
-        let tag_name = raw[1..]
-            .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
-            .next()?;
-        let style_tag = match tag_name.split_once(':') {
-            Some((prefix, _)) if !prefix.is_empty() => format!("{prefix}:style"),
-            _ => "style".to_owned(),
-        };
-        let style_block = format!("\n<{style_tag} type=\"text/css\">\n{css}\n</{style_tag}>\n");
-        let mut updated = html.to_owned();
-        if raw.ends_with("/>") {
-            updated.replace_range(
-                range.end - 2..range.end,
-                &format!(">{style_block}</{tag_name}>"),
-            );
-            return Some(updated);
-        }
-        if let Some(close_rel) = raw.rfind("</") {
-            updated.insert_str(range.start + close_rel, &style_block);
-            return Some(updated);
-        }
-        return None;
-    }
-    if let Some(pos) = find_ascii_case_insensitive(html, "</head>") {
-        let style_block = format!("\n<style type=\"text/css\">\n{css}\n</style>\n");
-        let mut updated = html.to_owned();
-        updated.insert_str(pos, &style_block);
-        return Some(updated);
-    }
-    None
-}
-
-fn style_book(
-    source: &Path,
-    dest: &Path,
-    extra_css: &str,
-    kepub: bool,
-    justify: bool,
-) -> io::Result<bool> {
-    let mut archive = ZipArchive::new(File::open(source)?).map_err(io::Error::other)?;
-    let html_manifest = manifest_html_entries(&mut archive);
-    let mut has_css = false;
-    for i in 0..archive.len() {
-        let entry = archive.by_index(i).map_err(io::Error::other)?;
-        if !entry.is_dir()
-            && entry
-                .name()
-                .map_err(io::Error::other)?
-                .to_ascii_lowercase()
-                .ends_with(".css")
-        {
-            has_css = true;
-            break;
-        }
-    }
-    let mut writer = ZipWriter::new(File::create(dest)?);
-    let _ = writer.set_raw_comment(archive.comment().to_vec().into_boxed_slice());
-    let overrides = css::Overrides::new(extra_css);
-    let safe_css = (kepub || !has_css).then(|| bindery_formats::sanitize_extra_css(extra_css));
-    let mut modified = false;
-    let mut saw_html = false;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(io::Error::other)?;
-        let name = entry.name().map_err(io::Error::other)?.into_owned();
-        let sheet = name.to_ascii_lowercase().ends_with(".css");
-        let is_html = html_manifest.contains(&name) || is_html_entry(&name);
-        let html = safe_css.is_some() && is_html;
-        if !entry.is_dir() && is_html {
-            saw_html = true;
-        }
-        if !entry.is_dir() && ((sheet && (!kepub || overrides.active())) || html) {
-            let opts = entry.options();
-            let mut data = Vec::new();
-            entry.read_to_end(&mut data)?;
-            let mut entry_changed = false;
-            if sheet {
-                match bindery_formats::transform_xml_bytes(&data, &name, |text| {
-                    let mut next = if overrides.active() {
-                        overrides.apply(text, kepub)
-                    } else {
-                        text.to_owned()
-                    };
-                    if !kepub && !extra_css.is_empty() {
-                        next.push_str("\n\n");
-                        next.push_str(extra_css);
-                        next.push('\n');
-                    }
-                    next
-                }) {
-                    Ok(Some(reencoded)) => {
-                        data = reencoded;
-                        entry_changed = true;
-                    }
-                    Ok(None) => {}
-                    Err(_) if !kepub && !extra_css.is_empty() => {
-                        data.extend_from_slice(b"\n\n");
-                        data.extend_from_slice(extra_css.as_bytes());
-                        data.push(b'\n');
-                        entry_changed = true;
-                    }
-                    Err(_) => {}
-                }
-            } else if let Some(css) = safe_css.as_deref()
-                && let Ok(Some(reencoded)) =
-                    bindery_formats::transform_xml_bytes(&data, &name, |text| {
-                        let mut updated = if kepub && (overrides.active() || justify) {
-                            overrides.inline(text, justify)
-                        } else {
-                            text.to_owned()
-                        };
-                        if let Some(with_style) = inject_head_style(&updated, css) {
-                            updated = with_style;
-                        }
-                        updated
-                    })
-            {
-                data = reencoded;
-                entry_changed = true;
-            }
-            if entry_changed {
-                modified = true;
-                writer.start_file(&name, opts).map_err(io::Error::other)?;
-                writer.write_all(&data)?;
-            } else {
-                // Re-open to raw-copy untouched entries without re-deflating.
-                drop(entry);
-                let raw_entry = archive.by_index(i).map_err(io::Error::other)?;
-                writer.raw_copy_file(raw_entry).map_err(io::Error::other)?;
-            }
-        } else {
-            writer.raw_copy_file(entry).map_err(io::Error::other)?;
-        }
-    }
-    writer.finish().map_err(io::Error::other)?;
-    Ok(modified || (kepub && saw_html))
-}
 pub(super) struct Copy {
     pub dir: tempfile::TempDir,
     pub kepub: bool,
-    pub opf_preserved: bool,
     output_kepub: bool,
 }
 impl Copy {
@@ -416,7 +253,11 @@ pub(super) fn prepare(
     if convert {
         let hyphens = prefs.hyphenation();
         if !hyphens.is_empty() {
-            css = format!("{hyphens}\n\n{css}");
+            css = if css.is_empty() {
+                hyphens
+            } else {
+                format!("{hyphens}\n\n{css}")
+            };
         }
     }
     if !convert && css.trim().is_empty() {
@@ -431,38 +272,16 @@ pub(super) fn prepare(
     {
         return Ok(None);
     }
-    let mut new = Copy {
+    let new = Copy {
         dir: tempfile::tempdir()?,
         kepub: convert,
-        opf_preserved: true,
         output_kepub: convert || book.format == "kepub",
     };
-    if convert {
-        let justify = bindery_catalogue::conversion_preferences::kepub_prefer_justification()
-            .unwrap_or(false);
-        let convert_to = |target: &Path| -> io::Result<bool> {
-            fs::copy(source, target)?;
-            if bindery_formats::kepubify_staged(target).is_ok() {
-                Ok(true)
-            } else {
-                bindery_formats::convert(source, target).map_err(io::Error::other)?;
-                Ok(false)
-            }
-        };
-        if !justify && css.trim().is_empty() {
-            new.opf_preserved = convert_to(&new.file())?;
-        } else {
-            let raw = new.dir.path().join("converted.kepub");
-            new.opf_preserved = convert_to(&raw)?;
-            if !style_book(&raw, &new.file(), &css, true, justify)? {
-                return Err(io::Error::other(
-                    "The converted book has no chapters for Kobo styles.",
-                ));
-            }
-        }
-    } else if !style_book(source, &new.file(), &css, false, false)? {
-        return Ok(None);
-    }
+    let opts = bindery_formats::ConvertOptions {
+        extra_css: (!css.trim().is_empty()).then_some(css),
+        ..Default::default()
+    };
+    bindery_formats::convert_with_options(source, &new.file(), &opts).map_err(io::Error::other)?;
     Ok(Some(new))
 }
 
@@ -572,6 +391,8 @@ pub(super) fn after_send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs::File, io::Read};
+    use zip::ZipArchive;
 
     #[test]
     fn vision_color_uses_stock_shared_css_and_preserves_older_preferences() {
@@ -837,90 +658,5 @@ mod tests {
         };
         assert!(!condition_matches("{rating}", &make_book(0.0)));
         assert!(condition_matches("{rating}", &make_book(6.0)));
-    }
-
-    #[test]
-    fn style_book_handles_utf16_chapters_and_self_closing_head() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("utf16.kepub.epub");
-        let dst = dir.path().join("styled.kepub.epub");
-        let xhtml = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head/><body><p><span class=\"koboSpan\" id=\"kobo.1.1\"> Hello. </span></p></body></html>";
-        let mut utf16 = vec![0xffu8, 0xfe];
-        for u in xhtml.encode_utf16() {
-            utf16.extend_from_slice(&u.to_le_bytes());
-        }
-        {
-            let mut z = ZipWriter::new(File::create(&src).unwrap());
-            z.start_file("ch1.xhtml", zip::write::SimpleFileOptions::default())
-                .unwrap();
-            z.write_all(&utf16).unwrap();
-            z.finish().unwrap();
-        }
-        assert!(style_book(&src, &dst, "body { margin: 0; }", true, true).unwrap());
-        let mut z = ZipArchive::new(File::open(&dst).unwrap()).unwrap();
-        let mut out_bytes = Vec::new();
-        z.by_name("ch1.xhtml")
-            .unwrap()
-            .read_to_end(&mut out_bytes)
-            .unwrap();
-        assert_eq!(&out_bytes[..2], &[0xff, 0xfe]);
-        let decoded = bindery_formats::decode_xml_text(&out_bytes, "ch1.xhtml").unwrap();
-        assert!(decoded.contains("body { margin: 0; }"));
-        assert!(decoded.contains(" <span class=\"koboSpan\" id=\"kobo.1.1\">Hello.</span> "));
-    }
-
-    #[test]
-    fn style_book_handles_prefixed_head_comments_utf16_css_and_xml_chapters() {
-        // Comment containing </head> and prefixed <xhtml:head>.
-        let prefixed = concat!(
-            "<xhtml:html xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">",
-            "<xhtml:head><!-- </head> --><xhtml:title>T</xhtml:title></xhtml:head>",
-            "<xhtml:body><xhtml:p>Hi</xhtml:p></xhtml:body></xhtml:html>"
-        );
-        let injected = inject_head_style(prefixed, "p { --x: 1; }").unwrap();
-        assert!(injected.contains("<!-- </head> --><xhtml:title>T</xhtml:title>\n<xhtml:style type=\"text/css\">\np { --x: 1; }\n</xhtml:style>\n</xhtml:head>"));
-        bindery_formats::xml::Document::parse(&injected).unwrap();
-
-        // UTF-16LE CSS in plain EPUB keeps valid UTF-16LE encoding with overrides + extra CSS.
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("utf16css.epub");
-        let dst = dir.path().join("utf16css_out.epub");
-        let css = "p { widows: 3; color: black; }";
-        let mut utf16_css = vec![0xffu8, 0xfe];
-        for u in css.encode_utf16() {
-            utf16_css.extend_from_slice(&u.to_le_bytes());
-        }
-        {
-            let mut z = ZipWriter::new(File::create(&src).unwrap());
-            let o = zip::write::SimpleFileOptions::default();
-            z.start_file("META-INF/container.xml", o).unwrap();
-            z.write_all(br#"<container><rootfile full-path="content.opf"/></container>"#)
-                .unwrap();
-            z.start_file("content.opf", o).unwrap();
-            z.write_all(br#"<package><metadata/><manifest><item id="c" href="ch1.xml" media-type="application/xhtml+xml"/><item id="s" href="style.css" media-type="text/css"/></manifest><spine><itemref idref="c"/></spine></package>"#).unwrap();
-            z.start_file("ch1.xml", o).unwrap();
-            z.write_all(
-                b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>No head</p></body></html>",
-            )
-            .unwrap();
-            z.start_file("style.css", o).unwrap();
-            z.write_all(&utf16_css).unwrap();
-            z.finish().unwrap();
-        }
-        assert!(style_book(&src, &dst, "body { widows: 1; }", false, false).unwrap());
-        let mut z = ZipArchive::new(File::open(&dst).unwrap()).unwrap();
-        let mut out_css = Vec::new();
-        z.by_name("style.css")
-            .unwrap()
-            .read_to_end(&mut out_css)
-            .unwrap();
-        assert_eq!(&out_css[..2], &[0xff, 0xfe]);
-        let decoded = bindery_formats::decode_xml_text(&out_css, "style.css").unwrap();
-        assert!(!decoded.contains("widows: 3"));
-        assert!(decoded.contains("body { widows: 1; }"));
-
-        // KEPUB styling succeeds on manifest-declared .xml chapter even without <head>.
-        let kepub_dst = dir.path().join("xml_chap.kepub");
-        assert!(style_book(&src, &kepub_dst, "body { color: navy; }", true, false).unwrap());
     }
 }

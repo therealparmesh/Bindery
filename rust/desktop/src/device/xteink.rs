@@ -392,7 +392,7 @@ impl State {
                 let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
                 let book = tmp.path().join(&name);
                 session.download(&path, &book).map_err(|e| e.to_string())?;
-                super::import_staged_device_book(&root, &book, format!("Added {name}."), None)
+                super::import_staged_device_book(&root, &book, format!("Added {name}."))
             });
         } else {
             tx.save_file(

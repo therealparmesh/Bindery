@@ -309,12 +309,7 @@ impl State {
                 let local = reader
                     .stage_import(volume, &entry, &local)
                     .map_err(|e| e.to_string())?;
-                super::import_staged_device_book(
-                    &root,
-                    &local,
-                    format!("Added “{}”.", entry.name),
-                    None,
-                )
+                super::import_staged_device_book(&root, &local, format!("Added “{}”.", entry.name))
             });
             return;
         }

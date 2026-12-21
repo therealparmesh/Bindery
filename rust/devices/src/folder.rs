@@ -2332,9 +2332,7 @@ pub fn send_mounted(
             }
             name.push_str(".kepub.epub");
         }
-        // Re-apply library/plugboard metadata when Kobo conversion rewrote the OPF,
-        // a kepub-specific plugboard applies, or the pre-conversion copy was skipped
-        // (e.g. a signed EPUB whose signature was stripped during kepubification).
+        // Re-apply library/plugboard metadata and cover after ebook-rs conversion.
         let pb_format = if (copy.kepub || book.format == "kepub")
             && has_format_plugboard(
                 &book.plugboards,
@@ -2345,19 +2343,17 @@ pub fn send_mounted(
         } else {
             "epub"
         };
-        if !copy.opf_preserved || pb_format != book.format || prepared._temporary.is_none() {
-            let pb_dev = profile.plugboard_device(&book.plugboards, pb_format);
-            let mut out_book = book.clone();
-            out_book.file = copy.file();
-            if copy.kepub {
-                out_book.format = "kepub".into();
-            }
-            let pb = out_book.prepared_for_format_with_cover(pb_dev, pb_format, &library_cover)?;
-            if pb.path != copy.file() {
-                fs::copy(&pb.path, copy.file())?;
-            }
-            prepared.metadata = pb.metadata;
+        let pb_dev = profile.plugboard_device(&book.plugboards, pb_format);
+        let mut out_book = book.clone();
+        out_book.file = copy.file();
+        if copy.kepub {
+            out_book.format = "kepub".into();
         }
+        let pb = out_book.prepared_for_format_with_cover(pb_dev, pb_format, &library_cover)?;
+        if pb.path != copy.file() {
+            fs::copy(&pb.path, copy.file())?;
+        }
+        prepared.metadata = pb.metadata;
         book.file = copy.file();
     }
     // The Sony index has its own plugboard. Evaluate it against the original

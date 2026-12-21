@@ -201,7 +201,6 @@ dependencies = [
  "bindery-win-mounts",
  "bytes",
  "chrono",
- "cssparser",
  "deunicode",
  "fastrand",
  "fs2",

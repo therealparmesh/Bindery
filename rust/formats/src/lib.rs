@@ -18,7 +18,6 @@ mod config;
 mod docx_metadata;
 mod edit;
 mod fb2_metadata;
-mod kepub;
 mod kindle_authors;
 mod kindle_metadata;
 mod metadata;
@@ -29,7 +28,6 @@ mod rtf_metadata;
 mod search_text;
 
 pub use edit::{edit_epub, join_authors, split_authors, split_identifier_pairs};
-pub use kepub::{kepubify_staged, unkepubify_staged};
 pub use metadata::{
     BookMetadata, epub_has_encrypted_content, opf_metadata as metadata_from_opf_node,
     package_path as epub_package_path, parse_xml_dtd, read_metadata, read_opf_metadata,
@@ -51,18 +49,6 @@ use std::{
 /// Decode an ebook XML resource using its BOM and encoding declaration.
 pub fn decode_xml_text(bytes: &[u8], name: &str) -> Result<String, String> {
     metadata::decode_xml(bytes, name).map(|(text, _)| text)
-}
-
-/// Decode an XML/XHTML resource preserving its original BOM and encoding,
-/// apply `transform`, and re-encode only when the text changed.
-pub fn transform_xml_bytes(
-    bytes: &[u8],
-    name: &str,
-    transform: impl FnOnce(&str) -> String,
-) -> Result<Option<Vec<u8>>, String> {
-    let (text, encoding) = metadata::decode_xml(bytes, name)?;
-    let updated = transform(&text);
-    Ok((updated != text).then(|| encoding.encode(&updated)))
 }
 
 /// Escape text for XML 1.0 element content and attribute values, filtering out
@@ -467,11 +453,12 @@ pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
         let mut fb2_bytes = None;
         for i in 0..archive.len() {
             let entry = archive.by_index(i).map_err(|e| e.to_string())?;
-            if entry
-                .name()
-                .map_err(|e| e.to_string())?
-                .to_ascii_lowercase()
-                .ends_with(".fb2")
+            if !entry.is_dir()
+                && entry
+                    .name()
+                    .map_err(|e| e.to_string())?
+                    .to_ascii_lowercase()
+                    .ends_with(".fb2")
             {
                 if entry.size() > FBZ_LIMIT {
                     return Err("FBZ entry exceeds the size limit".into());
@@ -490,10 +477,8 @@ pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
         }
         let bytes =
             fb2_bytes.ok_or_else(|| format!("No .fb2 entry found in {}", path.display()))?;
-        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let tmp_fb2 = dir.path().join("book.fb2");
-        fs::write(&tmp_fb2, bytes).map_err(|e| e.to_string())?;
-        return Book::from_file(&tmp_fb2)
+        let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("eBook");
+        return Book::from_bytes_with_title(&bytes, title)
             .map_err(|e| format!("Could not open {}: {e}", path.display()));
     }
     if ext == "azw4" {
@@ -538,7 +523,7 @@ fn extract_oeb_zip_atomic(bytes: &[u8], destination: &Path) -> Result<(), String
     replace_path_atomic(&staged, destination)
 }
 
-pub fn sanitize_extra_css(css: &str) -> String {
+fn sanitize_extra_css(css: &str) -> String {
     static CLOSE_STYLE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)</style").unwrap());
     let safe = CLOSE_STYLE
@@ -658,73 +643,6 @@ fn python_replacement_to_rust(replacement: &str) -> String {
     out
 }
 
-fn try_lossless_epub_convert(
-    source: &Path,
-    destination: &Path,
-    input: &str,
-    output: &str,
-    opts: Option<&ConvertOptions>,
-) -> Result<bool, String> {
-    if !matches!(input, "epub" | "kepub") || !matches!(output, "epub" | "kepub") {
-        return Ok(false);
-    }
-    if let Some(o) = opts {
-        let has_transforms = o.smarten_punctuation
-            || o.remove_paragraph_spacing
-            || !o.search_replace.is_empty()
-            || o.extra_css.as_deref().is_some_and(|s| !s.trim().is_empty())
-            || o.optimize_epub;
-        if has_transforms {
-            return Ok(false);
-        }
-    }
-    let dir = tempfile::tempdir_in(destination_parent(destination)).map_err(|e| e.to_string())?;
-    let staged_name = if output == "kepub" {
-        "book.kepub.epub"
-    } else {
-        "book.epub"
-    };
-    let staged = dir.path().join(staged_name);
-    fs::copy(source, &staged).map_err(|e| e.to_string())?;
-    let step = match (input, output) {
-        ("epub", "kepub") => kepub::kepubify_staged(&staged),
-        ("kepub", "epub") => kepub::unkepubify_staged(&staged),
-        _ => Ok(()),
-    };
-    if step.is_err() {
-        return Ok(false);
-    }
-    if let Some(o) = opts {
-        let mut fields = BTreeMap::new();
-        if let Some(title) = o.title.as_deref() {
-            fields.insert("title".into(), title.to_owned());
-        }
-        if let Some(author) = o.author.as_deref() {
-            fields.insert("authors".into(), join_authors([author]));
-        }
-        let cover = o
-            .cover_image
-            .as_ref()
-            .map(|(bytes, _)| Some(bytes.as_slice()));
-        if (!fields.is_empty() || cover.is_some()) && edit_epub(&staged, &fields, cover).is_err() {
-            return Ok(false);
-        }
-    }
-    fs::rename(&staged, destination).map_err(|e| e.to_string())?;
-    Ok(true)
-}
-
-fn open_for_conversion(source: &Path, input: &str, output: &str) -> Result<Book, String> {
-    if input == "kepub" && output != "kepub" {
-        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let staged = dir.path().join("book.epub");
-        if fs::copy(source, &staged).is_ok() && kepub::unkepubify_staged(&staged).is_ok() {
-            return open_ebook_rs(&staged, "epub");
-        }
-    }
-    open_ebook_rs(source, input)
-}
-
 /// Convert to a sibling temporary file and replace the destination only after
 /// the entire book has been encoded and flushed.
 pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
@@ -739,10 +657,7 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
             Ok(())
         });
     }
-    if try_lossless_epub_convert(source, destination, &input, output, None)? {
-        return Ok(());
-    }
-    let book = open_for_conversion(source, &input, output)?;
+    let book = open_ebook_rs(source, &input)?;
     if output == "oeb" {
         return export_oeb_atomic(&book, destination);
     }
@@ -763,10 +678,7 @@ pub fn convert_with_options(
     if matches!(input.as_str(), "epub" | "kepub") {
         metadata::check_epub_content(source)?;
     }
-    if try_lossless_epub_convert(source, destination, &input, output, Some(opts))? {
-        return Ok(());
-    }
-    let book = open_for_conversion(source, &input, output)?;
+    let book = open_ebook_rs(source, &input)?;
     let mut pipeline = TransformPipeline::new();
     if opts.smarten_punctuation {
         pipeline.add(SmartTypographyTransform);

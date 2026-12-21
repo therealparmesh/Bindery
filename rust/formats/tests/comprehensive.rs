@@ -949,63 +949,6 @@ fn kfx_edit_rejects_drm_without_modifying_file() {
 }
 
 #[test]
-fn kepub_to_epub_strips_kobo_spans_in_convert_and_convert_with_options() {
-    let dir = tempfile::tempdir().unwrap();
-    let src_epub = dir.path().join("source.epub");
-    sample_epub(&src_epub);
-    let kepub = dir.path().join("source.kepub.epub");
-    convert(&src_epub, &kepub).unwrap();
-
-    let chapter_text = |path: &Path| {
-        let mut zip = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
-        let mut combined = String::new();
-        for i in 0..zip.len() {
-            let mut entry = zip.by_index(i).unwrap();
-            let name = entry.name().unwrap().into_owned();
-            if name.ends_with(".xhtml") || name.ends_with(".html") {
-                std::io::Read::read_to_string(&mut entry, &mut combined).unwrap();
-            }
-        }
-        combined
-    };
-
-    let kepub_html = chapter_text(&kepub);
-    assert!(
-        kepub_html.contains("koboSpan"),
-        "expected Kobo spans in KEPUB"
-    );
-    assert!(kepub_html.contains("book-columns"));
-
-    let plain_epub = dir.path().join("plain.epub");
-    convert(&kepub, &plain_epub).unwrap();
-    let plain_html = chapter_text(&plain_epub);
-    assert!(
-        !plain_html.contains("koboSpan"),
-        "koboSpan leaked: {plain_html}"
-    );
-    assert!(!plain_html.contains("book-columns"));
-    assert!(plain_html.contains("brass lantern"));
-
-    let opts_epub = dir.path().join("opts.epub");
-    convert_with_options(
-        &kepub,
-        &opts_epub,
-        &ConvertOptions {
-            smarten_punctuation: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let opts_html = chapter_text(&opts_epub);
-    assert!(
-        !opts_html.contains("koboSpan"),
-        "koboSpan leaked in opts: {opts_html}"
-    );
-    assert!(!opts_html.contains("book-columns"));
-    assert!(opts_html.contains("brass lantern"));
-}
-
-#[test]
 fn azw4_embedded_pdf_unwraps_for_conversion_and_fts() {
     let dir = tempfile::tempdir().unwrap();
     let pdf = dir.path().join("inner.pdf");
@@ -1401,10 +1344,10 @@ fn fb2_preserves_png_cover_verbatim_with_dtd_and_odt_preserves_meta_comments() {
 }
 
 #[test]
-fn lossless_convert_with_options_author_ampersand_fb2_png_id_odt_dtd_and_kf8_sort() {
+fn convert_with_options_author_ampersand_fb2_png_id_odt_dtd_and_kf8_sort() {
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. convert_with_options (no transforms) keeps KEPUB->EPUB lossless and preserves literal '&' in author.
+    // 1. convert_with_options preserves literal '&' in author across EPUB <-> KEPUB via ebook-rs.
     let epub = dir.path().join("pub.epub");
     {
         let mut z = zip::ZipWriter::new(fs::File::create(&epub).unwrap());
@@ -1447,10 +1390,10 @@ fn lossless_convert_with_options_author_ampersand_fb2_png_id_odt_dtd_and_kf8_sor
 
     let back_epub = dir.path().join("back.epub");
     convert_with_options(&kepub, &back_epub, &ConvertOptions::default()).unwrap();
-    let z = zip::ZipArchive::new(fs::File::open(&back_epub).unwrap()).unwrap();
     assert!(
-        z.index_for_name("OPS/toc.ncx").is_some(),
-        "lossless KEPUB->EPUB must preserve toc.ncx"
+        searchable_text(&back_epub)
+            .unwrap()
+            .contains("Hello world.")
     );
 
     // 2. FB2 replacing .jpg cover with PNG allocates .png ID and drops stale .jpg binary;

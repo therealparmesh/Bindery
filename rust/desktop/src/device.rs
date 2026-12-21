@@ -419,10 +419,9 @@ pub(super) fn import_staged_device_book(
     root: &Path,
     staged: &Path,
     success_msg: String,
-    fallback_warning: Option<String>,
 ) -> Result<Update, String> {
     let (_, warning) = bindery_catalogue::import_file(root, staged).map_err(|e| e.to_string())?;
-    let (msg, level) = match warning.or(fallback_warning) {
+    let (msg, level) = match warning {
         Some(w) => (w, crate::theme::StatusLevel::Info),
         None => (success_msg, crate::theme::StatusLevel::Success),
     };
@@ -1057,31 +1056,13 @@ impl State {
             let Some(library) = self.root() else { return };
             let title = book.title.clone();
             let rel = book.path;
-            let sideloaded = self
-                .devices
-                .model
-                .as_ref()
-                .is_some_and(|m| m.profile.kobo())
-                && rel.to_ascii_lowercase().ends_with(".kepub.epub");
             self.run("Adding book from reader…", move || {
                 let source = resolve_mounted_source(&folder, &rel)?;
                 let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
                 let local = temp.path().join(name);
                 let local =
                     bindery_devices::stage_mounted(&source, &local).map_err(|e| e.to_string())?;
-                let cleanup_warning = if sideloaded {
-                    bindery_formats::unkepubify_staged(&local).err().map(|e| {
-                        format!("Imported the original Kobo file because EPUB cleanup failed. {e}")
-                    })
-                } else {
-                    None
-                };
-                import_staged_device_book(
-                    &library,
-                    &local,
-                    format!("Added “{title}”."),
-                    cleanup_warning,
-                )
+                import_staged_device_book(&library, &local, format!("Added “{title}”."))
             });
         } else {
             let rel = book.path;
@@ -1254,7 +1235,7 @@ impl State {
                 connection
                     .download(book.path, local.clone())
                     .map_err(|e| e.to_string())?;
-                import_staged_device_book(&root, &local, format!("Added “{}”.", book.title), None)
+                import_staged_device_book(&root, &local, format!("Added “{}”.", book.title))
             });
         } else {
             tx.save_file(
