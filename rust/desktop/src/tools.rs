@@ -168,6 +168,13 @@ impl State {
         if self.tools.tab == Tab::ConversionPrefs && tab != Tab::ConversionPrefs {
             self.conversion_editor = None;
         }
+        if matches!(
+            tab,
+            Tab::AddingPrefs | Tab::ConversionPrefs | Tab::MetadataPrefs
+        ) && !self.tools.prefs.loaded
+        {
+            self.reload_prefs();
+        }
         self.tools.set_tab(tab);
     }
 
@@ -596,9 +603,12 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                             s.tools.tab == Tab::VirtualLibraries,
                             ready && has_lib,
                             |s| {
-                                let q = s.query.text.clone();
                                 s.set_tools_tab(Tab::VirtualLibraries);
-                                s.tools.open_virtual_libraries_tab(&q);
+                                if s.tools.vl_query.text.is_empty()
+                                    && !s.query.text.trim().is_empty()
+                                {
+                                    s.tools.vl_query = TextEdit::new(&s.query.text);
+                                }
                             },
                         ))
                         .row(nav_row(
@@ -645,36 +655,21 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                             "Adding books",
                             s.tools.tab == Tab::AddingPrefs,
                             ready,
-                            |s| {
-                                if !s.tools.prefs.loaded {
-                                    s.reload_prefs();
-                                }
-                                s.set_tools_tab(Tab::AddingPrefs);
-                            },
+                            |s| s.set_tools_tab(Tab::AddingPrefs),
                         ))
                         .row(nav_row(
                             "prefs-conversion",
                             "Conversion",
                             s.tools.tab == Tab::ConversionPrefs,
                             ready,
-                            |s| {
-                                if !s.tools.prefs.loaded {
-                                    s.reload_prefs();
-                                }
-                                s.set_tools_tab(Tab::ConversionPrefs);
-                            },
+                            |s| s.set_tools_tab(Tab::ConversionPrefs),
                         ))
                         .row(nav_row(
                             "prefs-metadata",
                             "Metadata download",
                             s.tools.tab == Tab::MetadataPrefs,
                             ready,
-                            |s| {
-                                if !s.tools.prefs.loaded {
-                                    s.reload_prefs();
-                                }
-                                s.set_tools_tab(Tab::MetadataPrefs);
-                            },
+                            |s| s.set_tools_tab(Tab::MetadataPrefs),
                         ))
                         .row(nav_row(
                             "export-settings",

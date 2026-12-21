@@ -355,15 +355,6 @@ impl Column {
         Ok(())
     }
 }
-pub fn editable_fields(root: &std::path::Path, book: i64) -> Result<Vec<(String, String, String)>> {
-    let db = crate::connect_read(root)?;
-    let mut fields = vec![];
-    for c in columns(&db)?.into_iter().filter(|c| c.editable) {
-        let value = c.text(&c.read(&db, book)?.0);
-        fields.push((c.key, c.name, value));
-    }
-    Ok(fields)
-}
 
 pub fn create(
     root: &std::path::Path,
@@ -481,11 +472,6 @@ pub fn delete(root: &std::path::Path, label: &str) -> Result<()> {
     tx.commit()?;
     crate::recovery::backup_settings(&db, root)?;
     Ok(())
-}
-
-pub fn descriptions(root: &std::path::Path) -> Result<Vec<Value>> {
-    let db = crate::connect_read(root)?;
-    Ok(columns(&db)?.into_iter().map(|c|json!({"label":c.key,"name":c.name,"datatype":c.kind,"is_multiple":c.multiple,"editable":c.editable})).collect())
 }
 
 /// Encode stored custom fields using calibre's device field-metadata and JsonCodec layouts.

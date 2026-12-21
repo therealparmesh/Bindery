@@ -17,16 +17,15 @@ pub(crate) struct Editor {
     device_css: TextEdit,
     pid: u16,
 }
+fn parse_per_device_css(raw: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    serde_json::from_str(if raw.is_empty() { "{}" } else { raw }).map_err(|e| e.to_string())
+}
+
 impl Editor {
     fn load(pid: u16) -> Result<Self, String> {
         let options = Settings::load().map_err(|e| e.to_string())?;
-        let map: serde_json::Value = serde_json::from_str(if options.per_device_css.is_empty() {
-            "{}"
-        } else {
-            &options.per_device_css
-        })
-        .map_err(|e| e.to_string())?;
-        let edit = |key: &str| TextEdit::new(map[key].as_str().unwrap_or(""));
+        let map = parse_per_device_css(&options.per_device_css)?;
+        let edit = |key: &str| TextEdit::new(map.get(key).map(String::as_str).unwrap_or(""));
         Ok(Self {
             limits: [
                 options.hyphenation_min_chars,
@@ -63,13 +62,7 @@ impl Editor {
             ] = limits;
         }
         options.template_for_kepubify = self.condition.text.clone();
-        let mut map: std::collections::BTreeMap<String, String> =
-            serde_json::from_str(if options.per_device_css.is_empty() {
-                "{}"
-            } else {
-                &options.per_device_css
-            })
-            .map_err(|e| e.to_string())?;
+        let mut map = parse_per_device_css(&options.per_device_css)?;
         for (key, value) in [
             ("pid=-1".into(), &self.css.text),
             (format!("pid={}", self.pid), &self.device_css.text),

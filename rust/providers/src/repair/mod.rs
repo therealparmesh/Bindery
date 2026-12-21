@@ -69,18 +69,9 @@ fn trusted(url: &Url) -> bool {
         })
 }
 fn language(s: &str) -> String {
-    let trimmed = s.trim();
-    let code = trimmed
-        .split(['-', '_'])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    isolang::Language::from_639_1(&code)
-        .or_else(|| isolang::Language::from_639_3(&code))
-        .or_else(|| isolang::Language::from_name_lowercase(&trimmed.to_ascii_lowercase()))
-        .map(|l| l.to_639_3().into())
+    crate::canonical_language(s, &['-', '_'])
         .unwrap_or_default()
+        .to_owned()
 }
 type CacheKey = (String, String, bool);
 #[cfg(test)]

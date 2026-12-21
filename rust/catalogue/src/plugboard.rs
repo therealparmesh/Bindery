@@ -36,14 +36,6 @@ fn select<'a>(boards: &'a Value, format: &str, device: &str) -> Option<&'a Vec<V
     None
 }
 /// Each expression sees the original edition, including when an earlier rule changed a field.
-pub fn apply<'a>(
-    book: &'a Value,
-    boards: &Value,
-    format: &str,
-    device: &str,
-) -> Result<Cow<'a, Value>> {
-    apply_with_stored(book, boards, format, device, None)
-}
 pub fn apply_with_stored<'a>(
     book: &'a Value,
     boards: &Value,
@@ -357,6 +349,15 @@ pub fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn apply<'a>(
+        book: &'a Value,
+        boards: &Value,
+        format: &str,
+        device: &str,
+    ) -> Result<Cow<'a, Value>> {
+        apply_with_stored(book, boards, format, device, None)
+    }
     #[test]
     fn saving_rules_merges_other_destinations_and_detects_stale_edits() {
         let root = tempfile::tempdir().unwrap();

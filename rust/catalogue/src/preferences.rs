@@ -719,12 +719,7 @@ pub fn migrate_calibre_preferences(
     }
 
     // 3. Active conversion preference files (supports modern `json:` and legacy Python literals).
-    for name in [
-        "look_and_feel.py",
-        "search_and_replace.py",
-        "pdf_output.py",
-        "kepub_output.py",
-    ] {
+    for name in ["look_and_feel.py", "search_and_replace.py", "pdf_output.py"] {
         let rel = format!("conversion/{name}");
         if merge_conversion_file(
             &source_calibre_dir.join("conversion").join(name),

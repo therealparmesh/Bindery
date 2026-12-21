@@ -125,7 +125,8 @@ fn check_format(
 
 /// Only an exact UUID match is eligible. A peer-reported application/database
 /// ID never authorizes updating the corresponding record in another library.
-pub fn synchronize(
+#[cfg(test)]
+fn synchronize(
     root: &Path,
     expected_library: Option<&str>,
     device: &Value,

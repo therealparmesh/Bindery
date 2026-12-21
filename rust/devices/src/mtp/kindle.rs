@@ -148,7 +148,7 @@ where
         }
     }
     let temp = if old.is_some() {
-        format!("rune-{}.part", Uuid::new_v4())
+        format!("bindery-{}.part", Uuid::new_v4())
     } else {
         name.into()
     };
@@ -165,7 +165,7 @@ where
         }
     };
     if let Some(old) = old {
-        let backup = format!("rune-{}.backup", Uuid::new_v4());
+        let backup = format!("bindery-{}.backup", Uuid::new_v4());
         if let Err(e) = storage.rename(old.handle, &backup).await {
             let _ = storage.delete(new).await;
             return Err(io::Error::other(e));

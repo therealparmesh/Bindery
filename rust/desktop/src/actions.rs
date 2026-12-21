@@ -95,22 +95,29 @@ pub fn save_file_copy(root: Option<&Path>, source: &Path, destination: &Path) ->
     bindery_catalogue::data_files::save_to(&mut file, &dest, true).map_err(|e| e.to_string())
 }
 
-pub fn validated_library_file(root: &Path, path: &Path) -> Result<std::path::PathBuf> {
+fn validated_library_entry(root: &Path, path: &Path, want_dir: bool) -> Result<std::path::PathBuf> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let target = path.canonicalize().map_err(|e| e.to_string())?;
-    if !target.starts_with(&root) || !target.is_file() {
-        return Err("Selected book file is not inside the open library.".into());
+    let matches_kind = if want_dir {
+        target.is_dir()
+    } else {
+        target.is_file()
+    };
+    if !target.starts_with(&root) || !matches_kind {
+        let kind = if want_dir { "folder" } else { "file" };
+        return Err(format!(
+            "Selected book {kind} is not inside the open library."
+        ));
     }
     Ok(target)
 }
 
+pub fn validated_library_file(root: &Path, path: &Path) -> Result<std::path::PathBuf> {
+    validated_library_entry(root, path, false)
+}
+
 pub fn validated_library_dir(root: &Path, dir: &Path) -> Result<std::path::PathBuf> {
-    let root = root.canonicalize().map_err(|e| e.to_string())?;
-    let target = dir.canonicalize().map_err(|e| e.to_string())?;
-    if !target.starts_with(&root) || !target.is_dir() {
-        return Err("Selected book folder is not inside the open library.".into());
-    }
-    Ok(target)
+    validated_library_entry(root, dir, true)
 }
 
 pub fn open_with_system(root: &Path, path: &Path, tx: &mut rune::Tx) -> Result<()> {

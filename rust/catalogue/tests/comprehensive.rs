@@ -3,7 +3,7 @@ use bindery_catalogue::{
     catalog, check, create, custom, data_files, default_author_sort, edit, export, full_text,
     library::Library, metadata, plugboard, recovery, remove, remove_format, removed,
     removed_formats, restore_book, restore_format, same_title_editions, saved, template,
-    title_sort, update_duplicate,
+    title_sort, update_duplicate_with_status,
 };
 use serde_json::{Value, json};
 use std::{
@@ -162,7 +162,7 @@ fn duplicate_detection_and_update_duplicate_modes() {
         .as_str()
         .unwrap()
         .to_owned();
-    update_duplicate(&lib, id1, &uuid1, &html, false, None).unwrap();
+    update_duplicate_with_status(&lib, id1, &uuid1, &html, false, None).unwrap();
     let opened = Library::open(&lib).unwrap();
     let b1 = opened.books.iter().find(|b| b.id == id1).unwrap();
     let fmts: BTreeSet<_> = b1.formats.iter().map(|f| f.name.as_str()).collect();
@@ -305,15 +305,20 @@ fn custom_columns_support_all_types_and_computed_columns() {
     )
     .unwrap();
 
-    let desc = custom::descriptions(&lib).unwrap();
-    assert_eq!(desc.len(), 10);
-    let editable = custom::editable_fields(&lib, id).unwrap();
+    let opened = Library::open(&lib).unwrap();
+    assert_eq!(opened.custom_columns.len(), 10);
     assert!(
-        editable
+        opened
+            .custom_columns
             .iter()
-            .any(|(k, _, v)| k == "#shelf" && v == "North")
+            .any(|c| c.key == "#shelf" && c.editable)
     );
-    assert!(!editable.iter().any(|(k, _, _)| k == "#summary"));
+    assert!(
+        opened
+            .custom_columns
+            .iter()
+            .any(|c| c.key == "#summary" && !c.editable)
+    );
 
     let meta = metadata(&lib, id).unwrap();
     assert_eq!(meta["#summary"], "Atlas [North]");
@@ -755,7 +760,8 @@ fn export_save_book_and_plugboard_roundtrip() {
     .unwrap();
     let updated = plugboard::for_library(&lib).unwrap();
     let book_meta = metadata(&lib, id).unwrap();
-    let transformed = plugboard::apply(&book_meta, &updated, "epub", "save_to_disk").unwrap();
+    let transformed =
+        plugboard::apply_with_stored(&book_meta, &updated, "epub", "save_to_disk", None).unwrap();
     assert_eq!(transformed["title"], "Arc - Ledger");
 
     let opened = Library::open(&lib).unwrap();
@@ -814,8 +820,8 @@ fn backup_recovery_clone_settings_and_integrity_check() {
         fs::read(cloned.join("Desktop.ini")).unwrap(),
         b"Folder view"
     );
-    assert_eq!(custom::descriptions(&cloned).unwrap().len(), 1);
     let cloned_lib = Library::open(&cloned).unwrap();
+    assert_eq!(cloned_lib.custom_columns.len(), 1);
     assert_eq!(
         cloned_lib.saved_searches.get("recent").map(String::as_str),
         Some("tags:Keep")
@@ -1267,9 +1273,11 @@ fn plugboard_apply_ignores_non_matching_format_or_device() {
         }
     });
     let book = json!({"title": "Base", "series": "S"});
-    let untouched = plugboard::apply(&book, &boards, "mobi", "save_to_disk").unwrap();
+    let untouched =
+        plugboard::apply_with_stored(&book, &boards, "mobi", "save_to_disk", None).unwrap();
     assert_eq!(untouched["title"], "Base");
-    let matched = plugboard::apply(&book, &boards, "epub", "save_to_disk").unwrap();
+    let matched =
+        plugboard::apply_with_stored(&book, &boards, "epub", "save_to_disk", None).unwrap();
     assert_eq!(matched["title"], "S - Base");
 }
 
@@ -3300,25 +3308,28 @@ fn normalize_datetime_windows_names_and_catalog_identifiers() {
         "#stars": 8,
         "user_metadata": { "#stars": { "datatype": "rating", "#value#": 8 } }
     });
-    let applied = plugboard::apply(&book_meta, &boards, "epub", "save_to_disk").unwrap();
+    let applied =
+        plugboard::apply_with_stored(&book_meta, &boards, "epub", "save_to_disk", None).unwrap();
     assert_eq!(applied["title"], "4");
 
     // Wireless sync unwraps JsonCodec datetime dicts
     custom::create(&dst, "readdate", "Read Date", "datetime", false, json!({})).unwrap();
     let cid = dst_lib.books[0].id;
     let cmeta = metadata(&dst, cid).unwrap();
-    let sync_dec = wireless_sync::synchronize(
+    let sync_dec = wireless_sync::synchronize_inventory(
         &dst,
         None,
         &json!({"isReadDateSyncCol": "#readdate"}),
-        &json!({
+        &[json!({
             "uuid": cmeta["uuid"],
             "last_modified": {"__class__": "datetime.datetime", "__value__": cmeta["last_modified"]},
             "_sync_type_": 2,
             "_last_read_date_": {"__class__": "datetime.datetime", "__value__": "2026-04-01T12:00:00+00:00"}
-        }),
+        })],
         chrono::Utc::now(),
     )
+    .unwrap()
+    .pop()
     .unwrap();
     assert!(sync_dec.changed);
     assert_eq!(
@@ -3475,7 +3486,8 @@ fn rename_merge_composites_plugboard_restore_title_sort_and_pdb_convert() {
 
         // Plugboard must treat unrated rating (0.0 or null) as empty string.
         let boards = json!({"epub": {"any device": [["{title}{rating:| (|★)}", "title"]]}});
-        let applied_unrated = plugboard::apply(&meta, &boards, "epub", "save_to_disk").unwrap();
+        let applied_unrated =
+            plugboard::apply_with_stored(&meta, &boards, "epub", "save_to_disk", None).unwrap();
         assert_eq!(applied_unrated["title"], "Plain Book");
 
         // Once rated + pages populated + series set, templates render them cleanly.
@@ -3499,7 +3511,8 @@ fn rename_merge_composites_plugboard_restore_title_sort_and_pdb_convert() {
         assert_eq!(meta2["#pg_comp"], "Plain Book (320 pp)");
         assert_eq!(meta2["#rate_comp"], "Plain Book (4.5★)");
         assert_eq!(meta2["#sidx_comp"], "Plain Book #2");
-        let applied_rated = plugboard::apply(&meta2, &boards, "epub", "save_to_disk").unwrap();
+        let applied_rated =
+            plugboard::apply_with_stored(&meta2, &boards, "epub", "save_to_disk", None).unwrap();
         assert_eq!(applied_rated["title"], "Plain Book (4.5★)");
     }
 

@@ -67,18 +67,16 @@ fn parts(b: &BookMetadata, key: &str) -> Vec<String> {
 }
 
 fn lang(s: &str) -> String {
-    let trimmed = s.trim();
-    let code = trimmed
-        .split(['_', '-', '.', ','])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
-    isolang::Language::from_639_1(&code)
-        .or_else(|| isolang::Language::from_639_3(&code))
-        .or_else(|| isolang::Language::from_name_lowercase(&trimmed.to_ascii_lowercase()))
-        .map(|v| v.to_639_3().to_string())
-        .unwrap_or(code)
+    crate::canonical_language(s, &['_', '-', '.', ','])
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            s.trim()
+                .split(['_', '-', '.', ','])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_lowercase()
+        })
 }
 
 fn cleaned_title(title: &str) -> String {

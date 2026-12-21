@@ -865,12 +865,9 @@ impl Providers {
                 }
             }
             if enabled("Google Images") {
-                match self.image_covers(q, true) {
-                    Ok(images) => {
-                        for data in images {
-                            consider("Google Images", data);
-                        }
-                    }
+                match self.image_cover(q) {
+                    Ok(Some(data)) => consider("Google Images", data),
+                    Ok(None) => {}
                     Err(err) => out.notices.push(err),
                 }
             }
@@ -913,18 +910,13 @@ impl Providers {
         Ok(out)
     }
 
-    pub(crate) fn image_covers(&self, q: &Lookup, best: bool) -> Result<Vec<Vec<u8>>, String> {
+    pub(crate) fn image_cover(&self, q: &Lookup) -> Result<Option<Vec<u8>>, String> {
         let terms = search_query_terms(q);
         if terms.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let prefs = self.prefs(Path::new("metadata_sources/Google Images.json"));
         let size = prefs["size"].as_str().unwrap_or("svga");
-        let limit = if best {
-            1
-        } else {
-            prefs["max_covers"].as_u64().unwrap_or(5) as usize
-        };
         let mut url = Url::parse("https://www.google.com/search").unwrap();
         {
             let mut pairs = url.query_pairs_mut();
@@ -979,18 +971,14 @@ impl Providers {
                 urls.push(url);
             }
         }
-        let mut out = Vec::new();
         for url in urls {
-            if out.len() >= limit {
-                break;
-            }
             match self.get(url) {
-                Ok(data) if image_dimensions(&data).is_some() => out.push(data),
+                Ok(data) if image_dimensions(&data).is_some() => return Ok(Some(data)),
                 Err(err @ FetchError::Refused(_)) => return Err(err.to_string()),
                 _ => {}
             }
         }
-        Ok(out)
+        Ok(None)
     }
 }
 

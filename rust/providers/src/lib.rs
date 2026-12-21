@@ -19,5 +19,19 @@ mod state;
 pub use http::Providers;
 pub use metadata::{BookMetadata, Lookup};
 
+pub(crate) fn canonical_language(s: &str, split_on: &[char]) -> Option<&'static str> {
+    let trimmed = s.trim();
+    let code = trimmed
+        .split(split_on)
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    isolang::Language::from_639_1(&code)
+        .or_else(|| isolang::Language::from_639_3(&code))
+        .or_else(|| isolang::Language::from_name_lowercase(&trimmed.to_ascii_lowercase()))
+        .map(|l| l.to_639_3())
+}
+
 #[cfg(test)]
 mod contracts;

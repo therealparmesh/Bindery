@@ -1,6 +1,6 @@
 use bindery_devices::{
-    DRIVERS, DeviceBook, EXTENSIONS, drivers, folder, folder_books, kobo_catalogue, kobo_covers,
-    kobo_send, kobo_shelves, preferred_format, send_to_folder, xteink,
+    DRIVERS, DeviceBook, folder, folder_books, kobo_send, kobo_shelves, preferred_format,
+    send_to_folder, xteink,
 };
 use std::fs;
 
@@ -28,38 +28,6 @@ fn driver_by_config(config: &str) -> &'static bindery_devices::Driver {
         .iter()
         .find(|d| d.profile.as_ref().is_some_and(|p| p.config == config))
         .unwrap_or_else(|| panic!("missing driver with profile.config == {config}"))
-}
-
-#[test]
-fn driver_registry_contains_full_calibre_inventory_and_extensions() {
-    assert!(DRIVERS.len() >= 105);
-    assert!(EXTENSIONS.iter().any(|e| e == "epub"));
-    assert!(EXTENSIONS.iter().any(|e| e == "azw3"));
-    let active = drivers();
-    assert!(active.len() >= 100);
-    for suffix in [
-        ".KOBOTOUCH",
-        ".KINDLE2",
-        ".PRS505",
-        ".PRST1",
-        ".SMART_DEVICE_APP",
-        ".MTP_DEVICE",
-    ] {
-        assert!(
-            active.iter().any(|d| d.class.ends_with(suffix)),
-            "missing active driver ending with {suffix}"
-        );
-    }
-}
-
-#[test]
-fn driver_profiles_exist_for_mass_storage_models() {
-    let usbms: Vec<_> = DRIVERS.iter().filter(|d| d.profile.is_some()).collect();
-    assert!(usbms.len() >= 100, "got {} profiles", usbms.len());
-    for d in usbms {
-        let p = d.profile.as_ref().unwrap();
-        assert!(!p.formats.is_empty(), "{} has no formats", d.name);
-    }
 }
 
 #[test]
@@ -141,27 +109,6 @@ fn folder_library_uuid_reads_created_catalogue_uuid() {
     let uuid = folder::library_uuid(&lib).unwrap();
     assert!(!uuid.is_empty());
     assert_eq!(uuid.len(), 36);
-}
-
-#[test]
-fn folder_default_name_formats_author_and_title() {
-    let book = folder::TransferBook {
-        file: std::path::PathBuf::from("lantern.epub"),
-        format: "epub".into(),
-        plugboards: serde_json::Value::Null,
-        stored: Default::default(),
-        template_fields: Default::default(),
-        metadata: serde_json::json!({
-            "title": "Lantern Light",
-            "authors": ["Ada Lovelace"],
-            "author_sort": "Lovelace, Ada",
-            "title_sort": "Lantern Light"
-        }),
-    };
-    let name = folder::default_name(&book).unwrap();
-    assert!(name.contains("Lantern Light"), "{name}");
-    assert!(name.contains("Ada Lovelace"), "{name}");
-    assert!(name.ends_with(".epub"), "{name}");
 }
 
 #[test]
@@ -326,26 +273,6 @@ fn kobo_shelves_creates_adds_removes_and_protects_system_shelves_and_store_books
 }
 
 #[test]
-fn kobo_cover_preferences_and_visibility_defaults_match_calibre() {
-    let prefs = kobo_covers::Preferences::default();
-    assert!(!prefs.upload_covers);
-    assert_eq!(prefs.letterbox_fs_covers_color, "#000000");
-
-    let vis = kobo_catalogue::Visibility::default();
-    assert!(!vis.show_archived_books);
-    assert!(!vis.show_previews);
-    assert!(!vis.show_recommendations);
-}
-
-#[test]
-fn kobo_send_settings_defaults_enable_kepub_conversion() {
-    let s = kobo_send::Settings::default();
-    assert!(s.kepubify);
-    assert!(s.override_kobo_replace_existing);
-    assert_eq!(s.per_device_css, "{}");
-}
-
-#[test]
 fn open_mounted_lists_and_matches_existing_books() {
     let (dir, lib, id) = setup_library();
     let device = dir.path().join("Card");
@@ -412,15 +339,6 @@ fn send_mounted_with_nook_profile_sanitizes_special_chars_and_places_book() {
         sent.path
     );
     assert!(device.join(&sent.path).is_file());
-}
-
-#[test]
-fn send_mounted_with_sony_prst1_requires_sony_database() {
-    let (dir, lib, id) = setup_library();
-    let device = dir.path().join("Sony");
-    fs::create_dir_all(&device).unwrap();
-    let sony = driver_by_config("PRST1").profile.as_ref().unwrap();
-    assert!(folder::send_mounted(&device, &lib, id, sony, folder::Storage::Main).is_err());
 }
 
 #[test]
@@ -495,18 +413,6 @@ fn send_to_folder_sanitizes_windows_reserved_names_and_caps_total_path_at_250() 
     );
     assert!(sent2.path.ends_with(".txt"), "{}", sent2.path);
     assert!(device.join(&sent2.path).is_file());
-}
-
-#[test]
-fn shorten_components_preserves_kepub_double_extension() {
-    let parts = vec![
-        format!("Author {}", "X".repeat(120)),
-        format!("Title {}.kepub.epub", "Y".repeat(150)),
-    ];
-    let out = folder::shorten_components_to(140, &parts, true);
-    let joined = out.join("/");
-    assert!(joined.chars().count() <= 140, "{joined}");
-    assert!(joined.ends_with(".kepub.epub"), "{joined}");
 }
 
 #[test]

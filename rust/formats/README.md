@@ -26,7 +26,7 @@ Not supported: Sony LRF/LRX, Amazon Topaz (`tpz`/`azw1`), and Python news recipe
 | Format | Behavior |
 | --- | --- |
 | **EPUB 2 / EPUB 3 / KEPUB** | Updates OPF metadata (including EPUB 3 `belongs-to-collection`, `file-as`, `dcterms:modified`, custom identifiers, and `calibre:user_metadata`) and cover/SVG wrappers in place while preserving unrelated archive entries, OPF nodes, and encoding. Signed EPUBs are left untouched. |
-| **AZW3 / MOBI** | Updates Palm record directories, EXTH headers (preserving `mobi-asin` on ISBN edits), and cover/thumbnail records across MOBI6, KF8, and dual-format files. |
+| **AZW3 / MOBI / AZW / AZW4 / PRC / POBI** | Updates Palm record directories, EXTH headers (preserving `mobi-asin` on ISBN edits), and cover/thumbnail records across MOBI6, KF8, and dual-format files. |
 | **KFX** | Losslessly reads and updates bibliographic entities (`title`, `authors`, `comments`, `publisher`, `pubdate`, `languages`, `ASIN`/`content_id`) and covers inside DRM-free KFX `CONT` containers while preserving body entities, symbol tables, and trailer hashes. DRM-protected containers are left untouched. |
 | **PDF** | Reads and writes the Info dictionary and XMP metadata (`<?xpacket?>`, `calibre:series`, `calibre:custom_metadata`) and extracts page-1 covers. |
 | **DOCX / DOCM** | Updates Word document properties and package thumbnails without touching body content. |

@@ -66,7 +66,7 @@ struct Run {
     calls: Calls,
     clock: Arc<AtomicU64>,
     waits: Arc<Mutex<Vec<Duration>>>,
-    dir: TempDir,
+    _dir: TempDir,
 }
 fn run(replies: Vec<Reply>) -> Run {
     let dir = tempfile::tempdir().unwrap();
@@ -94,7 +94,7 @@ fn run(replies: Vec<Reply>) -> Run {
         calls,
         clock,
         waits,
-        dir,
+        _dir: dir,
     }
 }
 #[test]
@@ -329,16 +329,11 @@ fn retry_after_date_and_redirect_scope() {
 fn google_images_size_limit_and_candidates() {
     let page=br#"<div data-tbnid="i"></div><div data-tbnid="j"></div><script>["i",["https://example.com/thumb",20,30],["https://example.com/image",800,1000]];["j",["https://example.com/thumb2",20,30],["https://example.com/image2",800,1000]]</script>"#;
     let one = png_bytes(10, 15);
-    let two = png_bytes(20, 30);
-    let r = run(vec![ok(page), ok(&one), ok(&two), ok(page), ok(&one)]);
-    let p = r.dir.path().join("config/metadata_sources");
-    fs::create_dir_all(&p).unwrap();
-    fs::write(p.join("Google Images.json"), br#"{"max_covers":2}"#).unwrap();
+    let r = run(vec![ok(page), ok(&one)]);
     let q = query("Google Images", &[]);
-    assert_eq!(r.api.image_covers(&q, false).unwrap().len(), 2);
-    assert_eq!(r.api.image_covers(&q, true).unwrap().len(), 1);
+    assert_eq!(r.api.image_cover(&q).unwrap(), Some(one));
     let calls = r.calls.lock().unwrap();
-    assert_eq!(calls.len(), 5);
+    assert_eq!(calls.len(), 2);
     let params = calls[0].query_pairs().collect::<BTreeMap<_, _>>();
     assert_eq!(params["imgsz"], "svga");
     assert_eq!(params["as_q"], "Night Harbor A. Reader");
@@ -355,7 +350,7 @@ fn google_images_skips_failed_empty_or_non_image_first_urls_for_best_cover() {
         ok(&good),
     ]);
     let q = query("Google Images", &[]);
-    assert_eq!(r.api.image_covers(&q, true).unwrap(), vec![good]);
+    assert_eq!(r.api.image_cover(&q).unwrap(), Some(good));
 }
 #[test]
 fn kindle_covers_unescapes_ampersands_in_first_author_query() {
@@ -1069,8 +1064,8 @@ fn search_queries_unescape_authors_and_pace_google_images() {
 
     // 3. Google Images unescapes && and shares google search pacing.
     let r = run(vec![ok(b"<html></html>"), ok(b"<html></html>")]);
-    assert!(r.api.image_covers(&q, true).unwrap().is_empty());
-    assert!(r.api.image_covers(&q, true).unwrap().is_empty());
+    assert!(r.api.image_cover(&q).unwrap().is_none());
+    assert!(r.api.image_cover(&q).unwrap().is_none());
     let calls = r.calls.lock().unwrap();
     let img_params = calls[0].query_pairs().collect::<BTreeMap<_, _>>();
     assert_eq!(
@@ -1170,7 +1165,7 @@ fn pass3_image_covers_empty_query_nook_cover_validation_and_empty_ids() {
         ..Default::default()
     };
     let r = run(vec![]);
-    assert!(r.api.image_covers(&isbn_only, true).unwrap().is_empty());
+    assert!(r.api.image_cover(&isbn_only).unwrap().is_none());
     assert!(r.calls.lock().unwrap().is_empty());
     assert!(r.waits.lock().unwrap().is_empty());
 

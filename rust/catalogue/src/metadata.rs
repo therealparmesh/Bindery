@@ -376,17 +376,6 @@ pub fn attach_format(root: &Path, id: i64, src: &Path, replace: bool) -> Result<
     format_change(root, id, &ext, FormatChange::Attach(src, replace)).map(|_| ())
 }
 
-pub fn update_duplicate(
-    root: &Path,
-    id: i64,
-    uuid: &str,
-    src: &Path,
-    replace: bool,
-    cover: Option<&[u8]>,
-) -> Result<()> {
-    update_duplicate_with_status(root, id, uuid, src, replace, cover).map(|_| ())
-}
-
 /// Returns false when the existing format and cover were both kept.
 pub fn update_duplicate_with_status(
     root: &Path,

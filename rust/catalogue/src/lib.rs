@@ -38,7 +38,7 @@ pub use metadata::{
     edit, edit_checked, import_file, is_undefined_datetime, local_today, normalize_datetime,
     normalize_isbn, normalize_pubdate, read_import, remove, remove_format, removed,
     removed_formats, restore_book, restore_format, same_title_editions, sort_authors,
-    split_authors, update_duplicate, update_duplicate_with_status,
+    split_authors, update_duplicate_with_status,
 };
 use rusqlite::{Connection, OpenFlags, functions::FunctionFlags};
 use std::{fs, path::Path};
@@ -137,9 +137,7 @@ fn require_empty_library_folder(root: &Path) -> Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
-        if !entry.file_type()?.is_file()
-            || (name != ".bindery.lock" && !file_manager_metadata(&name))
-        {
+        if !entry.file_type()?.is_file() || !file_manager_metadata(&name) {
             return Err("Choose an empty folder for the new library.".into());
         }
     }

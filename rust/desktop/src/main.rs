@@ -646,38 +646,27 @@ impl State {
             None
         };
         if switching_root {
-            self.full_text = None;
-            self.annotations = None;
-            self.attachments = None;
+            self.leave_transient_screens();
             self.format_change = None;
             self.confirming_removal = false;
             self.conversion_visible = false;
             self.conversion_editor = None;
             self.format = 0;
             self.devices.disconnect();
-            self.duplicate_review = None;
             if self.library.is_some() {
                 self.pending_external_files.clear();
             }
-            self.protected = Default::default();
             let prefs = std::mem::take(&mut self.tools.prefs);
             self.tools = Default::default();
             self.tools.prefs = prefs;
-            self.export_editor = None;
             self.selected = None;
             self.clear_selection();
             self.saved_searches_open = false;
             self.details_description_expanded = false;
             self.details_tags_expanded = false;
-            self.cover_lightbox = false;
-            self.popup_menu = None;
-            self.convert_target_combo.close();
-            self.bulk_convert_combo.close();
-            self.sort_select.close();
             self.tag_filters.clear();
             self.tag_browser_filter = TextEdit::new("");
             self.tag_browser_show_all.clear();
-            self.grid_covers.clear();
             self.cover_loader.cancel();
             self.grid_cover_loader.cancel();
             self.repair_cover_loader.cancel();
@@ -687,7 +676,6 @@ impl State {
             self.active_virtual_library = None;
             self.pending_edit_book = None;
             self.query = TextEdit::new("");
-            self.focused_inputs.clear();
         } else {
             let valid: BTreeSet<i64> = lib.books.iter().map(|b| b.id).collect();
             self.selected_books.retain(|id| valid.contains(id));

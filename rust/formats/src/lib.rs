@@ -8,8 +8,6 @@ pub mod kfx_metadata;
 pub mod languages;
 
 pub use ebook_rs;
-/// Read Kindle device-side metadata using the same native Ion decoder.
-pub use ebook_rs::kfx::ion as kfx_ion;
 /// XML document parser shared by ebook packages and device catalogues.
 pub use roxmltree as xml;
 

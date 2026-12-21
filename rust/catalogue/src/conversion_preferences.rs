@@ -1,5 +1,5 @@
 //! Read and write calibre's saved conversion defaults (`look_and_feel`,
-//! `search_and_replace`, `pdf_output`, and `kepub_output`) used by `ebook-rs`'s conversion pipeline.
+//! `search_and_replace`, and `pdf_output`) used by `ebook-rs`'s conversion pipeline.
 
 use crate::{Result, preferences::config_dir};
 use bindery_formats::ConvertOptions;
@@ -36,7 +36,7 @@ pub struct LookAndFeel {
 }
 
 impl LookAndFeel {
-    pub fn save(&self) -> Result<()> {
+    pub(crate) fn save(&self) -> Result<()> {
         let remove: &[&str] = if self.extra_css.is_none() {
             &["extra_css"]
         } else {
@@ -66,7 +66,7 @@ pub struct SearchAndReplace {
 }
 
 impl SearchAndReplace {
-    pub fn save(&self) -> Result<()> {
+    fn save(&self) -> Result<()> {
         save_output("search_and_replace", self)
     }
 
@@ -253,7 +253,7 @@ impl PdfOutput {
         load_output("pdf_output")
     }
 
-    pub fn save(&self) -> Result<()> {
+    fn save(&self) -> Result<()> {
         edit_output("pdf_output", |existing| {
             let f32_key = |map: &Map<String, Value>, k: &str| {
                 map.get(k)

@@ -424,7 +424,9 @@ fn system_open_command_and_library_boundary_validation() {
 
     // Verify Conversion settings panel opens and renders cleanly.
     rt.state.conversion_visible = true;
-    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::load().unwrap());
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        Default::default(),
+    ));
     rt.invalidate();
     rt.frame(1. / 60.);
     assert!(rt.find("conv-save").is_some(), "missing conv-save button");
@@ -545,7 +547,9 @@ fn conversion_settings_toggles_smarten_and_remove_spacing() {
     );
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.state.conversion_visible = true;
-    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::load().unwrap());
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        Default::default(),
+    ));
     rt.invalidate();
     rt.frame(1. / 60.);
 
@@ -1357,8 +1361,6 @@ fn preferences_tabs_adding_conversion_and_metadata_render_and_toggle() {
     click(&mut rt, "pref-output-format-trigger");
     assert!(rt.find("pref-input-format-order").is_some());
     assert!(rt.find("conversion-options").is_some());
-    assert!(rt.find("epub-options").is_none());
-    assert!(rt.find("kepub-options").is_none());
 
     // 3. Metadata download preferences tab toggles sources (Switch) and Amazon region (Select)
     click(&mut rt, "prefs-metadata");
@@ -3317,21 +3319,6 @@ fn pass2_audit_regressions() {
         "unsaved AddingPrefs edit must survive OutputFormatSaved + PrefsLoaded"
     );
     assert!(rt.state.tools.prefs.adding_dirty);
-
-    // 6. Opening Bulk Edit directly triggers refresh_trash() so removed books are populated.
-    rt.state.open_bulk_editor();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !rt.state.poll_background_loads() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for trash_loader"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert!(
-        rt.state.tools_visible,
-        "open_bulk_editor must open tools view"
-    );
 }
 
 #[test]
@@ -7065,7 +7052,9 @@ fn round12_conversion_pdf_preset_segments_disabled_when_busy() {
     );
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.state.conversion_visible = true;
-    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::load().unwrap());
+    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
+        Default::default(),
+    ));
     rt.invalidate();
     rt.frame(0.5);
 

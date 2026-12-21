@@ -86,13 +86,7 @@ pub(crate) fn write(root: &Path, rel: &Path, book: &TransferBook, model: &str) -
         .and_then(|n| n.to_str())
         .ok_or_else(|| io::Error::other("Invalid reader thumbnail name"))?;
     let width = (model == "WEBOS").then_some(120);
-    let thumb = covers::thumbnail(&book.file, width, height, 75)?;
-    let decoded = || {
-        thumb
-            .as_ref()
-            .map(|t| image::load_from_memory(&t.jpeg).map_err(io::Error::other))
-            .transpose()
-    };
+    let img = covers::resized_image(&book.file, width, height)?;
     let store = |dir: &Path, name: &str, bytes: &[u8]| -> io::Result<()> {
         let parent = subdir(root, dir, true)?
             .ok_or_else(|| io::Error::other("Missing thumbnail directory"))?;
@@ -106,17 +100,15 @@ pub(crate) fn write(root: &Path, rel: &Path, book: &TransferBook, model: &str) -
             } else {
                 format!("{stem}_6090.t2b")
             };
-            let img = decoded()?.or_else(|| generated(book).ok());
+            let img = img.or_else(|| generated(book).ok());
             store(parent, &name, &bookeen(img, four)?)
         }
         "PDNOVEL" | "PDNOVEL_KOBO" | "LUMIREAD" => {
-            let jpeg = match thumb {
-                Some(t) => t.jpeg,
-                None => encode(
-                    &generated(book)?.resize(height, height, FilterType::Lanczos3),
-                    ImageFormat::Jpeg,
-                )?,
+            let img = match img {
+                Some(v) => v,
+                None => generated(book)?.resize(height, height, FilterType::Lanczos3),
             };
+            let jpeg = encode(&img, ImageFormat::Jpeg)?;
             let (dir, name) = match model {
                 "LUMIREAD" => (
                     parent
@@ -131,7 +123,7 @@ pub(crate) fn write(root: &Path, rel: &Path, book: &TransferBook, model: &str) -
             store(&dir, &name, &jpeg)
         }
         _ => {
-            let img = match decoded()? {
+            let img = match img {
                 Some(v) => v,
                 None => {
                     generated(book)?.resize(width.unwrap_or(height), height, FilterType::Lanczos3)

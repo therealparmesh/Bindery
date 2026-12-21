@@ -1405,7 +1405,7 @@ fn rtf_cjk_utf8_codepages_sectd_and_uc_tracking() {
 
 #[test]
 fn kfx_container_info_index_offset_and_explicit_cover_resolution() {
-    use bindery_formats::kfx_ion::{ION_BVM, IonValue, encode_stream};
+    use bindery_formats::ebook_rs::kfx::ion::{ION_BVM, IonValue, encode_stream};
 
     let dir = tempfile::tempdir().unwrap();
     let kfx_path = dir.path().join("custom_offset_cover.kfx");
@@ -1938,7 +1938,7 @@ fn fb2_series_index_only_preserves_sequence_including_publish_info() {
 
 #[test]
 fn kfx_dynamic_symbol_table_base_and_small_unrelated_entities() {
-    use bindery_formats::kfx_ion::{IonValue, encode_stream};
+    use bindery_formats::ebook_rs::kfx::ion::{IonValue, encode_stream};
 
     let dir = tempfile::tempdir().unwrap();
     let mut red_jpg = Vec::new();
@@ -2534,7 +2534,7 @@ fn epub3_series_only_odt_pubdate_trim_and_pdf_xmp_series_validation() {
 
 #[test]
 fn kfx_writer_preserves_alt_encoding_syncs_258_updates_sha1_and_transcodes_webp() {
-    use bindery_formats::kfx_ion::{IonValue, decode_stream, encode_stream};
+    use bindery_formats::ebook_rs::kfx::ion::{IonValue, decode_stream, encode_stream};
 
     let dir = tempfile::tempdir().unwrap();
 
@@ -2906,7 +2906,7 @@ fn xml_metadata_writers_strip_invalid_xml10_control_chars() {
 
 #[test]
 fn kfx_multi_group_metadata_and_asin_clearing() {
-    use bindery_formats::kfx_ion::{IonValue, encode_stream};
+    use bindery_formats::ebook_rs::kfx::ion::{IonValue, encode_stream};
 
     let dir = tempfile::tempdir().unwrap();
     let kfx_path = dir.path().join("multigroup.kfx");

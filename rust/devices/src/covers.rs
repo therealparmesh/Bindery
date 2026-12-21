@@ -8,6 +8,17 @@ pub(crate) struct Thumbnail {
     pub jpeg: Vec<u8>,
 }
 
+pub(crate) fn resized_image(
+    book: &Path,
+    width: Option<u32>,
+    height: u32,
+) -> io::Result<Option<DynamicImage>> {
+    let Some(dir) = book.parent() else {
+        return Ok(None);
+    };
+    resized_from_dir(dir, width, height)
+}
+
 pub(crate) fn thumbnail(
     book: &Path,
     width: Option<u32>,
@@ -20,12 +31,11 @@ pub(crate) fn thumbnail(
     thumbnail_from_dir(dir, width, height, quality)
 }
 
-fn thumbnail_from_dir(
+fn resized_from_dir(
     dir: &Path,
     width: Option<u32>,
     height: u32,
-    quality: u8,
-) -> io::Result<Option<Thumbnail>> {
+) -> io::Result<Option<DynamicImage>> {
     let cover = dir.join("cover.jpg");
     let attr = match fs::symlink_metadata(&cover) {
         Ok(v) => v,
@@ -39,7 +49,18 @@ fn thumbnail_from_dir(
         .with_guessed_format()?
         .decode()
         .map_err(io::Error::other)?;
-    encode_thumbnail(img, width, height, quality).map(Some)
+    Ok(Some(resize_image(img, width, height)))
+}
+
+fn thumbnail_from_dir(
+    dir: &Path,
+    width: Option<u32>,
+    height: u32,
+    quality: u8,
+) -> io::Result<Option<Thumbnail>> {
+    resized_from_dir(dir, width, height)?
+        .map(|img| encode_jpeg(img, quality))
+        .transpose()
 }
 
 /// The device manager supplies generated artwork for a missing library cover.
@@ -61,20 +82,18 @@ pub(crate) fn library_thumbnail(
     }
 }
 
-fn encode_thumbnail(
-    mut img: DynamicImage,
-    width: Option<u32>,
-    height: u32,
-    quality: u8,
-) -> io::Result<Thumbnail> {
+fn resize_image(img: DynamicImage, width: Option<u32>, height: u32) -> DynamicImage {
     let height = height.clamp(1, 2048);
-    img = match width {
+    match width {
         Some(width) => img.resize_exact(width.clamp(1, 2048), height, FilterType::Lanczos3),
         None if img.width().max(img.height()) > height => {
             img.resize(height, height, FilterType::Lanczos3)
         }
         None => img,
-    };
+    }
+}
+
+fn encode_jpeg(img: DynamicImage, quality: u8) -> io::Result<Thumbnail> {
     let (width, height) = (img.width(), img.height());
     let mut jpeg = Vec::new();
     JpegEncoder::new_with_quality(&mut jpeg, quality)
@@ -85,6 +104,15 @@ fn encode_thumbnail(
         height,
         jpeg,
     })
+}
+
+fn encode_thumbnail(
+    img: DynamicImage,
+    width: Option<u32>,
+    height: u32,
+    quality: u8,
+) -> io::Result<Thumbnail> {
+    encode_jpeg(resize_image(img, width, height), quality)
 }
 
 #[cfg(test)]

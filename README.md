@@ -49,6 +49,8 @@ for crate in catalogue desktop devices formats packager protected providers repa
 done
 ```
 
+On macOS or Windows, also test the platform mount helper (`rust/devices/src/mounts/mac/Cargo.toml` or `rust/devices/src/mounts/win32/Cargo.toml`).
+
 Build standalone platform packages (written to `rust/dist/Standalone` by default; see [`.github/workflows/release.yml`](.github/workflows/release.yml) for target selection, signing, and Linux checks):
 
 ```sh

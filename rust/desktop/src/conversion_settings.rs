@@ -60,11 +60,6 @@ impl Editor {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn load() -> bindery_catalogue::Result<Self> {
-        Ok(Self::from_defaults(Defaults::load()?))
-    }
-
     fn prepared(&self) -> Result<Defaults, String> {
         let mut prefs = self.prefs.clone();
         prefs.look_and_feel.extra_css = non_empty(&self.extra_css.text);

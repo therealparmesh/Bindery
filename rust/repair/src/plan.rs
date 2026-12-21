@@ -399,20 +399,22 @@ pub(crate) fn fields<S: Sources>(
         .unwrap_or_else(|| previous(original, "title"));
     out.insert(
         "title_sort".into(),
-        crate::sort::title(
+        bindery_catalogue::title_sort_for_language(
             &title,
-            out.get("languages")
-                .map(String::as_str)
-                .unwrap_or_else(|| {
-                    original["languages"]
-                        .get(0)
-                        .and_then(Value::as_str)
-                        .unwrap_or("eng")
-                })
-                .split(',')
-                .next()
-                .unwrap_or("eng")
-                .trim(),
+            Some(
+                out.get("languages")
+                    .map(String::as_str)
+                    .unwrap_or_else(|| {
+                        original["languages"]
+                            .get(0)
+                            .and_then(Value::as_str)
+                            .unwrap_or("eng")
+                    })
+                    .split(',')
+                    .next()
+                    .unwrap_or("eng")
+                    .trim(),
+            ),
         ),
     );
     out.retain(|k, v| previous(original, k) != *v);

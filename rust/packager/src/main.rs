@@ -3,7 +3,6 @@
 mod notices;
 mod tar;
 
-use serde_json::Value;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -165,43 +164,9 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn target_directory(
-    manifest: &Path,
-    target_dir_override: Option<&Path>,
-) -> Result<PathBuf, String> {
-    let mut cmd = Command::new("cargo");
-    cmd.args([
-        "metadata",
-        "--locked",
-        "--offline",
-        "--no-deps",
-        "--format-version",
-        "1",
-        "--manifest-path",
-    ])
-    .arg(manifest);
-    if let Some(dir) = target_dir_override {
-        cmd.env("CARGO_TARGET_DIR", dir);
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to query cargo metadata: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-    v["target_directory"]
-        .as_str()
-        .map(PathBuf::from)
-        .ok_or_else(|| "cargo metadata missing target_directory".into())
-}
-
 fn build_desktop(rust: &Path, target: Option<&str>, offline: bool) -> Result<PathBuf, String> {
     let manifest = rust.join("desktop/Cargo.toml");
-    let default_target_dir = env::var_os("CARGO_TARGET_DIR")
+    let target_dir = env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| rust.join("desktop/target"));
     let mut cmd = Command::new("cargo");
@@ -212,21 +177,20 @@ fn build_desktop(rust: &Path, target: Option<&str>, offline: bool) -> Result<Pat
     cmd.args(["--release", "--manifest-path"])
         .arg(&manifest)
         .args(["--bin", "bindery"])
-        .env("CARGO_TARGET_DIR", &default_target_dir);
+        .env("CARGO_TARGET_DIR", &target_dir);
     if let Some(t) = target {
         cmd.args(["--target", t]);
     }
     cmd.env("CARGO_PROFILE_RELEASE_STRIP", "symbols");
     run_checked(&mut cmd, "cargo build")?;
-    let td = target_directory(&manifest, Some(&default_target_dir))?;
     let exe_name = if target.is_some_and(|t| t.contains("windows")) {
         "bindery.exe"
     } else {
         "bindery"
     };
     Ok(match target {
-        Some(t) => td.join(t).join("release").join(exe_name),
-        None => td.join("release").join(exe_name),
+        Some(t) => target_dir.join(t).join("release").join(exe_name),
+        None => target_dir.join("release").join(exe_name),
     })
 }
 

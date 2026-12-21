@@ -386,26 +386,30 @@ impl BulkState {
     }
 }
 
+const SR_BUILTIN_FIELDS: &[(&str, &str)] = &[
+    ("title", "Title"),
+    ("title_sort", "Title sort"),
+    ("authors", "Authors"),
+    ("author_sort", "Author sort"),
+    ("series", "Series"),
+    ("publisher", "Publisher"),
+    ("tags", "Tags"),
+    ("identifiers", "Identifiers"),
+    ("comments", "Description"),
+];
+
 fn bulk_field_display_name(
     key: &str,
     custom_cols: &[bindery_catalogue::library::CustomColumnSummary],
 ) -> String {
-    match key {
-        "title" => "Title".into(),
-        "title_sort" => "Title sort".into(),
-        "authors" => "Authors".into(),
-        "author_sort" => "Author sort".into(),
-        "series" => "Series".into(),
-        "publisher" => "Publisher".into(),
-        "tags" => "Tags".into(),
-        "identifiers" => "Identifiers".into(),
-        "comments" => "Description".into(),
-        other => custom_cols
-            .iter()
-            .find(|c| c.key == other)
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| other.trim_start_matches('#').to_owned()),
+    if let Some((_, label)) = SR_BUILTIN_FIELDS.iter().find(|(k, _)| *k == key) {
+        return (*label).to_owned();
     }
+    custom_cols
+        .iter()
+        .find(|c| c.key == key)
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| key.trim_start_matches('#').to_owned())
 }
 
 impl State {
@@ -1366,20 +1370,10 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
     let kit = theme::kit_ref(p);
     let ready = !s.busy;
     let bulk = &s.tools.bulk;
-    let mut sr_fields: Vec<(String, String)> = [
-        ("title", "Title"),
-        ("title_sort", "Title sort"),
-        ("authors", "Authors"),
-        ("author_sort", "Author sort"),
-        ("series", "Series"),
-        ("publisher", "Publisher"),
-        ("tags", "Tags"),
-        ("identifiers", "Identifiers"),
-        ("comments", "Description"),
-    ]
-    .into_iter()
-    .map(|(k, l)| (k.to_owned(), l.to_owned()))
-    .collect();
+    let mut sr_fields: Vec<(String, String)> = SR_BUILTIN_FIELDS
+        .iter()
+        .map(|(k, l)| ((*k).to_owned(), (*l).to_owned()))
+        .collect();
     if let Some(lib) = &s.library {
         for c in &lib.custom_columns {
             if c.editable {

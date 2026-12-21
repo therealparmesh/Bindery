@@ -403,11 +403,9 @@ impl Reader {
     }
     pub fn send_default(&self, volume: u64, book: &TransferBook) -> io::Result<()> {
         let settings = self.settings()?;
-        if !self
-            .formats()?
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(&book.format))
-        {
+        let formats: Vec<String> =
+            serde_json::from_value(settings["format_map"].clone()).map_err(io::Error::other)?;
+        if !formats.iter().any(|s| s.eq_ignore_ascii_case(&book.format)) {
             return Err(io::Error::other(
                 "The reader does not accept this library format",
             ));

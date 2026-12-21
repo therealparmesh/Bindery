@@ -4,7 +4,6 @@ mod casefold;
 mod covers;
 pub mod edition;
 mod plan;
-mod sort;
 pub use bindery_providers::repair::{Batch, Edition};
 use serde_json::Value;
 use sha2::{Digest, Sha256};

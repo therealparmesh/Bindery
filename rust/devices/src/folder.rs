@@ -584,11 +584,6 @@ impl TransferBook {
         })
     }
 
-    fn relative_name(&self, template: &str, use_subdirs: bool) -> io::Result<String> {
-        let name = self.upload_name(template, use_subdirs, true, 250)?;
-        fit_name(&name, 250)
-    }
-
     // Filename selection looks for an exact News tag. The first routing tag
     // independently chooses the destination, even if it precedes News.
     fn news_template(&self) -> Option<String> {
@@ -740,10 +735,6 @@ pub(crate) fn device_component(v: &str) -> String {
 }
 
 const TEMPLATE: &str = "{author_sort}/{title} - {authors}";
-
-pub fn default_name(book: &TransferBook) -> io::Result<String> {
-    book.relative_name(TEMPLATE, true)
-}
 
 /// Guard Windows / FAT32 reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
 /// `COM1`..`COM9`, `LPT1`..`LPT9`) so transfers to FAT32/exFAT readers never fail.
@@ -1865,7 +1856,7 @@ pub fn update_mounted_metadata(
         };
         let target_authors = norm_authors(&meta["authors"]);
         let mut source_for_pb = meta;
-        source_for_pb["user_metadata"] = Value::Object(custom.clone());
+        source_for_pb["user_metadata"] = Value::Object(custom);
         for idx in candidate_indices {
             let rec = &mut records[idx];
             let rec_uuid = rec["uuid"]
@@ -1901,16 +1892,13 @@ pub fn update_mounted_metadata(
                 None => "epub".into(),
             };
             let pb_device = profile.plugboard_device(&plugboards, &fmt);
-            let mut fresh = apply_device_plugboard(
+            let fresh = apply_device_plugboard(
                 &source_for_pb,
                 &plugboards,
                 &fmt,
                 pb_device,
                 Some(&stored),
             )?;
-            if !fresh["user_metadata"].is_object() {
-                fresh["user_metadata"] = Value::Object(custom.clone());
-            }
             if let (Some(dst), Some(src)) = (rec.as_object_mut(), fresh.as_object()) {
                 for (k, v) in src {
                     if !matches!(
@@ -2298,10 +2286,6 @@ pub fn send_mounted(
     };
     let profile = profile.configured(&settings);
     let library_cover = book.file.with_file_name("cover.jpg");
-    let pb_device = profile
-        .plugboard_device(&book.plugboards, &book.format)
-        .to_owned();
-    let mut prepared = book.prepared_for(&pb_device)?;
     let directory = profile
         .dirs(storage)
         .iter()
@@ -2321,18 +2305,18 @@ pub fn send_mounted(
         } else {
             profile.main_storage.as_deref()
         };
-        crate::kobo_send::prepare(main, profile.usb_product, &settings, &book, &prepared.path)?
+        crate::kobo_send::prepare(main, profile.usb_product, &settings, &book, &book.file)?
     } else {
         None
     };
-    if let Some(copy) = &converted {
+    let prepared = if let Some(copy) = &converted {
         if copy.kepub {
             if name.len() >= 5 && name.as_bytes()[name.len() - 5..].eq_ignore_ascii_case(b".epub") {
                 name.truncate(name.len() - 5);
             }
             name.push_str(".kepub.epub");
         }
-        // Re-apply library/plugboard metadata and cover after ebook-rs conversion.
+        // Apply library/plugboard metadata and cover to the ebook-rs output.
         let pb_format = if (copy.kepub || book.format == "kepub")
             && has_format_plugboard(
                 &book.plugboards,
@@ -2349,13 +2333,13 @@ pub fn send_mounted(
         if copy.kepub {
             out_book.format = "kepub".into();
         }
-        let pb = out_book.prepared_for_format_with_cover(pb_dev, pb_format, &library_cover)?;
-        if pb.path != copy.file() {
-            fs::copy(&pb.path, copy.file())?;
-        }
-        prepared.metadata = pb.metadata;
-        book.file = copy.file();
-    }
+        out_book.prepared_for_format_with_cover(pb_dev, pb_format, &library_cover)?
+    } else {
+        let pb_device = profile
+            .plugboard_device(&book.plugboards, &book.format)
+            .to_owned();
+        book.prepared_for(&pb_device)?
+    };
     // The Sony index has its own plugboard. Evaluate it against the original
     // library metadata, independently of the embedded format's plugboard.
     let sony_fields = if matches!(profile.config.as_str(), "PRST1" | "PRS505") {
@@ -2364,9 +2348,6 @@ pub fn send_mounted(
         None
     };
     book.metadata = prepared.metadata;
-    if !book.template_fields.is_empty() && !book.metadata["user_metadata"].is_object() {
-        book.metadata["user_metadata"] = Value::Object(book.template_fields.clone());
-    }
     // The final suffix may have changed to .kepub.epub during conversion.
     name = profile.fit_name_in(&name, &destination)?;
     if !directory.is_empty() {
@@ -2419,12 +2400,7 @@ pub fn send_mounted(
     let (name, replace) = resolve_send_name(&root, name, book.metadata["uuid"].as_str(), &records)?;
     let rel = Path::new(&name);
     let mut file = NamedTempFile::new_in(&dest)?;
-    let payload = if converted.is_some() {
-        &book.file
-    } else {
-        &prepared.path
-    };
-    let mut source = File::open(payload)?;
+    let mut source = File::open(&prepared.path)?;
     let size = source.metadata()?.len();
     let backup = if replace {
         root.join(rel).metadata()?.len()
@@ -2444,10 +2420,7 @@ pub fn send_mounted(
     book.metadata["lpath"] = json!(name);
     let record = DeviceBook::from_metadata(&book.metadata)?;
     let sony_plan = if matches!(profile.config.as_str(), "PRST1" | "PRS505") {
-        book.metadata["user_metadata"] = Value::Object(
-            bindery_catalogue::custom::device_fields(&library, Some(id))
-                .map_err(io::Error::other)?,
-        );
+        book.metadata["user_metadata"] = Value::Object(book.template_fields.clone());
         Some(crate::sony::plan(
             &root,
             &profile,
@@ -2463,7 +2436,8 @@ pub fn send_mounted(
     };
     // These two scalar inputs are only used to choose Kindle page offsets.
     // Device metadata caches encode custom fields separately in user_metadata.
-    let apnx_book = book.clone();
+    let apnx_book =
+        (crate::kindle::newer(&profile.config) && storage == Storage::Main).then(|| book.clone());
     if crate::kindle::newer(&profile.config)
         && let Some(fields) = book.metadata.as_object_mut()
     {
@@ -2546,13 +2520,13 @@ pub fn send_mounted(
         }
     }
     let _ = update_driveinfo(&root, &profile, storage, Some(&library), None);
-    if crate::kindle::newer(&profile.config) && storage == Storage::Main {
+    if let Some(apnx_book) = &apnx_book {
         let _ = crate::kindle::upload(
             &root,
             &profile.config,
             profile.usb_product,
             rel,
-            &apnx_book,
+            apnx_book,
             &target,
             &settings,
         );

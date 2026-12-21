@@ -1,9 +1,7 @@
 //! Read and edit public metadata entities in a Kindle CONT (KFX) file without expanding the book.
-use crate::{
-    BookMetadata,
-    kfx_ion::{ION_BVM, IonValue, decode_stream, encode_stream},
-};
+use crate::BookMetadata;
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use ebook_rs::kfx::ion::{ION_BVM, IonValue, decode_stream, encode_stream};
 use regex::Regex;
 use std::{
     collections::{BTreeMap, BTreeSet},
