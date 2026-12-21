@@ -542,11 +542,18 @@ pub fn generate(
     if parent.starts_with(&root) {
         return Err("Save the catalogue outside the managed library".into());
     }
-    let ext = path
-        .extension()
+    let ext = if path
+        .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".kepub.epub"))
+    {
+        "kepub".to_owned()
+    } else {
+        path.extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
     if !matches!(
         ext.as_str(),
         "csv" | "xml" | "bib" | "epub" | "kepub" | "azw3" | "mobi" | "pdf"

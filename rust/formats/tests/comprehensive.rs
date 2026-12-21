@@ -1847,6 +1847,69 @@ fn epub_dtd_cdata_fb2_shared_cover_odt_ids_docx_orphan_and_huff_trailers() {
     convert(&epub_oeb, &oeb_dir).unwrap();
     assert!(oeb_dir.join("style.css").is_file());
     convert(&epub_oeb, &oeb_dir).expect("re-exporting OEB with lowercase oebps/ must succeed");
+    let oebzip_out = dir.path().join("lower.oebzip");
+    convert(&epub_oeb, &oebzip_out).unwrap();
+    let oz = ZipArchive::new(fs::File::open(&oebzip_out).unwrap()).unwrap();
+    assert!(oz.index_for_name("style.css").is_some());
+    assert!(oz.index_for_name("oebps/style.css").is_none());
+
+    // 7. MOBI/AZW3 receive extra_css via linked stylesheet; non-CSS RB does not leak <style>.
+    let mobi_css = dir.path().join("styled.mobi");
+    convert_with_options(&epub_oeb, &mobi_css, &css_opts).unwrap();
+    let mobi_book = bindery_formats::ebook_rs::Book::from_file(&mobi_css).unwrap();
+    let mobi_html = &mobi_book.sections()[0].raw_html;
+    assert!(mobi_html.contains("letter-spacing: 0.05em;"), "{mobi_html}");
+    assert!(!mobi_html.contains("</style><script>"), "{mobi_html}");
+
+    let rb_out = dir.path().join("clean.rb");
+    let plain_src = dir.path().join("plain_rb.txt");
+    fs::write(&plain_src, "Rocket eBook paragraph.").unwrap();
+    convert_with_options(&plain_src, &rb_out, &css_opts).unwrap();
+    let rb_book = bindery_formats::ebook_rs::Book::from_file(&rb_out).unwrap();
+    assert!(
+        !rb_book.sections()[0].raw_html.contains("letter-spacing"),
+        "non-CSS RB must not leak extra_css into body"
+    );
+
+    // 8. Non-UTF-8 windows-1251 FB2 and iso-8859-1 HTML decode without U+FFFD corruption,
+    //    and HTML5 omitted </head> does not duplicate <head>.
+    let win1251_fb2 = dir.path().join("cyrillic.fb2");
+    let (cp1251, _, _) = encoding_rs::WINDOWS_1251.encode(
+        "<?xml version=\"1.0\" encoding=\"windows-1251\"?>\
+         <FictionBook xmlns=\"http://www.gribuser.ru/xml/fictionbook/2.0\">\
+         <description><title-info><book-title>Маяк</book-title></title-info></description>\
+         <body><section><p>Привет мир</p></section></body></FictionBook>",
+    );
+    fs::write(&win1251_fb2, cp1251.as_ref()).unwrap();
+    assert!(
+        searchable_text(&win1251_fb2)
+            .unwrap()
+            .contains("Привет мир")
+    );
+
+    let latin1_html = dir.path().join("latin1.html");
+    let (iso, _, _) = encoding_rs::WINDOWS_1252.encode(
+        "<html><head><meta charset=\"iso-8859-1\"><title>Café</title><body><p>naïve résumé</p></body></html>",
+    );
+    fs::write(&latin1_html, iso.as_ref()).unwrap();
+    assert!(
+        searchable_text(&latin1_html)
+            .unwrap()
+            .contains("naïve résumé")
+    );
+    let html5_epub = dir.path().join("html5_head.epub");
+    convert_with_options(&latin1_html, &html5_epub, &css_opts).unwrap();
+    let mut h5z = ZipArchive::new(fs::File::open(&html5_epub).unwrap()).unwrap();
+    for i in 0..h5z.len() {
+        let mut f = h5z.by_index(i).unwrap();
+        let name = f.name().unwrap().into_owned();
+        if name.ends_with(".xhtml") && !name.ends_with("nav.xhtml") {
+            let mut xml = String::new();
+            f.read_to_string(&mut xml).unwrap();
+            assert_eq!(xml.matches("<head").count(), 1, "{xml}");
+            assert!(xml.contains("letter-spacing: 0.05em;"), "{xml}");
+        }
+    }
 
     let utf16_txt = dir.path().join("utf16.txt");
     let mut u16_bytes = vec![0xFF, 0xFE];
