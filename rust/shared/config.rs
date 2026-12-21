@@ -55,8 +55,11 @@ pub(crate) fn resolve_config_dir(
             return Some(bindery);
         };
         let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        let ui_state_tmp = bytes.starts_with(b".ui_state.") && bytes.ends_with(b".tmp");
         if !file_manager_metadata(&name)
-            && !["locks", "exports", "rune-full-text"]
+            && !ui_state_tmp
+            && !["locks", "exports", "rune-full-text", "ui_state.json"]
                 .iter()
                 .any(|ignored| name.eq_ignore_ascii_case(ignored))
         {

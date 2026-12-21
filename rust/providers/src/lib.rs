@@ -1,4 +1,5 @@
 //! Fixed metadata and cover providers for the standalone application.
+#![forbid(unsafe_code)]
 mod edelweiss;
 mod http;
 mod kindle_covers;

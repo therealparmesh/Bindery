@@ -715,8 +715,19 @@ pub fn convert_with_options(
         pdf_font_size: opts.pdf_font_size.unwrap_or(defaults.pdf_font_size),
         optimize_epub: opts.optimize_epub,
     };
+    let already_kepub = input == "kepub"
+        && output == "kepub"
+        && book
+            .get_all_sections_hydrated()
+            .iter()
+            .any(|s| s.raw_html.contains("koboSpan") || s.raw_html.contains("book-columns"));
+    let export_fmt = if already_kepub {
+        "epub"
+    } else {
+        ebook_rs_export_format(output)
+    };
     let bytes = book
-        .export_format_bytes_with_pipeline(ebook_rs_export_format(output), &conv_opts, &pipeline)
+        .export_format_bytes_with_pipeline(export_fmt, &conv_opts, &pipeline)
         .map_err(|e| e.to_string())?;
     if output == "oeb" {
         return extract_oeb_zip_atomic(&bytes, destination);

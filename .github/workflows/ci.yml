@@ -51,8 +51,8 @@ jobs:
             git ls-files '*.py'
             exit 1
           fi
-          if git grep -nF '#[allow(' -- 'rust/**/*.rs' ':!**/vendor/**'; then
-            echo "Unexpected #[allow(...)] attributes outside vendor:"
+          if git grep -nE '#!?\[allow\(' -- 'rust/**/*.rs' ':!**/vendor/**'; then
+            echo "Unexpected #[allow(...)] / #![allow(...)] attributes outside vendor:"
             exit 1
           fi
 
@@ -113,7 +113,13 @@ jobs:
             Windows) cd rust/devices/src/mounts/win32 ;;
           esac
           cargo fmt --check
-          cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --all-targets --locked -- \
+            -D warnings \
+            -W clippy::redundant_clone \
+            -W clippy::unused_self \
+            -W clippy::unnecessary_wraps \
+            -W clippy::inefficient_to_string \
+            -W clippy::trivially_copy_pass_by_ref
           cargo test --locked
 
       - name: Run library and packager test suites

@@ -1,8 +1,6 @@
 //! Associate drive letters with the exact USB device instance that owns the underlying disk.
 //! The volume/disk storage-number join and ordering follow calibre's devices/winusb.py.
 #![cfg(any(windows, test))]
-#![deny(unsafe_op_in_unsafe_fn)]
-#[cfg(any(windows, test))]
 use std::ffi::OsStr;
 use std::{collections::BTreeSet, path::PathBuf};
 
@@ -55,7 +53,6 @@ impl Mounts {
 
 /// Walk through storage bridges and composite interfaces. A downstream physical USB device
 /// is a distinct reader, even when its VID and PID or displayed name match the parent.
-#[cfg(any(test, windows))]
 fn owned_nodes<T: Copy + Ord>(
     root: T,
     mut children: impl FnMut(T) -> Vec<T>,
@@ -86,7 +83,6 @@ fn owned_nodes<T: Copy + Ord>(
 }
 
 // Sony reader firmware also exposes installer/configuration partitions as disks.
-#[cfg(any(windows, test))]
 fn is_book_disk(instance: &OsStr, interface: &OsStr) -> bool {
     let upper = instance.to_string_lossy().to_ascii_uppercase();
     let mut parts = upper.split('\\');

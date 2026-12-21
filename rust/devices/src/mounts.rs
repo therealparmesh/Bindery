@@ -263,7 +263,7 @@ fn owns_block(usb: &Path, node: &Path) -> bool {
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
-pub(super) fn volumes(sysfs: &Path, blocks: &Path, mountinfo: &str) -> io::Result<Vec<PathBuf>> {
+fn volumes(sysfs: &Path, blocks: &Path, mountinfo: &str) -> io::Result<Vec<PathBuf>> {
     let usb = sysfs.canonicalize()?;
     let mut paths: Vec<((u32, u32), PathBuf)> = Vec::new();
     let mut seen = BTreeSet::new();

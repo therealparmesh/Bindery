@@ -335,6 +335,10 @@ mod tests {
             fs::create_dir_all(bindery.join(state)).unwrap();
             assert_eq!(active(), calibre);
         }
+        for state_file in ["ui_state.json", ".ui_state.1234.tmp"] {
+            fs::write(bindery.join(state_file), "{}").unwrap();
+            assert_eq!(active(), calibre, "{state_file}");
+        }
         for filename in [
             ".DS_Store",
             "Thumbs.db",

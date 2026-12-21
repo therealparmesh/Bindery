@@ -337,6 +337,38 @@ fn convert_to_kepub_emits_kobo_spans_and_roundtrips_cleanly() {
     );
     let text = searchable_text(&kepub).unwrap();
     assert!(text.contains("brass lantern"));
+
+    // Re-exporting an already-instrumented KEPUB with extra CSS must not double-wrap spans/IDs.
+    let styled = dir.path().join("styled.kepub.epub");
+    convert_with_options(
+        &kepub,
+        &styled,
+        &ConvertOptions {
+            extra_css: Some("body { margin: 0; }".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut sz = ZipArchive::new(fs::File::open(&styled).unwrap()).unwrap();
+    let mut saw_styled = false;
+    for i in 0..sz.len() {
+        let mut f = sz.by_index(i).unwrap();
+        let name = f.name().unwrap().into_owned();
+        if (name.ends_with(".xhtml") || name.ends_with(".html"))
+            && !name.ends_with("nav.xhtml")
+            && !name.ends_with("toc.xhtml")
+        {
+            let mut s = String::new();
+            f.read_to_string(&mut s).unwrap();
+            if s.contains("book-columns") {
+                saw_styled = true;
+                assert_eq!(s.matches("id=\"book-columns\"").count(), 1, "{s}");
+                assert_eq!(s.matches("id=\"kobo.1.1\"").count(), 1, "{s}");
+                assert!(s.contains("margin: 0;"), "{s}");
+            }
+        }
+    }
+    assert!(saw_styled, "expected styled KEPUB chapter");
 }
 
 #[test]
@@ -635,6 +667,27 @@ fn fbz_htmlz_and_txtz_embedded_metadata_roundtrip() {
             assert!(read_metadata(&out).unwrap().cover.is_none(), "{ext} remove");
         }
     }
+
+    // Nested OEBPS/content.opf inside .oebzip is edited in place without creating a root metadata.opf.
+    let nested_oeb = dir.path().join("nested.oebzip");
+    {
+        let mut z = ZipWriter::new(fs::File::create(&nested_oeb).unwrap());
+        let o = SimpleFileOptions::default();
+        z.start_file("OEBPS/content.opf", o).unwrap();
+        z.write_all(br#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Old Nested</dc:title><dc:creator>Ada</dc:creator></metadata><manifest><item id="c" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#).unwrap();
+        z.start_file("OEBPS/ch1.xhtml", o).unwrap();
+        z.write_all(br#"<html xmlns="http://www.w3.org/1999/xhtml"><head/><body><p>Nested OEB text.</p></body></html>"#).unwrap();
+        z.finish().unwrap();
+    }
+    edit_metadata(&nested_oeb, &fields(&[("title", "New Nested")]), None).unwrap();
+    let nz = ZipArchive::new(fs::File::open(&nested_oeb).unwrap()).unwrap();
+    assert!(
+        nz.index_for_name("metadata.opf").is_none(),
+        "must not inject shadow root metadata.opf"
+    );
+    let nested_meta = read_metadata(&nested_oeb).unwrap();
+    assert_eq!(nested_meta.title, "New Nested");
+    assert_eq!(nested_meta.authors, vec!["Ada"]);
 }
 
 #[test]

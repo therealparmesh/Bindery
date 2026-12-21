@@ -874,6 +874,10 @@ fn extz_cover(
     let meta = root
         .children()
         .find(|n| n.tag_name().name() == "metadata")
+        .or_else(|| {
+            root.children()
+                .find(|n| n.tag_name().name() == "dc-metadata")
+        })
         .or_else(|| (root.tag_name().name() == "metadata").then_some(root))
         .ok_or("Missing book metadata")?;
     let previous = crate::metadata::extz_art(doc, package);
@@ -958,18 +962,19 @@ pub fn edit_epub(
     if archive.index_for_name("META-INF/signatures.xml").is_some() {
         return Err("Editing would invalidate this EPUB’s digital signatures.".into());
     }
-    let (package, package_existed, mut src, encoding) = match archive_package(&mut archive, extz) {
-        Ok(pkg) => {
-            let (s, enc) = xml_source(&mut archive, &pkg)?;
-            (pkg, true, s, enc)
-        }
-        Err(_) if extz => {
-            let (s, enc) =
-                crate::metadata::decode_xml(MINIMAL_EXTZ_OPF.as_bytes(), "metadata.opf")?;
-            ("metadata.opf".to_owned(), false, s, enc)
-        }
-        Err(e) => return Err(e),
-    };
+    let (package, package_existed, mut src, encoding) =
+        match archive_package(&mut archive, extz, format == "oebzip") {
+            Ok(pkg) => {
+                let (s, enc) = xml_source(&mut archive, &pkg)?;
+                (pkg, true, s, enc)
+            }
+            Err(_) if extz => {
+                let (s, enc) =
+                    crate::metadata::decode_xml(MINIMAL_EXTZ_OPF.as_bytes(), "metadata.opf")?;
+                ("metadata.opf".to_owned(), false, s, enc)
+            }
+            Err(e) => return Err(e),
+        };
     let doc = parse_xml_dtd(&src).map_err(|e| e.to_string())?;
     let metadata = doc
         .root_element()

@@ -762,22 +762,34 @@ pub fn package_path(archive: &mut ZipArchive<File>) -> Result<String, String> {
     Ok(path)
 }
 
-pub(crate) fn archive_package(z: &mut ZipArchive<File>, extz: bool) -> Result<String, String> {
+pub(crate) fn archive_package(
+    z: &mut ZipArchive<File>,
+    extz: bool,
+    allow_nested_opf: bool,
+) -> Result<String, String> {
     if !extz {
         return package_path(z);
     }
-    let mut parts = Vec::new();
+    let mut top = Vec::new();
+    let mut nested = Vec::new();
     for i in 0..z.len() {
         let entry = z.by_index(i).map_err(|e| e.to_string())?;
+        if entry.is_dir() {
+            continue;
+        }
         let name = entry.name().map_err(|e| e.to_string())?;
-        if !name.contains('/') && name.ends_with(".opf") {
-            parts.push(name.into_owned());
+        if name.to_ascii_lowercase().ends_with(".opf") {
+            if !name.contains('/') {
+                top.push(name.into_owned());
+            } else if allow_nested_opf {
+                nested.push(name.into_owned());
+            }
         }
     }
-    parts
-        .into_iter()
+    top.into_iter()
         .min()
-        .ok_or_else(|| "No top-level OPF metadata in this book archive".to_owned())
+        .or_else(|| nested.into_iter().min())
+        .ok_or_else(|| "No OPF metadata in this book archive".to_owned())
 }
 
 pub(crate) fn extz_art(doc: &Document<'_>, package: &str) -> Option<String> {
@@ -805,8 +817,9 @@ pub(crate) fn extz_art(doc: &Document<'_>, package: &str) -> Option<String> {
 fn epub(path: &Path) -> Result<BookMetadata, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
-    let extz = matches!(super::format(path)?.as_str(), "txtz" | "htmlz" | "oebzip");
-    let path = archive_package(&mut archive, extz)?;
+    let fmt = super::format(path)?;
+    let extz = matches!(fmt.as_str(), "txtz" | "htmlz" | "oebzip");
+    let path = archive_package(&mut archive, extz, fmt == "oebzip")?;
     let package = xml(&mut archive, &path)?;
     let doc = parse_xml_dtd(&package).map_err(|e| e.to_string())?;
     let node = doc
