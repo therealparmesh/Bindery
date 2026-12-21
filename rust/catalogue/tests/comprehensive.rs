@@ -2432,8 +2432,14 @@ fn conversion_preserves_library_metadata_across_writable_formats_without_touchin
             assert_eq!(parsed.publisher.as_deref(), Some("Bindery Press"), "{ext}");
             assert!(parsed.tags.iter().any(|t| t == "Computing"), "{ext}");
             let archive = bindery_formats::ebook_rs::EpubArchive::open(&dest).unwrap();
-            let opf_name = archive
-                .list_files()
+            let files = archive.list_files();
+            if matches!(ext, "epub" | "kepub" | "oebzip") {
+                assert!(
+                    !files.iter().any(|n| n.ends_with("cover_override.jpg")),
+                    "{ext} must not leave a duplicate cover_override.jpg: {files:?}"
+                );
+            }
+            let opf_name = files
                 .into_iter()
                 .find(|n| n.ends_with(".opf"))
                 .unwrap_or_else(|| panic!("{ext} has no .opf entry"));
@@ -2447,7 +2453,7 @@ fn conversion_preserves_library_metadata_across_writable_formats_without_touchin
         }
     }
 
-    // Non-writable outputs (kfx, md, html) also receive Bindery's edited library metadata
+    // Outputs (including non-writable md and html, plus kfx) also receive Bindery's edited library metadata
     // when converting from a writable source format (like EPUB) without touching that source.
     let epub_src = dir.path().join("out.epub");
     let epub_src_before = fs::read(&epub_src).unwrap();

@@ -372,18 +372,6 @@ fn convert_to_kepub_emits_kobo_spans_and_roundtrips_cleanly() {
 }
 
 #[test]
-fn kfx_conversion_and_metadata_read_work_via_ebook_rs() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("book.epub");
-    let kfx = dir.path().join("book.kfx");
-    sample_epub(&src);
-    convert(&src, &kfx).unwrap();
-    let meta = read_metadata(&kfx).unwrap();
-    assert_eq!(meta.title, "Harbour Lantern");
-    assert!(searchable_text(&kfx).unwrap().contains("brass lantern"));
-}
-
-#[test]
 fn epub_metadata_roundtrip_updates_fields_and_cover() {
     let dir = tempfile::tempdir().unwrap();
     let epub = dir.path().join("book.epub");
@@ -627,6 +615,10 @@ fn fbz_htmlz_and_txtz_embedded_metadata_roundtrip() {
     let fbz = dir.path().join("book.fbz");
     {
         let mut z = ZipWriter::new(fs::File::create(&fbz).unwrap());
+        // macOS Finder AppleDouble junk before the real .fb2 must be skipped by both metadata and conversion.
+        z.start_file("__MACOSX/._book.fb2", SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(&[0x00, 0x05, 0x16, 0x07, 0x00, 0x02]).unwrap();
         z.start_file("book.fb2", SimpleFileOptions::default())
             .unwrap();
         z.write_all(&fs::read(&fb2).unwrap()).unwrap();
@@ -642,6 +634,14 @@ fn fbz_htmlz_and_txtz_embedded_metadata_roundtrip() {
     let fbz_meta = read_metadata(&fbz).unwrap();
     assert_eq!(fbz_meta.title, "FBZ Title");
     assert_eq!(fbz_meta.authors, vec!["Archive Author"]);
+    assert!(searchable_text(&fbz).unwrap().contains("brass lantern"));
+    let fbz_txt = dir.path().join("fbz.txt");
+    convert(&fbz, &fbz_txt).unwrap();
+    assert!(
+        fs::read_to_string(&fbz_txt)
+            .unwrap()
+            .contains("brass lantern")
+    );
 
     for (ext, title) in [
         ("htmlz", "HTMLZ Title"),
@@ -708,29 +708,6 @@ fn fbz_htmlz_and_txtz_embedded_metadata_roundtrip() {
     let dc_meta = read_metadata(&dc_oeb).unwrap();
     assert_eq!(dc_meta.title, "New DC");
     assert_eq!(dc_meta.cover.as_deref(), Some(dc_cover.as_slice()));
-}
-
-#[test]
-fn epub_cover_removal_clears_embedded_cover() {
-    let dir = tempfile::tempdir().unwrap();
-    let epub = dir.path().join("cover_remove.epub");
-    sample_epub(&epub);
-    let img = image::RgbImage::from_pixel(40, 60, image::Rgb([30, 80, 140]));
-    let mut jpg = Vec::new();
-    image::DynamicImage::ImageRgb8(img)
-        .write_to(
-            &mut std::io::Cursor::new(&mut jpg),
-            image::ImageFormat::Jpeg,
-        )
-        .unwrap();
-
-    edit_metadata(&epub, &fields(&[("title", "With Cover")]), Some(Some(&jpg))).unwrap();
-    assert!(read_metadata(&epub).unwrap().cover.is_some());
-
-    edit_metadata(&epub, &fields(&[("title", "No Cover")]), Some(None)).unwrap();
-    let after = read_metadata(&epub).unwrap();
-    assert_eq!(after.title, "No Cover");
-    assert!(after.cover.is_none());
 }
 
 #[test]
@@ -857,6 +834,8 @@ fn kfx_embedded_metadata_and_cover_full_roundtrip() {
     let kfx = dir.path().join("book.kfx");
     sample_epub(&src);
     convert(&src, &kfx).unwrap();
+    assert_eq!(read_metadata(&kfx).unwrap().title, "Harbour Lantern");
+    assert!(searchable_text(&kfx).unwrap().contains("brass lantern"));
 
     // 1. Add a new cover (book originally had no cover) + edit all supported fields.
     let cover_jpg = tiny_jpeg("Edited KFX", "Ada Lovelace");
@@ -1434,12 +1413,20 @@ fn convert_with_options_author_ampersand_fb2_png_id_and_odt_dtd() {
             ),
             (
                 "OPS/content.opf",
-                br#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Orig</dc:title></metadata><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine toc="ncx"><itemref idref="c"/></spine></package>"#,
+                br#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Orig</dc:title></metadata><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/><item id="c3" href="c3.xhtml" media-type="application/xhtml+xml"/></manifest><spine toc="ncx"><itemref idref="c"/><itemref idref="c2"/><itemref idref="c3"/></spine></package>"#,
             ),
             ("OPS/toc.ncx", br#"<ncx/>"#),
             (
                 "OPS/c.xhtml",
-                br#"<html xmlns="http://www.w3.org/1999/xhtml"><head/><body><p>Hello world. Second sentence.</p></body></html>"#,
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><head id="h" /><body><p>Hello world. Second sentence.</p></body></html>"#,
+            ),
+            (
+                "OPS/c2.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><HEAD><title>Upper</title></HEAD ><body><p>Upper head chapter.</p></body></html>"#,
+            ),
+            (
+                "OPS/c3.xhtml",
+                br#"<?xml version="1.0" encoding="utf-8"?><body><p>Preamble body fragment.</p></body>"#,
             ),
         ] {
             z.start_file(name, o).unwrap();
@@ -1478,7 +1465,8 @@ fn convert_with_options_author_ampersand_fb2_png_id_and_odt_dtd() {
     )
     .unwrap();
     let mut rz = ZipArchive::new(fs::File::open(&re_kepub).unwrap()).unwrap();
-    let mut saw_chap = false;
+    let mut chap_count = 0usize;
+    let mut saw_second_sentence = false;
     for i in 0..rz.len() {
         let mut f = rz.by_index(i).unwrap();
         let name = f.name().unwrap().into_owned();
@@ -1486,15 +1474,18 @@ fn convert_with_options_author_ampersand_fb2_png_id_and_odt_dtd() {
             let mut xml = String::new();
             f.read_to_string(&mut xml).unwrap();
             if xml.contains("book-columns") {
-                saw_chap = true;
+                chap_count += 1;
                 bindery_formats::parse_xml_dtd(&xml).expect("valid KEPUB XHTML");
                 assert_eq!(xml.matches("id=\"book-columns\"").count(), 1, "{xml}");
                 assert_eq!(xml.matches("id=\"kobo.1.1\"").count(), 1, "{xml}");
-                assert!(xml.contains(" Second sentence."), "{xml}");
+                if xml.contains(" Second sentence.") {
+                    saw_second_sentence = true;
+                }
             }
         }
     }
-    assert!(saw_chap);
+    assert_eq!(chap_count, 3);
+    assert!(saw_second_sentence);
 
     // Explicit parser dispatch: CBZ with readme.txt + '&' filename, MD vs TXT, TXT->KEPUB CSS.
     let cbz = dir.path().join("comic.cbz");

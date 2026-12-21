@@ -83,8 +83,10 @@ impl Editor {
                 .search_replace
                 .set_rules(rules)
                 .map_err(|e| e.to_string())?;
+            prefs.validate().map_err(|e| e.to_string())?;
+        } else {
+            prefs.pdf_output.validate().map_err(|e| e.to_string())?;
         }
-        prefs.validate().map_err(|e| e.to_string())?;
         Ok(prefs)
     }
 
@@ -346,6 +348,16 @@ pub fn view(s: &State, p: Palette) -> El {
                     }
                 })),
         );
+        if edit.sr_load_failed && edit.sr_rules.is_empty() {
+            sr_box = sr_box.child(
+                crate::theme::muted(
+                    "Existing search/replace rules could not be parsed and will be left unchanged unless you add a rule.",
+                    p,
+                )
+                .w_full()
+                .min_w(0.),
+            );
+        }
         for (idx, (pat, rep)) in edit.sr_rules.iter().enumerate() {
             sr_box = sr_box.child(
                 row()
@@ -518,5 +530,33 @@ mod tests {
         assert_eq!(ed.pdf_margin.value(), Some(0.0));
         assert_eq!(ed.pdf_margin.text(), "0");
         assert_eq!(ed.prepared().unwrap().pdf_output.pdf_margin, Some(0.0));
+    }
+
+    #[test]
+    fn unparseable_search_replace_is_preserved_when_saving_unrelated_settings() {
+        let mut prefs = Defaults::default();
+        prefs.search_replace.search_replace = Some("not-json".into());
+        let mut editor = Editor::from_defaults(prefs);
+        assert!(editor.sr_load_failed);
+        editor.prefs.look_and_feel.smarten_punctuation = true;
+
+        let prepared = editor
+            .prepared()
+            .expect("saving unrelated settings must preserve unparseable search_replace");
+        assert!(prepared.look_and_feel.smarten_punctuation);
+        assert_eq!(
+            prepared.search_replace.search_replace.as_deref(),
+            Some("not-json")
+        );
+
+        // Adding a rule replaces the unparseable raw value with validated rules.
+        editor
+            .sr_rules
+            .push((TextEdit::new("foo"), TextEdit::new("bar")));
+        let replaced = editor.prepared().unwrap();
+        assert_eq!(
+            replaced.search_replace.rules().unwrap(),
+            vec![("foo".into(), "bar".into())]
+        );
     }
 }

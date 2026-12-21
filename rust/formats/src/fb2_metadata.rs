@@ -20,6 +20,35 @@ const LIMIT: u64 = 256 * 1024 * 1024;
 
 type Fb2Source = (Vec<u8>, Option<(ZipArchive<File>, String)>);
 
+pub(crate) fn find_fbz_entry(
+    z: &mut ZipArchive<File>,
+    require_fb2_ext: bool,
+) -> Result<Option<String>> {
+    let mut fallback = None;
+    for i in 0..z.len() {
+        let member = z.by_index(i).map_err(err)?;
+        if member.is_dir() {
+            continue;
+        }
+        let name = member.name().map_err(err)?;
+        let lower = name.to_ascii_lowercase();
+        let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name.as_ref());
+        if lower.starts_with("__macosx/")
+            || lower.starts_with("__macosx\\")
+            || leaf.starts_with("._")
+        {
+            continue;
+        }
+        if lower.ends_with(".fb2") {
+            return Ok(Some(name.into_owned()));
+        }
+        if !require_fb2_ext && fallback.is_none() {
+            fallback = Some(name.into_owned());
+        }
+    }
+    Ok(fallback)
+}
+
 fn input(path: &Path) -> Result<Fb2Source> {
     let mut f = File::open(path).map_err(err)?;
     let mut header = [0; 4];
@@ -31,19 +60,7 @@ fn input(path: &Path) -> Result<Fb2Source> {
         return Ok((fs::read(path).map_err(err)?, None));
     }
     let mut z = ZipArchive::new(f).map_err(err)?;
-    let mut list = Vec::new();
-    for i in 0..z.len() {
-        let member = z.by_index(i).map_err(err)?;
-        if !member.is_dir() {
-            list.push(member.name().map_err(err)?.into_owned());
-        }
-    }
-    let name = list
-        .iter()
-        .find(|s| s.to_ascii_lowercase().ends_with(".fb2"))
-        .or(list.first())
-        .cloned()
-        .ok_or("Empty FictionBook archive")?;
+    let name = find_fbz_entry(&mut z, false)?.ok_or("Empty FictionBook archive")?;
     let bytes = crate::metadata::entry(&mut z, &name, LIMIT)?;
     Ok((bytes, Some((z, name))))
 }

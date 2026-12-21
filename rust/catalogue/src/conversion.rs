@@ -182,7 +182,8 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
             | "prc"
             | "pobi"
     );
-    let epub_family_output = matches!(dest_ext.as_str(), "epub" | "kepub" | "oebzip");
+    let epub_family_output =
+        embed_output && matches!(dest_ext.as_str(), "epub" | "kepub" | "oebzip");
     let mut opts = crate::conversion_preferences::Defaults::load()?.convert_options()?;
     if !epub_family_output {
         if let Some(title) = m["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {

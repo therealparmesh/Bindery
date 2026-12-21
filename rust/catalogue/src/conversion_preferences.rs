@@ -272,20 +272,16 @@ impl PdfOutput {
             }
 
             let existing_unit = existing.get("unit").and_then(Value::as_str);
-            let keep_custom = existing
+            let existing_custom = existing
                 .get("custom_size")
                 .and_then(Value::as_str)
-                .and_then(|c| parse_custom_size(c, existing_unit))
-                .is_some_and(|(ow, oh)| {
-                    self.pdf_page_width.is_some_and(|w| (w - ow).abs() < 0.01)
-                        && self.pdf_page_height.is_some_and(|h| (h - oh).abs() < 0.01)
-                });
+                .and_then(|c| parse_custom_size(c, existing_unit));
+            let keep_custom = existing_custom.is_some_and(|(ow, oh)| {
+                self.pdf_page_width.is_some_and(|w| (w - ow).abs() < 0.01)
+                    && self.pdf_page_height.is_some_and(|h| (h - oh).abs() < 0.01)
+            });
             let keep_paper = !keep_custom
-                && existing
-                    .get("custom_size")
-                    .and_then(Value::as_str)
-                    .and_then(|c| parse_custom_size(c, existing_unit))
-                    .is_none()
+                && existing_custom.is_none()
                 && existing
                     .get("paper_size")
                     .and_then(Value::as_str)
@@ -346,7 +342,7 @@ impl PdfOutput {
         })
     }
 
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         let width = self.pdf_page_width.unwrap_or(612.0);
         let height = self.pdf_page_height.unwrap_or(792.0);
         let margin = self.pdf_margin.unwrap_or(54.0);
@@ -385,14 +381,17 @@ impl Defaults {
     }
 
     pub fn save(&self) -> Result<()> {
-        self.validate()?;
+        self.pdf_output.validate()?;
+        let sr_changed = !load_output::<SearchAndReplace>("search_and_replace")
+            .unwrap_or_default()
+            .semantically_eq(&self.search_replace);
+        if sr_changed {
+            self.validated_search_replace()?;
+        }
         if load_output::<LookAndFeel>("look_and_feel").unwrap_or_default() != self.look_and_feel {
             self.look_and_feel.save()?;
         }
-        if !load_output::<SearchAndReplace>("search_and_replace")
-            .unwrap_or_default()
-            .semantically_eq(&self.search_replace)
-        {
+        if sr_changed {
             self.search_replace.save()?;
         }
         if load_output::<PdfOutput>("pdf_output").unwrap_or_default() != self.pdf_output {
@@ -662,6 +661,20 @@ mod tests {
         assert!(!lf_map.contains_key("extra_css"));
         assert_eq!(lf_map["unknown_key"], 42);
 
+        // Saving unrelated LookAndFeel changes preserves an unparseable search_and_replace.py.
+        fs::write(
+            conv.join("search_and_replace.py"),
+            b"json:{\"search_replace\": \"not-valid-json\"}",
+        )
+        .unwrap();
+        let mut with_bad_sr = Defaults::load().unwrap();
+        with_bad_sr.look_and_feel.optimize_epub = true;
+        with_bad_sr.save().unwrap();
+        let sr_after =
+            decode_recommendations(&fs::read(conv.join("search_and_replace.py")).unwrap()).unwrap();
+        assert_eq!(sr_after["search_replace"], "not-valid-json");
+        assert!(Defaults::load().unwrap().look_and_feel.optimize_epub);
+
         // SearchAndReplace serializes None sr1_search/sr1_replace as empty strings.
         let sr = SearchAndReplace {
             sr1_search: Some("old".into()),
@@ -805,18 +818,18 @@ mod tests {
         fs::create_dir_all(&conv).unwrap();
         fs::write(
             conv.join("pdf_output.py"),
-            b"json:{\"paper_size\": \"a4\", \"pdf_page_margin_left\": 36.0, \"pdf_page_margin_right\": 48.0, \"pdf_page_margin_top\": 72.0, \"pdf_page_margin_bottom\": 60.0, \"pdf_default_font_size\": 11.0}",
+            b"json:{\"paper_size\": \"a4\", \"custom_size\": \"\", \"pdf_page_margin_left\": 36.0, \"pdf_page_margin_right\": 48.0, \"pdf_page_margin_top\": 72.0, \"pdf_page_margin_bottom\": 60.0, \"pdf_default_font_size\": 11.0}",
         )
         .unwrap();
 
-        // Changing ONLY font size must keep paper_size="a4" and all 4 distinct per-side margins.
+        // Changing ONLY font size must keep paper_size="a4" (even with empty custom_size) and all 4 per-side margins.
         let mut pdf = PdfOutput::load().unwrap();
         assert_eq!(pdf.pdf_margin, Some(54.0));
         pdf.pdf_font_size = Some(13.0);
         pdf.save().unwrap();
         let raw = decode_recommendations(&fs::read(conv.join("pdf_output.py")).unwrap()).unwrap();
         assert_eq!(raw["paper_size"], "a4");
-        assert!(!raw.contains_key("custom_size"));
+        assert_eq!(raw["custom_size"], "");
         assert_eq!(raw["pdf_page_margin_left"], 36.0);
         assert_eq!(raw["pdf_page_margin_right"], 48.0);
         assert_eq!(raw["pdf_page_margin_top"], 72.0);

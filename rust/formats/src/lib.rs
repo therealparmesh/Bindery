@@ -466,66 +466,38 @@ fn try_open_huff_mobi(path: &Path) -> Result<Option<Book>, String> {
 
 pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
     let open_err = |e: EbookError| format!("Could not open {}: {e}", path.display());
+    let read_bytes =
+        || fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()));
     let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("eBook");
-    if ext == "fbz" {
-        const FBZ_LIMIT: u64 = 64 * 1024 * 1024;
-        let mut archive = zip::ZipArchive::new(
-            fs::File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?,
-        )
-        .map_err(|e| format!("Invalid FBZ archive {}: {e}", path.display()))?;
-        let mut fb2_name = None;
-        for i in 0..archive.len() {
-            let entry = archive.by_index(i).map_err(|e| e.to_string())?;
-            if entry.is_dir() {
-                continue;
-            }
-            let name = entry.name().map_err(|e| e.to_string())?;
-            let lower = name.to_ascii_lowercase();
-            let leaf = name.rsplit('/').next().unwrap_or(name.as_ref());
-            if lower.ends_with(".fb2") && !lower.starts_with("__macosx/") && !leaf.starts_with("._")
-            {
-                fb2_name = Some(name.into_owned());
-                break;
-            }
+    match ext {
+        "fbz" => {
+            const FBZ_LIMIT: u64 = 64 * 1024 * 1024;
+            let mut archive = zip::ZipArchive::new(
+                fs::File::open(path)
+                    .map_err(|e| format!("Could not open {}: {e}", path.display()))?,
+            )
+            .map_err(|e| format!("Invalid FBZ archive {}: {e}", path.display()))?;
+            let name = fb2_metadata::find_fbz_entry(&mut archive, true)?
+                .ok_or_else(|| format!("No .fb2 entry found in {}", path.display()))?;
+            let bytes = metadata::entry(&mut archive, &name, FBZ_LIMIT)?;
+            Fb2Book::parse(&bytes).map_err(open_err)
         }
-        let name = fb2_name.ok_or_else(|| format!("No .fb2 entry found in {}", path.display()))?;
-        let bytes = metadata::entry(&mut archive, &name, FBZ_LIMIT)?;
-        return Fb2Book::parse(&bytes).map_err(open_err);
+        "fb2" => Fb2Book::parse(&read_bytes()?).map_err(open_err),
+        "cbz" => CbzBook::parse(&read_bytes()?, title).map_err(open_err),
+        "md" | "markdown" => TxtBook::parse(&read_bytes()?, title, true).map_err(open_err),
+        "txt" | "text" => TxtBook::parse(&read_bytes()?, title, false).map_err(open_err),
+        "htm" | "html" | "shtm" | "shtml" | "xhtm" | "xhtml" => {
+            ebook_rs::formats::parse_html(&read_bytes()?, title).map_err(open_err)
+        }
+        "azw4" => open_azw4(path),
+        "mobi" | "azw" | "azw3" | "prc" | "pobi" => {
+            if let Some(book) = try_open_huff_mobi(path)? {
+                return Ok(book);
+            }
+            Book::from_file(path).map_err(open_err)
+        }
+        _ => Book::from_file(path).map_err(open_err),
     }
-    if ext == "fb2" {
-        let bytes =
-            fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
-        return Fb2Book::parse(&bytes).map_err(open_err);
-    }
-    if ext == "cbz" {
-        let bytes =
-            fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
-        return CbzBook::parse(&bytes, title).map_err(open_err);
-    }
-    if matches!(ext, "md" | "markdown") {
-        let bytes =
-            fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
-        return TxtBook::parse(&bytes, title, true).map_err(open_err);
-    }
-    if matches!(ext, "txt" | "text") {
-        let bytes =
-            fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
-        return TxtBook::parse(&bytes, title, false).map_err(open_err);
-    }
-    if matches!(ext, "htm" | "html" | "shtm" | "shtml" | "xhtm" | "xhtml") {
-        let bytes =
-            fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
-        return ebook_rs::formats::parse_html(&bytes, title).map_err(open_err);
-    }
-    if ext == "azw4" {
-        return open_azw4(path);
-    }
-    if matches!(ext, "mobi" | "azw" | "azw3" | "prc" | "pobi")
-        && let Some(book) = try_open_huff_mobi(path)?
-    {
-        return Ok(book);
-    }
-    Book::from_file(path).map_err(open_err)
 }
 
 fn export_oeb_atomic(book: &Book, destination: &Path) -> Result<(), String> {
@@ -691,23 +663,29 @@ impl BookTransform for EnsureHeadTransform {
 
     fn transform(&self, book: &mut Book) -> Result<(), EbookError> {
         static SELF_CLOSING_HEAD: std::sync::LazyLock<regex::Regex> =
-            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)<head\s*/>").unwrap());
-        static UPPER_CLOSE_HEAD: std::sync::LazyLock<regex::Regex> =
-            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)</head>").unwrap());
+            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)<head((?:\s+[^>]*)?)/>").unwrap());
+        static OPEN_HEAD: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)<head((?:\s+[^>]*)?)>").unwrap());
+        static CLOSE_HEAD: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)</head\s*>").unwrap());
         static OPEN_HTML: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)<html\b[^>]*>").unwrap());
+        static PREAMBLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?is)^(?:\s|<!--.*?-->|<\?.*?\?>|<!DOCTYPE\b[^>]*>)*").unwrap()
+        });
+        static STARTS_BODY: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^<body\b").unwrap());
         for sec in book.sections_mut() {
             if sec.raw_html.contains("</head>") {
                 continue;
             }
             let updated = if SELF_CLOSING_HEAD.is_match(&sec.raw_html) {
                 SELF_CLOSING_HEAD
-                    .replace(&sec.raw_html, "<head></head>")
+                    .replace(&sec.raw_html, "<head$1></head>")
                     .into_owned()
-            } else if UPPER_CLOSE_HEAD.is_match(&sec.raw_html) {
-                UPPER_CLOSE_HEAD
-                    .replace_all(&sec.raw_html, "</head>")
-                    .into_owned()
+            } else if CLOSE_HEAD.is_match(&sec.raw_html) {
+                let normalized = OPEN_HEAD.replace_all(&sec.raw_html, "<head$1>");
+                CLOSE_HEAD.replace_all(&normalized, "</head>").into_owned()
             } else if let Some(m) = OPEN_HTML.find(&sec.raw_html) {
                 let mut out = String::with_capacity(sec.raw_html.len() + 13);
                 out.push_str(&sec.raw_html[..m.end()]);
@@ -715,10 +693,17 @@ impl BookTransform for EnsureHeadTransform {
                 out.push_str(&sec.raw_html[m.end()..]);
                 out
             } else {
-                format!(
-                    "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body>{}</body></html>",
-                    sec.raw_html
-                )
+                let split = PREAMBLE.find(&sec.raw_html).map_or(0, |m| m.end());
+                let (preamble, rest) = sec.raw_html.split_at(split);
+                if STARTS_BODY.is_match(rest) {
+                    format!(
+                        "{preamble}<html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head>{rest}</html>"
+                    )
+                } else {
+                    format!(
+                        "{preamble}<html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body>{rest}</body></html>"
+                    )
+                }
             };
             sec.raw_html = updated.clone();
             sec.processed_html = updated;
@@ -825,9 +810,12 @@ pub fn convert_with_options(
     } else {
         ebook_rs_export_format(output)
     };
-    let bytes = book
-        .export_format_bytes_with_pipeline(export_fmt, &conv_opts, &pipeline)
-        .map_err(|e| e.to_string())?;
+    let bytes = if pipeline.is_empty() {
+        book.export_format_bytes_with_options(export_fmt, &conv_opts)
+    } else {
+        book.export_format_bytes_with_pipeline(export_fmt, &conv_opts, &pipeline)
+    }
+    .map_err(|e| e.to_string())?;
     if output == "oeb" {
         return extract_oeb_zip_atomic(&bytes, destination);
     }
