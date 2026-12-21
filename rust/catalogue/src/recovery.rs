@@ -35,7 +35,13 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
         .duration_since(UNIX_EPOCH)?
         .as_secs_f64();
     let xml = bindery_formats::read_opf_text(file)?;
-    let doc = Document::parse(&xml)?;
+    let doc = Document::parse_with_options(
+        &xml,
+        bindery_formats::xml::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        },
+    )?;
     let mi = doc
         .root_element()
         .children()

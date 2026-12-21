@@ -36,7 +36,7 @@ Not supported: Sony LRF/LRX, Amazon Topaz (`tpz`/`azw1`), and Python news recipe
 
 ## Engine Capabilities
 
-- **Conversion:** Supports smart typography, paragraph-spacing removal (empty-paragraph stripping plus CSS margin collapse), regex search-and-replace (including Python-style `\1` and `\g<name>` backreferences), custom CSS, EPUB optimization, lossless KEPUB-to-EPUB stripping, `.fbz`/`.azw4`/HUFF-CDIC MOBI unwrapping, and atomic writes via a sibling temporary file.
+- **Conversion:** Supports smart typography, paragraph-spacing removal (empty-paragraph stripping plus CSS margin collapse), regex search-and-replace (including Python-style `\1` and `\g<name>` backreferences), custom CSS, EPUB optimization, lossless in-place EPUB↔KEPUB instrumentation/stripping, `.fbz`/`.azw4`/HUFF-CDIC MOBI unwrapping, and atomic writes via a sibling temporary file.
 - **OEB exports** use a folder. Choose a new folder if you added files to an earlier export. Bindery refuses to replace a folder that contains files outside its package manifest.
 - **Metadata preservation:** Library conversions pass title, authors, and cover into `ebook-rs`, then run Bindery's metadata writer on writable outputs so series, publisher, tags, languages, dates, comments, ratings, identifiers, sort fields, and custom columns match the library.
 - **Kobo KEPUB and CSS on send:** Injects CSS in place for existing EPUB/KEPUB archives to avoid re-serialization, converts EPUB to KEPUB when configured, and applies library metadata and plugboards to the transferred copy.

@@ -672,9 +672,10 @@ pub fn epub_has_encrypted_content(path: &Path) -> Result<bool, String> {
                     .take(8192)
                     .read_to_end(&mut prefix)
                     .map_err(|e| e.to_string())?;
-                if ![b"<?xml".as_slice(), b"<html", b"koboSpan"]
+                let lower = prefix.to_ascii_lowercase();
+                if ![b"<?xml".as_slice(), b"<!doctype", b"<html", b"kobospan"]
                     .iter()
-                    .any(|s| prefix.windows(s.len()).any(|w| w == *s))
+                    .any(|s| lower.windows(s.len()).any(|w| w == *s))
                 {
                     return Ok(true);
                 }

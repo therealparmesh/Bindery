@@ -29,7 +29,7 @@ mod rtf_metadata;
 mod search_text;
 
 pub use edit::{edit_epub, join_authors, split_authors, split_identifier_pairs};
-pub use kepub::unkepubify_staged;
+pub use kepub::{kepubify_staged, unkepubify_staged};
 pub use metadata::{
     BookMetadata, epub_has_encrypted_content, opf_metadata as metadata_from_opf_node,
     package_path as epub_package_path, read_metadata, read_opf_metadata, read_opf_text,
@@ -444,6 +444,9 @@ fn try_open_huff_mobi(path: &Path) -> Result<Option<Book>, String> {
     // Rebuild an in-memory uncompressed BOOKMOBI so ebook-rs preserves EXTH, images, and TOC.
     let mut new_rec0 = rec0.to_vec();
     new_rec0[0..2].copy_from_slice(&1u16.to_be_bytes());
+    if let Ok(unpacked_u32) = u32::try_from(total_unpacked) {
+        new_rec0[4..8].copy_from_slice(&unpacked_u32.to_be_bytes());
+    }
     if has_flags {
         new_rec0[242..244].copy_from_slice(&0u16.to_be_bytes());
     }
@@ -683,6 +686,16 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
             Ok(())
         });
     }
+    if input == "epub" && output == "kepub" {
+        let dir =
+            tempfile::tempdir_in(destination_parent(destination)).map_err(|e| e.to_string())?;
+        let staged = dir.path().join("book.kepub.epub");
+        fs::copy(source, &staged).map_err(|e| e.to_string())?;
+        if kepub::kepubify_staged(&staged).is_ok() {
+            fs::rename(&staged, destination).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    }
     if input == "kepub" && output == "epub" {
         let dir =
             tempfile::tempdir_in(destination_parent(destination)).map_err(|e| e.to_string())?;
@@ -727,6 +740,38 @@ pub fn convert_with_options(
     let (input, output) = validate_conversion_formats(source, destination)?;
     if matches!(input.as_str(), "epub" | "kepub") {
         metadata::check_epub_content(source)?;
+    }
+    let no_transforms = !opts.smarten_punctuation
+        && !opts.remove_paragraph_spacing
+        && opts.search_replace.is_empty()
+        && opts
+            .extra_css
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        && !opts.optimize_epub;
+    if input == "epub" && output == "kepub" && no_transforms {
+        let dir =
+            tempfile::tempdir_in(destination_parent(destination)).map_err(|e| e.to_string())?;
+        let staged = dir.path().join("book.kepub.epub");
+        fs::copy(source, &staged).map_err(|e| e.to_string())?;
+        if kepub::kepubify_staged(&staged).is_ok() {
+            let mut fields = BTreeMap::new();
+            if let Some(title) = opts.title.as_deref() {
+                fields.insert("title".into(), title.to_owned());
+            }
+            if let Some(author) = opts.author.as_deref() {
+                fields.insert("authors".into(), author.to_owned());
+            }
+            let cover = opts
+                .cover_image
+                .as_ref()
+                .map(|(bytes, _)| Some(bytes.as_slice()));
+            if (fields.is_empty() && cover.is_none()) || edit_epub(&staged, &fields, cover).is_ok()
+            {
+                fs::rename(&staged, destination).map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+        }
     }
     let staged_kepub = if input == "kepub" && output != "kepub" {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;

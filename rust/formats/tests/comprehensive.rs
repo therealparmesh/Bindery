@@ -1303,3 +1303,58 @@ fn dual_mobi_read_uses_kf8_utf8_and_cover_fallback() {
     assert_eq!(meta.publisher.as_deref(), Some("KF8 Press"));
     assert_eq!(meta.cover.as_deref(), Some(cover.as_slice()));
 }
+
+#[test]
+fn fb2_preserves_png_cover_verbatim_with_dtd_and_odt_preserves_meta_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut png = Vec::new();
+    let img = image::RgbImage::from_pixel(4, 4, image::Rgb([12, 34, 56]));
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+
+    let fb2 = dir.path().join("book.fb2");
+    fs::write(
+        &fb2,
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+            "<!DOCTYPE FictionBook>",
+            "<FictionBook xmlns=\"http://www.gribuser.ru/xml/fictionbook/2.0\">",
+            "<description><title-info><book-title>Before</book-title></title-info></description>",
+            "<body><section><p>Prose</p></section></body></FictionBook>"
+        ),
+    )
+    .unwrap();
+    edit_metadata(&fb2, &fields(&[("title", "After")]), Some(Some(&png))).unwrap();
+    let fb2_xml = fs::read_to_string(&fb2).unwrap();
+    assert!(fb2_xml.contains("content-type=\"image/png\""));
+    let meta = read_metadata(&fb2).unwrap();
+    assert_eq!(meta.title, "After");
+    assert_eq!(meta.cover.as_deref(), Some(png.as_slice()));
+
+    let odt = dir.path().join("commented.odt");
+    {
+        let mut z = zip::ZipWriter::new(fs::File::create(&odt).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("meta.xml", o).unwrap();
+        z.write_all(concat!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+            "<office:document-meta xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" ",
+            "xmlns:meta=\"urn:oasis:names:tc:opendocument:xmlns:meta:1.0\" ",
+            "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" office:version=\"1.3\">",
+            "<office:meta><!-- keep this note --><dc:title>Old</dc:title></office:meta>",
+            "</office:document-meta>"
+        ).as_bytes())
+        .unwrap();
+        z.finish().unwrap();
+    }
+    edit_metadata(&odt, &fields(&[("title", "New")]), None).unwrap();
+    let mut z = zip::ZipArchive::new(fs::File::open(&odt).unwrap()).unwrap();
+    let mut meta_xml = String::new();
+    std::io::Read::read_to_string(&mut z.by_name("meta.xml").unwrap(), &mut meta_xml).unwrap();
+    assert!(
+        meta_xml.contains("<!-- keep this note -->"),
+        "expected XML comment preserved in ODT meta.xml: {meta_xml}"
+    );
+    assert_eq!(read_metadata(&odt).unwrap().title, "New");
+}

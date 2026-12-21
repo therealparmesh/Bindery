@@ -1,6 +1,6 @@
 //! Edit FictionBook's description and referenced artwork without serializing its prose.
 use crate::escape_xml_text as xml_escape;
-use crate::metadata::{BookMetadata, decode_xml, save_edited};
+use crate::metadata::{BookMetadata, decode_xml, parse_xml_dtd, save_edited};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use roxmltree::{Document, Node};
 use std::{
@@ -82,7 +82,7 @@ fn cover_id<'a>(ti: Node<'a, 'a>) -> Option<&'a str> {
 pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
     let (bytes, _) = input(path)?;
     let (xml, _) = decode_xml(&bytes, "FictionBook")?;
-    let doc = Document::parse(&xml).map_err(err)?;
+    let doc = parse_xml_dtd(&xml).map_err(err)?;
     let r = root(&doc)?;
     let mut m = BookMetadata::default();
     let desc = child(r, "description");
@@ -220,7 +220,7 @@ impl Change<'_> {
         for (r, v) in self.edits.into_iter().rev() {
             xml.replace_range(r, &v);
         }
-        Document::parse(&xml).map_err(err)?;
+        parse_xml_dtd(&xml).map_err(err)?;
         Ok(xml)
     }
 }
@@ -277,7 +277,7 @@ pub(crate) fn edit(
     }
     let (bytes, wrapped) = input(path)?;
     let (xml, encoding) = decode_xml(&bytes, "FictionBook")?;
-    let doc = Document::parse(&xml).map_err(err)?;
+    let doc = parse_xml_dtd(&xml).map_err(err)?;
     let r = root(&doc)?;
     let ns = r.tag_name().namespace().unwrap_or("");
     let desc = child(r, "description");
@@ -442,20 +442,22 @@ pub(crate) fn edit(
             }
         }
     } else if let Some(Some(image)) = cover {
-        let a = if matches!(image::guess_format(image), Ok(image::ImageFormat::Jpeg)) {
-            image.to_vec()
-        } else {
-            let mut v = Vec::new();
-            let img = image::load_from_memory(image).map_err(err)?.to_rgb8();
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut v, 90)
-                .encode_image(&img)
-                .map_err(err)?;
-            v
+        let (encoded_bytes, content_type, default_ext) = match image::guess_format(image) {
+            Ok(image::ImageFormat::Jpeg) => (image.to_vec(), "image/jpeg", "jpg"),
+            Ok(image::ImageFormat::Png) => (image.to_vec(), "image/png", "png"),
+            _ => {
+                let mut v = Vec::new();
+                let img = image::load_from_memory(image).map_err(err)?.to_rgb8();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut v, 90)
+                    .encode_image(&img)
+                    .map_err(err)?;
+                (v, "image/jpeg", "jpg")
+            }
         };
         let mut id = ti.and_then(cover_id).unwrap_or_default().to_owned();
         if id.is_empty() {
             id = (0..)
-                .map(|i| format!("calibre-cover-{i}.jpg"))
+                .map(|i| format!("calibre-cover-{i}.{default_ext}"))
                 .find(|id| !r.descendants().any(|v| v.attribute("id") == Some(id)))
                 .unwrap();
         }
@@ -467,10 +469,10 @@ pub(crate) fn edit(
         replaced_ti_tags.push("coverpage");
         new_ti_items.push(("coverpage", tag("coverpage", &image, ns)));
         let bin = format!(
-            "<binary xmlns=\"{}\" id=\"{}\" content-type=\"image/jpeg\">{}</binary>",
+            "<binary xmlns=\"{}\" id=\"{}\" content-type=\"{content_type}\">{}</binary>",
             xml_escape(ns),
             xml_escape(&id),
-            STANDARD.encode(a)
+            STANDARD.encode(encoded_bytes)
         );
         if let Some(old) = named(r, "binary").find(|n| n.attribute("id") == Some(&id)) {
             changes.edits.push((old.range(), bin));

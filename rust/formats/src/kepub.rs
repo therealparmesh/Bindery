@@ -1,4 +1,4 @@
-//! Undo Kobo renderer additions on the private copy of a sideloaded book.
+//! Lossless Kobo KEPUB instrumentation and stripping on a staged EPUB copy.
 use crate::metadata::{
     epub_has_encrypted_content, package_path, parse_xml_dtd, resolve, save_edited, xml_source,
 };
@@ -195,6 +195,334 @@ fn clean_package(
     Ok(without_ranges(src, cuts))
 }
 
+fn is_xhtml_node(n: Node<'_, '_>) -> bool {
+    n.is_element()
+        && matches!(
+            n.tag_name().namespace(),
+            None | Some("http://www.w3.org/1999/xhtml")
+        )
+}
+
+fn is_skip_container(tag: &str) -> bool {
+    matches!(
+        tag,
+        "script"
+            | "style"
+            | "pre"
+            | "code"
+            | "svg"
+            | "math"
+            | "textarea"
+            | "title"
+            | "rt"
+            | "rp"
+            | "option"
+            | "noscript"
+    )
+}
+
+fn is_block_container(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "li"
+            | "blockquote"
+            | "dt"
+            | "dd"
+            | "figcaption"
+            | "caption"
+            | "td"
+            | "th"
+    )
+}
+
+fn tag_prefix<'a>(src: &'a str, n: Node<'_, '_>) -> Option<&'a str> {
+    let raw = &src[n.range()];
+    let name = raw
+        .strip_prefix('<')?
+        .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
+        .next()?;
+    name.split_once(':').map(|(prefix, _)| prefix)
+}
+
+fn qualified(prefix: Option<&str>, local: &str) -> String {
+    match prefix {
+        Some(p) if !p.is_empty() => format!("{p}:{local}"),
+        _ => local.to_owned(),
+    }
+}
+
+/// Split raw XML text content into sentence slices while preserving original
+/// entity spellings and byte-for-byte text content.
+fn split_sentence_slices(raw: &str) -> Vec<&str> {
+    let mut slices = Vec::new();
+    let mut start = 0usize;
+    let mut chars = raw.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        let is_ender = matches!(ch, '.' | '!' | '?' | '。' | '！' | '？' | '…');
+        if !is_ender {
+            continue;
+        }
+        // Keep closing quotes/brackets attached to the sentence.
+        let mut end = idx + ch.len_utf8();
+        while let Some(&(next_idx, next_ch)) = chars.peek() {
+            if matches!(
+                next_ch,
+                '"' | '\'' | ')' | ']' | '»' | '”' | '’' | '」' | '』'
+            ) {
+                end = next_idx + next_ch.len_utf8();
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let mut split_at = None;
+        if let Some(&(_, next_ch)) = chars.peek() {
+            if next_ch.is_whitespace() {
+                // Include trailing whitespace with the preceding sentence, matching Kobo spans.
+                while let Some(&(ws_idx, ws_ch)) = chars.peek() {
+                    if ws_ch.is_whitespace() {
+                        end = ws_idx + ws_ch.len_utf8();
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if end < raw.len() {
+                    split_at = Some(end);
+                }
+            } else if matches!(ch, '。' | '！' | '？') && end < raw.len() {
+                split_at = Some(end);
+            }
+        }
+        if let Some(at) = split_at {
+            slices.push(&raw[start..at]);
+            start = at;
+        }
+    }
+    if start < raw.len() {
+        slices.push(&raw[start..]);
+    }
+    slices
+}
+
+fn collect_span_edits(
+    node: Node<'_, '_>,
+    src: &str,
+    span_tag: &str,
+    para_idx: &mut usize,
+    sent_idx: &mut usize,
+    edits: &mut Vec<(Range<usize>, String)>,
+) {
+    for child in node.children() {
+        if child.is_text() {
+            let range = child.range();
+            let raw = &src[range.clone()];
+            if raw.trim().is_empty() || raw.starts_with("<![CDATA[") {
+                continue;
+            }
+            if *para_idx == 0 {
+                *para_idx = 1;
+                *sent_idx = 0;
+            }
+            let mut wrapped = String::with_capacity(raw.len() + 64);
+            for piece in split_sentence_slices(raw) {
+                if piece.trim().is_empty() {
+                    wrapped.push_str(piece);
+                } else {
+                    *sent_idx += 1;
+                    wrapped.push('<');
+                    wrapped.push_str(span_tag);
+                    wrapped.push_str(" class=\"koboSpan\" id=\"kobo.");
+                    wrapped.push_str(&para_idx.to_string());
+                    wrapped.push('.');
+                    wrapped.push_str(&sent_idx.to_string());
+                    wrapped.push_str("\">");
+                    wrapped.push_str(piece);
+                    wrapped.push_str("</");
+                    wrapped.push_str(span_tag);
+                    wrapped.push('>');
+                }
+            }
+            edits.push((range, wrapped));
+            continue;
+        }
+        if !child.is_element() {
+            continue;
+        }
+        let name = child.tag_name().name();
+        if is_skip_container(name) {
+            continue;
+        }
+        if is_xhtml_node(child)
+            && (is_block_container(name)
+                || (name == "div"
+                    && child
+                        .children()
+                        .any(|c| c.is_text() && !src[c.range()].trim().is_empty())))
+        {
+            *para_idx += 1;
+            *sent_idx = 0;
+            collect_span_edits(child, src, span_tag, para_idx, sent_idx, edits);
+        } else {
+            collect_span_edits(child, src, span_tag, para_idx, sent_idx, edits);
+        }
+    }
+}
+
+fn instrument_html(src: &str) -> Result<String, String> {
+    let doc = parse_xml_dtd(src).map_err(|e| e.to_string())?;
+    if doc.descendants().any(|n| {
+        is_xhtml_node(n)
+            && ((n.tag_name().name() == "div" && n.attribute("id") == Some("book-columns"))
+                || (n.tag_name().name() == "span"
+                    && n.attribute("class") == Some("koboSpan")
+                    && n.attribute("id").is_some_and(|id| id.starts_with("kobo."))))
+    }) {
+        return Ok(src.to_owned());
+    }
+    let Some(body) = doc
+        .descendants()
+        .find(|n| is_xhtml_node(*n) && n.tag_name().name() == "body")
+    else {
+        return Ok(src.to_owned());
+    };
+    let range = body.range();
+    if src[range.clone()].ends_with("/>") {
+        return Ok(src.to_owned());
+    }
+    let after_attrs = body
+        .attributes()
+        .next_back()
+        .map_or(range.start, |a| a.range().end);
+    let Some(open_rel) = src[after_attrs..range.end].find('>') else {
+        return Ok(src.to_owned());
+    };
+    let content_start = after_attrs + open_rel + 1;
+    let Some(close_rel) = src[content_start..range.end].rfind("</") else {
+        return Ok(src.to_owned());
+    };
+    let content_end = content_start + close_rel;
+
+    let prefix = tag_prefix(src, body);
+    let div_tag = qualified(prefix, "div");
+    let span_tag = qualified(prefix, "span");
+
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    let mut para_idx = 0usize;
+    let mut sent_idx = 0usize;
+    collect_span_edits(
+        body,
+        src,
+        &span_tag,
+        &mut para_idx,
+        &mut sent_idx,
+        &mut edits,
+    );
+    edits.push((
+        content_start..content_start,
+        format!("<{div_tag} id=\"book-columns\"><{div_tag} id=\"book-inner\">"),
+    ));
+    edits.push((
+        content_end..content_end,
+        format!("</{div_tag}></{div_tag}>"),
+    ));
+
+    edits.sort_by_key(|(r, _)| (r.start, r.end));
+    let mut out = src.to_owned();
+    let mut before = out.len();
+    for (r, replacement) in edits.into_iter().rev() {
+        if r.end > before {
+            return Err("Overlapping KEPUB span edits".into());
+        }
+        before = r.start;
+        out.replace_range(r, &replacement);
+    }
+    parse_xml_dtd(&out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+fn spine_chapters(src: &str, package: &str) -> Result<HashSet<String>, String> {
+    let doc = parse_xml_dtd(src).map_err(|e| e.to_string())?;
+    let mut manifest = HashMap::new();
+    for item in doc.descendants().filter(|n| n.has_tag_name("item")) {
+        let Some(id) = item.attribute("id") else {
+            continue;
+        };
+        let Some(path) = item.attribute("href").and_then(|h| resolve(package, h)) else {
+            continue;
+        };
+        let mime = item.attribute("media-type").unwrap_or_default();
+        let is_nav = item
+            .attribute("properties")
+            .is_some_and(|p| p.split_whitespace().any(|tok| tok == "nav"));
+        if matches!(mime, "application/xhtml+xml" | "text/html") && !is_nav {
+            manifest.insert(id, path);
+        }
+    }
+    let mut chapters = HashSet::new();
+    for itemref in doc.descendants().filter(|n| n.has_tag_name("itemref")) {
+        if let Some(idref) = itemref.attribute("idref")
+            && let Some(path) = manifest.get(idref)
+        {
+            chapters.insert(path.clone());
+        }
+    }
+    Ok(chapters)
+}
+
+/// Losslessly instrument a staged EPUB copy with Kobo `#book-columns` /
+/// `#book-inner` wrappers and `koboSpan` sentence spans while copying OPF,
+/// `toc.ncx`, `nav.xhtml`, CSS, fonts, and images byte-for-byte.
+pub fn kepubify_staged(path: &Path) -> Result<(), String> {
+    if epub_has_encrypted_content(path)? {
+        return Err("This EPUB has encrypted content and cannot be converted.".into());
+    }
+    let mut archive =
+        ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let package = package_path(&mut archive)?;
+    let (opf_src, _) = xml_source(&mut archive, &package)?;
+    let chapters = spine_chapters(&opf_src, &package)?;
+    if chapters.is_empty() {
+        return Err("EPUB has no spine chapters to instrument".into());
+    }
+    save_edited(path, move |out| {
+        let mut writer = ZipWriter::new(out);
+        for i in 0..archive.len() {
+            let name = archive
+                .by_index(i)
+                .map_err(|e| e.to_string())?
+                .name()
+                .map_err(|e| e.to_string())?
+                .into_owned();
+            let data = if chapters.contains(&name) {
+                let (text, codec) = xml_source(&mut archive, &name)?;
+                let instrumented = instrument_html(&text).map_err(|e| format!("{name}: {e}"))?;
+                (instrumented != text).then(|| codec.encode(&instrumented))
+            } else {
+                None
+            };
+            let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            if let Some(bytes) = data {
+                writer
+                    .start_file(name, entry.options())
+                    .map_err(|e| e.to_string())?;
+                writer.write_all(&bytes).map_err(|e| e.to_string())?;
+            } else {
+                writer.raw_copy_file(entry).map_err(|e| e.to_string())?;
+            }
+        }
+        writer.finish().map_err(|e| e.to_string())?;
+        drop(archive);
+        Ok(())
+    })
+}
+
 /// Caller supplies a staged copy. Encrypted books pass through unmodified.
 /// Replace the copy only after the entire output archive has been finalized.
 pub fn unkepubify_staged(path: &Path) -> Result<(), String> {
@@ -389,5 +717,79 @@ mod tests {
         drop(zip);
         drop(temp_path);
         assert!(!bare.exists());
+    }
+
+    #[test]
+    fn kepubify_preserves_assets_toc_ncx_and_roundtrips_byte_for_byte_with_unkepubify() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("publisher.kepub.epub");
+        let chapter = concat!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n",
+            "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.1//EN\" \"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd\">\n",
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Ch 1</title></head>",
+            "<body><p>First sentence. Second &amp; final! </p>",
+            "<pre>keep. untouched.</pre>",
+            "<p><![CDATA[raw <cdata>.]]></p></body></html>"
+        );
+        let opf = concat!(
+            "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"2.0\">",
+            "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>Book</dc:title></metadata>",
+            "<manifest>",
+            "<item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>",
+            "<item id=\"ch1\" href=\"ch1.xhtml\" media-type=\"application/xhtml+xml\"/>",
+            "<item id=\"font\" href=\"font.ttf\" media-type=\"font/ttf\"/>",
+            "</manifest>",
+            "<spine toc=\"ncx\"><itemref idref=\"ch1\"/></spine>",
+            "</package>"
+        );
+        let ncx = "<ncx><navMap><navPoint id=\"n1\"><navLabel><text>Ch 1</text></navLabel><content src=\"ch1.xhtml\"/></navPoint></navMap></ncx>";
+        let font = b"\x00\x01\x00\x00FAKEFONTBYTES";
+        {
+            let mut z = ZipWriter::new(File::create(&path).unwrap());
+            let o = SimpleFileOptions::default();
+            for (name, body) in [
+                ("mimetype", b"application/epub+zip".as_slice()),
+                (
+                    "META-INF/container.xml",
+                    br#"<container><rootfile full-path="OPS/content.opf"/></container>"#,
+                ),
+                ("OPS/content.opf", opf.as_bytes()),
+                ("OPS/toc.ncx", ncx.as_bytes()),
+                ("OPS/ch1.xhtml", chapter.as_bytes()),
+                ("OPS/font.ttf", font.as_slice()),
+            ] {
+                z.start_file(name, o).unwrap();
+                z.write_all(body).unwrap();
+            }
+            z.finish().unwrap();
+        }
+
+        kepubify_staged(&path).unwrap();
+        {
+            let mut z = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+            assert_eq!(xml(&mut z, "OPS/content.opf").unwrap(), opf);
+            assert_eq!(xml(&mut z, "OPS/toc.ncx").unwrap(), ncx);
+            let mut fbytes = Vec::new();
+            std::io::Read::read_to_end(&mut z.by_name("OPS/font.ttf").unwrap(), &mut fbytes)
+                .unwrap();
+            assert_eq!(fbytes, font);
+            let ch = xml(&mut z, "OPS/ch1.xhtml").unwrap();
+            assert!(ch.contains("id=\"book-columns\""));
+            assert!(ch.contains("id=\"book-inner\""));
+            assert!(ch.contains("id=\"kobo.1.1\">First sentence. </span>"));
+            assert!(ch.contains("id=\"kobo.1.2\">Second &amp; final! </span>"));
+            assert!(ch.contains("<pre>keep. untouched.</pre>"));
+            assert!(ch.contains("<![CDATA[raw <cdata>.]]>"));
+        }
+
+        // Idempotent when called twice.
+        let after_first = std::fs::read(&path).unwrap();
+        kepubify_staged(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), after_first);
+
+        // Lossless round-trip back to original chapter XHTML.
+        unkepubify_staged(&path).unwrap();
+        let mut z = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        assert_eq!(xml(&mut z, "OPS/ch1.xhtml").unwrap(), chapter);
     }
 }

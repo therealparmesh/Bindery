@@ -118,7 +118,13 @@ impl Overrides {
     }
 
     pub(super) fn inline(&self, html: &str, justify: bool) -> String {
-        let Ok(doc) = bindery_formats::xml::Document::parse(html) else {
+        let Ok(doc) = bindery_formats::xml::Document::parse_with_options(
+            html,
+            bindery_formats::xml::ParsingOptions {
+                allow_dtd: true,
+                ..Default::default()
+            },
+        ) else {
             return html.to_owned();
         };
         let mut out = html.to_owned();
@@ -269,5 +275,19 @@ mod tests {
         assert!(prefs.hyphenation().contains("none !important"));
         prefs.affect_hyphenation = false;
         assert!(prefs.hyphenation().is_empty());
+    }
+
+    #[test]
+    fn inline_handles_xhtml_doctype_declarations() {
+        let html = concat!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+            "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.1//EN\" \"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd\">",
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><style>p{widows:2}</style></head>",
+            "<body><p><span class=\"koboSpan\" id=\"kobo.1.1\"> Hello. </span></p></body></html>"
+        );
+        let rules = Overrides::new("body { widows: 1; }");
+        let out = rules.inline(html, true);
+        assert!(out.contains("-calibre-removed-css-for-kobo-widows:2"));
+        assert!(out.contains(" <span class=\"koboSpan\" id=\"kobo.1.1\">Hello.</span> "));
     }
 }

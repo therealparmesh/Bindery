@@ -302,6 +302,24 @@ fn serialize_node(
                 out.push_str(&esc(t));
             }
         }
+        roxmltree::NodeType::Comment => {
+            if let Some(c) = node.text() {
+                out.push_str("<!--");
+                out.push_str(c);
+                out.push_str("-->");
+            }
+        }
+        roxmltree::NodeType::PI => {
+            if let Some(pi) = node.pi() {
+                out.push_str("<?");
+                out.push_str(pi.target);
+                if let Some(val) = pi.value {
+                    out.push(' ');
+                    out.push_str(val);
+                }
+                out.push_str("?>");
+            }
+        }
         _ => {}
     }
 }
