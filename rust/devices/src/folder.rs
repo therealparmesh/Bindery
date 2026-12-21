@@ -367,6 +367,15 @@ impl TransferBook {
         device: &str,
         format: &str,
     ) -> io::Result<PreparedBook> {
+        let cover_path = self.file.with_file_name("cover.jpg");
+        self.prepared_for_format_with_cover(device, format, &cover_path)
+    }
+    pub(crate) fn prepared_for_format_with_cover(
+        &self,
+        device: &str,
+        format: &str,
+        cover_path: &Path,
+    ) -> io::Result<PreparedBook> {
         let metadata = self.plugboarded(device, format)?;
         let original = |metadata: Value| PreparedBook {
             path: self.file.clone(),
@@ -462,12 +471,11 @@ impl TransferBook {
         }
         // Stock DOCX writes document properties only. For other formats the
         // absence of library artwork leaves the artwork in the ebook intact.
-        let cover = self.file.with_file_name("cover.jpg");
-        let cover = if cover
+        let cover = if cover_path
             .symlink_metadata()
             .is_ok_and(|m| m.file_type().is_file())
         {
-            fs::read(cover).ok()
+            fs::read(cover_path).ok()
         } else {
             None
         };
@@ -2329,8 +2337,9 @@ pub fn send_mounted(
             }
             name.push_str(".kepub.epub");
         }
-        // Re-apply library/plugboard metadata (including Calibre fields such as rating,
-        // identifiers, sort fields, and custom columns) to the converted/styled copy.
+        // Re-apply library/plugboard metadata when Kobo conversion rewrote the OPF,
+        // a kepub-specific plugboard applies, or the pre-conversion copy was skipped
+        // (e.g. a signed EPUB whose signature was stripped during kepubification).
         let pb_format = if (copy.kepub || book.format == "kepub")
             && has_format_plugboard(
                 &book.plugboards,
@@ -2341,17 +2350,19 @@ pub fn send_mounted(
         } else {
             "epub"
         };
-        let pb_dev = profile.plugboard_device(&book.plugboards, pb_format);
-        let mut out_book = book.clone();
-        out_book.file = copy.file();
-        if copy.kepub {
-            out_book.format = "kepub".into();
+        if !copy.opf_preserved || pb_format != book.format || prepared._temporary.is_none() {
+            let pb_dev = profile.plugboard_device(&book.plugboards, pb_format);
+            let mut out_book = book.clone();
+            out_book.file = copy.file();
+            if copy.kepub {
+                out_book.format = "kepub".into();
+            }
+            let pb = out_book.prepared_for_format_with_cover(pb_dev, pb_format, &library_cover)?;
+            if pb.path != copy.file() {
+                fs::copy(&pb.path, copy.file())?;
+            }
+            prepared.metadata = pb.metadata;
         }
-        let pb = out_book.prepared_for_format(pb_dev, pb_format)?;
-        if pb.path != copy.file() {
-            fs::copy(&pb.path, copy.file())?;
-        }
-        prepared.metadata = pb.metadata;
         book.file = copy.file();
     }
     // The Sony index has its own plugboard. Evaluate it against the original

@@ -156,6 +156,9 @@ fn replace_children(
         .rev()
     {
         let r = child.range();
+        if r.start < range.start || r.end > range.end {
+            continue;
+        }
         let mut start = r.start - range.start;
         let end = r.end - range.start;
         let prefix = &body[..start];
@@ -392,5 +395,15 @@ mod tests {
         let repaired2 = fs::read_to_string(&opf_path).unwrap();
         assert!(Document::parse(&repaired2).is_ok());
         assert!(repaired2.contains("Press 2"));
+    }
+
+    #[test]
+    fn export_cover_does_not_panic_on_dtd_entity_guide_reference() {
+        let opf = concat!(
+            "<!DOCTYPE package [ <!ENTITY cov '<reference type=\"cover\" href=\"old.jpg\"/>'> ]>",
+            "<package xmlns=\"http://www.idpf.org/2007/opf\"><metadata/><guide>&cov;</guide></package>"
+        );
+        let updated = export_cover(opf, Some("cover.jpg")).unwrap();
+        assert!(updated.contains("href=\"cover.jpg\""));
     }
 }

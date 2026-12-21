@@ -133,6 +133,35 @@ fn content_type(types: &mut String, target: &str, mime: &str) -> Result<()> {
     )?;
     Ok(())
 }
+fn remove_content_type(types: &mut String, target: &str) -> Result<()> {
+    let name = format!("/{target}");
+    *types = children(
+        types,
+        |n| {
+            n.tag_name().name() == "Override"
+                && n.attribute("PartName")
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&name))
+        },
+        "",
+    )?;
+    Ok(())
+}
+fn rel_references(rels: &str, target: &str) -> Result<bool> {
+    let d = Document::parse(rels).map_err(|e| e.to_string())?;
+    for r in d.root_element().children().filter(|r| r.is_element()) {
+        if r.attribute("TargetMode") == Some("External") {
+            continue;
+        }
+        if let Some(t) = r.attribute("Target")
+            && let Some(resolved) =
+                metadata::resolve(RELS.trim_start_matches("_rels/"), t.trim_start_matches('/'))
+            && resolved == target
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 fn props(
     z: &mut ZipArchive<File>,
     path: &str,
@@ -334,7 +363,9 @@ pub(crate) fn edit(
         relationship(&mut rels, kind, Some(&p))?;
         content_type(&mut types, &p, mime)?;
     }
+    let mut removed_parts = HashSet::new();
     if let Some(cover) = cover {
+        let previous = part(&rels, THUMB)?;
         let name = if let Some(bytes) = cover {
             let (mime, ext, payload) =
                 match image::guess_format(bytes).map_err(|e| e.to_string())? {
@@ -350,7 +381,6 @@ pub(crate) fn edit(
                     }
                     _ => return Err("Choose a JPEG, PNG, GIF, or WebP document thumbnail".into()),
                 };
-            let current = part(&rels, THUMB)?;
             let p = (0..)
                 .map(|i| {
                     if i == 0 {
@@ -359,7 +389,7 @@ pub(crate) fn edit(
                         format!("docProps/calibre-cover-{i}.{ext}")
                     }
                 })
-                .find(|n| z.index_for_name(n).is_none() || current.as_ref() == Some(n))
+                .find(|n| z.index_for_name(n).is_none() || previous.as_ref() == Some(n))
                 .unwrap();
             content_type(&mut types, &p, mime)?;
             changes.insert(p.clone(), payload);
@@ -368,6 +398,13 @@ pub(crate) fn edit(
             None
         };
         relationship(&mut rels, THUMB, name.as_deref())?;
+        if let Some(old) = previous
+            && name.as_deref() != Some(old.as_str())
+            && !rel_references(&rels, &old)?
+        {
+            remove_content_type(&mut types, &old)?;
+            removed_parts.insert(old);
+        }
     }
     if rels != original_rels {
         changes.insert(RELS.into(), re.encode(&rels));
@@ -390,6 +427,9 @@ pub(crate) fn edit(
                 let key = f.name().map_err(|e| e.to_string())?.into_owned();
                 if !seen.insert(key.clone()) {
                     return Err(format!("Duplicate document part {key}"));
+                }
+                if removed_parts.contains(&key) {
+                    continue;
                 }
                 if let Some(bytes) = changes.remove(&key) {
                     writer

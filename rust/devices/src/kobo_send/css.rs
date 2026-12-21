@@ -172,7 +172,7 @@ impl Overrides {
                     if !start.ends_with('>') || !end.starts_with("</") {
                         continue;
                     }
-                    let raw = &html[inner.clone()];
+                    let raw = &html[inner];
                     let trimmed = raw.trim();
                     if !trimmed.is_empty() && raw != trimmed {
                         let before = &raw[..raw.len() - raw.trim_start().len()];
@@ -200,13 +200,16 @@ impl Overrides {
             };
             let content_end = content_start + close_rel;
             let raw = &html[content_start..content_end];
-            if let Some(css) = raw
+            let trimmed = raw.trim();
+            if let Some(css) = trimmed
                 .strip_prefix("<![CDATA[")
                 .and_then(|s| s.strip_suffix("]]>"))
             {
+                let lead = &raw[..raw.len() - raw.trim_start().len()];
+                let trail = &raw[raw.trim_end().len()..];
                 out.replace_range(
                     content_start..content_end,
-                    &format!("<![CDATA[{}]]>", self.apply(css, true)),
+                    &format!("{lead}<![CDATA[{}]]>{trail}", self.apply(css, true)),
                 );
             } else {
                 out.replace_range(content_start..content_end, &self.apply(raw, true));
@@ -347,6 +350,19 @@ mod tests {
         assert!(
             out.contains("-calibre-removed-css-for-kobo-widows: 2"),
             "expected widows disabled inside CDATA-commented style: {out}"
+        );
+
+        // Whitespace-padded <![CDATA[...]]> inside <style> must also disable @page and widows.
+        let padded_cdata = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><style>\n  <![CDATA[\n    @page { margin: 2em; }\n    p { widows: 2; }\n  ]]>\n</style></head><body/></html>";
+        let page_and_widows = Overrides::new("@page { margin: 0; } body { widows: 1; }");
+        let out_padded = page_and_widows.inline(padded_cdata, false);
+        assert!(
+            out_padded.contains("/* calibre-removed-css-for-kobo: @page { margin: 2em; } */"),
+            "expected @page disabled inside padded CDATA style: {out_padded}"
+        );
+        assert!(
+            out_padded.contains("-calibre-removed-css-for-kobo-widows: 2"),
+            "expected widows disabled inside padded CDATA style: {out_padded}"
         );
     }
 }

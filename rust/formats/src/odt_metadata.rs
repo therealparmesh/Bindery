@@ -515,6 +515,7 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
         }
     }
     if let Some(v) = fields.get("identifiers") {
+        remove_tags.push((DCNS, "identifier"));
         remove_um.push("opf.identifiers");
         let mut map = BTreeMap::new();
         for (k, val) in crate::edit::split_identifier_pairs(v)? {
@@ -720,30 +721,39 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(),
 
     save_edited(path, move |out_file| {
         let mut writer = ZipWriter::new(out_file);
+        writer
+            .set_raw_comment(zip.comment().to_vec().into_boxed_slice())
+            .map_err(|e| e.to_string())?;
+        let mut wrote_meta = false;
         for i in 0..zip.len() {
             let item = zip.by_index(i).map_err(|e| e.to_string())?;
             let name = item.name().map_err(|e| e.to_string())?.into_owned();
             if name == "meta.xml" {
+                wrote_meta = true;
+                writer
+                    .start_file("meta.xml", item.options())
+                    .map_err(|e| e.to_string())?;
+                writer.write_all(&updated_meta).map_err(|e| e.to_string())?;
                 continue;
             }
             if name == "META-INF/manifest.xml"
                 && let Some(new_manifest) = &manifest_replacement
             {
-                let opts =
-                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
                 writer
-                    .start_file("META-INF/manifest.xml", opts)
+                    .start_file("META-INF/manifest.xml", item.options())
                     .map_err(|e| e.to_string())?;
                 writer.write_all(new_manifest).map_err(|e| e.to_string())?;
                 continue;
             }
             writer.raw_copy_file(item).map_err(|e| e.to_string())?;
         }
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        writer
-            .start_file("meta.xml", opts)
-            .map_err(|e| e.to_string())?;
-        writer.write_all(&updated_meta).map_err(|e| e.to_string())?;
+        if !wrote_meta {
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            writer
+                .start_file("meta.xml", opts)
+                .map_err(|e| e.to_string())?;
+            writer.write_all(&updated_meta).map_err(|e| e.to_string())?;
+        }
         writer.finish().map_err(|e| e.to_string())?;
         drop(zip);
         Ok(())

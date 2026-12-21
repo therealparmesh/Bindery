@@ -306,7 +306,9 @@ fn open_azw4(path: &Path) -> Result<Book, String> {
         let count = usize::from(u16::from_be_bytes([raw[76], raw[77]]));
         if count > 0 && raw.len() >= 78 + count * 8 {
             let rec0_start = u32::from_be_bytes(raw[78..82].try_into().unwrap()) as usize;
-            if let Some(enc) = raw.get(rec0_start + 12..rec0_start + 14)
+            if let Some(enc_start) = rec0_start.checked_add(12)
+                && let Some(enc_end) = rec0_start.checked_add(14)
+                && let Some(enc) = raw.get(enc_start..enc_end)
                 && enc != [0, 0]
             {
                 return Err("This AZW4 book is encrypted and cannot be converted.".into());

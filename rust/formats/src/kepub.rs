@@ -29,6 +29,53 @@ fn restore_css(css: &str) -> String {
         .replace("-calibre-removed-css-for-kobo-orphans", "orphans")
 }
 
+fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut i = 0;
+    while i < haystack.len() {
+        if haystack[i..].starts_with(needle) {
+            out.extend_from_slice(replacement);
+            i += needle.len();
+        } else {
+            out.push(haystack[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn restore_css_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    if let Ok((text, codec)) = crate::metadata::decode_xml(bytes, "stylesheet.css") {
+        let cleaned = restore_css(&text);
+        return (cleaned != text).then(|| codec.encode(&cleaned));
+    }
+    const COOKIE: &[u8] = b"calibre-removed-css-for-kobo";
+    if !bytes.windows(COOKIE.len()).any(|w| w == COOKIE) {
+        return None;
+    }
+    const OPEN: &[u8] = b"/* calibre-removed-css-for-kobo: ";
+    const CLOSE: &[u8] = b" */";
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while let Some(pos) = rest.windows(OPEN.len()).position(|w| w == OPEN) {
+        let after_open = &rest[pos + OPEN.len()..];
+        let Some(end) = after_open.windows(CLOSE.len()).position(|w| w == CLOSE) else {
+            break;
+        };
+        out.extend_from_slice(&rest[..pos]);
+        out.extend_from_slice(&replace_bytes(
+            &after_open[..end],
+            "*\u{200c}/".as_bytes(),
+            b"*/",
+        ));
+        rest = &after_open[end + CLOSE.len()..];
+    }
+    out.extend_from_slice(rest);
+    let out = replace_bytes(&out, b"-calibre-removed-css-for-kobo-widows", b"widows");
+    let out = replace_bytes(&out, b"-calibre-removed-css-for-kobo-orphans", b"orphans");
+    (out != bytes).then_some(out)
+}
+
 // Slice out tags only. Re-serializing the DOM can alter whitespace, entity
 // spelling and namespace prefixes in the publisher's content.
 fn unwrap_tag(node: Node<'_, '_>, cuts: &mut Vec<Range<usize>>) {
@@ -590,15 +637,16 @@ pub fn unkepubify_staged(path: &Path) -> Result<(), String> {
                 continue;
             }
             let data = if name == package {
-                Some(encoding.encode(&opf))
+                (opf != src).then(|| encoding.encode(&opf))
             } else if let Some(sheet) = documents.get(&name) {
-                let (text, codec) = xml_source(&mut archive, &name)?;
-                let cleaned = if *sheet {
-                    restore_css(&text)
+                if *sheet {
+                    let raw = crate::metadata::entry(&mut archive, &name, 16 * 1024 * 1024)?;
+                    restore_css_bytes(&raw)
                 } else {
-                    clean_html(&text).map_err(|e| format!("{name}: {e}"))?
-                };
-                (cleaned != text).then(|| codec.encode(&cleaned))
+                    let (text, codec) = xml_source(&mut archive, &name)?;
+                    let cleaned = clean_html(&text).map_err(|e| format!("{name}: {e}"))?;
+                    (cleaned != text).then(|| codec.encode(&cleaned))
+                }
             } else {
                 None
             };
@@ -885,5 +933,53 @@ mod tests {
         kepubify_staged(&path).unwrap();
         let z = ZipArchive::new(File::open(&path).unwrap()).unwrap();
         assert!(z.index_for_name("META-INF/signatures.xml").is_none());
+    }
+
+    #[test]
+    fn unkepubify_preserves_non_utf8_css_and_restores_kobo_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cp1252.kepub.epub");
+        // Windows-1252 copyright 0xa9 and em-dash 0x97 bytes inside CSS comments.
+        let mut css_raw = b"/* \xa9 Publisher \x97 2026 */\n".to_vec();
+        css_raw.extend_from_slice(
+            b"/* calibre-removed-css-for-kobo: @page { margin: 1em; } */ p { -calibre-removed-css-for-kobo-widows: 2; }",
+        );
+        let untouched_raw = b"/* \xa9 untouched \x97 */ body { color: black; }".to_vec();
+        {
+            let mut z = ZipWriter::new(File::create(&path).unwrap());
+            let o = SimpleFileOptions::default();
+            for (name, body) in [
+                ("mimetype", b"application/epub+zip".as_slice()),
+                (
+                    "META-INF/container.xml",
+                    br#"<container><rootfile full-path="OPS/content.opf"/></container>"#,
+                ),
+                (
+                    "OPS/content.opf",
+                    br#"<package><metadata/><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/><item id="s1" href="s1.css" media-type="text/css"/><item id="s2" href="s2.css" media-type="text/css"/></manifest><spine><itemref idref="c"/></spine></package>"#,
+                ),
+                (
+                    "OPS/c.xhtml",
+                    br#"<html xmlns="http://www.w3.org/1999/xhtml"><head/><body><p><span class="koboSpan" id="kobo.1.1">Hi</span></p></body></html>"#,
+                ),
+                ("OPS/s1.css", css_raw.as_slice()),
+                ("OPS/s2.css", untouched_raw.as_slice()),
+            ] {
+                z.start_file(name, o).unwrap();
+                z.write_all(body).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        unkepubify_staged(&path).unwrap();
+        let mut z = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let mut s1 = Vec::new();
+        std::io::Read::read_to_end(&mut z.by_name("OPS/s1.css").unwrap(), &mut s1).unwrap();
+        assert_eq!(
+            s1,
+            b"/* \xa9 Publisher \x97 2026 */\n@page { margin: 1em; } p { widows: 2; }"
+        );
+        let mut s2 = Vec::new();
+        std::io::Read::read_to_end(&mut z.by_name("OPS/s2.css").unwrap(), &mut s2).unwrap();
+        assert_eq!(s2, untouched_raw);
     }
 }

@@ -387,7 +387,15 @@ pub(super) fn update(
         // Insert first inside <rdf:RDF> so parsers (including stock Calibre's XMP
         // reader) that stop on the first <rdf:Description> declaring a namespace
         // always see the newly written properties.
-        let p = rdf.range().start + original.find('>').ok_or("Invalid RDF start tag")? + 1;
+        let after_attrs = rdf
+            .attributes()
+            .next_back()
+            .map_or(rdf.range().start, |a| a.range().end);
+        let p = after_attrs
+            + out[after_attrs..rdf.range().end]
+                .find('>')
+                .ok_or("Invalid RDF start tag")?
+            + 1;
         out.insert_str(p, &appended);
     }
     Document::parse(&out).map_err(|e| e.to_string())?;

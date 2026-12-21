@@ -1472,3 +1472,189 @@ fn lossless_convert_with_options_author_ampersand_fb2_png_id_odt_dtd_and_kf8_sor
     edit_metadata(&odt_dtd, &fields(&[("title", "Updated ODT")]), None).unwrap();
     assert_eq!(read_metadata(&odt_dtd).unwrap().title, "Updated ODT");
 }
+
+#[test]
+fn epub_dtd_cdata_fb2_shared_cover_odt_ids_docx_orphan_and_huff_trailers() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. EPUB edit_epub with internal DTD entity and adjacent text+CDATA does not corrupt OPF.
+    let epub = dir.path().join("dtd_cdata.epub");
+    let opf = concat!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+        "<!DOCTYPE package [ <!ENTITY pub \"Acme\"> <!ENTITY auth \"Jane\"> ]>",
+        "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"2.0\">",
+        "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">",
+        "<dc:title>Old Title</dc:title>",
+        "<dc:creator>&auth; Doe</dc:creator>",
+        "<dc:publisher>&pub; Press</dc:publisher>",
+        "<dc:description>Intro <![CDATA[<b>old</b>]]> tail</dc:description>",
+        "</metadata><manifest/><spine/></package>"
+    );
+    {
+        let mut z = zip::ZipWriter::new(fs::File::create(&epub).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("mimetype", o).unwrap();
+        z.write_all(b"application/epub+zip").unwrap();
+        z.start_file("META-INF/container.xml", o).unwrap();
+        z.write_all(br#"<container><rootfile full-path="content.opf"/></container>"#)
+            .unwrap();
+        z.start_file("content.opf", o).unwrap();
+        z.write_all(opf.as_bytes()).unwrap();
+        z.finish().unwrap();
+    }
+    edit_epub(
+        &epub,
+        &fields(&[
+            ("authors", "New Author"),
+            ("publisher", "New Press"),
+            ("comments", "Clean description"),
+        ]),
+        None,
+    )
+    .unwrap();
+    let meta = read_metadata(&epub).unwrap();
+    assert_eq!(meta.authors, vec!["New Author"]);
+    assert_eq!(meta.publisher.as_deref(), Some("New Press"));
+    assert_eq!(meta.comments.as_deref(), Some("Clean description"));
+    let mut z = zip::ZipArchive::new(fs::File::open(&epub).unwrap()).unwrap();
+    let mut edited_opf = String::new();
+    std::io::Read::read_to_string(&mut z.by_name("content.opf").unwrap(), &mut edited_opf).unwrap();
+    assert!(edited_opf.contains("<!ENTITY pub \"Acme\">"));
+    assert!(edited_opf.contains("<!ENTITY auth \"Jane\">"));
+    assert!(!edited_opf.contains("CDATA"));
+
+    // 2. FB2 keeps body-referenced binary intact on both cover replacement and cover removal.
+    let jpg = tiny_jpeg("Body", "Author");
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 4, image::Rgb([9, 8, 7])))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let fb2 = dir.path().join("shared.fb2");
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg);
+    let shared_fb2 = format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+            "<FictionBook xmlns=\"http://www.gribuser.ru/xml/fictionbook/2.0\" xmlns:l=\"http://www.w3.org/1999/xlink\">",
+            "<description><title-info><book-title>Shared</book-title>",
+            "<coverpage><image l:href=\"#shared.jpg\"/></coverpage></title-info></description>",
+            "<body><section><image l:href=\"#shared.jpg\"/><p>Prose</p></section></body>",
+            "<binary id=\"shared.jpg\" content-type=\"image/jpeg\">{b64}</binary></FictionBook>"
+        ),
+        b64 = b64
+    );
+    fs::write(&fb2, &shared_fb2).unwrap();
+    edit_metadata(&fb2, &fields(&[]), Some(Some(&png))).unwrap();
+    let after_replace = fs::read_to_string(&fb2).unwrap();
+    assert!(
+        after_replace.contains("id=\"shared.jpg\""),
+        "body image binary must stay intact on cover replacement"
+    );
+    assert!(after_replace.contains("calibre-cover-0.png"));
+    assert_eq!(
+        read_metadata(&fb2).unwrap().cover.as_deref(),
+        Some(png.as_slice())
+    );
+    // Removing cover when coverpage points back to shared.jpg also preserves shared.jpg.
+    fs::write(&fb2, &shared_fb2).unwrap();
+    edit_metadata(&fb2, &fields(&[]), Some(None)).unwrap();
+    let after_remove = fs::read_to_string(&fb2).unwrap();
+    assert!(after_remove.contains("id=\"shared.jpg\""));
+    assert!(read_metadata(&fb2).unwrap().cover.is_none());
+
+    // 3. ODT clears <dc:identifier> when clearing identifiers and preserves ZIP comment/order.
+    let odt = dir.path().join("ids.odt");
+    {
+        let mut z = zip::ZipWriter::new(fs::File::create(&odt).unwrap());
+        z.set_raw_comment(b"odt-comment".to_vec().into_boxed_slice())
+            .unwrap();
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file(
+            "mimetype",
+            o.compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        z.write_all(b"application/vnd.oasis.opendocument.text")
+            .unwrap();
+        z.start_file("meta.xml", o).unwrap();
+        z.write_all(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+                "<office:document-meta xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" ",
+                "xmlns:meta=\"urn:oasis:names:tc:opendocument:xmlns:meta:1.0\" ",
+                "xmlns:dc=\"http://purl.org/dc/elements/1.1/\">",
+                "<office:meta><dc:title>Book</dc:title><dc:identifier>isbn:9780140449136</dc:identifier></office:meta>",
+                "</office:document-meta>"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        z.start_file("content.xml", o).unwrap();
+        z.write_all(b"<office:document-content/>").unwrap();
+        z.finish().unwrap();
+    }
+    assert_eq!(
+        read_metadata(&odt)
+            .unwrap()
+            .identifiers
+            .get("isbn")
+            .map(String::as_str),
+        Some("9780140449136")
+    );
+    edit_metadata(&odt, &fields(&[("identifiers", "")]), None).unwrap();
+    assert!(read_metadata(&odt).unwrap().identifiers.is_empty());
+    let z = zip::ZipArchive::new(fs::File::open(&odt).unwrap()).unwrap();
+    assert_eq!(z.comment(), b"odt-comment");
+    let names: Vec<_> = z.file_names().map(|n| n.unwrap().into_owned()).collect();
+    assert_eq!(names, vec!["mimetype", "meta.xml", "content.xml"]);
+
+    // 4. DOCX removes orphaned thumbnail part and [Content_Types].xml override on format swap/removal.
+    let docx = dir.path().join("thumb.docx");
+    {
+        let mut z = zip::ZipWriter::new(fs::File::create(&docx).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("_rels/.rels", o).unwrap();
+        z.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#).unwrap();
+        z.start_file("[Content_Types].xml", o).unwrap();
+        z.write_all(
+            br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
+        )
+        .unwrap();
+        z.finish().unwrap();
+    }
+    edit_metadata(&docx, &fields(&[]), Some(Some(&jpg))).unwrap();
+    edit_metadata(&docx, &fields(&[]), Some(Some(&png))).unwrap();
+    {
+        let mut z = zip::ZipArchive::new(fs::File::open(&docx).unwrap()).unwrap();
+        assert!(z.index_for_name("docProps/calibre-cover.png").is_some());
+        assert!(z.index_for_name("docProps/calibre-cover.jpg").is_none());
+        let mut ct = String::new();
+        std::io::Read::read_to_string(&mut z.by_name("[Content_Types].xml").unwrap(), &mut ct)
+            .unwrap();
+        assert!(!ct.contains("calibre-cover.jpg"));
+    }
+    edit_metadata(&docx, &fields(&[]), Some(None)).unwrap();
+    {
+        let mut z = zip::ZipArchive::new(fs::File::open(&docx).unwrap()).unwrap();
+        assert!(z.index_for_name("docProps/calibre-cover.png").is_none());
+        let mut ct = String::new();
+        std::io::Read::read_to_string(&mut z.by_name("[Content_Types].xml").unwrap(), &mut ct)
+            .unwrap();
+        assert!(!ct.contains("calibre-cover.png"));
+    }
+
+    // 5. strip_mobi_trailers rejects empty, unterminated, and zero-length trailing entries.
+    assert_eq!(bindery_formats::huff::strip_mobi_trailers(b"", 2), None);
+    assert_eq!(
+        bindery_formats::huff::strip_mobi_trailers(b"\x01\x02\x03\x04", 2),
+        None
+    );
+    assert_eq!(
+        bindery_formats::huff::strip_mobi_trailers(b"abc\x80", 2),
+        None
+    );
+    assert_eq!(
+        bindery_formats::huff::strip_mobi_trailers(b"abc\x00\x82", 2),
+        Some(b"abc".as_slice())
+    );
+}

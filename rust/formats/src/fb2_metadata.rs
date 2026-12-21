@@ -9,7 +9,7 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+use zip::{ZipArchive, ZipWriter};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -73,6 +73,17 @@ fn root<'a>(d: &'a Document<'a>) -> Result<Node<'a, 'a>> {
     } else {
         Ok(r)
     }
+}
+fn used_in_body(root: Node<'_, '_>, id: &str) -> bool {
+    !id.is_empty()
+        && root.descendants().any(|n| {
+            n.is_element()
+                && n.tag_name().name() == "image"
+                && n.attribute((XL, "href")).and_then(|h| h.strip_prefix('#')) == Some(id)
+                && !n
+                    .ancestors()
+                    .any(|a| a.is_element() && a.tag_name().name() == "coverpage")
+        })
 }
 fn cover_id<'a>(ti: Node<'a, 'a>) -> Option<&'a str> {
     child(child(ti, "coverpage")?, "image")?
@@ -275,6 +286,9 @@ pub(crate) fn edit(
     if let Some(k) = fields.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         return Err(format!("FictionBook cannot write {k}"));
     }
+    if fields.is_empty() && cover.is_none() {
+        return Ok(());
+    }
     let (bytes, wrapped) = input(path)?;
     let (xml, encoding) = decode_xml(&bytes, "FictionBook")?;
     let doc = parse_xml_dtd(&xml).map_err(err)?;
@@ -436,7 +450,9 @@ pub(crate) fn edit(
     let mut extra = String::new();
     if let Some(None) = cover {
         replaced_ti_tags.push("coverpage");
-        if let Some(cid) = ti.and_then(cover_id) {
+        if let Some(cid) = ti.and_then(cover_id)
+            && !used_in_body(r, cid)
+        {
             for bin in named(r, "binary").filter(|v| v.attribute("id") == Some(cid)) {
                 changes.edits.push((bin.range(), String::new()));
             }
@@ -460,19 +476,11 @@ pub(crate) fn edit(
                 || (default_ext == "jpg"
                     && (ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg")))
         });
-        let old_id_used_in_body = !old_id.is_empty()
-            && r.descendants().any(|n| {
-                n.is_element()
-                    && n.tag_name().name() == "image"
-                    && n.attribute((XL, "href")).and_then(|h| h.strip_prefix('#')) == Some(old_id)
-                    && !n
-                        .ancestors()
-                        .any(|a| a.is_element() && a.tag_name().name() == "coverpage")
-            });
-        let mut id = if !old_id.is_empty() && (ext_matches || old_id_used_in_body) {
+        let old_id_used_in_body = used_in_body(r, old_id);
+        let id = if !old_id.is_empty() && !old_id_used_in_body && ext_matches {
             old_id.to_owned()
         } else {
-            if !old_id.is_empty() {
+            if !old_id.is_empty() && !old_id_used_in_body {
                 for old_bin in named(r, "binary").filter(|n| n.attribute("id") == Some(old_id)) {
                     changes.edits.push((old_bin.range(), String::new()));
                 }
@@ -482,12 +490,6 @@ pub(crate) fn edit(
                 .find(|id| !r.descendants().any(|v| v.attribute("id") == Some(id)))
                 .unwrap()
         };
-        if id.is_empty() {
-            id = (0..)
-                .map(|i| format!("calibre-cover-{i}.{default_ext}"))
-                .find(|id| !r.descendants().any(|v| v.attribute("id") == Some(id)))
-                .unwrap();
-        }
         let image = format!(
             "<image xmlns=\"{}\" xmlns:l=\"{XL}\" l:href=\"#{}\"/>",
             xml_escape(ns),
@@ -598,15 +600,12 @@ pub(crate) fn edit(
     save_edited(path, |out| {
         if let Some((mut z, name)) = wrapped {
             let mut w = ZipWriter::new(out);
+            w.set_raw_comment(z.comment().to_vec().into_boxed_slice())
+                .map_err(err)?;
             for i in 0..z.len() {
                 let f = z.by_index(i).map_err(err)?;
                 if f.name().map_err(err)?.as_ref() == name {
-                    w.start_file(
-                        &*name,
-                        SimpleFileOptions::default()
-                            .compression_method(zip::CompressionMethod::Deflated),
-                    )
-                    .map_err(err)?;
+                    w.start_file(&*name, f.options()).map_err(err)?;
                     w.write_all(&next).map_err(err)?
                 } else {
                     w.raw_copy_file(f).map_err(err)?

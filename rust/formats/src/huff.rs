@@ -9,11 +9,16 @@ fn word(data: &[u8], at: usize) -> Option<u32> {
 pub fn strip_mobi_trailers(mut data: &[u8], flags: u32) -> Option<&[u8]> {
     for _ in 0..(flags >> 1).count_ones() {
         let mut size = 0usize;
+        let mut terminated = false;
         for (j, b) in data.iter().rev().take(4).enumerate() {
             size |= usize::from(b & 0x7f) << (7 * j);
             if b & 0x80 != 0 {
+                terminated = true;
                 break;
             }
+        }
+        if !terminated || size == 0 {
+            return None;
         }
         data = data.get(..data.len().checked_sub(size)?)?;
     }

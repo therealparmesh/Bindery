@@ -171,10 +171,24 @@ fn meta_prop(prefix: Option<&str>, attrs: &str, value: &str) -> String {
     let tag = opf_tag(prefix, "meta");
     format!("<{tag}{attrs}>{}</{tag}>", xml_escape(value))
 }
+fn element_inner_range(src: &str, n: Node<'_, '_>) -> Option<Range<usize>> {
+    let range = n.range();
+    if src[range.clone()].ends_with("/>") {
+        return None;
+    }
+    let after_attrs = n
+        .attributes()
+        .next_back()
+        .map_or(range.start, |a| a.range().end);
+    let open_rel = src[after_attrs..range.end].find('>')?;
+    let content_start = after_attrs + open_rel + 1;
+    let close_rel = src[content_start..range.end].rfind("</")?;
+    Some(content_start..content_start + close_rel)
+}
 fn replace_element_text(edits: &mut Edits, src: &str, n: Node<'_, '_>, value: &str) {
     let escaped = xml_escape(value);
-    if let (Some(first), Some(last)) = (n.first_child(), n.last_child()) {
-        edits.push((first.range().start..last.range().end, escaped));
+    if let Some(inner) = element_inner_range(src, n) {
+        edits.push((inner, escaped));
         return;
     }
     let raw = &src[n.range()];
@@ -187,9 +201,6 @@ fn replace_element_text(edits: &mut Edits, src: &str, n: Node<'_, '_>, value: &s
             n.range().end - 2..n.range().end,
             format!(">{escaped}</{tag_name}>"),
         ));
-    } else if let Some(pos) = raw.rfind("</") {
-        let at = n.range().start + pos;
-        edits.push((at..at, escaped));
     }
 }
 fn write_dc(key: &str, value: &str, attributes: &str) -> String {
@@ -388,11 +399,10 @@ fn write_epub2_authors(
         for (i, n) in nodes.iter().enumerate() {
             if let Some(val) = values.get(i)
                 && n.tag_name().name() == "creator"
-                && let Some(first) = n.first_child()
-                && let Some(last) = n.last_child()
+                && element_inner_range(src, *n).is_some()
             {
                 let old_text = n.text().map(str::trim);
-                edits.push((first.range().start..last.range().end, xml_escape(val)));
+                replace_element_text(edits, src, *n, val);
                 if i == 0 {
                     if let Some(sv) = author_sort {
                         if sv.is_empty() {
