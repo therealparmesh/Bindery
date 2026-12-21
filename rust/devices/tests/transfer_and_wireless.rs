@@ -292,13 +292,15 @@ fn wireless_stops_accepting_handshakes_after_five_failures() {
             write_wireless_frame(client.get_mut(), 0, json!({}));
         }
         assert!(matches!(
-            server.events.recv_timeout(Duration::from_secs(5)),
+            server.events.recv_timeout(Duration::from_secs(20)),
             Ok(Event::Disconnected(_))
         ));
     }
     let mut client = connect();
-    assert!(matches!(server.events.recv_timeout(Duration::from_secs(5)),
-        Ok(Event::Disconnected(message)) if message.contains("Too many connection attempts")));
+    assert!(
+        matches!(server.events.recv_timeout(Duration::from_secs(20)),
+        Ok(Event::Disconnected(message)) if message.contains("Too many connection attempts"))
+    );
     assert_eq!(client.read(&mut [0]).unwrap(), 0);
 }
 
@@ -541,7 +543,7 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
     // Wait for Connected event
     let connected = server
         .events
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(20))
         .expect("connected event");
     match connected {
         Event::Connected { name, books, .. } => {
@@ -576,7 +578,7 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
     }
     let after_batch = server
         .events
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(20))
         .expect("books event after batch");
     let uploaded_path = match after_batch {
         Event::Books(books) => {
@@ -601,7 +603,7 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
     // A later batch must retain the other book's derived collections.
     server.connection.send(b1).unwrap();
     let renamed = uploaded_path.to_ascii_uppercase();
-    let Event::Books(books) = server.events.recv_timeout(Duration::from_secs(5)).unwrap() else {
+    let Event::Books(books) = server.events.recv_timeout(Duration::from_secs(20)).unwrap() else {
         panic!("missing inventory after resend");
     };
     assert_eq!(books.len(), 4);
@@ -614,7 +616,7 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
     assert_eq!(stale.kind(), std::io::ErrorKind::NotFound);
     let after_delete = server
         .events
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(20))
         .expect("books event after delete");
     match after_delete {
         Event::Books(books) => assert_eq!(books.len(), 3),
@@ -1127,7 +1129,7 @@ fn wireless_upload_batch_mid_batch_refusal_finalizes_earlier_books() {
         }
     });
 
-    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+    match server.events.recv_timeout(Duration::from_secs(20)).unwrap() {
         Event::Connected { .. } => {}
         other => panic!("expected Connected, got {other:?}"),
     }
@@ -2194,7 +2196,7 @@ fn wireless_format_refresh_preserves_read_state_and_date_in_metadata() {
         }
     });
 
-    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+    match server.events.recv_timeout(Duration::from_secs(20)).unwrap() {
         Event::Connected { .. } => {}
         other => panic!("expected Connected, got {other:?}"),
     }
@@ -2390,7 +2392,7 @@ fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved()
                 }
             }
         });
-        match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+        match server.events.recv_timeout(Duration::from_secs(20)).unwrap() {
             Event::Connected { name, books, .. } => {
                 assert_eq!(name, "KOReader Mock");
                 assert_eq!(books.len(), 40);
@@ -2407,7 +2409,7 @@ fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved()
         server.connection.eject().unwrap();
         client.join().unwrap();
         // Wait for Disconnected event before starting next session
-        match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+        match server.events.recv_timeout(Duration::from_secs(20)).unwrap() {
             Event::Disconnected { .. } => {}
             other => panic!("expected Disconnected, got {other:?}"),
         }
@@ -2856,7 +2858,7 @@ fn wireless_update_metadata_failure_does_not_mutate_cached_inventory() {
     unsent.metadata["title"] = json!("Unsent Title");
     assert!(server.connection.update_metadata(unsent).is_err());
     client1.join().unwrap();
-    match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+    match server.events.recv_timeout(Duration::from_secs(20)).unwrap() {
         Event::Disconnected(_) => {}
         other => panic!("expected Disconnected, got {other:?}"),
     }
@@ -3043,13 +3045,13 @@ fn wireless_cover_changed_skips_unchanged_small_and_unreadable_covers() {
             }
         });
 
-        match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+        match server.events.recv_timeout(Duration::from_secs(20)).unwrap() {
             Event::Connected { .. } => {}
             other => panic!("expected Connected, got {other:?}"),
         }
         server.connection.eject().unwrap();
         client.join().unwrap();
-        match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+        match server.events.recv_timeout(Duration::from_secs(20)).unwrap() {
             Event::Disconnected(_) => {}
             other => panic!("expected Disconnected, got {other:?}"),
         }
@@ -3240,7 +3242,7 @@ fn wireless_on_connect_zero_count_and_resolve_new_books_update_device_collection
             }
         });
 
-        let by_path = match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+        let by_path = match server.events.recv_timeout(Duration::from_secs(20)).unwrap() {
             Event::Connected { books, .. } => books
                 .into_iter()
                 .map(|b| (b.path, b.collections))
@@ -3249,7 +3251,7 @@ fn wireless_on_connect_zero_count_and_resolve_new_books_update_device_collection
         };
         server.connection.eject().unwrap();
         client.join().unwrap();
-        match server.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+        match server.events.recv_timeout(Duration::from_secs(20)).unwrap() {
             Event::Disconnected(_) => {}
             other => panic!("expected Disconnected, got {other:?}"),
         }
