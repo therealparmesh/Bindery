@@ -684,7 +684,7 @@ pub fn generate(
                 return Err("No books match the catalogue selection".into());
             }
             let title = xml(title);
-            write!(out,"<html><head><meta charset=\"utf-8\"><title>{title}</title></head><body><h1>{title}</h1>").unwrap();
+            write!(out,"<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><meta charset=\"utf-8\"/><title>{title}</title></head><body><h1>{title}</h1>").unwrap();
             for b in &books {
                 writeln!(out, "<h2>{}</h2><dl>", xml(&b.field("title", lib))).unwrap();
                 for k in fields.iter().filter(|s| s.as_str() != "title") {
@@ -781,5 +781,35 @@ mod tests {
                 "parse_utc_datetime({sentinel:?})"
             );
         }
+    }
+
+    #[test]
+    fn kepub_catalog_generates_valid_xhtml_with_kobo_spans() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        let src = dir.path().join("sample.txt");
+        fs::write(&src, "Catalogue body.").unwrap();
+        let id = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let out = dir.path().join("Catalogue.kepub.epub");
+        generate(&lib, &[id], &out, "My Catalogue", "title,authors", "id").unwrap();
+        let archive = bindery_formats::ebook_rs::EpubArchive::open(&out).unwrap();
+        let chap = archive
+            .list_files()
+            .into_iter()
+            .find(|n| n.ends_with(".xhtml") && !n.ends_with("nav.xhtml"))
+            .expect("missing catalog chapter");
+        let xml = archive.read_string(&chap).unwrap();
+        bindery_formats::parse_xml_dtd(&xml).expect("catalog KEPUB must be valid XHTML");
+        assert!(xml.contains("koboSpan"), "expected KEPUB markup: {xml}");
     }
 }

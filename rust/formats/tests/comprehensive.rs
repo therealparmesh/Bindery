@@ -1852,6 +1852,11 @@ fn epub_dtd_cdata_fb2_shared_cover_odt_ids_docx_orphan_and_huff_trailers() {
     let oz = ZipArchive::new(fs::File::open(&oebzip_out).unwrap()).unwrap();
     assert!(oz.index_for_name("style.css").is_some());
     assert!(oz.index_for_name("oebps/style.css").is_none());
+    let kepub_oeb = dir.path().join("lower.kepub.epub");
+    convert(&epub_oeb, &kepub_oeb).unwrap();
+    let kz = ZipArchive::new(fs::File::open(&kepub_oeb).unwrap()).unwrap();
+    assert!(kz.index_for_name("OEBPS/style.css").is_some());
+    assert!(kz.index_for_name("oebps/style.css").is_none());
 
     // 7. MOBI/AZW3 receive extra_css via linked stylesheet; non-CSS RB does not leak <style>.
     let mobi_css = dir.path().join("styled.mobi");
@@ -1889,7 +1894,7 @@ fn epub_dtd_cdata_fb2_shared_cover_odt_ids_docx_orphan_and_huff_trailers() {
 
     let latin1_html = dir.path().join("latin1.html");
     let (iso, _, _) = encoding_rs::WINDOWS_1252.encode(
-        "<html><head><meta charset=\"iso-8859-1\"><title>Café</title><body><p>naïve résumé</p></body></html>",
+        "<html><head><meta charset=\"iso-8859-1\"><title>Café</title><p>naïve résumé</p></html>",
     );
     fs::write(&latin1_html, iso.as_ref()).unwrap();
     assert!(
@@ -1907,6 +1912,7 @@ fn epub_dtd_cdata_fb2_shared_cover_odt_ids_docx_orphan_and_huff_trailers() {
             let mut xml = String::new();
             f.read_to_string(&mut xml).unwrap();
             assert_eq!(xml.matches("<head").count(), 1, "{xml}");
+            assert_eq!(xml.matches("</head>").count(), 1, "{xml}");
             assert!(xml.contains("letter-spacing: 0.05em;"), "{xml}");
         }
     }

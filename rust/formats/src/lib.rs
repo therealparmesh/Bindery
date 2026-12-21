@@ -492,12 +492,68 @@ fn decode_html_bytes(bytes: &[u8]) -> String {
     ebook_rs::decode_bytes_with_encoding(bytes, None)
 }
 
+fn upper_oebps_prefix(path: &str) -> Option<String> {
+    (path.len() > 6
+        && path.as_bytes()[..6].eq_ignore_ascii_case(b"oebps/")
+        && !path.starts_with("OEBPS/"))
+    .then(|| format!("OEBPS/{}", &path[6..]))
+}
+
+/// Normalize non-uppercase `oebps/` archive keys to `OEBPS/` so `ebook-rs`'s EPUB 3,
+/// KEPUB, OEB, and OEBZIP exporters keep archive entry paths aligned with OPF `href`s.
+fn normalize_archive_oebps_case(book: &mut Book) {
+    let to_rename: Vec<String> = book
+        .archive()
+        .list_files()
+        .into_iter()
+        .filter(|p| upper_oebps_prefix(p).is_some())
+        .collect();
+    if to_rename.is_empty() {
+        return;
+    }
+    for old in to_rename {
+        if let Some(new) = upper_oebps_prefix(&old)
+            && let Some(bytes) = book.archive_mut().remove(&old)
+            && !book.archive().contains(&new)
+        {
+            book.archive_mut().insert(&new, bytes);
+        }
+    }
+    let opf = book.opf_mut();
+    if let Some(new) = upper_oebps_prefix(&opf.opf_path) {
+        opf.opf_path = new;
+    }
+    if opf.opf_dir.eq_ignore_ascii_case("oebps") && opf.opf_dir != "OEBPS" {
+        opf.opf_dir = "OEBPS".to_owned();
+    } else if let Some(new) = upper_oebps_prefix(&opf.opf_dir) {
+        opf.opf_dir = new;
+    }
+    if let Some(new) = opf
+        .metadata
+        .cover_href
+        .as_deref()
+        .and_then(upper_oebps_prefix)
+    {
+        opf.metadata.cover_href = Some(new);
+    }
+    for item in opf.manifest.values_mut() {
+        if let Some(new) = upper_oebps_prefix(&item.full_path) {
+            item.full_path = new;
+        }
+    }
+    for sec in book.sections_mut() {
+        if let Some(new) = upper_oebps_prefix(&sec.full_path) {
+            sec.full_path = new;
+        }
+    }
+}
+
 pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
     let open_err = |e: EbookError| format!("Could not open {}: {e}", path.display());
     let read_bytes =
         || fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()));
     let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("eBook");
-    match ext {
+    let mut book = match ext {
         "fbz" => {
             const FBZ_LIMIT: u64 = 64 * 1024 * 1024;
             let mut archive = zip::ZipArchive::new(
@@ -509,25 +565,25 @@ pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
                 .ok_or_else(|| format!("No .fb2 entry found in {}", path.display()))?;
             let bytes = metadata::entry(&mut archive, &name, FBZ_LIMIT)?;
             let decoded = decode_xml_text(&bytes, "FictionBook")?;
-            Fb2Book::parse(decoded.as_bytes()).map_err(open_err)
+            Fb2Book::parse(decoded.as_bytes()).map_err(open_err)?
         }
         "fb2" => {
             let bytes = read_bytes()?;
             let decoded = decode_xml_text(&bytes, "FictionBook")?;
-            Fb2Book::parse(decoded.as_bytes()).map_err(open_err)
+            Fb2Book::parse(decoded.as_bytes()).map_err(open_err)?
         }
-        "cbz" => CbzBook::parse(&read_bytes()?, title).map_err(open_err),
+        "cbz" => CbzBook::parse(&read_bytes()?, title).map_err(open_err)?,
         "md" | "markdown" => {
             let decoded = ebook_rs::decode_bytes_with_encoding(&read_bytes()?, None);
-            TxtBook::parse(decoded.as_bytes(), title, true).map_err(open_err)
+            TxtBook::parse(decoded.as_bytes(), title, true).map_err(open_err)?
         }
         "txt" | "text" => {
             let decoded = ebook_rs::decode_bytes_with_encoding(&read_bytes()?, None);
-            TxtBook::parse(decoded.as_bytes(), title, false).map_err(open_err)
+            TxtBook::parse(decoded.as_bytes(), title, false).map_err(open_err)?
         }
         "htm" | "html" | "shtm" | "shtml" | "xhtm" | "xhtml" => {
             let decoded = decode_html_bytes(&read_bytes()?);
-            ebook_rs::formats::parse_html(decoded.as_bytes(), title).map_err(open_err)
+            ebook_rs::formats::parse_html(decoded.as_bytes(), title).map_err(open_err)?
         }
         "opf" => {
             let resolved = if path.parent().is_some_and(|p| p.as_os_str().is_empty()) {
@@ -535,72 +591,24 @@ pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
             } else {
                 std::borrow::Cow::Borrowed(path)
             };
-            Book::from_file(resolved.as_ref()).map_err(open_err)
+            Book::from_file(resolved.as_ref()).map_err(open_err)?
         }
         "kfx" => {
             kfx_metadata::check_kfx_content(path)?;
-            Book::from_file(path).map_err(open_err)
+            Book::from_file(path).map_err(open_err)?
         }
-        "azw4" => open_azw4(path),
+        "azw4" => open_azw4(path)?,
         "mobi" | "azw" | "azw3" | "prc" | "pobi" => {
             if let Some(book) = try_open_huff_mobi(path)? {
-                return Ok(book);
+                book
+            } else {
+                Book::from_file(path).map_err(open_err)?
             }
-            Book::from_file(path).map_err(open_err)
         }
-        _ => Book::from_file(path).map_err(open_err),
-    }
-}
-
-/// `ebook-rs` strips `oebps/` case-insensitively in OPF hrefs but case-sensitively on ZIP paths.
-fn strip_oebps_prefix(rel: &Path) -> &Path {
-    let mut comps = rel.components();
-    if comps
-        .next()
-        .and_then(|c| c.as_os_str().to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("oebps"))
-    {
-        comps.as_path()
-    } else {
-        rel
-    }
-}
-
-fn normalize_oeb_zip_bytes(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
-    let mut archive = zip::ZipArchive::new(io::Cursor::new(&bytes)).map_err(|e| e.to_string())?;
-    let needs_fix = (0..archive.len()).any(|i| {
-        archive
-            .by_index(i)
-            .ok()
-            .and_then(|e| e.enclosed_name())
-            .is_some_and(|rel| strip_oebps_prefix(&rel) != rel.as_path())
-    });
-    if !needs_fix {
-        return Ok(bytes);
-    }
-    let mut out = Vec::with_capacity(bytes.len());
-    {
-        let mut writer = zip::ZipWriter::new(io::Cursor::new(&mut out));
-        let opts = zip::write::SimpleFileOptions::default();
-        let mut buf = Vec::new();
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-            let Some(rel) = entry.enclosed_name() else {
-                return Err("Invalid OEB archive path".to_owned());
-            };
-            let normalized = strip_oebps_prefix(&rel);
-            if normalized.as_os_str().is_empty() || entry.is_dir() {
-                continue;
-            }
-            let name = normalized.to_string_lossy().replace('\\', "/");
-            buf.clear();
-            entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-            writer.start_file(&name, opts).map_err(|e| e.to_string())?;
-            writer.write_all(&buf).map_err(|e| e.to_string())?;
-        }
-        writer.finish().map_err(|e| e.to_string())?;
-    }
-    Ok(out)
+        _ => Book::from_file(path).map_err(open_err)?,
+    };
+    normalize_archive_oebps_case(&mut book);
+    Ok(book)
 }
 
 fn extract_oeb_zip_atomic(bytes: &[u8], destination: &Path) -> Result<(), String> {
@@ -613,11 +621,7 @@ fn extract_oeb_zip_atomic(bytes: &[u8], destination: &Path) -> Result<(), String
         let Some(rel) = entry.enclosed_name() else {
             return Err("Invalid OEB archive path".to_owned());
         };
-        let normalized = strip_oebps_prefix(&rel);
-        if normalized.as_os_str().is_empty() {
-            continue;
-        }
-        let out_path = staged.join(normalized);
+        let out_path = staged.join(rel);
         if entry.is_dir() {
             fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
         } else {
@@ -780,8 +784,12 @@ impl BookTransform for EnsureHeadTransform {
             )
             .unwrap()
         });
-        static OPEN_BODY: std::sync::LazyLock<regex::Regex> =
-            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)<body\b").unwrap());
+        static HEAD_CONTENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"(?is)^(?:\s|<!--.*?-->|<title\b[^>]*>.*?</title\s*>|<style\b[^>]*>.*?</style\s*>|<script\b[^>]*>.*?</script\s*>|<noscript\b[^>]*>.*?</noscript\s*>|<(?:meta|link|base)\b[^>]*>)*",
+            )
+            .unwrap()
+        });
         static STARTS_BODY: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^<body\b").unwrap());
         for sec in book.sections_mut() {
@@ -795,11 +803,14 @@ impl BookTransform for EnsureHeadTransform {
             } else if CLOSE_HEAD.is_match(&sec.raw_html) {
                 let normalized = OPEN_HEAD.replace_all(&sec.raw_html, "<head$1>");
                 CLOSE_HEAD.replace_all(&normalized, "</head>").into_owned()
-            } else if OPEN_HEAD.is_match(&sec.raw_html)
-                && let Some(m) = OPEN_BODY.find(&sec.raw_html)
-            {
-                let normalized = OPEN_HEAD.replace(&sec.raw_html[..m.start()], "<head$1>");
-                format!("{normalized}</head>{}", &sec.raw_html[m.start()..])
+            } else if let Some(hm) = OPEN_HEAD.find(&sec.raw_html) {
+                let after = hm.end();
+                let hc_len = HEAD_CONTENT
+                    .find(&sec.raw_html[after..])
+                    .map_or(0, |m| m.end());
+                let split = after + hc_len;
+                let normalized = OPEN_HEAD.replace(&sec.raw_html[..split], "<head$1>");
+                format!("{normalized}</head>{}", &sec.raw_html[split..])
             } else if let Some(m) = OPEN_HTML.find(&sec.raw_html) {
                 let mut out = String::with_capacity(sec.raw_html.len() + 13);
                 out.push_str(&sec.raw_html[..m.end()]);
@@ -924,12 +935,9 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
     } else {
         ebook_rs_export_format(output)
     };
-    let mut bytes = book
+    let bytes = book
         .export_format_bytes(export_fmt)
         .map_err(|e| e.to_string())?;
-    if output == "oebzip" {
-        bytes = normalize_oeb_zip_bytes(bytes)?;
-    }
     write_atomic(destination, &bytes)
 }
 
@@ -1025,7 +1033,7 @@ pub fn convert_with_options(
     } else {
         ebook_rs_export_format(output)
     };
-    let mut bytes = if pipeline.is_empty() {
+    let bytes = if pipeline.is_empty() {
         book.export_format_bytes_with_options(export_fmt, &conv_opts)
     } else {
         book.export_format_bytes_with_pipeline(export_fmt, &conv_opts, &pipeline)
@@ -1033,9 +1041,6 @@ pub fn convert_with_options(
     .map_err(|e| e.to_string())?;
     if output == "oeb" {
         return extract_oeb_zip_atomic(&bytes, destination);
-    }
-    if output == "oebzip" {
-        bytes = normalize_oeb_zip_bytes(bytes)?;
     }
     write_atomic(destination, &bytes)
 }
