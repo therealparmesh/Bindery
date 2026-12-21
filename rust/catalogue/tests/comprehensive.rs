@@ -2473,8 +2473,9 @@ fn conversion_preserves_library_metadata_across_writable_formats_without_touchin
             .unwrap_or_else(|e| panic!("read_metadata({ext}) failed: {e}"));
         assert_eq!(parsed.title, "Edited Library Title", "{ext}");
         assert!(
-            parsed.authors.iter().any(|a| a.contains("Ada Lovelace")),
-            "{ext}: {:?}",
+            parsed.authors.iter().any(|a| a.contains("Ada Lovelace"))
+                && parsed.authors.iter().any(|a| a.contains("Grace Hopper")),
+            "{ext} lost co-author: {:?}",
             parsed.authors
         );
         if ext == "kfx" {
@@ -2493,6 +2494,24 @@ fn conversion_preserves_library_metadata_across_writable_formats_without_touchin
                 parsed.languages
             );
         }
+    }
+    // Converting from DOCX/MOBI to a non-writable format like OEB still preserves the library cover.
+    for src_ext in ["docx", "mobi"] {
+        let src_fmt = dir.path().join(format!("out.{src_ext}"));
+        let oeb_dest = dir.path().join(format!("from_{src_ext}.oeb"));
+        bindery_catalogue::conversion::convert(&lib, id, &src_fmt, &oeb_dest)
+            .unwrap_or_else(|e| panic!("convert {src_ext}->oeb failed: {e}"));
+        let oeb_meta = bindery_formats::read_metadata(&oeb_dest).unwrap();
+        assert!(
+            oeb_meta.cover.is_some(),
+            "{src_ext}->oeb lost library cover"
+        );
+        assert!(
+            oeb_meta.authors.iter().any(|a| a.contains("Ada Lovelace"))
+                && oeb_meta.authors.iter().any(|a| a.contains("Grace Hopper")),
+            "{src_ext}->oeb authors: {:?}",
+            oeb_meta.authors
+        );
     }
     assert_eq!(fs::read(&epub_src).unwrap(), epub_src_before);
 

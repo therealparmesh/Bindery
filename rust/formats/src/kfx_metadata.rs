@@ -448,7 +448,12 @@ fn read_kfx_fallback(path: &Path) -> Option<BookMetadata> {
         return None;
     }
     let book = ebook_rs::KfxBook::parse(&bytes).ok()?;
-    Some(crate::metadata::from_ebook_rs(&book, "kfx"))
+    let mut m = crate::metadata::from_ebook_rs(&book, "kfx");
+    if m.title == "Amazon KFX Publication" {
+        m.title.clear();
+    }
+    m.authors.retain(|a| a != "Unknown Author");
+    Some(m)
 }
 
 pub fn read(path: &Path) -> Result<BookMetadata, String> {
@@ -515,9 +520,6 @@ pub fn read(path: &Path) -> Result<BookMetadata, String> {
         }
         if m.comments.is_none() {
             m.comments = fallback.comments;
-        }
-        if m.languages.is_empty() {
-            m.languages = fallback.languages;
         }
         if m.cover.is_none() {
             m.cover = fallback.cover;
@@ -644,6 +646,97 @@ fn apply_filename(path: &Path, result: Option<BookMetadata>) -> BookMetadata {
         m.title = title.to_owned();
     }
     m
+}
+
+/// Reject DRM-protected KFX files (`DRMION` or `bcDRMScheme != 0`) before conversion or FTS.
+pub(crate) fn check_kfx_content(path: &Path) -> Result<(), String> {
+    const ERR: &str = "This KFX book is encrypted and cannot be converted.";
+    let mut file =
+        File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut h = [0u8; 18];
+    let n = file.read(&mut h).map_err(|e| e.to_string())?;
+    if n >= 8 && h[..8] == DRMION {
+        return Err(ERR.into());
+    }
+    if n < 18 || &h[..4] != b"CONT" {
+        return Ok(());
+    }
+    let header = u32::from_le_bytes(h[6..10].try_into().unwrap()) as u64;
+    if !(18..=len).contains(&header) {
+        return Ok(());
+    }
+    let info_off = u32::from_le_bytes(h[10..14].try_into().unwrap()) as u64;
+    let info_len = u32::from_le_bytes(h[14..18].try_into().unwrap()) as u64;
+    let mut index_table = None;
+    if (4..=METADATA_LIMIT).contains(&info_len)
+        && info_off.checked_add(info_len).is_some_and(|e| e <= len)
+    {
+        file.seek(SeekFrom::Start(info_off))
+            .map_err(|e| e.to_string())?;
+        let mut info_bytes = vec![0u8; info_len as usize];
+        file.read_exact(&mut info_bytes)
+            .map_err(|e| e.to_string())?;
+        if info_bytes.starts_with(&ION_BVM)
+            && let Ok(values) = decode_stream(&info_bytes)
+        {
+            if values.iter().any(ion_has_drm_scheme) {
+                return Err(ERR.into());
+            }
+            if let Some(info) = values.first()
+                && let (Some(idx_off), Some(idx_len)) = (
+                    info.get_field(413).and_then(|v| v.as_u64()),
+                    info.get_field(414).and_then(|v| v.as_u64()),
+                )
+            {
+                index_table = Some((idx_off, idx_len));
+            }
+        }
+    }
+    let Ok(entries) = read_directory(&mut file, header, len, index_table) else {
+        return Ok(());
+    };
+    for (_, _, begin, size) in entries {
+        if size < 8 || begin.checked_add(size).is_none_or(|e| e > len) {
+            continue;
+        }
+        file.seek(SeekFrom::Start(begin))
+            .map_err(|e| e.to_string())?;
+        let mut en = [0u8; 10];
+        let to_read = (size as usize).min(10);
+        if file.read_exact(&mut en[..to_read]).is_err() {
+            continue;
+        }
+        if en[..8] == DRMION {
+            return Err(ERR.into());
+        }
+        if to_read == 10 && &en[..4] == b"ENTY" {
+            let skip = u32::from_le_bytes(en[6..10].try_into().unwrap()) as u64;
+            if (10..=size).contains(&skip) {
+                let hdr_ion_len = skip - 10;
+                if (4..=METADATA_LIMIT).contains(&hdr_ion_len) {
+                    let mut hdr_ion = vec![0u8; hdr_ion_len as usize];
+                    if file.read_exact(&mut hdr_ion).is_ok()
+                        && hdr_ion.starts_with(&ION_BVM)
+                        && let Ok(vals) = decode_stream(&hdr_ion)
+                        && vals.iter().any(ion_has_drm_scheme)
+                    {
+                        return Err(ERR.into());
+                    }
+                }
+                if size - skip >= 8 {
+                    let mut magic = [0u8; 8];
+                    if file.seek(SeekFrom::Start(begin + skip)).is_ok()
+                        && file.read_exact(&mut magic).is_ok()
+                        && magic == DRMION
+                    {
+                        return Err(ERR.into());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_no_drm_header(bytes: &[u8]) -> Result<(), String> {

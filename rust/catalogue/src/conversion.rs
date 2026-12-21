@@ -164,24 +164,8 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
         source_ext.as_str(),
         "epub" | "kepub" | "htmlz" | "txtz" | "oebzip" | "fb2" | "fbz" | "kfx"
     );
-    let source_writes_cover = matches!(
-        source_ext.as_str(),
-        "epub"
-            | "kepub"
-            | "htmlz"
-            | "txtz"
-            | "oebzip"
-            | "fb2"
-            | "fbz"
-            | "docx"
-            | "docm"
-            | "kfx"
-            | "mobi"
-            | "azw"
-            | "azw3"
-            | "prc"
-            | "pobi"
-    );
+    // Only EPUB/KEPUB staged covers are reliably read back by ebook-rs.
+    let source_writes_cover = matches!(source_ext.as_str(), "epub" | "kepub");
     let epub_family_output =
         embed_output && matches!(dest_ext.as_str(), "epub" | "kepub" | "oebzip");
     let mut opts = crate::conversion_preferences::Defaults::load()?.convert_options()?;
@@ -189,7 +173,8 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
         if let Some(title) = m["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             opts.title = Some(title.to_owned());
         }
-        if (staged.is_none() || !source_writes_authors)
+        // Only OEB iterates all creators; other non-writable exporters read only creators.first().
+        if (dest_ext != "oeb" || staged.is_none() || !source_writes_authors)
             && let Some(authors) = m["authors"].as_array()
         {
             let joined: Vec<&str> = authors

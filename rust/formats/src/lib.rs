@@ -484,10 +484,20 @@ pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
         }
         "fb2" => Fb2Book::parse(&read_bytes()?).map_err(open_err),
         "cbz" => CbzBook::parse(&read_bytes()?, title).map_err(open_err),
-        "md" | "markdown" => TxtBook::parse(&read_bytes()?, title, true).map_err(open_err),
-        "txt" | "text" => TxtBook::parse(&read_bytes()?, title, false).map_err(open_err),
+        "md" | "markdown" => {
+            let decoded = ebook_rs::decode_bytes_with_encoding(&read_bytes()?, None);
+            TxtBook::parse(decoded.as_bytes(), title, true).map_err(open_err)
+        }
+        "txt" | "text" => {
+            let decoded = ebook_rs::decode_bytes_with_encoding(&read_bytes()?, None);
+            TxtBook::parse(decoded.as_bytes(), title, false).map_err(open_err)
+        }
         "htm" | "html" | "shtm" | "shtml" | "xhtm" | "xhtml" => {
             ebook_rs::formats::parse_html(&read_bytes()?, title).map_err(open_err)
+        }
+        "kfx" => {
+            kfx_metadata::check_kfx_content(path)?;
+            Book::from_file(path).map_err(open_err)
         }
         "azw4" => open_azw4(path),
         "mobi" | "azw" | "azw3" | "prc" | "pobi" => {
@@ -500,13 +510,6 @@ pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
     }
 }
 
-fn export_oeb_atomic(book: &Book, destination: &Path) -> Result<(), String> {
-    let dir = tempfile::tempdir_in(destination_parent(destination)).map_err(|e| e.to_string())?;
-    let staged = dir.path().join("book");
-    book.export_oeb_dir(&staged).map_err(|e| e.to_string())?;
-    replace_path_atomic(&staged, destination)
-}
-
 fn extract_oeb_zip_atomic(bytes: &[u8], destination: &Path) -> Result<(), String> {
     let dir = tempfile::tempdir_in(destination_parent(destination)).map_err(|e| e.to_string())?;
     let staged = dir.path().join("book");
@@ -517,7 +520,21 @@ fn extract_oeb_zip_atomic(bytes: &[u8], destination: &Path) -> Result<(), String
         let Some(rel) = entry.enclosed_name() else {
             return Err("Invalid OEB archive path".to_owned());
         };
-        let out_path = staged.join(rel);
+        // `ebook-rs` strips `oebps/` case-insensitively in OPF hrefs but case-sensitively on paths.
+        let mut comps = rel.components();
+        let normalized = if comps
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("oebps"))
+        {
+            comps.as_path()
+        } else {
+            rel.as_path()
+        };
+        if normalized.as_os_str().is_empty() {
+            continue;
+        }
+        let out_path = staged.join(normalized);
         if entry.is_dir() {
             fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
         } else {
@@ -531,12 +548,14 @@ fn extract_oeb_zip_atomic(bytes: &[u8], destination: &Path) -> Result<(), String
     replace_path_atomic(&staged, destination)
 }
 
-fn sanitize_extra_css(css: &str) -> String {
+fn escape_close_style(css: &str) -> String {
     static CLOSE_STYLE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)</style").unwrap());
-    let safe = CLOSE_STYLE
-        .replace_all(css, r"\3c /style")
-        .replace("]]>", r"]]\3e ");
+    CLOSE_STYLE.replace_all(css, r"\3c /style").into_owned()
+}
+
+fn sanitize_extra_css(css: &str) -> String {
+    let safe = escape_close_style(css).replace("]]>", r"]]\3e ");
     if safe.contains('<') || safe.contains('&') {
         format!("/*<![CDATA[*/\n{safe}\n/*]]>*/")
     } else {
@@ -717,6 +736,34 @@ impl BookTransform for EnsureHeadTransform {
     }
 }
 
+/// Register `extra_css` as a manifest CSS resource for HTML/HTMLZ/ZIP outputs, where
+/// `ebook-rs` strips `<head>` and collects CSS exclusively from `book.opf().manifest`.
+struct AppendManifestCssTransform(String);
+
+impl BookTransform for AppendManifestCssTransform {
+    fn name(&self) -> &str {
+        "append_manifest_css"
+    }
+
+    fn transform(&self, book: &mut Book) -> Result<(), EbookError> {
+        let path = "zzzz_bindery_extra.css";
+        book.archive_mut().insert(path, self.0.as_bytes().to_vec());
+        book.opf_mut().manifest.insert(
+            "bindery_extra_css".to_owned(),
+            ebook_rs::metadata::ManifestItem {
+                id: "bindery_extra_css".to_owned(),
+                href: path.to_owned(),
+                full_path: path.to_owned(),
+                media_type: "text/css".to_owned(),
+                properties: Vec::new(),
+                fallback: None,
+                media_overlay: None,
+            },
+        );
+        Ok(())
+    }
+}
+
 fn has_kobo_markup(book: &Book) -> bool {
     book.sections().iter().any(|s| {
         s.raw_html.contains("class=\"koboSpan\"")
@@ -742,7 +789,8 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
     }
     let book = open_ebook_rs(source, &input)?;
     if output == "oeb" {
-        return export_oeb_atomic(&book, destination);
+        let bytes = book.export_oeb_bytes().map_err(|e| e.to_string())?;
+        return extract_oeb_zip_atomic(&bytes, destination);
     }
     let export_fmt = if output == "kepub" && has_kobo_markup(&book) {
         "epub"
@@ -794,8 +842,13 @@ pub fn convert_with_options(
         (false, Some(user)) if !user.trim().is_empty() => Some(user.to_owned()),
         (false, _) => None,
     };
-    if combined_css.is_some() && matches!(output, "epub" | "kepub" | "oeb" | "oebzip") {
-        pipeline.add(EnsureHeadTransform);
+    let css_via_manifest = combined_css.is_some() && matches!(output, "html" | "htmlz" | "zip");
+    if let Some(css) = combined_css.as_deref() {
+        if css_via_manifest {
+            pipeline.add(AppendManifestCssTransform(escape_close_style(css)));
+        } else if matches!(output, "epub" | "kepub" | "oeb" | "oebzip") {
+            pipeline.add(EnsureHeadTransform);
+        }
     }
     let defaults = ConversionOptions::default();
     let already_kepub = output == "kepub" && has_kobo_markup(&book);
@@ -803,7 +856,9 @@ pub fn convert_with_options(
         title: opts.title.clone(),
         author: opts.author.clone(),
         cover_image: opts.cover_image.clone(),
-        extra_css: combined_css.as_deref().map(sanitize_extra_css),
+        extra_css: (!css_via_manifest)
+            .then(|| combined_css.as_deref().map(sanitize_extra_css))
+            .flatten(),
         pdf_page_width: opts.pdf_page_width.unwrap_or(defaults.pdf_page_width),
         pdf_page_height: opts.pdf_page_height.unwrap_or(defaults.pdf_page_height),
         pdf_margin: opts.pdf_margin.unwrap_or(defaults.pdf_margin),

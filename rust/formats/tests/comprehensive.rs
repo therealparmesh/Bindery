@@ -955,6 +955,11 @@ fn kfx_embedded_metadata_and_cover_full_roundtrip() {
 
     // 5. Reject unknown field on direct edit_metadata.
     assert!(edit_metadata(&kfx, &fields(&[("series", "Unsupported")]), None).is_err());
+
+    // 6. Clearing KFX title must not resurrect ebook-rs synthetic placeholder titles.
+    edit_metadata(&kfx, &fields(&[("title", "")]), None).unwrap();
+    let cleared = read_metadata(&kfx).unwrap();
+    assert_ne!(cleared.title, "Amazon KFX Publication");
 }
 
 #[test]
@@ -996,8 +1001,17 @@ fn kfx_edit_rejects_drm_without_modifying_file() {
     let scheme_path = dir.path().join("drm_scheme.kfx");
     fs::write(&scheme_path, &scheme_cont).unwrap();
     let err = edit_metadata(&scheme_path, &fields(&[("title", "Hack")]), None).unwrap_err();
-    assert!(err.contains("DRM"), "expected DRM rejection, got: {err}");
+    assert!(
+        err.contains("DRM"),
+        "expected DRM rejection on edit, got: {err}"
+    );
     assert_eq!(fs::read(&scheme_path).unwrap(), scheme_cont);
+    let conv_err = convert(&scheme_path, &dir.path().join("drm_scheme.txt")).unwrap_err();
+    assert!(
+        conv_err.contains("encrypted"),
+        "expected encrypted KFX conversion rejection, got: {conv_err}"
+    );
+    assert!(searchable_text(&scheme_path).is_err());
 }
 
 #[test]
@@ -1781,5 +1795,78 @@ fn epub_dtd_cdata_fb2_shared_cover_odt_ids_docx_orphan_and_huff_trailers() {
     assert_eq!(
         bindery_formats::huff::strip_mobi_trailers(b"abc\x00\x82", 2),
         Some(b"abc".as_slice())
+    );
+
+    // 6. HTML/HTMLZ/ZIP receive extra_css, UTF-16/UTF-8 BOM txt/md decode cleanly,
+    //    and lowercase oebps/ EPUB assets export & replace in OEB directories cleanly.
+    let epub_oeb = dir.path().join("lower_oebps.epub");
+    {
+        let mut z = zip::ZipWriter::new(fs::File::create(&epub_oeb).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        for (name, body) in [
+            ("mimetype", b"application/epub+zip".as_slice()),
+            (
+                "META-INF/container.xml",
+                br#"<container><rootfile full-path="oebps/content.opf"/></container>"#,
+            ),
+            (
+                "oebps/content.opf",
+                br#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Lower</dc:title></metadata><manifest><item id="css" href="style.css" media-type="text/css"/><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#,
+            ),
+            ("oebps/style.css", b"p { color: black; }"),
+            (
+                "oebps/c.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="style.css"/></head><body><p>Body prose.</p></body></html>"#,
+            ),
+        ] {
+            z.start_file(name, o).unwrap();
+            z.write_all(body).unwrap();
+        }
+        z.finish().unwrap();
+    }
+    let html_out = dir.path().join("styled.html");
+    let htmlz_out = dir.path().join("styled.htmlz");
+    let css_opts = ConvertOptions {
+        extra_css: Some("p { letter-spacing: 0.05em; } </style><script>x</script>".into()),
+        ..Default::default()
+    };
+    convert_with_options(&epub_oeb, &html_out, &css_opts).unwrap();
+    let html_str = fs::read_to_string(&html_out).unwrap();
+    assert!(html_str.contains("letter-spacing: 0.05em;"), "{html_str}");
+    assert!(!html_str.contains("</style><script>"), "{html_str}");
+    convert_with_options(&epub_oeb, &htmlz_out, &css_opts).unwrap();
+    let mut hz = ZipArchive::new(fs::File::open(&htmlz_out).unwrap()).unwrap();
+    let mut hz_css = String::new();
+    hz.by_name("style.css")
+        .unwrap()
+        .read_to_string(&mut hz_css)
+        .unwrap();
+    assert!(hz_css.contains("letter-spacing: 0.05em;"), "{hz_css}");
+
+    let oeb_dir = dir.path().join("lower.oeb");
+    convert(&epub_oeb, &oeb_dir).unwrap();
+    assert!(oeb_dir.join("style.css").is_file());
+    convert(&epub_oeb, &oeb_dir).expect("re-exporting OEB with lowercase oebps/ must succeed");
+
+    let utf16_txt = dir.path().join("utf16.txt");
+    let mut u16_bytes = vec![0xFF, 0xFE];
+    for unit in "UTF-16 lighthouse prose.".encode_utf16() {
+        u16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(&utf16_txt, u16_bytes).unwrap();
+    assert!(
+        searchable_text(&utf16_txt)
+            .unwrap()
+            .contains("UTF-16 lighthouse prose.")
+    );
+    let bom_md = dir.path().join("bom.md");
+    fs::write(
+        &bom_md,
+        b"\xEF\xBB\xBF---\ntitle: BOM Frontmatter Title\n---\n\nMarkdown body line.\n",
+    )
+    .unwrap();
+    assert_eq!(
+        read_metadata(&bom_md).unwrap().title,
+        "BOM Frontmatter Title"
     );
 }
