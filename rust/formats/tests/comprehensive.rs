@@ -1894,7 +1894,7 @@ fn epub_dtd_cdata_fb2_shared_cover_odt_ids_docx_orphan_and_huff_trailers() {
 
     let latin1_html = dir.path().join("latin1.html");
     let (iso, _, _) = encoding_rs::WINDOWS_1252.encode(
-        "<html><head><meta charset=\"iso-8859-1\"><title>Café</title><p>naïve résumé</p></html>",
+        "<html><head><meta charset=\"iso-8859-1\" content=\"a > b\"><script src=\"a.js\"/><title>Café</title><p>naïve résumé</p></html>",
     );
     fs::write(&latin1_html, iso.as_ref()).unwrap();
     assert!(
@@ -1913,7 +1913,37 @@ fn epub_dtd_cdata_fb2_shared_cover_odt_ids_docx_orphan_and_huff_trailers() {
             f.read_to_string(&mut xml).unwrap();
             assert_eq!(xml.matches("<head").count(), 1, "{xml}");
             assert_eq!(xml.matches("</head>").count(), 1, "{xml}");
+            assert!(xml.contains("content=\"a > b\""), "{xml}");
             assert!(xml.contains("letter-spacing: 0.05em;"), "{xml}");
+        }
+    }
+
+    // Uppercase <HTML>/<BODY> + extra_css with CDATA-needing CSS stays valid KEPUB XML.
+    let upper_html = dir.path().join("upper.html");
+    fs::write(
+        &upper_html,
+        "<HTML><head><title>Upper</title></head><BODY><p>Hello uppercase.</p></BODY></HTML>",
+    )
+    .unwrap();
+    let upper_kepub = dir.path().join("upper.kepub.epub");
+    convert_with_options(
+        &upper_html,
+        &upper_kepub,
+        &ConvertOptions {
+            extra_css: Some("div > p { content: \"a & b\"; }".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut ukz = ZipArchive::new(fs::File::open(&upper_kepub).unwrap()).unwrap();
+    for i in 0..ukz.len() {
+        let mut f = ukz.by_index(i).unwrap();
+        let name = f.name().unwrap().into_owned();
+        if name.ends_with(".xhtml") && !name.ends_with("nav.xhtml") {
+            let mut xml = String::new();
+            f.read_to_string(&mut xml).unwrap();
+            bindery_formats::parse_xml_dtd(&xml).expect("valid uppercase HTML->KEPUB XHTML");
+            assert!(xml.contains("div > p { content: \"a & b\"; }"), "{xml}");
         }
     }
 

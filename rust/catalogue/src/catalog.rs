@@ -38,6 +38,23 @@ fn xml(s: &str) -> String {
     bindery_formats::escape_xml_text(s)
 }
 
+/// Escape XHTML text content without converting quotes/apostrophes to entities, avoiding
+/// double-escaping by `ebook-rs`'s KEPUB text serializer.
+fn xhtml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\t' | '\n' | '\r' => out.push(c),
+            c if c >= ' ' && !matches!(c, '\u{fffe}' | '\u{ffff}') => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
 fn attr(s: &str) -> String {
     bindery_formats::escape_xml_text(s)
         .replace('\n', "&#10;")
@@ -683,10 +700,10 @@ pub fn generate(
             if books.is_empty() {
                 return Err("No books match the catalogue selection".into());
             }
-            let title = xml(title);
+            let title = xhtml_text(title);
             write!(out,"<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><meta charset=\"utf-8\"/><title>{title}</title></head><body><h1>{title}</h1>").unwrap();
             for b in &books {
-                writeln!(out, "<h2>{}</h2><dl>", xml(&b.field("title", lib))).unwrap();
+                writeln!(out, "<h2>{}</h2><dl>", xhtml_text(&b.field("title", lib))).unwrap();
                 for k in fields.iter().filter(|s| s.as_str() != "title") {
                     let mut v = b.field(k, lib);
                     if v.is_empty() {
@@ -695,7 +712,7 @@ pub fn generate(
                     if k == "comments" {
                         v = html_to_text(&v)
                     }
-                    writeln!(out, "<dt>{}</dt><dd>{}</dd>", xml(k), xml(&v)).unwrap();
+                    writeln!(out, "<dt>{}</dt><dd>{}</dd>", xhtml_text(k), xhtml_text(&v)).unwrap();
                 }
                 out.push_str("</dl>");
             }
@@ -794,8 +811,8 @@ mod tests {
             &lib,
             &src,
             &crate::Import {
-                title: "Dune".into(),
-                authors: vec!["Frank Herbert".into()],
+                title: "Ender's Game".into(),
+                authors: vec!["Orson Scott Card".into()],
                 ..Default::default()
             },
         )
@@ -809,7 +826,14 @@ mod tests {
             .find(|n| n.ends_with(".xhtml") && !n.ends_with("nav.xhtml"))
             .expect("missing catalog chapter");
         let xml = archive.read_string(&chap).unwrap();
-        bindery_formats::parse_xml_dtd(&xml).expect("catalog KEPUB must be valid XHTML");
+        let doc = bindery_formats::parse_xml_dtd(&xml).expect("catalog KEPUB must be valid XHTML");
         assert!(xml.contains("koboSpan"), "expected KEPUB markup: {xml}");
+        assert!(
+            doc.descendants()
+                .filter_map(|n| n.text())
+                .any(|t| t == "Ender's Game")
+                && !xml.contains("&amp;apos;"),
+            "apostrophe must not be double-escaped: {xml}"
+        );
     }
 }

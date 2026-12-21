@@ -499,9 +499,21 @@ fn upper_oebps_prefix(path: &str) -> Option<String> {
     .then(|| format!("OEBPS/{}", &path[6..]))
 }
 
+fn normalize_toc_oebps_case(points: &mut [ebook_rs::nav::NavPoint]) {
+    for point in points {
+        if let Some(new) = upper_oebps_prefix(&point.full_path) {
+            point.full_path = new;
+        }
+        normalize_toc_oebps_case(&mut point.subitems);
+    }
+}
+
 /// Normalize non-uppercase `oebps/` archive keys to `OEBPS/` so `ebook-rs`'s EPUB 3,
-/// KEPUB, OEB, and OEBZIP exporters keep archive entry paths aligned with OPF `href`s.
+/// KEPUB, OEB, OEBZIP, and KFX exporters keep archive, OPF, section, and TOC paths aligned.
 fn normalize_archive_oebps_case(book: &mut Book) {
+    if book.archive().is_lazy() {
+        return;
+    }
     let to_rename: Vec<String> = book
         .archive()
         .list_files()
@@ -513,8 +525,8 @@ fn normalize_archive_oebps_case(book: &mut Book) {
     }
     for old in to_rename {
         if let Some(new) = upper_oebps_prefix(&old)
+            && !book.archive().files().contains_key(&new)
             && let Some(bytes) = book.archive_mut().remove(&old)
-            && !book.archive().contains(&new)
         {
             book.archive_mut().insert(&new, bytes);
         }
@@ -541,11 +553,22 @@ fn normalize_archive_oebps_case(book: &mut Book) {
             item.full_path = new;
         }
     }
+    for spine_item in &mut opf.spine {
+        if let Some(new) = upper_oebps_prefix(&spine_item.href) {
+            spine_item.href = new;
+        }
+    }
+    for guide_item in &mut opf.guide {
+        if let Some(new) = upper_oebps_prefix(&guide_item.full_path) {
+            guide_item.full_path = new;
+        }
+    }
     for sec in book.sections_mut() {
         if let Some(new) = upper_oebps_prefix(&sec.full_path) {
             sec.full_path = new;
         }
     }
+    normalize_toc_oebps_case(book.toc_mut());
 }
 
 pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
@@ -759,9 +782,82 @@ fn python_replacement_to_rust(replacement: &str) -> String {
     out
 }
 
-/// Ensure every section has a literal `</head>` tag before `ebook-rs` injects
-/// `extra_css` via `rfind("</head>")`, preventing `<style>` from landing before
-/// `<?xml ...?>` or inside `<body>` (where KEPUB instrumentation rewrites CDATA).
+/// Scan HTML5 head-content elements immediately following `<head...>` (respecting quoted
+/// attributes and self-closing tags) to find where an omitted `</head>` belongs.
+fn find_omitted_head_end(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if s[i..].starts_with("<!--") {
+            match s[i + 4..].find("-->") {
+                Some(end) => {
+                    i += 4 + end + 3;
+                    continue;
+                }
+                None => return s.len(),
+            }
+        }
+        if bytes[i] != b'<' {
+            break;
+        }
+        let mut j = i + 1;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                break;
+            }
+            j += 1;
+        }
+        if j >= bytes.len() {
+            break;
+        }
+        let inner = &s[i + 1..j];
+        let trimmed = inner.trim();
+        let self_closing = trimmed.ends_with('/');
+        let tag_end = trimmed
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(trimmed.len());
+        let tag = trimmed[..tag_end].to_ascii_lowercase();
+        match tag.as_str() {
+            "meta" | "link" | "base" => i = j + 1,
+            "title" | "style" | "script" | "noscript" => {
+                if self_closing {
+                    i = j + 1;
+                } else {
+                    let close_pat = format!("</{tag}");
+                    let rest_lower = s[j + 1..].to_ascii_lowercase();
+                    let Some(rel_start) = rest_lower.find(&close_pat) else {
+                        break;
+                    };
+                    let after_tag = j + 1 + rel_start + close_pat.len();
+                    let Some(rel_gt) = s[after_tag..].find('>') else {
+                        break;
+                    };
+                    i = after_tag + rel_gt + 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    i
+}
+
+/// Ensure every section has a literal `</head>` tag (and a lowercase `<html` or `<body`
+/// wrapper so `ebook-rs` does not wrap `<head><style>` inside `<body>`) before `extra_css`
+/// injection via `rfind("</head>")`.
 struct EnsureHeadTransform;
 
 impl BookTransform for EnsureHeadTransform {
@@ -777,26 +873,30 @@ impl BookTransform for EnsureHeadTransform {
         static CLOSE_HEAD: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)</head\s*>").unwrap());
         static OPEN_HTML: std::sync::LazyLock<regex::Regex> =
-            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)<html\b[^>]*>").unwrap());
+            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)<html(\b[^>]*)>").unwrap());
+        static CLOSE_HTML: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)</html\s*>").unwrap());
+        static OPEN_BODY: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)<body(\b[^>]*)>").unwrap());
+        static CLOSE_BODY: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)</body\s*>").unwrap());
         static PREAMBLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(
                 r"(?is)^(?:\s|<!--.*?-->|<\?.*?\?>|<!DOCTYPE\b(?:[^>\[]|\[[^\]]*\])*>)*",
             )
             .unwrap()
         });
-        static HEAD_CONTENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(
-                r"(?is)^(?:\s|<!--.*?-->|<title\b[^>]*>.*?</title\s*>|<style\b[^>]*>.*?</style\s*>|<script\b[^>]*>.*?</script\s*>|<noscript\b[^>]*>.*?</noscript\s*>|<(?:meta|link|base)\b[^>]*>)*",
-            )
-            .unwrap()
-        });
         static STARTS_BODY: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^<body\b").unwrap());
         for sec in book.sections_mut() {
-            if sec.raw_html.contains("</head>") {
+            if sec.raw_html.contains("</head>")
+                && (sec.raw_html.contains("<html") || sec.raw_html.contains("<body"))
+            {
                 continue;
             }
-            let updated = if SELF_CLOSING_HEAD.is_match(&sec.raw_html) {
+            let mut updated = if sec.raw_html.contains("</head>") {
+                sec.raw_html.clone()
+            } else if SELF_CLOSING_HEAD.is_match(&sec.raw_html) {
                 SELF_CLOSING_HEAD
                     .replace(&sec.raw_html, "<head$1></head>")
                     .into_owned()
@@ -804,11 +904,7 @@ impl BookTransform for EnsureHeadTransform {
                 let normalized = OPEN_HEAD.replace_all(&sec.raw_html, "<head$1>");
                 CLOSE_HEAD.replace_all(&normalized, "</head>").into_owned()
             } else if let Some(hm) = OPEN_HEAD.find(&sec.raw_html) {
-                let after = hm.end();
-                let hc_len = HEAD_CONTENT
-                    .find(&sec.raw_html[after..])
-                    .map_or(0, |m| m.end());
-                let split = after + hc_len;
+                let split = hm.end() + find_omitted_head_end(&sec.raw_html[hm.end()..]);
                 let normalized = OPEN_HEAD.replace(&sec.raw_html[..split], "<head$1>");
                 format!("{normalized}</head>{}", &sec.raw_html[split..])
             } else if let Some(m) = OPEN_HTML.find(&sec.raw_html) {
@@ -830,6 +926,33 @@ impl BookTransform for EnsureHeadTransform {
                     )
                 }
             };
+            if !updated.contains("<html") && !updated.contains("<body") {
+                if OPEN_HTML.is_match(&updated) {
+                    let s = OPEN_HTML.replace(&updated, "<html$1>");
+                    let s = CLOSE_HTML.replace_all(&s, "</html>");
+                    let s = OPEN_BODY.replace_all(&s, "<body$1>");
+                    updated = CLOSE_BODY.replace_all(&s, "</body>").into_owned();
+                } else {
+                    let split = PREAMBLE.find(&updated).map_or(0, |m| m.end());
+                    let (preamble, rest) = updated.split_at(split);
+                    updated = if let Some(end_head) = rest.rfind("</head>") {
+                        let (head_part, after_head) = rest.split_at(end_head + "</head>".len());
+                        if STARTS_BODY.is_match(after_head.trim_start()) {
+                            format!(
+                                "{preamble}<html xmlns=\"http://www.w3.org/1999/xhtml\">{head_part}{after_head}</html>"
+                            )
+                        } else {
+                            format!(
+                                "{preamble}<html xmlns=\"http://www.w3.org/1999/xhtml\">{head_part}<body>{after_head}</body></html>"
+                            )
+                        }
+                    } else {
+                        format!(
+                            "{preamble}<html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body>{rest}</body></html>"
+                        )
+                    };
+                }
+            }
             sec.raw_html = updated.clone();
             sec.processed_html = updated;
         }
