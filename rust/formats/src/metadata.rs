@@ -827,6 +827,11 @@ fn epub(path: &Path) -> Result<BookMetadata, String> {
         .children()
         .find(|n| n.tag_name().name() == "metadata")
         .or_else(|| {
+            doc.root_element()
+                .children()
+                .find(|n| n.tag_name().name() == "dc-metadata")
+        })
+        .or_else(|| {
             (doc.root_element().tag_name().name() == "metadata").then(|| doc.root_element())
         })
         .ok_or("Missing EPUB metadata")?;

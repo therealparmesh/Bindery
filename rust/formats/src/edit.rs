@@ -906,25 +906,27 @@ fn extz_cover(
         image::ImageFormat::WebP | image::ImageFormat::Gif => (transcode_to_jpeg(bytes)?, "jpg"),
         _ => return Err("Use a PNG, JPEG, GIF or WebP archive cover".into()),
     };
-    let path = (0..)
-        .map(|i| {
-            if i == 0 {
+    let (href, path) = (0..)
+        .find_map(|i| {
+            let href = if i == 0 {
                 format!("bindery-cover.{ext}")
             } else {
                 format!("bindery-cover-{i}.{ext}")
-            }
+            };
+            let path = resolve(package, &href)?;
+            (archive.index_for_name(&path).is_none() || previous.as_ref() == Some(&path))
+                .then_some((href, path))
         })
-        .find(|p| archive.index_for_name(p).is_none() || previous.as_ref() == Some(p))
-        .unwrap();
+        .ok_or("Could not allocate an archive cover path")?;
     if root.tag_name().name() == "metadata" {
         insert_before_close(
             edits,
             src,
             root,
-            format!("<cover-relpath-from-base>{path}</cover-relpath-from-base>"),
+            format!("<cover-relpath-from-base>{href}</cover-relpath-from-base>"),
         )?;
     } else {
-        insert_before_close(edits, src, meta, meta_node(opf_el_prefix, "cover", &path))?;
+        insert_before_close(edits, src, meta, meta_node(opf_el_prefix, "cover", &href))?;
     }
     Ok(Some(CoverUpdate {
         path,

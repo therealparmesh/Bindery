@@ -688,6 +688,26 @@ fn fbz_htmlz_and_txtz_embedded_metadata_roundtrip() {
     let nested_meta = read_metadata(&nested_oeb).unwrap();
     assert_eq!(nested_meta.title, "New Nested");
     assert_eq!(nested_meta.authors, vec!["Ada"]);
+
+    // Manifest-less nested <dc-metadata> .oebzip resolves cover relative to its OPF and reads back.
+    let dc_oeb = dir.path().join("dc_nested.oebzip");
+    {
+        let mut z = ZipWriter::new(fs::File::create(&dc_oeb).unwrap());
+        let o = SimpleFileOptions::default();
+        z.start_file("OEBPS/content.opf", o).unwrap();
+        z.write_all(br#"<package xmlns="http://www.idpf.org/2007/opf"><dc-metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:Title>Old DC</dc:Title></dc-metadata></package>"#).unwrap();
+        z.finish().unwrap();
+    }
+    let dc_cover = tiny_jpeg("DC", "Author");
+    edit_metadata(
+        &dc_oeb,
+        &fields(&[("title", "New DC")]),
+        Some(Some(&dc_cover)),
+    )
+    .unwrap();
+    let dc_meta = read_metadata(&dc_oeb).unwrap();
+    assert_eq!(dc_meta.title, "New DC");
+    assert_eq!(dc_meta.cover.as_deref(), Some(dc_cover.as_slice()));
 }
 
 #[test]
