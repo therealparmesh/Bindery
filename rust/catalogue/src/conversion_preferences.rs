@@ -284,6 +284,7 @@ impl PdfOutput {
                 && existing
                     .get("custom_size")
                     .and_then(Value::as_str)
+                    .and_then(|c| parse_custom_size(c, existing_unit))
                     .is_none()
                 && existing
                     .get("paper_size")

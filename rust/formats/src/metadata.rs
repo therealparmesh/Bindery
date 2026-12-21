@@ -992,7 +992,7 @@ pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
     if matches!(ext.as_str(), "docx" | "docm") {
         return super::docx_metadata::read(path);
     }
-    let book = match ebook_rs::Book::from_file(path) {
+    let book = match crate::open_ebook_rs(path, &ext) {
         Ok(b) => b,
         Err(e) => {
             if ext == "pdb"
@@ -1000,7 +1000,7 @@ pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
             {
                 return Ok(m);
             }
-            return Err(format!("Could not open {}: {e}", path.display()));
+            return Err(e);
         }
     };
     Ok(from_ebook_rs(&book, &ext))
@@ -1077,7 +1077,7 @@ fn html_cover_src(html: &str) -> Option<String> {
                 .or_else(|| attr("xlink:href"))
                 .or_else(|| attr("href"))
             {
-                return Some(src);
+                return Some(ebook_rs::decode_html_entities(&src));
             }
         }
         stack.extend(children.iter().rev());

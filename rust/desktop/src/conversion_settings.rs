@@ -19,6 +19,7 @@ pub struct Editor {
     pdf_margin: NumberFieldState,
     pdf_font: NumberFieldState,
     sr_rules: Vec<(TextEdit, TextEdit)>,
+    sr_load_failed: bool,
 }
 
 fn opt_number_state(v: Option<f32>) -> NumberFieldState {
@@ -42,13 +43,16 @@ impl Editor {
         let pdf_height = opt_number_state(prefs.pdf_output.pdf_page_height);
         let pdf_margin = opt_number_state(prefs.pdf_output.pdf_margin);
         let pdf_font = opt_number_state(prefs.pdf_output.pdf_font_size);
-        let sr_rules = prefs
-            .search_replace
-            .rules()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(pat, rep)| (TextEdit::new(pat), TextEdit::new(rep)))
-            .collect();
+        let (sr_rules, sr_load_failed) = match prefs.search_replace.rules() {
+            Ok(rules) => (
+                rules
+                    .into_iter()
+                    .map(|(pat, rep)| (TextEdit::new(pat), TextEdit::new(rep)))
+                    .collect(),
+                false,
+            ),
+            Err(_) => (Vec::new(), true),
+        };
         Self {
             prefs,
             extra_css,
@@ -57,6 +61,7 @@ impl Editor {
             pdf_margin,
             pdf_font,
             sr_rules,
+            sr_load_failed,
         }
     }
 
@@ -73,10 +78,12 @@ impl Editor {
             .map(|(p, r)| (p.text.clone(), r.text.clone()))
             .filter(|(p, _)| !p.is_empty())
             .collect();
-        prefs
-            .search_replace
-            .set_rules(rules)
-            .map_err(|e| e.to_string())?;
+        if !self.sr_load_failed || !rules.is_empty() {
+            prefs
+                .search_replace
+                .set_rules(rules)
+                .map_err(|e| e.to_string())?;
+        }
         prefs.validate().map_err(|e| e.to_string())?;
         Ok(prefs)
     }
@@ -148,7 +155,7 @@ pub fn view(s: &State, p: Palette) -> El {
         (
             "conv-optimize-epub",
             "Reduce EPUB file size",
-            Some("Compress images and remove duplicate files."),
+            Some("Minify HTML and CSS, remove unused styles, and deduplicate assets."),
             lf.optimize_epub,
             |p| &mut p.look_and_feel.optimize_epub,
         ),

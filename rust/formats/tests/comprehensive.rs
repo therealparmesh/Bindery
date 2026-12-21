@@ -187,8 +187,8 @@ fn convert_roundtrips_all_major_ebook_formats_back_to_text() {
     sample_epub(&src);
     for ext in [
         "epub", "kepub", "azw3", "mobi", "kfx", "pdf", "docx", "odt", "fb2", "rtf", "htmlz",
-        "txtz", "pdb", "pmlz", "rb", "tcr", "lit", "txt", "md", "oeb", "oebzip", "typ", "typst",
-        "markdown", "latex", "xhtml", "asciidoc",
+        "txtz", "pdb", "pmlz", "rb", "tcr", "lit", "txt", "md", "oeb", "oebzip", "org", "pptx",
+        "rst", "typ", "typst", "zip", "markdown", "latex", "xhtml", "asciidoc",
     ] {
         let mid = dir.path().join(format!("mid.{ext}"));
         let back = dir.path().join(format!("back_{ext}.txt"));
@@ -1417,10 +1417,11 @@ fn fb2_preserves_png_cover_verbatim_with_dtd_and_odt_preserves_meta_comments() {
 }
 
 #[test]
-fn convert_with_options_author_ampersand_fb2_png_id_odt_dtd_and_kf8_sort() {
+fn convert_with_options_author_ampersand_fb2_png_id_and_odt_dtd() {
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. convert_with_options preserves literal '&' in author across EPUB <-> KEPUB via ebook-rs.
+    // 1. convert_with_options preserves literal '&' in author, keeps <head/> + extra_css valid XML,
+    //    and avoids double-wrapping or space-eating on pre-kepubified .epub -> .kepub.
     let epub = dir.path().join("pub.epub");
     {
         let mut z = zip::ZipWriter::new(fs::File::create(&epub).unwrap());
@@ -1438,7 +1439,7 @@ fn convert_with_options_author_ampersand_fb2_png_id_odt_dtd_and_kf8_sort() {
             ("OPS/toc.ncx", br#"<ncx/>"#),
             (
                 "OPS/c.xhtml",
-                br#"<html xmlns="http://www.w3.org/1999/xhtml"><head/><body><p>Hello world.</p></body></html>"#,
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><head/><body><p>Hello world. Second sentence.</p></body></html>"#,
             ),
         ] {
             z.start_file(name, o).unwrap();
@@ -1452,6 +1453,7 @@ fn convert_with_options_author_ampersand_fb2_png_id_odt_dtd_and_kf8_sort() {
         &kepub,
         &ConvertOptions {
             author: Some("Strunk & White".into()),
+            extra_css: Some("div > p { content: \"a & b\"; }".into()),
             ..Default::default()
         },
     )
@@ -1461,13 +1463,88 @@ fn convert_with_options_author_ampersand_fb2_png_id_odt_dtd_and_kf8_sort() {
         vec!["Strunk & White"]
     );
 
-    let back_epub = dir.path().join("back.epub");
-    convert_with_options(&kepub, &back_epub, &ConvertOptions::default()).unwrap();
-    assert!(
-        searchable_text(&back_epub)
-            .unwrap()
-            .contains("Hello world.")
+    // Pre-kepubified .epub stored with .epub extension must not double-wrap or eat spaces.
+    let as_epub = dir.path().join("stored_kepub.epub");
+    fs::copy(&kepub, &as_epub).unwrap();
+    let re_kepub = dir.path().join("re.kepub.epub");
+    convert_with_options(
+        &as_epub,
+        &re_kepub,
+        &ConvertOptions {
+            extra_css: Some("body { margin: 0; }".into()),
+            optimize_epub: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut rz = ZipArchive::new(fs::File::open(&re_kepub).unwrap()).unwrap();
+    let mut saw_chap = false;
+    for i in 0..rz.len() {
+        let mut f = rz.by_index(i).unwrap();
+        let name = f.name().unwrap().into_owned();
+        if name.ends_with(".xhtml") && !name.ends_with("nav.xhtml") {
+            let mut xml = String::new();
+            f.read_to_string(&mut xml).unwrap();
+            if xml.contains("book-columns") {
+                saw_chap = true;
+                bindery_formats::parse_xml_dtd(&xml).expect("valid KEPUB XHTML");
+                assert_eq!(xml.matches("id=\"book-columns\"").count(), 1, "{xml}");
+                assert_eq!(xml.matches("id=\"kobo.1.1\"").count(), 1, "{xml}");
+                assert!(xml.contains(" Second sentence."), "{xml}");
+            }
+        }
+    }
+    assert!(saw_chap);
+
+    // Explicit parser dispatch: CBZ with readme.txt + '&' filename, MD vs TXT, TXT->KEPUB CSS.
+    let cbz = dir.path().join("comic.cbz");
+    let page_jpg = tiny_jpeg("Page", "Artist");
+    {
+        let mut z = ZipWriter::new(fs::File::create(&cbz).unwrap());
+        let o = SimpleFileOptions::default();
+        z.start_file("readme.txt", o).unwrap();
+        z.write_all(b"Credits only").unwrap();
+        z.start_file("01 & cover.jpg", o).unwrap();
+        z.write_all(&page_jpg).unwrap();
+        z.finish().unwrap();
+    }
+    assert_eq!(
+        read_metadata(&cbz).unwrap().cover.as_deref(),
+        Some(page_jpg.as_slice())
     );
+    let md = dir.path().join("bold.md");
+    fs::write(&md, "Plain **bold** text.").unwrap();
+    let md_html = dir.path().join("bold.html");
+    convert(&md, &md_html).unwrap();
+    assert!(
+        fs::read_to_string(&md_html)
+            .unwrap()
+            .contains("<strong>bold</strong>")
+    );
+    let txt_kepub = dir.path().join("txt_css.kepub.epub");
+    let plain = dir.path().join("note.txt");
+    fs::write(&plain, "# Literal heading line").unwrap();
+    convert_with_options(
+        &plain,
+        &txt_kepub,
+        &ConvertOptions {
+            extra_css: Some("div > p { content: \"a & b\"; }".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut tz = ZipArchive::new(fs::File::open(&txt_kepub).unwrap()).unwrap();
+    for i in 0..tz.len() {
+        let mut f = tz.by_index(i).unwrap();
+        let name = f.name().unwrap().into_owned();
+        if name.ends_with(".xhtml") && !name.ends_with("nav.xhtml") {
+            let mut xml = String::new();
+            f.read_to_string(&mut xml).unwrap();
+            bindery_formats::parse_xml_dtd(&xml).expect("valid TXT->KEPUB XHTML");
+            assert!(xml.contains("div > p { content: \"a & b\"; }"), "{xml}");
+            assert!(xml.contains("# Literal heading line"), "{xml}");
+        }
+    }
 
     // 2. FB2 replacing .jpg cover with PNG allocates .png ID and drops stale .jpg binary;
     //    publish-info-only edit preserves comments inside <title-info>.

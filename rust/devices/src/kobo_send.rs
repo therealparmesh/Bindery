@@ -190,12 +190,12 @@ fn css_for(main: Option<&Path>, product: u16, prefs: &Settings) -> io::Result<St
 }
 
 pub(super) struct Copy {
-    pub dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     pub kepub: bool,
     output_kepub: bool,
 }
 impl Copy {
-    pub(crate) fn file(&self) -> PathBuf {
+    pub(super) fn file(&self) -> PathBuf {
         self.dir.path().join(if self.output_kepub {
             "send.kepub"
         } else {
@@ -267,8 +267,10 @@ pub(super) fn prepare(
         return Ok(None);
     }
     if !convert
-        && bindery_formats::ebook_rs::EpubArchive::open(source)
-            .is_ok_and(|a| a.contains("META-INF/signatures.xml"))
+        && fs::File::open(source)
+            .ok()
+            .and_then(|f| zip::ZipArchive::new(f).ok())
+            .is_some_and(|a| a.index_for_name("META-INF/signatures.xml").is_some())
     {
         return Ok(None);
     }

@@ -34,13 +34,13 @@ pub use metadata::{
 pub use search_text::searchable_text;
 
 use ebook_rs::{
-    Book, ConversionOptions, RegexReplaceTransform, SmartTypographyTransform,
-    StripEmptyParagraphsTransform, TransformPipeline,
+    Book, BookTransform, CbzBook, ConversionOptions, EbookError, Fb2Book, RegexReplaceTransform,
+    SmartTypographyTransform, StripEmptyParagraphsTransform, TransformPipeline, TxtBook,
 };
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::Path,
 };
 
@@ -326,12 +326,35 @@ fn try_open_huff_mobi(path: &Path) -> Result<Option<Book>, String> {
     const MOBI_LIMIT: u64 = 256 * 1024 * 1024;
     const TEXT_LIMIT: usize = 64 * 1024 * 1024;
     const DICT_LIMIT: usize = 32 * 1024 * 1024;
-    let file =
+    let mut file =
         fs::File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
     if !(86..=MOBI_LIMIT).contains(&file_len) {
         return Ok(None);
     }
+    let mut hdr = [0u8; 86];
+    if file.read_exact(&mut hdr).is_err() || &hdr[60..68] != b"BOOKMOBI" {
+        return Ok(None);
+    }
+    let count = usize::from(u16::from_be_bytes([hdr[76], hdr[77]]));
+    let dir_end = 78 + count * 8;
+    let rec0_off = u64::from(u32::from_be_bytes([hdr[78], hdr[79], hdr[80], hdr[81]]));
+    if count < 4
+        || (dir_end as u64) > file_len
+        || rec0_off < (dir_end as u64)
+        || rec0_off.saturating_add(2) > file_len
+    {
+        return Ok(None);
+    }
+    let mut comp = [0u8; 2];
+    if file.seek(io::SeekFrom::Start(rec0_off)).is_err()
+        || file.read_exact(&mut comp).is_err()
+        || u16::from_be_bytes(comp) != 0x4448
+    {
+        return Ok(None);
+    }
+    file.seek(io::SeekFrom::Start(0))
+        .map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     file.take(MOBI_LIMIT + 1)
         .read_to_end(&mut raw)
@@ -442,42 +465,57 @@ fn try_open_huff_mobi(path: &Path) -> Result<Option<Book>, String> {
 }
 
 pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
+    let open_err = |e: EbookError| format!("Could not open {}: {e}", path.display());
+    let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("eBook");
     if ext == "fbz" {
         const FBZ_LIMIT: u64 = 64 * 1024 * 1024;
         let mut archive = zip::ZipArchive::new(
             fs::File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?,
         )
         .map_err(|e| format!("Invalid FBZ archive {}: {e}", path.display()))?;
-        let mut fb2_bytes = None;
+        let mut fb2_name = None;
         for i in 0..archive.len() {
             let entry = archive.by_index(i).map_err(|e| e.to_string())?;
-            if !entry.is_dir()
-                && entry
-                    .name()
-                    .map_err(|e| e.to_string())?
-                    .to_ascii_lowercase()
-                    .ends_with(".fb2")
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.name().map_err(|e| e.to_string())?;
+            let lower = name.to_ascii_lowercase();
+            let leaf = name.rsplit('/').next().unwrap_or(name.as_ref());
+            if lower.ends_with(".fb2") && !lower.starts_with("__macosx/") && !leaf.starts_with("._")
             {
-                if entry.size() > FBZ_LIMIT {
-                    return Err("FBZ entry exceeds the size limit".into());
-                }
-                let mut buf = Vec::new();
-                entry
-                    .take(FBZ_LIMIT + 1)
-                    .read_to_end(&mut buf)
-                    .map_err(|e| e.to_string())?;
-                if buf.len() as u64 > FBZ_LIMIT {
-                    return Err("FBZ entry exceeds the size limit".into());
-                }
-                fb2_bytes = Some(buf);
+                fb2_name = Some(name.into_owned());
                 break;
             }
         }
+        let name = fb2_name.ok_or_else(|| format!("No .fb2 entry found in {}", path.display()))?;
+        let bytes = metadata::entry(&mut archive, &name, FBZ_LIMIT)?;
+        return Fb2Book::parse(&bytes).map_err(open_err);
+    }
+    if ext == "fb2" {
         let bytes =
-            fb2_bytes.ok_or_else(|| format!("No .fb2 entry found in {}", path.display()))?;
-        let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("eBook");
-        return Book::from_bytes_with_title(&bytes, title)
-            .map_err(|e| format!("Could not open {}: {e}", path.display()));
+            fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+        return Fb2Book::parse(&bytes).map_err(open_err);
+    }
+    if ext == "cbz" {
+        let bytes =
+            fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+        return CbzBook::parse(&bytes, title).map_err(open_err);
+    }
+    if matches!(ext, "md" | "markdown") {
+        let bytes =
+            fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+        return TxtBook::parse(&bytes, title, true).map_err(open_err);
+    }
+    if matches!(ext, "txt" | "text") {
+        let bytes =
+            fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+        return TxtBook::parse(&bytes, title, false).map_err(open_err);
+    }
+    if matches!(ext, "htm" | "html" | "shtm" | "shtml" | "xhtm" | "xhtml") {
+        let bytes =
+            fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+        return ebook_rs::formats::parse_html(&bytes, title).map_err(open_err);
     }
     if ext == "azw4" {
         return open_azw4(path);
@@ -487,7 +525,7 @@ pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
     {
         return Ok(book);
     }
-    Book::from_file(path).map_err(|e| format!("Could not open {}: {e}", path.display()))
+    Book::from_file(path).map_err(open_err)
 }
 
 fn export_oeb_atomic(book: &Book, destination: &Path) -> Result<(), String> {
@@ -641,6 +679,63 @@ fn python_replacement_to_rust(replacement: &str) -> String {
     out
 }
 
+/// Ensure every section has a literal `</head>` tag before `ebook-rs` injects
+/// `extra_css` via `rfind("</head>")`, preventing `<style>` from landing before
+/// `<?xml ...?>` or inside `<body>` (where KEPUB instrumentation rewrites CDATA).
+struct EnsureHeadTransform;
+
+impl BookTransform for EnsureHeadTransform {
+    fn name(&self) -> &str {
+        "ensure_head"
+    }
+
+    fn transform(&self, book: &mut Book) -> Result<(), EbookError> {
+        static SELF_CLOSING_HEAD: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)<head\s*/>").unwrap());
+        static UPPER_CLOSE_HEAD: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)</head>").unwrap());
+        static OPEN_HTML: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)<html\b[^>]*>").unwrap());
+        for sec in book.sections_mut() {
+            if sec.raw_html.contains("</head>") {
+                continue;
+            }
+            let updated = if SELF_CLOSING_HEAD.is_match(&sec.raw_html) {
+                SELF_CLOSING_HEAD
+                    .replace(&sec.raw_html, "<head></head>")
+                    .into_owned()
+            } else if UPPER_CLOSE_HEAD.is_match(&sec.raw_html) {
+                UPPER_CLOSE_HEAD
+                    .replace_all(&sec.raw_html, "</head>")
+                    .into_owned()
+            } else if let Some(m) = OPEN_HTML.find(&sec.raw_html) {
+                let mut out = String::with_capacity(sec.raw_html.len() + 13);
+                out.push_str(&sec.raw_html[..m.end()]);
+                out.push_str("<head></head>");
+                out.push_str(&sec.raw_html[m.end()..]);
+                out
+            } else {
+                format!(
+                    "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body>{}</body></html>",
+                    sec.raw_html
+                )
+            };
+            sec.raw_html = updated.clone();
+            sec.processed_html = updated;
+        }
+        Ok(())
+    }
+}
+
+fn has_kobo_markup(book: &Book) -> bool {
+    book.sections().iter().any(|s| {
+        s.raw_html.contains("class=\"koboSpan\"")
+            || s.raw_html.contains("class='koboSpan'")
+            || s.raw_html.contains("id=\"book-columns\"")
+            || s.raw_html.contains("id='book-columns'")
+    })
+}
+
 /// Convert to a sibling temporary file and replace the destination only after
 /// the entire book has been encoded and flushed.
 pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
@@ -659,8 +754,13 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
     if output == "oeb" {
         return export_oeb_atomic(&book, destination);
     }
+    let export_fmt = if output == "kepub" && has_kobo_markup(&book) {
+        "epub"
+    } else {
+        ebook_rs_export_format(output)
+    };
     let bytes = book
-        .export_format_bytes(ebook_rs_export_format(output))
+        .export_format_bytes(export_fmt)
         .map_err(|e| e.to_string())?;
     write_atomic(destination, &bytes)
 }
@@ -701,9 +801,14 @@ pub fn convert_with_options(
             Some(format!("{PARAGRAPH_SPACING_CSS}\n{user}"))
         }
         (true, _) => Some(PARAGRAPH_SPACING_CSS.to_owned()),
-        (false, user) => user.map(str::to_owned),
+        (false, Some(user)) if !user.trim().is_empty() => Some(user.to_owned()),
+        (false, _) => None,
     };
+    if combined_css.is_some() && matches!(output, "epub" | "kepub" | "oeb" | "oebzip") {
+        pipeline.add(EnsureHeadTransform);
+    }
     let defaults = ConversionOptions::default();
+    let already_kepub = output == "kepub" && has_kobo_markup(&book);
     let conv_opts = ConversionOptions {
         title: opts.title.clone(),
         author: opts.author.clone(),
@@ -713,14 +818,8 @@ pub fn convert_with_options(
         pdf_page_height: opts.pdf_page_height.unwrap_or(defaults.pdf_page_height),
         pdf_margin: opts.pdf_margin.unwrap_or(defaults.pdf_margin),
         pdf_font_size: opts.pdf_font_size.unwrap_or(defaults.pdf_font_size),
-        optimize_epub: opts.optimize_epub,
+        optimize_epub: opts.optimize_epub && output == "epub",
     };
-    let already_kepub = input == "kepub"
-        && output == "kepub"
-        && book
-            .get_all_sections_hydrated()
-            .iter()
-            .any(|s| s.raw_html.contains("koboSpan") || s.raw_html.contains("book-columns"));
     let export_fmt = if already_kepub {
         "epub"
     } else {

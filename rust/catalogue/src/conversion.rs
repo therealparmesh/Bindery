@@ -127,50 +127,85 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
             );
         }
     }
+    let path_ext = |p: &Path| {
+        if p.file_name()
+            .and_then(|v| v.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".kepub.epub"))
+        {
+            "kepub".to_owned()
+        } else {
+            p.extension()
+                .and_then(|v| v.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default()
+        }
+    };
+    let source_ext = path_ext(source);
+    let dest_ext = path_ext(dest);
     let embed_output = can_embed(dest);
-    let staged = if !embed_output && can_embed(source) {
-        let tmp = tempfile::tempdir()?;
-        let path = tmp
-            .path()
-            .join(source.file_name().ok_or("Missing source filename")?);
-        if fs::copy(source, &path).is_ok() && embed_export(&m, &path, cover.as_deref()).is_ok() {
-            Some((tmp, path))
+    let staged =
+        if !embed_output && can_embed(source) && !matches!(source_ext.as_str(), "pdb" | "azw4") {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp
+                .path()
+                .join(source.file_name().ok_or("Missing source filename")?);
+            if fs::copy(source, &path).is_ok() && embed_export(&m, &path, cover.as_deref()).is_ok()
+            {
+                Some((tmp, path))
+            } else {
+                None
+            }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
     let convert_source = staged.as_ref().map_or(source, |(_, path)| path.as_path());
 
-    let source_writes_authors = source
-        .extension()
-        .and_then(|v| v.to_str())
-        .is_some_and(|ext| {
-            !matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "pdb" | "mobi" | "azw" | "azw3" | "azw4" | "prc" | "pobi"
-            )
-        });
+    let source_writes_authors = matches!(
+        source_ext.as_str(),
+        "epub" | "kepub" | "htmlz" | "txtz" | "oebzip" | "fb2" | "fbz" | "kfx"
+    );
+    let source_writes_cover = matches!(
+        source_ext.as_str(),
+        "epub"
+            | "kepub"
+            | "htmlz"
+            | "txtz"
+            | "oebzip"
+            | "fb2"
+            | "fbz"
+            | "docx"
+            | "docm"
+            | "kfx"
+            | "mobi"
+            | "azw"
+            | "azw3"
+            | "prc"
+            | "pobi"
+    );
+    let epub_family_output = matches!(dest_ext.as_str(), "epub" | "kepub" | "oebzip");
     let mut opts = crate::conversion_preferences::Defaults::load()?.convert_options()?;
-    if let Some(title) = m["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        opts.title = Some(title.to_owned());
-    }
-    if (staged.is_none() || !source_writes_authors)
-        && let Some(authors) = m["authors"].as_array()
-    {
-        let joined: Vec<&str> = authors
-            .iter()
-            .filter_map(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !joined.is_empty() {
-            opts.author = Some(joined.join(" & "));
+    if !epub_family_output {
+        if let Some(title) = m["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            opts.title = Some(title.to_owned());
         }
-    }
-    if let Some(ref bytes) = cover {
-        opts.cover_image = Some((bytes.clone(), "jpg".into()));
+        if (staged.is_none() || !source_writes_authors)
+            && let Some(authors) = m["authors"].as_array()
+        {
+            let joined: Vec<&str> = authors
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !joined.is_empty() {
+                opts.author = Some(joined.join(" & "));
+            }
+        }
+        let needs_cover =
+            dest_ext == "pdf" || (!embed_output && (staged.is_none() || !source_writes_cover));
+        if needs_cover && let Some(ref bytes) = cover {
+            opts.cover_image = Some((bytes.clone(), "jpg".into()));
+        }
     }
 
     if embed_output {

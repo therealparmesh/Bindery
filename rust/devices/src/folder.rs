@@ -423,20 +423,13 @@ impl TransferBook {
         }
         for (key, delimiter) in [("authors", " & "), ("tags", ","), ("languages", ",")] {
             if let Some(v) = metadata[key].as_array() {
-                fields.insert(
-                    key.into(),
-                    v.iter()
-                        .filter_map(Value::as_str)
-                        .map(|s| {
-                            if key == "authors" {
-                                s.replace('&', "&&")
-                            } else {
-                                s.to_owned()
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(delimiter),
-                );
+                let items = v.iter().filter_map(Value::as_str);
+                let joined = if key == "authors" {
+                    bindery_formats::join_authors(items)
+                } else {
+                    items.collect::<Vec<_>>().join(delimiter)
+                };
+                fields.insert(key.into(), joined);
             }
         }
         if let Some(ids) = metadata["identifiers"].as_object() {

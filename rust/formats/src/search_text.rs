@@ -11,8 +11,8 @@ pub fn searchable_text(path: &Path) -> Result<String, String> {
     }
     let book = super::open_ebook_rs(path, &ext)?;
     let pages: Vec<String> = book
-        .get_all_sections_hydrated()
-        .into_iter()
+        .sections()
+        .iter()
         .filter_map(|section| {
             let text = section.plain_text.trim();
             (!text.is_empty()).then(|| text.to_owned())
