@@ -160,7 +160,12 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     rt.pointer_down(dx, dy);
     rt.pointer_up(dx, dy);
     rt.frame(2. / 60.);
-    assert!(rt.state.editor.is_none() && !draft.exists());
+    assert!(rt.state.editor.is_none());
+    let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while draft.exists() && std::time::Instant::now() < cleanup_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!draft.exists());
     assert_eq!(fs::read(&original_cover).unwrap(), original_bytes);
     assert_eq!(
         Library::open(&root).unwrap().books[0].title,

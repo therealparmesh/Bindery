@@ -537,11 +537,7 @@ pub fn generate(
     columns: &str,
     sort: &str,
 ) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .canonicalize()?;
+    let parent = crate::destination_parent(path).canonicalize()?;
     let root = root.canonicalize()?;
     if parent.starts_with(&root) {
         return Err("Save the catalogue outside the managed library".into());

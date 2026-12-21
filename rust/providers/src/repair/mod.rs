@@ -68,9 +68,6 @@ fn trusted(url: &Url) -> bool {
                 .any(|d| h == *d || h.strip_suffix(d).is_some_and(|s| s.ends_with('.')))
         })
 }
-fn normalize(s: &str) -> Option<String> {
-    normalize_isbn(s)
-}
 fn language(s: &str) -> String {
     let trimmed = s.trim();
     let code = trimmed

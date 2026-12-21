@@ -1,4 +1,4 @@
-use super::{Batch, Edition, language, normalize, trusted};
+use super::{Batch, Edition, language, normalize_isbn, trusted};
 use crate::listings::{asin, first, parse_page, sel, text};
 use regex::Regex;
 use scraper::Html;
@@ -171,7 +171,7 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
     }
     let ids: BTreeSet<_> = ["isbn-13", "isbn-10", "isbn"]
         .iter()
-        .filter_map(|k| normalize(fields.get(*k)?))
+        .filter_map(|k| normalize_isbn(fields.get(*k)?))
         .collect();
     if expected.is_some_and(|e| ids.len() != 1 || !ids.contains(e)) {
         return None;

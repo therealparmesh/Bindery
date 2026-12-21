@@ -67,7 +67,6 @@ pub(crate) fn migrate_options(settings: &mut Value) {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct KoboBook {
     pub content_id: String,
-    pub mime: String,
     pub available_file: bool,
     pub sideloaded: bool,
     pub allows_shelves: bool,
@@ -346,7 +345,7 @@ pub(crate) fn books(
             if (version < 56 && access <= 1) || (version >= 56 && access == -1) {
                 add("Deleted");
                 allow = false;
-            } else if !legacy && version >= 71 && matches!(access, 1 | 2) {
+            } else if version >= 71 && matches!(access, 1 | 2) {
                 add("Archived");
                 allow = true;
             }
@@ -422,7 +421,6 @@ pub(crate) fn books(
             kobo: Some(Box::new(KoboBook {
                 sideloaded: id.starts_with("file:///mnt/") || id.starts_with("/mnt/"),
                 content_id: id,
-                mime,
                 available_file,
                 allows_shelves: allow,
                 metadata,

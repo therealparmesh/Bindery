@@ -266,9 +266,7 @@ impl State {
     pub(crate) fn reload_prefs(&mut self) {
         let has_migrated = !self.tools.prefs.migrated_libraries.is_empty();
         self.prefs_loader.request(has_migrated, |has_migrated| {
-            Ok(Update::PrefsLoaded(Box::new(
-                crate::prefs_ui::LoadedPrefs::load(has_migrated),
-            )))
+            Box::new(crate::prefs_ui::LoadedPrefs::load(has_migrated))
         });
     }
     pub(crate) fn refresh_trash(&mut self) {
@@ -280,7 +278,7 @@ impl State {
         self.trash_loader.request(root, |root| {
             let formats = bindery_catalogue::removed_formats(&root).map_err(|e| e.to_string())?;
             let ids = bindery_catalogue::removed(&root).map_err(|e| e.to_string())?;
-            Ok(Update::TrashLoaded(root, formats, ids))
+            Ok(crate::TrashLoaded { root, formats, ids })
         });
     }
     fn rebuild_library(&mut self) {
@@ -598,10 +596,8 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                             s.tools.tab == Tab::VirtualLibraries,
                             ready && has_lib,
                             |s| {
-                                if s.tools.tab == Tab::ConversionPrefs {
-                                    s.conversion_editor = None;
-                                }
                                 let q = s.query.text.clone();
+                                s.set_tools_tab(Tab::VirtualLibraries);
                                 s.tools.open_virtual_libraries_tab(&q);
                             },
                         ))
@@ -1388,7 +1384,6 @@ fn saved_searches_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                                 .on_press(move |s: &mut State| {
                                     s.query = TextEdit::new(&apply);
                                     s.close_tools();
-                                    s.page = 0;
                                     s.filter();
                                 })
                                 .build(theme::kit_ref(p))
@@ -1887,7 +1882,6 @@ fn virtual_libraries_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                                 .on_press(move |s: &mut State| {
                                     s.active_virtual_library = Some(apply_name.clone());
                                     s.close_tools();
-                                    s.page = 0;
                                     s.filter();
                                 })
                                 .build(kit)
@@ -1930,11 +1924,10 @@ fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool
         return false;
     }
     if crate::ui::is_plain_escape(k) {
-        let is_global_pref = matches!(
-            s.tools.tab,
-            Tab::AddingPrefs | Tab::ConversionPrefs | Tab::MetadataPrefs
-        );
-        if s.library.is_none() && !is_global_pref && s.tools.recover_folder.is_some() {
+        if s.library.is_none()
+            && !is_global_pref_tab(&s.tools.tab)
+            && s.tools.recover_folder.is_some()
+        {
             s.tools.recover_folder = None;
             return true;
         }
@@ -1981,16 +1974,19 @@ fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool
     false
 }
 
+fn is_global_pref_tab(tab: &Tab) -> bool {
+    matches!(
+        tab,
+        Tab::AddingPrefs | Tab::ConversionPrefs | Tab::MetadataPrefs
+    )
+}
+
 pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let kit = theme::kit_ref(p);
     let ready = !s.busy;
 
     let sidebar = tools_sidebar(s, ready, p);
-    let is_global_pref = matches!(
-        s.tools.tab,
-        Tab::AddingPrefs | Tab::ConversionPrefs | Tab::MetadataPrefs
-    );
-    if s.library.is_none() && !is_global_pref {
+    if s.library.is_none() && !is_global_pref_tab(&s.tools.tab) {
         return row()
             .w_full()
             .grow(1.)

@@ -1,6 +1,6 @@
-//! Desktop panel for Bindery's active conversion preferences (`look_and_feel`
-//! and `pdf_output` options applied by `ebook-rs`: smart punctuation, paragraph spacing,
-//! EPUB optimization, extra CSS, and PDF page layout).
+//! Desktop panel for Bindery's active conversion preferences (`look_and_feel`,
+//! `pdf_output`, and `search_replace` options applied by `ebook-rs`: smart punctuation,
+//! paragraph spacing, EPUB optimization, extra CSS, PDF page layout, and text replacements).
 
 use crate::{
     State, Update,

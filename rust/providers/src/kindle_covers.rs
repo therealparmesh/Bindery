@@ -229,7 +229,7 @@ impl Providers {
         db.execute("DELETE FROM kindle_images WHERE fetched<? OR asin IN (SELECT asin FROM (SELECT asin, SUM(length(image)) OVER (ORDER BY fetched DESC, asin) AS bytes FROM kindle_images) WHERE bytes>67108864)",[now-FRESH]).map_err(|e|e.to_string())?;
         Ok(())
     }
-    pub(crate) fn kindle_image(
+    fn kindle_image(
         &self,
         asin: &str,
         fetch: impl FnOnce(Url) -> Result<Vec<u8>, FetchError>,

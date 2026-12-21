@@ -183,8 +183,7 @@ fn title_sort_and_authors_ampersand_and_send_prefs_and_update_metadata() {
     updated_fields.insert("publisher".into(), "Bindery Press".into());
     bindery_catalogue::edit(&lib, id, &updated_fields, None).unwrap();
 
-    let count = folder::update_mounted_metadata(&dev, &lib, &profile, folder::Storage::Main, &[id])
-        .unwrap();
+    let count = folder::update_mounted_metadata(&dev, &lib, &profile, &[id]).unwrap();
     assert_eq!(count, 1);
 
     let books = folder_books(&dev).unwrap();

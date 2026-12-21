@@ -1,4 +1,4 @@
-//! Bulk metadata editor (Basic metadata tab + Search & replace tab with live preview).
+//! Bulk metadata editor (Basic metadata, Custom columns, and Search & replace with live preview).
 use crate::{
     State, Update,
     metadata::{apply_completion_value, apply_completion_value_with_sep, completion_suggestions},
@@ -39,7 +39,6 @@ pub(crate) struct BulkState {
     pub(crate) rating: Option<u8>,
     pub(crate) languages: TextEdit,
     pub(crate) clear_languages: bool,
-    pub(crate) pubdate: TextEdit,
     pub(crate) pubdate_field: DateFieldState,
     pub(crate) clear_pubdate: bool,
     pub(crate) clear_comments: bool,
@@ -89,7 +88,6 @@ impl Default for BulkState {
             rating: None,
             languages: TextEdit::new(""),
             clear_languages: false,
-            pubdate: TextEdit::new(""),
             pubdate_field: DateFieldState::empty(),
             clear_pubdate: false,
             clear_comments: false,
@@ -289,7 +287,8 @@ impl BulkState {
         if self.clear_pubdate {
             summary.push("Clear publication date".into());
             spec.clear_pubdate = true;
-        } else if let Some(v) = non_empty(&self.pubdate) {
+        } else if let Some(d) = self.pubdate_field.value() {
+            let v = d.to_string();
             summary.push(format!("Set publication date to {v}"));
             spec.pubdate = Some(v);
         }
@@ -775,10 +774,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         .label("Publication date")
         .width(None)
         .disabled(!ready || bulk.clear_pubdate)
-        .on_edit(|s: &mut State| &mut s.tools.bulk.pubdate_field)
-        .on_change(|s: &mut State, date: Option<rune_kit::DateValue>| {
-            s.tools.bulk.pubdate = TextEdit::new(date.map(|d| d.to_string()).unwrap_or_default());
-        });
+        .on_edit(|s: &mut State| &mut s.tools.bulk.pubdate_field);
     if let Some(today) = theme::local_today_date() {
         pubdate_picker = pubdate_picker.today(today);
     }
@@ -939,9 +935,6 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                                 .caret_color(p.primary)
                                 .disabled(!ready)
                                 .on_edit(|s: &mut State| &mut s.tools.bulk.series_start)
-                                .on_focus_change(|s: &mut State, focused, _| {
-                                    s.set_input_focus("bulk-series-start", focused)
-                                })
                                 .build(kit)
                                 .key("bulk-series-start"),
                         )
@@ -965,9 +958,6 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                                 .caret_color(p.primary)
                                 .disabled(!ready)
                                 .on_edit(|s: &mut State| &mut s.tools.bulk.series_step)
-                                .on_focus_change(|s: &mut State, focused, _| {
-                                    s.set_input_focus("bulk-series-step", focused)
-                                })
                                 .build(kit)
                                 .key("bulk-series-step"),
                         )
@@ -1542,9 +1532,6 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
                                 |s| &mut s.tools.bulk.sr_search,
                             )
                             .on_change(|s: &mut State, _| s.tools.bulk.sr_preview.clear())
-                            .on_focus_change(|s: &mut State, focused, _| {
-                                s.set_input_focus("bulk-sr-search", focused)
-                            })
                             .build(kit)
                             .key("bulk-sr-search"),
                         )
@@ -1565,9 +1552,6 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
                                 |s| &mut s.tools.bulk.sr_replace,
                             )
                             .on_change(|s: &mut State, _| s.tools.bulk.sr_preview.clear())
-                            .on_focus_change(|s: &mut State, focused, _| {
-                                s.set_input_focus("bulk-sr-replace", focused)
-                            })
                             .build(kit)
                             .key("bulk-sr-replace"),
                         )

@@ -15,8 +15,6 @@ use zip::{ZipArchive, ZipWriter};
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub format_map: Option<Vec<String>>,
     #[serde(deserialize_with = "nullable_bool_true")]
     pub kepubify: bool,
     #[serde(deserialize_with = "nullable_text")]
@@ -56,7 +54,6 @@ fn nullable_per_device_css<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Str
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            format_map: None,
             kepubify: true,
             template_for_kepubify: String::new(),
             override_kobo_replace_existing: true,
@@ -183,13 +180,7 @@ fn manifest_html_entries(archive: &mut ZipArchive<File>) -> std::collections::Ha
     let Ok(opf) = bindery_formats::decode_xml_text(&bytes, &package) else {
         return entries;
     };
-    let Ok(doc) = bindery_formats::xml::Document::parse_with_options(
-        &opf,
-        bindery_formats::xml::ParsingOptions {
-            allow_dtd: true,
-            ..Default::default()
-        },
-    ) else {
+    let Ok(doc) = bindery_formats::parse_xml_dtd(&opf) else {
         return entries;
     };
     for item in doc.descendants().filter(|n| n.has_tag_name("item")) {
@@ -219,13 +210,7 @@ fn inject_head_style(html: &str, css: &str) -> Option<String> {
     if css.trim().is_empty() {
         return None;
     }
-    if let Ok(doc) = bindery_formats::xml::Document::parse_with_options(
-        html,
-        bindery_formats::xml::ParsingOptions {
-            allow_dtd: true,
-            ..Default::default()
-        },
-    ) {
+    if let Ok(doc) = bindery_formats::parse_xml_dtd(html) {
         let head = doc
             .descendants()
             .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("head"))?;
@@ -506,9 +491,8 @@ pub(super) fn after_send(
     let ver: i64 = tx
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
         .map_err(io::Error::other)?;
-    let legacy = profile.config == "KOBO";
     let fw = crate::kobo_catalogue::firmware(&main);
-    if crate::kobo_catalogue::check_database(ver, &fw, config, legacy).is_err() {
+    if crate::kobo_catalogue::check_database(ver, &fw, config, false).is_err() {
         return Ok(());
     }
     let id = format!(

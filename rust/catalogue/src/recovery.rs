@@ -1,6 +1,5 @@
 //! Rebuild metadata.db from calibre OPF sidecars without moving or rewriting book files.
 use crate::{Import, Result, custom, journal, metadata};
-use roxmltree::Document;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::{
@@ -35,13 +34,7 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
         .duration_since(UNIX_EPOCH)?
         .as_secs_f64();
     let xml = bindery_formats::read_opf_text(file)?;
-    let doc = Document::parse_with_options(
-        &xml,
-        bindery_formats::xml::ParsingOptions {
-            allow_dtd: true,
-            ..Default::default()
-        },
-    )?;
+    let doc = bindery_formats::parse_xml_dtd(&xml)?;
     let mi = doc
         .root_element()
         .children()

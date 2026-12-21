@@ -106,10 +106,6 @@ pub struct Providers {
 
 impl Providers {
     pub fn new() -> Result<Self, String> {
-        Self::with_timeout(REQUEST_TIMEOUT)
-    }
-
-    fn with_timeout(timeout: Duration) -> Result<Self, String> {
         let cache = env::var_os("BINDERY_CACHE_DIRECTORY")
             .filter(|v| !v.is_empty())
             .or_else(|| env::var_os("CALIBRE_CACHE_DIRECTORY").filter(|v| !v.is_empty()))
@@ -119,7 +115,7 @@ impl Providers {
         let config = config_dir().ok_or("No configuration directory")?;
         let config_http = ureq::Agent::config_builder()
             .user_agent("Bindery/0.2")
-            .timeout_global(Some(timeout))
+            .timeout_global(Some(REQUEST_TIMEOUT))
             .max_redirects(0)
             .http_status_as_error(false)
             .build();

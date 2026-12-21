@@ -118,7 +118,7 @@ impl Picture {
         (sum / (32. * 48. * 3.)).sqrt() < 22.
     }
 }
-pub fn choose<S: Sources>(
+pub(crate) fn choose<S: Sources>(
     current: Vec<u8>,
     embedded: Vec<u8>,
     rows: &[Edition],

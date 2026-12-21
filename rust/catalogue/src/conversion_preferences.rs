@@ -1,5 +1,5 @@
-//! Read and write calibre's saved conversion defaults (`look_and_feel` and
-//! `search_and_replace`) used by `ebook-rs`'s conversion pipeline.
+//! Read and write calibre's saved conversion defaults (`look_and_feel`,
+//! `search_and_replace`, `pdf_output`, and `kepub_output`) used by `ebook-rs`'s conversion pipeline.
 
 use crate::{Result, preferences::config_dir};
 use bindery_formats::ConvertOptions;
@@ -401,6 +401,10 @@ impl Defaults {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validated_search_replace().map(|_| ())
+    }
+
+    fn validated_search_replace(&self) -> Result<Vec<(String, String)>> {
         self.pdf_output.validate()?;
         let rules = parse_search_replace_rules(&self.search_replace)?;
         for (pat, _) in &rules {
@@ -409,14 +413,13 @@ impl Defaults {
                     .map_err(|e| format!("Invalid search/replace regex {pat:?}: {e}"))?;
             }
         }
-        Ok(())
+        Ok(rules)
     }
 
     pub(crate) fn convert_options(&self) -> Result<ConvertOptions> {
-        self.validate()?;
+        let search_replace = self.validated_search_replace()?;
         let lf = &self.look_and_feel;
         let pdf = &self.pdf_output;
-        let search_replace = parse_search_replace_rules(&self.search_replace)?;
         let extra_css = lf
             .extra_css
             .as_deref()

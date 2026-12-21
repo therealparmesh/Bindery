@@ -195,11 +195,7 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
 
     if embed_output {
         // Keep a previous export intact if embedding metadata fails after encoding.
-        let parent = dest
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let tmp = tempfile::tempdir_in(parent)?;
+        let tmp = tempfile::tempdir_in(crate::destination_parent(dest))?;
         let output = tmp
             .path()
             .join(dest.file_name().ok_or("Missing output filename")?);

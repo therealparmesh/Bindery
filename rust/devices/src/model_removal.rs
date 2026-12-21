@@ -5,7 +5,7 @@ use crate::folder::{Profile, Storage};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
     io,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -193,12 +193,7 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
             image.as_ref()
         };
         if let Some(image) = image
-            && !image.is_empty()
-            && !image.contains(['/', '\\'])
-            && matches!(
-                Path::new(image).components().collect::<Vec<_>>().as_slice(),
-                [Component::Normal(_)]
-            )
+            && crate::kobo_covers::valid_image_id(image)
         {
             let shared: bool = has_image
                 && db.query_row(
@@ -217,7 +212,6 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
                 variants.sort();
                 variants.dedup();
                 for name in variants {
-                    let hash = crate::kobo_covers::image_hash(&name);
                     for folder in [
                         main.join(".kobo/images"),
                         main.join(".kobo-images"),
@@ -226,22 +220,9 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
                     ] {
                         for dir in [
                             folder.clone(),
-                            folder
-                                .join((hash & 255).to_string())
-                                .join(((hash >> 8) & 255).to_string()),
+                            crate::kobo_covers::image_hash_dir(&folder, &name),
                         ] {
-                            for suffix in [
-                                "AndroidBookLoadTablet_Aspect",
-                                "N3_FULL",
-                                "N3_LIBRARY_FULL",
-                                "N3_LIBRARY_GRID",
-                                "N3_LIBRARY_LIST",
-                                "N3_LIBRARY_SHELF",
-                                "N3_SOCIAL_CURRENTREAD",
-                                "NickelBookCover",
-                                "bbMediumGridList",
-                                "iPhoneThumbnail",
-                            ] {
+                            for suffix in crate::kobo_covers::COVER_SUFFIXES {
                                 let p = dir.join(format!("{name} - {suffix}.parsed"));
                                 if p.try_exists()? {
                                     files.push(p);

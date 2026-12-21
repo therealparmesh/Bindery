@@ -843,25 +843,13 @@ impl Providers {
             } else {
                 q.identifiers.clone()
             };
-            if enabled("Amazon.com") {
-                match self.cached_cover("Amazon.com", &ids) {
-                    Ok(Some(data)) => consider("Amazon.com", data),
-                    Err(err) => out.notices.push(err.to_string()),
-                    _ => {}
-                }
-            }
-            if enabled("Google") {
-                match self.cached_cover("Google", &ids) {
-                    Ok(Some(data)) => consider("Google", data),
-                    Err(err) => out.notices.push(err.to_string()),
-                    _ => {}
-                }
-            }
-            if enabled("Edelweiss") {
-                match self.cached_cover("Edelweiss", &ids) {
-                    Ok(Some(data)) => consider("Edelweiss", data),
-                    Err(e) => out.notices.push(e.to_string()),
-                    _ => (),
+            for source in ["Amazon.com", "Google", "Edelweiss"] {
+                if enabled(source) {
+                    match self.cached_cover(source, &ids) {
+                        Ok(Some(data)) => consider(source, data),
+                        Err(err) => out.notices.push(err.to_string()),
+                        _ => {}
+                    }
                 }
             }
             if enabled("Open Library")

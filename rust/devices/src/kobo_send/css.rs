@@ -118,13 +118,7 @@ impl Overrides {
     }
 
     pub(super) fn inline(&self, html: &str, justify: bool) -> String {
-        let Ok(doc) = bindery_formats::xml::Document::parse_with_options(
-            html,
-            bindery_formats::xml::ParsingOptions {
-                allow_dtd: true,
-                ..Default::default()
-            },
-        ) else {
+        let Ok(doc) = bindery_formats::parse_xml_dtd(html) else {
             return html.to_owned();
         };
         let is_css_style = |n: &bindery_formats::xml::Node<'_, '_>| {

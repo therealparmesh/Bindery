@@ -343,10 +343,7 @@ pub fn delete_empty_bookshelves(
     let mut removed = 0usize;
     for (name, internal, typ, synced, deleted_type) in candidates {
         if protected(&name)
-            || protected(&internal)
-            || typ
-                .as_deref()
-                .is_some_and(|t| t.eq_ignore_ascii_case("SystemTag"))
+            || is_protected_shelf(&internal, typ.as_deref())
             || ignore_names.iter().any(|ignored| {
                 ignored.eq_ignore_ascii_case(&name) || ignored.eq_ignore_ascii_case(&internal)
             })
@@ -382,11 +379,31 @@ pub fn delete_empty_bookshelves(
     Ok(removed)
 }
 
+fn is_protected_shelf(internal: &str, typ: Option<&str>) -> bool {
+    protected(internal) || typ.is_some_and(|t| t.eq_ignore_ascii_case("SystemTag"))
+}
+
 struct ShelfValues {
     version: i64,
     f: Sql,
     t: Sql,
     time: String,
+}
+
+impl ShelfValues {
+    fn for_device(version: i64, usb_product: u16, main: &Path) -> Self {
+        let (f, t) = if version >= 188 && crate::kobo_covers::is_tolino(usb_product, Some(main)) {
+            (Sql::Integer(0), Sql::Integer(1))
+        } else {
+            (Sql::Text("false".into()), Sql::Text("true".into()))
+        };
+        Self {
+            version,
+            f,
+            t,
+            time: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        }
+    }
 }
 fn apply(
     tx: &Transaction<'_>,
@@ -407,12 +424,10 @@ fn apply(
         if version>=64 {"SELECT coalesce(InternalName,''), Type, lower(CAST(coalesce(_IsDeleted,'false') AS TEXT)) IN ('true','1') FROM Shelf WHERE Name=?"}
         else{"SELECT coalesce(InternalName,''), NULL, lower(CAST(coalesce(_IsDeleted,'false') AS TEXT)) IN ('true','1') FROM Shelf WHERE Name=?"},
         [name],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-    if row.as_ref().is_some_and(|(internal, typ, _)| {
-        protected(internal)
-            || typ
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case("SystemTag"))
-    }) {
+    if row
+        .as_ref()
+        .is_some_and(|(internal, typ, _)| is_protected_shelf(internal, typ.as_deref()))
+    {
         return Err("The selected shelf is managed by the reader firmware".into());
     }
     if matches!(action, Action::Remove) {
@@ -620,24 +635,13 @@ pub fn edit_for_library(
         find.push_str(" AND IsDownloaded IN ('true',1)");
     }
     let id:String=tx.query_row(&find,params![url,raw],|r|r.get(0)).optional()?.ok_or("Kobo has no indexed, downloaded sideloaded book at this path. Eject and reconnect after transferring a new book.")?;
-    let (f, t) = if ver >= 188 && crate::kobo_covers::is_tolino(profile.usb_product, Some(&main)) {
-        (Sql::Integer(0), Sql::Integer(1))
-    } else {
-        (Sql::Text("false".into()), Sql::Text("true".into()))
-    };
-    let time = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let options = ShelfValues::for_device(ver, profile.usb_product, &main);
     let op = if matches!(action, Action::Remove) {
         Action::Remove
     } else if create {
         Action::CreateAndAdd
     } else {
         Action::Add
-    };
-    let options = ShelfValues {
-        version: ver,
-        f,
-        t,
-        time,
     };
     let mut count = 0;
     for shelf in set {
@@ -674,12 +678,7 @@ fn is_firmware_shelf(
     let row: Option<(String, Option<String>)> = tx
         .query_row(sql, [name], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    Ok(row.is_some_and(|(internal, typ)| {
-        protected(&internal)
-            || typ
-                .as_deref()
-                .is_some_and(|t| t.eq_ignore_ascii_case("SystemTag"))
-    }))
+    Ok(row.is_some_and(|(internal, typ)| is_protected_shelf(&internal, typ.as_deref())))
 }
 
 /// Reconcile Kobo bookshelves for all matched books on a connected Kobo reader.
@@ -876,18 +875,7 @@ fn sync(
     let stored = bindery_catalogue::template::Stored::read(&lib_db)?;
     let has_internal = contains_column(&tx, "Shelf", "InternalName")?;
     let has_type = contains_column(&tx, "Shelf", "Type")?;
-    let (f, t) = if ver >= 188 && crate::kobo_covers::is_tolino(usb_product, Some(&root)) {
-        (Sql::Integer(0), Sql::Integer(1))
-    } else {
-        (Sql::Text("false".into()), Sql::Text("true".into()))
-    };
-    let time = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let options = ShelfValues {
-        version: ver,
-        f,
-        t,
-        time,
-    };
+    let options = ShelfValues::for_device(ver, usb_product, &root);
     let add_op = if create {
         Action::CreateAndAdd
     } else {

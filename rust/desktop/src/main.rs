@@ -115,8 +115,20 @@ enum Update {
     CoverDraftReady(i64, PathBuf, String),
     CoverClipboardReady(rune::ClipboardImage),
     AuthorSortComputed(i64, String),
-    TrashLoaded(PathBuf, Vec<(i64, String)>, Vec<i64>),
-    PrefsLoaded(Box<prefs_ui::LoadedPrefs>),
+}
+
+pub(crate) fn book_error_label(id: i64, title: &str) -> String {
+    if title.trim().is_empty() {
+        format!("Book {id}")
+    } else {
+        format!("“{title}”")
+    }
+}
+
+struct TrashLoaded {
+    root: PathBuf,
+    formats: Vec<(i64, String)>,
+    ids: Vec<i64>,
 }
 
 struct DetailCoverLoaded {
@@ -360,8 +372,8 @@ struct State {
     cover_loader: Latest<DetailCoverLoaded>,
     grid_cover_loader: Latest<GridCoversLoaded>,
     repair_cover_loader: Latest<RepairCoverLoaded>,
-    trash_loader: Latest<Result<Update>>,
-    prefs_loader: Latest<Result<Update>>,
+    trash_loader: Latest<Result<TrashLoaded>>,
+    prefs_loader: Latest<Box<prefs_ui::LoadedPrefs>>,
     busy: bool,
     message: String,
     message_level: theme::StatusLevel,
@@ -985,24 +997,18 @@ impl State {
         let mut changed = self.poll_cover_loaders();
         if let Some(res) = self.trash_loader.take() {
             match res {
-                Ok(Update::TrashLoaded(root, formats, ids)) => {
-                    if self.root().as_deref() == Some(root.as_path()) {
-                        self.tools.set_trash(formats, ids);
+                Ok(loaded) => {
+                    if self.root().as_deref() == Some(loaded.root.as_path()) {
+                        self.tools.set_trash(loaded.formats, loaded.ids);
                     }
                 }
-                Ok(_) => {}
                 Err(m) if !self.busy => self.set_error(m),
                 Err(_) => {}
             }
             changed = true;
         }
-        if let Some(res) = self.prefs_loader.take() {
-            match res {
-                Ok(Update::PrefsLoaded(loaded)) => self.apply_loaded_prefs(*loaded),
-                Ok(_) => {}
-                Err(m) if !self.busy => self.set_error(m),
-                Err(_) => {}
-            }
+        if let Some(loaded) = self.prefs_loader.take() {
+            self.apply_loaded_prefs(*loaded);
             changed = true;
         }
         if self.flush_pending_external_files() {
@@ -1208,12 +1214,6 @@ impl State {
                 }
             }
             Update::AuthorSortComputed(book_id, sort) => self.apply_author_sort(book_id, sort),
-            Update::TrashLoaded(root, formats, ids) => {
-                if self.root().as_deref() == Some(root.as_path()) {
-                    self.tools.set_trash(formats, ids);
-                }
-            }
-            Update::PrefsLoaded(loaded) => self.apply_loaded_prefs(*loaded),
             Update::Repair(path, result) => self.received_repair(path, result),
             Update::RepairSettingsLoaded(configured) => self.on_repair_settings_loaded(configured),
             Update::RepairKeySaved(cleared) => self.on_repair_key_saved(cleared),
@@ -2113,14 +2113,7 @@ impl State {
             for (id, title) in targets {
                 match bindery_catalogue::remove(&root, id) {
                     Ok(()) => removed += 1,
-                    Err(e) => {
-                        let label = if title.trim().is_empty() {
-                            format!("Book {id}")
-                        } else {
-                            format!("“{title}”")
-                        };
-                        errors.push(format!("{label}: {e}"));
-                    }
+                    Err(e) => errors.push(format!("{}: {e}", book_error_label(id, &title))),
                 }
             }
             let (msg, level) = if errors.is_empty() {
@@ -2227,14 +2220,7 @@ impl State {
                     .and_then(|()| bindery_catalogue::attach_format(&root, id, &out, false))
                 {
                     Ok(()) => converted += 1,
-                    Err(e) => {
-                        let label = if title.trim().is_empty() {
-                            format!("Book {id}")
-                        } else {
-                            format!("“{title}”")
-                        };
-                        errors.push(format!("{label}: {e}"));
-                    }
+                    Err(e) => errors.push(format!("{}: {e}", book_error_label(id, &title))),
                 }
             }
             let (msg, level) = if errors.is_empty() {

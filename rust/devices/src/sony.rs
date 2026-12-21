@@ -373,6 +373,34 @@ fn lock_main(root: &Path, main: Option<&Path>) -> io::Result<Option<fs::File>> {
         None
     })
 }
+fn xml_namespace(parent: Node<'_, '_>) -> String {
+    let ns = parent
+        .children()
+        .filter(|n| n.is_element() && is_firmware_node(*n))
+        .find_map(|n| n.tag_name().namespace())
+        .or(parent.tag_name().namespace())
+        .unwrap_or("http://www.kinoma.com/FskCache/1");
+    xml_escape(ns)
+}
+
+fn source_id_for(
+    parent: Node<'_, '_>,
+    storage: Storage,
+    main_default: u64,
+    next: &mut u64,
+) -> io::Result<u64> {
+    if storage == Storage::Main {
+        Ok(main_default)
+    } else if let Some(id) = parent
+        .children()
+        .find_map(|n| n.attribute("sourceid").and_then(|s| s.parse::<u64>().ok()))
+    {
+        Ok(id)
+    } else {
+        reserve(next)
+    }
+}
+
 pub(crate) fn xml_send(
     root: &Path,
     main: Option<&Path>,
@@ -404,28 +432,12 @@ pub(crate) fn xml_send(
     if let Some((_, s)) = &master {
         next = next.max(next_id(&Document::parse(s).map_err(io::Error::other)?))
     }
-    let ns = parent
-        .children()
-        .filter(|n| n.is_element())
-        .filter(|n| is_firmware_node(*n))
-        .find_map(|n| n.tag_name().namespace())
-        .or(parent.tag_name().namespace())
-        .unwrap_or("http://www.kinoma.com/FskCache/1");
-    let ns = xml_escape(ns);
+    let ns = xml_namespace(parent);
     let path = rel.to_string_lossy().replace('\\', "/");
     let existing = parent
         .children()
         .find(|n| firmware_named(n, "text") && n.attribute("path") == Some(&path));
-    let sid = if storage == Storage::Main {
-        1
-    } else if let Some(id) = parent
-        .children()
-        .find_map(|n| n.attribute("sourceid").and_then(|s| s.parse::<u64>().ok()))
-    {
-        id
-    } else {
-        reserve(&mut next)?
-    };
+    let sid = source_id_for(parent, storage, 1, &mut next)?;
     let id = if let Some(node) = existing {
         node.attribute("id")
             .ok_or_else(|| io::Error::other("Sony book lacks a record ID"))?
@@ -696,38 +708,17 @@ fn reconnect_xml(
             .transpose()?
     };
     let _main_lock = lock_main(root, main.as_deref())?;
-    let master = if storage == Storage::Main {
-        None
-    } else {
-        profile
-            .main_storage
-            .as_deref()
-            .map(|p| source(p, Storage::Main))
-            .transpose()?
-    };
+    let master = main
+        .as_deref()
+        .map(|p| source(p, Storage::Main))
+        .transpose()?;
     let mut next = next_id(&doc);
     if let Some((_, raw)) = &master {
         next = next.max(next_id(&Document::parse(raw).map_err(io::Error::other)?));
     }
     let before = next;
-    let ns = xml_escape(
-        parent
-            .children()
-            .filter(|n| is_firmware_node(*n))
-            .find_map(|n| n.tag_name().namespace())
-            .or(parent.tag_name().namespace())
-            .unwrap_or("http://www.kinoma.com/FskCache/1"),
-    );
-    let sid = if storage == Storage::Main {
-        0
-    } else if let Some(id) = parent
-        .children()
-        .find_map(|n| n.attribute("sourceid").and_then(|s| s.parse().ok()))
-    {
-        id
-    } else {
-        reserve(&mut next)?
-    };
+    let ns = xml_namespace(parent);
+    let sid = source_id_for(parent, storage, 0, &mut next)?;
     let mut edits = Edits::new();
     let mut lists = index::Xml {
         raw: &raw,

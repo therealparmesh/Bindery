@@ -24,7 +24,7 @@ pub(crate) fn nullable_bool_false<'de, D: serde::Deserializer<'de>>(
     Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
 }
 
-pub(crate) fn format_sqlite_timestamp(v: Option<String>) -> String {
+fn format_sqlite_timestamp(v: Option<String>) -> String {
     let Some(s) = v.filter(|s| !bindery_catalogue::is_undefined_datetime(s)) else {
         return "None".into();
     };
@@ -362,15 +362,11 @@ impl TransferBook {
     pub(crate) fn prepared_for(&self, device: &str) -> io::Result<PreparedBook> {
         self.prepared_for_format(device, &self.format)
     }
-    pub(crate) fn prepared_for_format(
-        &self,
-        device: &str,
-        format: &str,
-    ) -> io::Result<PreparedBook> {
+    fn prepared_for_format(&self, device: &str, format: &str) -> io::Result<PreparedBook> {
         let cover_path = self.file.with_file_name("cover.jpg");
         self.prepared_for_format_with_cover(device, format, &cover_path)
     }
-    pub(crate) fn prepared_for_format_with_cover(
+    fn prepared_for_format_with_cover(
         &self,
         device: &str,
         format: &str,
@@ -588,14 +584,14 @@ impl TransferBook {
         })
     }
 
-    pub(crate) fn relative_name(&self, template: &str, use_subdirs: bool) -> io::Result<String> {
+    fn relative_name(&self, template: &str, use_subdirs: bool) -> io::Result<String> {
         let name = self.upload_name(template, use_subdirs, true, 250)?;
         fit_name(&name, 250)
     }
 
     // Filename selection looks for an exact News tag. The first routing tag
     // independently chooses the destination, even if it precedes News.
-    pub(crate) fn news_template(&self) -> Option<String> {
+    fn news_template(&self) -> Option<String> {
         if !self.metadata["tags"]
             .as_array()?
             .iter()
@@ -612,7 +608,7 @@ impl TransferBook {
         Some(format!("{{title}}_{}", day.format("%Y-%-m-%-d")))
     }
 
-    pub(crate) fn destination_tag(&self) -> Option<&str> {
+    fn destination_tag(&self) -> Option<&str> {
         self.metadata["tags"]
             .as_array()?
             .iter()
@@ -1776,7 +1772,6 @@ pub fn update_mounted_metadata(
     root: &Path,
     library: &Path,
     profile: &Profile,
-    _storage: Storage,
     book_ids: &[i64],
 ) -> io::Result<usize> {
     if book_ids.is_empty() {

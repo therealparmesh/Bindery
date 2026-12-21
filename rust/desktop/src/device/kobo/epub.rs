@@ -190,9 +190,6 @@ pub(super) fn view(s: &State, p: Palette, model: &Mounted) -> El {
                                             &mut s.scratch_number
                                         }
                                     })
-                                    .on_focus_change(move |s: &mut State, focused, _| {
-                                        s.set_input_focus(key, focused)
-                                    })
                                     .build(kit)
                                     .key(key),
                             )

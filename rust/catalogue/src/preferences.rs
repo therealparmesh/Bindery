@@ -442,10 +442,8 @@ pub fn set_input_format_order(order: &[String]) -> io::Result<()> {
 }
 
 pub fn replace_duplicate_formats() -> bool {
-    config_dir()
-        .and_then(|dir| fs::read(dir.join("gui.json")).ok())
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|prefs| prefs[REPLACE_FORMATS].as_bool())
+    read_json("gui.json")[REPLACE_FORMATS]
+        .as_bool()
         .unwrap_or(true)
 }
 

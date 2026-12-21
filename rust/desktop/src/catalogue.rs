@@ -229,7 +229,6 @@ impl State {
 
     pub(crate) fn filter_by_field(&mut self, field: &str, value: &str) {
         self.query = TextEdit::new(exact_match(field, value));
-        self.page = 0;
         self.filter();
     }
 

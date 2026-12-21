@@ -16,6 +16,35 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Size = (u32, u32);
 const FULL: &str = " - N3_FULL.parsed";
+pub(crate) const COVER_SUFFIXES: &[&str] = &[
+    "AndroidBookLoadTablet_Aspect",
+    "N3_FULL",
+    "N3_LIBRARY_FULL",
+    "N3_LIBRARY_GRID",
+    "N3_LIBRARY_LIST",
+    "N3_LIBRARY_SHELF",
+    "N3_SOCIAL_CURRENTREAD",
+    "NickelBookCover",
+    "bbMediumGridList",
+    "iPhoneThumbnail",
+];
+
+pub(crate) fn valid_image_id(image: &str) -> bool {
+    !image.is_empty()
+        && !image.contains(['/', '\\'])
+        && matches!(
+            Path::new(image).components().collect::<Vec<_>>().as_slice(),
+            [Component::Normal(_)]
+        )
+}
+
+pub(crate) fn image_hash_dir(folder: &Path, image: &str) -> PathBuf {
+    let hash = image_hash(image);
+    folder
+        .join((hash & 255).to_string())
+        .join(((hash >> 8) & 255).to_string())
+}
+
 const LEGACY: &[(&str, Size)] = &[
     (" - iPhoneThumbnail.parsed", (103, 150)),
     (" - bbMediumGridList.parsed", (93, 135)),
@@ -84,7 +113,7 @@ impl KoboVersion {
         }
     }
 
-    pub(crate) fn model_suffix(&self) -> Option<&str> {
+    fn model_suffix(&self) -> Option<&str> {
         self.model.get(self.model.len().saturating_sub(3)..)
     }
 }
@@ -116,12 +145,11 @@ pub(crate) fn cover_cache_dir<'a>(
             },
         )
     };
-    let mut dir = PathBuf::from(prefix);
-    if tree {
-        let hash = image_hash(image);
-        dir.push((hash & 255).to_string());
-        dir.push(((hash >> 8) & 255).to_string());
-    }
+    let dir = if tree {
+        image_hash_dir(Path::new(prefix), image)
+    } else {
+        PathBuf::from(prefix)
+    };
     (cache_root, dir)
 }
 
@@ -518,15 +546,7 @@ pub(crate) fn write(
         _ if !legacy => image_id(&id, tolino, db_version),
         _ => return Ok(()),
     };
-    if image.contains(['/', '\\'])
-        || !matches!(
-            Path::new(&image)
-                .components()
-                .collect::<Vec<_>>()
-                .as_slice(),
-            [Component::Normal(_)]
-        )
-    {
+    if !valid_image_id(&image) {
         return Ok(());
     }
     let (cache_root, dir) = cover_cache_dir(

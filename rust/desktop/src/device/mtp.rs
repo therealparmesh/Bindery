@@ -309,16 +309,12 @@ impl State {
                 let local = reader
                     .stage_import(volume, &entry, &local)
                     .map_err(|e| e.to_string())?;
-                let (_, warning) =
-                    bindery_catalogue::import_file(&root, &local).map_err(|e| e.to_string())?;
-                let (msg, level) = match warning {
-                    Some(w) => (w, crate::theme::StatusLevel::Info),
-                    None => (
-                        format!("Added “{}”.", entry.name),
-                        crate::theme::StatusLevel::Success,
-                    ),
-                };
-                Ok(Update::Catalogue(crate::Library::open(&root)?, msg, level))
+                super::import_staged_device_book(
+                    &root,
+                    &local,
+                    format!("Added “{}”.", entry.name),
+                    None,
+                )
             });
             return;
         }

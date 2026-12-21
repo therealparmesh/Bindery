@@ -231,7 +231,6 @@ exit ([BinderyWinEject]::Eject('{drive}'))"
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn unescape(input: &str) -> Option<PathBuf> {
-    #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt;
     let mut data = Vec::new();
     let mut iter = input.bytes();
@@ -250,10 +249,7 @@ fn unescape(input: &str) -> Option<PathBuf> {
             data.push(c)
         }
     }
-    #[cfg(unix)]
-    return Some(std::ffi::OsString::from_vec(data).into());
-    #[cfg(not(unix))]
-    Some(String::from_utf8(data).ok()?.into())
+    Some(std::ffi::OsString::from_vec(data).into())
 }
 
 // A second physical USB device can sit below this reader in the sysfs tree.
@@ -576,6 +572,11 @@ mod tests {
         );
         assert_eq!(volumes(&usb, &blocks, &records).unwrap(), [m_main, m_card]);
     }
+}
+
+#[cfg(test)]
+mod windows_tests {
+    use super::*;
 
     #[test]
     fn windows_drive_extraction_and_ioctl_eject_script() {

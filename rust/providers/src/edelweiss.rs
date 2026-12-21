@@ -9,7 +9,7 @@ use chrono::{DateTime, Datelike, NaiveDate};
 use scraper::ElementRef;
 use url::Url;
 
-pub(crate) fn normalize_edelweiss_date(raw: &str) -> Option<String> {
+fn normalize_edelweiss_date(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -85,7 +85,7 @@ pub(crate) fn normalize_edelweiss_date(raw: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn parse_edelweiss_ship_date(raw: &str) -> Option<String> {
+fn parse_edelweiss_ship_date(raw: &str) -> Option<String> {
     normalize_edelweiss_date(raw).or_else(|| {
         raw.split_once(':')
             .and_then(|(_, rest)| normalize_edelweiss_date(rest))

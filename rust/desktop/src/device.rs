@@ -415,6 +415,20 @@ fn matches_library_book(
         !norm.is_empty() && lib_candidates.contains(&norm)
     })
 }
+pub(super) fn import_staged_device_book(
+    root: &Path,
+    staged: &Path,
+    success_msg: String,
+    fallback_warning: Option<String>,
+) -> Result<Update, String> {
+    let (_, warning) = bindery_catalogue::import_file(root, staged).map_err(|e| e.to_string())?;
+    let (msg, level) = match warning.or(fallback_warning) {
+        Some(w) => (w, crate::theme::StatusLevel::Info),
+        None => (success_msg, crate::theme::StatusLevel::Success),
+    };
+    Ok(Update::Catalogue(crate::Library::open(root)?, msg, level))
+}
+
 fn send_books<T>(
     items: &[(i64, String)],
     destination: &str,
@@ -424,14 +438,9 @@ fn send_books<T>(
     let errors: Vec<_> = items
         .iter()
         .filter_map(|(id, title)| {
-            send(*id).err().map(|e| {
-                let label = if title.trim().is_empty() {
-                    format!("Book {id}")
-                } else {
-                    format!("“{title}”")
-                };
-                format!("{label}: {e}")
-            })
+            send(*id)
+                .err()
+                .map(|e| format!("{}: {e}", crate::book_error_label(*id, title)))
         })
         .collect();
     let count = plural(items.len() - errors.len(), "book", "books");
@@ -909,13 +918,12 @@ impl State {
         let model = self.devices.model.clone();
         let current_books = self.devices.books.clone();
         self.run("Syncing metadata to reader…", move || {
-            let (profile, storage) = match &model {
-                Some(m) => ((*m.profile).clone(), m.storage),
-                None => (folder::Profile::folder(), folder::Storage::Main),
+            let profile = match &model {
+                Some(m) => (*m.profile).clone(),
+                None => folder::Profile::folder(),
             };
-            let updated_cache =
-                folder::update_mounted_metadata(&dir, &lib, &profile, storage, &book_ids)
-                    .map_err(|e| e.to_string())?;
+            let updated_cache = folder::update_mounted_metadata(&dir, &lib, &profile, &book_ids)
+                .map_err(|e| e.to_string())?;
             let kobo_updated = if profile.kobo() {
                 let kobo_root = profile.main_storage.as_deref().unwrap_or(&dir);
                 let report = bindery_devices::kobo_metadata::sync_for_device(
@@ -1068,20 +1076,12 @@ impl State {
                 } else {
                     None
                 };
-                let (_, warning) =
-                    bindery_catalogue::import_file(&library, &local).map_err(|e| e.to_string())?;
-                let (msg, level) = match warning.or(cleanup_warning) {
-                    Some(w) => (w, crate::theme::StatusLevel::Info),
-                    None => (
-                        format!("Added “{title}”."),
-                        crate::theme::StatusLevel::Success,
-                    ),
-                };
-                Ok(Update::Catalogue(
-                    crate::Library::open(&library)?,
-                    msg,
-                    level,
-                ))
+                import_staged_device_book(
+                    &library,
+                    &local,
+                    format!("Added “{title}”."),
+                    cleanup_warning,
+                )
             });
         } else {
             let rel = book.path;
@@ -1168,12 +1168,7 @@ impl State {
                     match TransferBook::from_wireless_library(&root, id, &formats) {
                         Ok(book) => batch.push(book),
                         Err(e) => {
-                            let label = if title.trim().is_empty() {
-                                format!("Book {id}")
-                            } else {
-                                format!("“{title}”")
-                            };
-                            errors.push(format!("{label}: {e}"));
+                            errors.push(format!("{}: {e}", crate::book_error_label(id, &title)))
                         }
                     }
                 }
@@ -1259,16 +1254,7 @@ impl State {
                 connection
                     .download(book.path, local.clone())
                     .map_err(|e| e.to_string())?;
-                let (_, warning) =
-                    bindery_catalogue::import_file(&root, &local).map_err(|e| e.to_string())?;
-                let (msg, level) = match warning {
-                    Some(w) => (w, crate::theme::StatusLevel::Info),
-                    None => (
-                        format!("Added “{}”.", book.title),
-                        crate::theme::StatusLevel::Success,
-                    ),
-                };
-                Ok(Update::Catalogue(crate::Library::open(&root)?, msg, level))
+                import_staged_device_book(&root, &local, format!("Added “{}”.", book.title), None)
             });
         } else {
             tx.save_file(
@@ -1660,9 +1646,6 @@ fn wireless_card(s: &State, p: Palette) -> El {
                                     .caret_color(p.primary)
                                     .disabled(s.busy)
                                     .on_edit(|s: &mut State| &mut s.devices.port)
-                                    .on_focus_change(|s: &mut State, focused, _| {
-                                        s.set_input_focus("wireless-port", focused)
-                                    })
                                     .build(kit)
                                     .key("wireless-port"),
                             )

@@ -2,7 +2,8 @@
 //! entries are carried over directly, including their compressed payloads.
 use crate::escape_xml_text as xml_escape;
 use crate::metadata::{
-    DC, OPF, OPF12, archive_package, parse_xml_dtd, resolve, save_edited_with_meta, xml_source,
+    DC, OPF, archive_package, attr as opf_attr, element_inner_range, expand_self_closing,
+    parse_xml_dtd, resolve, save_edited_with_meta, xml_source,
 };
 use roxmltree::{Document, Node};
 use std::{
@@ -60,12 +61,6 @@ fn metadata_items<'a>(metadata: Node<'a, 'a>) -> Vec<Node<'a, 'a>> {
     items
 }
 
-fn opf_attr<'a>(n: Node<'a, 'a>, name: &str) -> Option<&'a str> {
-    n.attribute((OPF, name))
-        .or_else(|| n.attribute((OPF12, name)))
-        .or_else(|| n.attribute(name))
-}
-
 #[derive(Default)]
 struct MetadataAdded {
     dc: String,
@@ -84,13 +79,6 @@ impl MetadataAdded {
     }
 }
 
-fn close_start(source: &str, n: Node<'_, '_>) -> Result<usize, String> {
-    let range = n.range();
-    source[range.clone()]
-        .rfind("</")
-        .map(|i| i + range.start)
-        .ok_or_else(|| format!("Invalid or empty {} element", n.tag_name().name()))
-}
 fn insert_before_close(
     edits: &mut Edits,
     source: &str,
@@ -99,28 +87,27 @@ fn insert_before_close(
 ) -> Result<(), String> {
     let range = n.range();
     let raw = &source[range.clone()];
-    if raw.ends_with("/>") {
-        let tag_name = raw[1..]
-            .split(|c: char| c.is_whitespace() || c == '/')
-            .next()
-            .ok_or_else(|| format!("Invalid or empty {} element", n.tag_name().name()))?;
-        let edit_range = range.end - 2..range.end;
-        let close_tag = format!("</{tag_name}>");
+    if let Some((edit_range, expanded)) = expand_self_closing(source, n, &value) {
+        let close_start_idx = expanded.rfind("</").unwrap_or(expanded.len());
+        let close_tag = &expanded[close_start_idx..];
         if let Some((_, existing)) = edits.iter_mut().find(|(r, _)| *r == edit_range)
-            && existing.ends_with(&close_tag)
+            && existing.ends_with(close_tag)
         {
             let at = existing.len() - close_tag.len();
             existing.insert_str(at, &value);
         } else {
-            edits.push((edit_range, format!(">{value}{close_tag}")));
+            edits.push((edit_range, expanded));
         }
         return Ok(());
     }
-    let pos = close_start(source, n)?;
+    let pos = raw
+        .rfind("</")
+        .map(|i| i + range.start)
+        .ok_or_else(|| format!("Invalid or empty {} element", n.tag_name().name()))?;
     edits.push((pos..pos, value));
     Ok(())
 }
-pub(crate) fn attribute(edits: &mut Edits, source: &str, n: Node<'_, '_>, key: &str, value: &str) {
+fn attribute(edits: &mut Edits, source: &str, n: Node<'_, '_>, key: &str, value: &str) {
     if let Some(a) = n.attributes().find(|a| a.name() == key) {
         edits.push((a.range_value(), xml_escape(value)));
     } else {
@@ -171,36 +158,12 @@ fn meta_prop(prefix: Option<&str>, attrs: &str, value: &str) -> String {
     let tag = opf_tag(prefix, "meta");
     format!("<{tag}{attrs}>{}</{tag}>", xml_escape(value))
 }
-fn element_inner_range(src: &str, n: Node<'_, '_>) -> Option<Range<usize>> {
-    let range = n.range();
-    if src[range.clone()].ends_with("/>") {
-        return None;
-    }
-    let after_attrs = n
-        .attributes()
-        .next_back()
-        .map_or(range.start, |a| a.range().end);
-    let open_rel = src[after_attrs..range.end].find('>')?;
-    let content_start = after_attrs + open_rel + 1;
-    let close_rel = src[content_start..range.end].rfind("</")?;
-    Some(content_start..content_start + close_rel)
-}
 fn replace_element_text(edits: &mut Edits, src: &str, n: Node<'_, '_>, value: &str) {
     let escaped = xml_escape(value);
     if let Some(inner) = element_inner_range(src, n) {
         edits.push((inner, escaped));
-        return;
-    }
-    let raw = &src[n.range()];
-    if raw.ends_with("/>") {
-        let tag_name = raw[1..]
-            .split(|c: char| c.is_whitespace() || c == '/')
-            .next()
-            .unwrap_or(n.tag_name().name());
-        edits.push((
-            n.range().end - 2..n.range().end,
-            format!(">{escaped}</{tag_name}>"),
-        ));
+    } else if let Some(edit) = expand_self_closing(src, n, &escaped) {
+        edits.push(edit);
     }
 }
 fn write_dc(key: &str, value: &str, attributes: &str) -> String {

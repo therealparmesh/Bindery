@@ -45,6 +45,11 @@ use std::{fs, path::Path};
 use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub(crate) fn destination_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
 pub fn title_sort(title: &str) -> String {
     title_order::TitleOrder::load().sort(title)
 }

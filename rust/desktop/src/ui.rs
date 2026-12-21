@@ -72,6 +72,22 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     mount_overlays(s, cx, p, allow_preview, base, overlays)
 }
 
+pub(crate) fn status_banner_footer(
+    s: &State,
+    key: &'static str,
+    px: f32,
+    p: Palette,
+) -> Option<El> {
+    (!s.message.is_empty()).then(|| {
+        row().key(key).w_full().px(px).pb(12.).child(status_banner(
+            &s.message,
+            s.message_level,
+            s.busy,
+            p,
+        ))
+    })
+}
+
 fn window(s: &State, p: Palette, (width, height): (f32, f32), overlays: &mut Vec<El>) -> El {
     let mut root = col()
         .key("window")
@@ -82,15 +98,8 @@ fn window(s: &State, p: Palette, (width, height): (f32, f32), overlays: &mut Vec
         .child(navigation_bar(s, p, width))
         .child(workspace(s, p, width, height, overlays));
 
-    if !s.message.is_empty() {
-        root = root.child(
-            row()
-                .key("window-status")
-                .w_full()
-                .px(16.)
-                .pb(12.)
-                .child(status_banner(&s.message, s.message_level, s.busy, p)),
-        );
+    if let Some(footer) = status_banner_footer(s, "window-status", 16., p) {
+        root = root.child(footer);
     }
     root
 }
@@ -1527,7 +1536,7 @@ fn book_grid_card(s: &State, i: usize, p: Palette) -> El {
         .drag_out(move |s: &State| s.drag_item_for_book(id))
 }
 
-fn catalogue_grid(s: &State, _lib: &crate::Library, page_items: &[usize], p: Palette) -> El {
+fn catalogue_grid(s: &State, page_items: &[usize], p: Palette) -> El {
     let kit = theme::kit_ref(p);
     col()
         .key(format!("books-{}-grid", s.page))
@@ -1866,7 +1875,6 @@ fn catalogue_search(s: &State, p: Palette) -> El {
     if !s.query.text.is_empty() && !s.busy {
         search_input = search_input.clear_button().on_action(|s: &mut State, _| {
             s.query.replace_text("");
-            s.page = 0;
             s.filter();
         });
     }
@@ -2353,7 +2361,6 @@ fn empty_catalogue(s: &State, empty_library: bool, p: Palette) -> El {
                     s.tag_filters.clear();
                     s.active_virtual_library = None;
                     s.on_device_only = false;
-                    s.page = 0;
                     s.filter();
                 },
             ),
@@ -2475,7 +2482,6 @@ fn saved_searches(s: &State, lib: &crate::Library, p: Palette) -> El {
                 .disabled(s.busy)
                 .on_press(move |s: &mut State| {
                     s.query = rune::TextEdit::new(&apply);
-                    s.page = 0;
                     s.saved_searches_open = false;
                     s.filter();
                 })
@@ -2561,7 +2567,7 @@ fn catalogue(
     let list = if s.matches.is_empty() {
         empty_catalogue(s, lib.books.is_empty(), p)
     } else if s.cover_grid {
-        catalogue_grid(s, lib, s.page_items(), p)
+        catalogue_grid(s, s.page_items(), p)
     } else {
         catalogue_table(s, lib, p)
     };
@@ -3310,12 +3316,15 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
     wrap_sidebar(outer_panel.child(panel).scroll_bar(kit))
 }
 
-fn ordered_output_formats(preferred: &str) -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = bindery_formats::OUTPUT_FORMATS
+pub(crate) fn file_output_formats() -> impl Iterator<Item = &'static str> {
+    bindery_formats::OUTPUT_FORMATS
         .iter()
         .copied()
         .filter(|&ext| ext != "oeb")
-        .collect();
+}
+
+fn ordered_output_formats(preferred: &str) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = file_output_formats().collect();
     if let Some(pos) = out
         .iter()
         .position(|&ext| ext.eq_ignore_ascii_case(preferred))

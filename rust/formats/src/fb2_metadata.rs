@@ -1,6 +1,8 @@
 //! Edit FictionBook's description and referenced artwork without serializing its prose.
 use crate::escape_xml_text as xml_escape;
-use crate::metadata::{BookMetadata, decode_xml, parse_xml_dtd, save_edited};
+use crate::metadata::{
+    BookMetadata, decode_xml, element_inner_range, expand_self_closing, parse_xml_dtd, save_edited,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use roxmltree::{Document, Node};
 use std::{
@@ -211,15 +213,10 @@ impl Change<'_> {
         if v.is_empty() {
             return Ok(());
         }
-        let text = &self.source[n.range()];
-        if text.ends_with("/>") {
-            let name = text[1..]
-                .split(|c: char| c.is_whitespace() || c == '/')
-                .next()
-                .ok_or("Invalid empty XML node")?;
-            self.edits
-                .push((n.range().end - 2..n.range().end, format!(">{v}</{name}>")));
+        if let Some(edit) = expand_self_closing(self.source, n, v) {
+            self.edits.push(edit);
         } else {
+            let text = &self.source[n.range()];
             let pos = n.range().start + text.rfind("</").ok_or("Missing XML end tag")?;
             self.edits.push((pos..pos, v.to_owned()));
         }
@@ -526,47 +523,18 @@ pub(crate) fn edit(
         ti_children.sort_by_key(|(order, _)| *order);
         let ordered_ti: String = ti_children.into_iter().map(|(_, s)| s).collect();
 
-        fn open_tag_end(raw: &str) -> Option<usize> {
-            let mut quote: Option<u8> = None;
-            for (i, b) in raw.bytes().enumerate() {
-                match quote {
-                    Some(q) if b == q => quote = None,
-                    Some(_) => {}
-                    None if b == b'"' || b == b'\'' => quote = Some(b),
-                    None if b == b'>' => return Some(i),
-                    None => {}
-                }
-            }
-            None
-        }
-
         // Reorder children in place while preserving original `<title-info ...>` attributes & namespaces.
         if let Some(n) = ti {
-            let range = n.range();
-            let raw_ti = &xml[range.clone()];
-            if raw_ti.ends_with("/>") {
+            if let Some(edit) = expand_self_closing(&xml, n, &ordered_ti) {
                 if !ordered_ti.is_empty() {
-                    let tag_name = raw_ti[1..]
-                        .split(|c: char| c.is_whitespace() || c == '/')
-                        .next()
-                        .unwrap_or("title-info");
-                    changes.edits.push((
-                        range.end - 2..range.end,
-                        format!(">{ordered_ti}</{tag_name}>"),
-                    ));
+                    changes.edits.push(edit);
                 }
-            } else if let (Some(open_end), Some(close_rel)) =
-                (open_tag_end(raw_ti), raw_ti.rfind("</"))
-                && open_end < close_rel
-            {
-                changes.edits.push((
-                    range.start + open_end + 1..range.start + close_rel,
-                    ordered_ti,
-                ));
+            } else if let Some(inner) = element_inner_range(&xml, n) {
+                changes.edits.push((inner, ordered_ti));
             } else {
                 changes
                     .edits
-                    .push((range, tag("title-info", &ordered_ti, ns)));
+                    .push((n.range(), tag("title-info", &ordered_ti, ns)));
             }
         } else if !ordered_ti.is_empty() {
             sections += &tag("title-info", &ordered_ti, ns);

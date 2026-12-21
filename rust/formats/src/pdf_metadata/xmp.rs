@@ -84,15 +84,19 @@ pub(super) fn read(data: &[u8], m: &mut BookMetadata) {
     let Ok(doc) = Document::parse(&text) else {
         return;
     };
-    let first = |k| values(&doc, k).into_iter().next();
+    read_doc(&doc, m);
+}
+
+fn read_doc(doc: &Document<'_>, m: &mut BookMetadata) {
+    let first = |k| values(doc, k).into_iter().next();
     if let Some(v) = first("title") {
         m.title = v
     }
-    let a = values(&doc, "authors");
+    let a = values(doc, "authors");
     if !a.is_empty() {
         m.authors = a
     }
-    let tags = values(&doc, "tags");
+    let tags = values(doc, "tags");
     if !tags.is_empty() {
         m.tags = tags;
     }
@@ -106,11 +110,11 @@ pub(super) fn read(data: &[u8], m: &mut BookMetadata) {
     m.rating = first("rating")
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|v| v.is_finite() && (0.0..=10.0).contains(v));
-    m.languages = values(&doc, "languages")
+    m.languages = values(doc, "languages")
         .into_iter()
         .map(|v| crate::languages::canonical(&v).unwrap_or(&v).to_owned())
         .collect();
-    if let Some(n) = get(&doc, "series") {
+    if let Some(n) = get(doc, "series") {
         m.series = children(n, RDF, "value")
             .next()
             .map(value)
@@ -135,7 +139,7 @@ pub(super) fn read(data: &[u8], m: &mut BookMetadata) {
             .and_then(|v| v.parse::<f64>().ok())
             .filter(|v| v.is_finite());
     }
-    if let Some(ids) = get(&doc, "identifiers") {
+    if let Some(ids) = get(doc, "identifiers") {
         for n in children(ids, RDF, "li") {
             if let (Some(key), Some(val)) = (
                 children(n, ID, "Scheme").next(),
@@ -191,25 +195,27 @@ pub(super) fn update(
     before: Option<&[u8]>,
     fields: &BTreeMap<String, String>,
 ) -> Result<Vec<u8>, String> {
-    let (source, encoding) = match before.and_then(decode_xmp_text) {
-        Some((s, e))
-            if Document::parse(&s)
-                .ok()
-                .is_some_and(|d| children(d.root(), RDF, "RDF").next().is_some()) =>
-        {
-            (s, Some(e))
-        }
-        _ => (BLANK.to_owned(), None),
+    let decoded = before.and_then(decode_xmp_text);
+    let parsed_existing = decoded
+        .as_ref()
+        .and_then(|(s, _)| Document::parse(s).ok())
+        .filter(|d| children(d.root(), RDF, "RDF").next().is_some());
+    let (source, encoding, doc) = match (&decoded, parsed_existing) {
+        (Some((s, e)), Some(d)) => (s.as_str(), Some(*e), d),
+        _ => (
+            BLANK,
+            None,
+            Document::parse(BLANK).map_err(|e| format!("Invalid existing PDF XMP: {e}"))?,
+        ),
     };
-    let doc = Document::parse(&source).map_err(|e| format!("Invalid existing PDF XMP: {e}"))?;
     let rdf = children(doc.root(), RDF, "RDF")
         .next()
         .ok_or("Missing RDF in PDF metadata")?;
     let mut removed = Vec::new();
     let mut new = String::new();
     let mut old = BookMetadata::default();
-    if let Some(data) = before {
-        read(data, &mut old);
+    if encoding.is_some() {
+        read_doc(&doc, &mut old);
     }
     for (key, v) in fields
         .iter()
@@ -346,7 +352,7 @@ pub(super) fn update(
     let appended = format!(
         "<rdf:Description xmlns:rdf=\"{RDF}\" xmlns:dc=\"{DC}\" xmlns:xmp=\"{XMP}\" xmlns:calibre=\"{CAL}\" xmlns:calibreSI=\"{SI}\" xmlns:calibreCC=\"{CC}\" xmlns:xmpidq=\"{ID}\" rdf:about=\"\">{new}</rdf:Description>"
     );
-    let mut out = source.clone();
+    let mut out = source.to_owned();
     removed.sort_by_key(|r| r.start);
     removed.dedup();
     for r in removed.into_iter().rev() {
@@ -365,39 +371,38 @@ pub(super) fn update(
         })
         .map(|n| n.range())
         .collect();
-    empty_descs.sort_by_key(|r| r.start);
-    empty_descs.dedup();
-    for r in empty_descs.into_iter().rev() {
-        out.replace_range(r, "");
-    }
-    let cleaned_doc = Document::parse(&out).map_err(|e| e.to_string())?;
-    let rdf = children(cleaned_doc.root(), RDF, "RDF")
-        .next()
-        .ok_or("Missing RDF in PDF metadata")?;
-    let original = &out[rdf.range()];
-    if original.ends_with("/>") {
-        let name = original[1..]
-            .split(|c: char| c.is_whitespace() || c == '/')
+    let insert_edit = if empty_descs.is_empty() {
+        let rdf = children(cleaned_doc.root(), RDF, "RDF")
             .next()
-            .ok_or("Invalid RDF element")?
-            .to_owned();
-        let end = rdf.range().end;
-        out.replace_range(end - 2..end, &format!(">{appended}</{name}>"));
+            .ok_or("Missing RDF in PDF metadata")?;
+        if let Some(edit) = crate::metadata::expand_self_closing(&out, rdf, &appended) {
+            edit
+        } else {
+            let p = crate::metadata::opening_tag_end(&out, rdf).ok_or("Invalid RDF start tag")?;
+            (p..p, appended)
+        }
     } else {
-        // Insert first inside <rdf:RDF> so parsers (including stock Calibre's XMP
-        // reader) that stop on the first <rdf:Description> declaring a namespace
-        // always see the newly written properties.
-        let after_attrs = rdf
-            .attributes()
-            .next_back()
-            .map_or(rdf.range().start, |a| a.range().end);
-        let p = after_attrs
-            + out[after_attrs..rdf.range().end]
-                .find('>')
-                .ok_or("Invalid RDF start tag")?
-            + 1;
-        out.insert_str(p, &appended);
-    }
+        empty_descs.sort_by_key(|r| r.start);
+        empty_descs.dedup();
+        drop(cleaned_doc);
+        for r in empty_descs.into_iter().rev() {
+            out.replace_range(r, "");
+        }
+        let reparsed = Document::parse(&out).map_err(|e| e.to_string())?;
+        let rdf = children(reparsed.root(), RDF, "RDF")
+            .next()
+            .ok_or("Missing RDF in PDF metadata")?;
+        if let Some(edit) = crate::metadata::expand_self_closing(&out, rdf, &appended) {
+            edit
+        } else {
+            // Insert first inside <rdf:RDF> so parsers (including stock Calibre's XMP
+            // reader) that stop on the first <rdf:Description> declaring a namespace
+            // always see the newly written properties.
+            let p = crate::metadata::opening_tag_end(&out, rdf).ok_or("Invalid RDF start tag")?;
+            (p..p, appended)
+        }
+    };
+    out.replace_range(insert_edit.0, &insert_edit.1);
     Document::parse(&out).map_err(|e| e.to_string())?;
     Ok(match encoding {
         Some(e) => e.encode(&out),

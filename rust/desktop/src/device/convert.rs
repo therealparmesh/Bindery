@@ -168,7 +168,7 @@ impl State {
             }
         });
     }
-    pub(crate) fn present_conversion_prompt(&mut self, prompt: Prompt) {
+    fn ensure_prompt_current(&mut self, prompt: &Prompt) -> bool {
         if self.root().as_ref() != Some(&prompt.root)
             || prompt
                 .single_selected
@@ -176,6 +176,12 @@ impl State {
             || !self.current_reader(&prompt.after)
         {
             self.set_error("The selected book or reader changed. Try sending again.");
+            return false;
+        }
+        true
+    }
+    pub(crate) fn present_conversion_prompt(&mut self, prompt: Prompt) {
+        if !self.ensure_prompt_current(&prompt) {
             return;
         }
         self.devices.conversion = Some(prompt);
@@ -190,13 +196,7 @@ impl State {
         }
     }
     pub(super) fn convert_then_send(&mut self, prompt: Prompt, persist_always: bool) {
-        if self.root().as_ref() != Some(&prompt.root)
-            || prompt
-                .single_selected
-                .is_some_and(|id| self.selected != Some(id))
-            || !self.current_reader(&prompt.after)
-        {
-            self.set_error("The selected book or reader changed. Try sending again.");
+        if !self.ensure_prompt_current(&prompt) {
             return;
         }
         let label = if prompt.offers.len() == 1 {
@@ -276,7 +276,7 @@ impl State {
     }
 }
 
-fn prepend_warning(warning: &str, message: &str) -> String {
+pub(super) fn prepend_warning(warning: &str, message: &str) -> String {
     if message.is_empty() {
         warning.to_owned()
     } else {

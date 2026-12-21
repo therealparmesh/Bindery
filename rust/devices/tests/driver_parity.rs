@@ -323,7 +323,6 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
                     application_id: Some(id),
                     kobo: Some(Box::new(kobo_catalogue::KoboBook {
                         content_id: "store-kepub-uuid-1".into(),
-                        mime: "application/x-kobo-epub+zip".into(),
                         available_file: false,
                         sideloaded: false,
                         allows_shelves: true,
@@ -1327,9 +1326,7 @@ fn folder_and_boox_compat_driveinfo_cache_lock_pages_sort_map_timestamps_and_res
 
             // Remove custom column from library and update_mounted_metadata -> user_metadata cleared to {}
             bindery_catalogue::custom::delete(&lib, "shelf").unwrap();
-            let updated =
-                folder::update_mounted_metadata(&dev, &lib, &profile, folder::Storage::Main, &[id])
-                    .unwrap();
+            let updated = folder::update_mounted_metadata(&dev, &lib, &profile, &[id]).unwrap();
             assert_eq!(updated, 1);
             assert!(!dev.join(".bindery-device.lock").exists());
             let cache2: Vec<serde_json::Value> =

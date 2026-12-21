@@ -338,10 +338,7 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
     let st = &s.tools.prefs;
     let kit = theme::kit_ref(p);
 
-    let output_options: Vec<rune_kit::ComboboxOption> = bindery_formats::OUTPUT_FORMATS
-        .iter()
-        .copied()
-        .filter(|&ext| ext != "oeb")
+    let output_options: Vec<rune_kit::ComboboxOption> = crate::ui::file_output_formats()
         .map(|ext| rune_kit::ComboboxOption::new(ext, ext.to_uppercase()))
         .collect();
     let current_fmt = st.output_format.to_ascii_lowercase();
@@ -546,9 +543,6 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
                         .on_edit(|s: &mut State| {
                             s.mark_metadata_prefs_dirty();
                             &mut s.tools.prefs.max_tags
-                        })
-                        .on_focus_change(|s: &mut State, focused, _| {
-                            s.set_input_focus("pref-md-max-tags", focused)
                         })
                         .build(kit)
                         .key("pref-md-max-tags"),

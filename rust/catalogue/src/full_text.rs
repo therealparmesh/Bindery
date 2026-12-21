@@ -86,10 +86,7 @@ pub fn search(root: &Path, query: &str, stem: bool) -> Result<Results> {
                 if old == Some(&stamp) {
                     return Ok(None);
                 }
-                let text = bindery_formats::searchable_text(&path)?
-                    .nfc()
-                    .filter(|c| *c != '\u{ad}')
-                    .collect();
+                let text = bindery_formats::searchable_text(&path)?.nfc().collect();
                 Ok(Some((stamp, text)))
             };
             match read() {

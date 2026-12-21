@@ -55,7 +55,6 @@ pub struct Driver {
     pub class: String,
     pub enabled: bool,
     pub transport: String,
-    pub origin: String,
     pub models: Vec<String>,
     pub platforms: Vec<String>,
     pub profile: Option<folder::Profile>,

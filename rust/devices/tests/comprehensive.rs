@@ -973,14 +973,8 @@ fn reserved_names_kepub_scan_covers_truncated_mobi_and_kobo_nulls() {
         sent_kobo.path
     );
     assert_eq!(sent_kobo.title, "EPUB_PB: Azbooka Tale");
-    let updated_count = folder::update_mounted_metadata(
-        &kobo_pb_dev,
-        &lib,
-        kobo_touch,
-        folder::Storage::Main,
-        &[az_id],
-    )
-    .unwrap();
+    let updated_count =
+        folder::update_mounted_metadata(&kobo_pb_dev, &lib, kobo_touch, &[az_id]).unwrap();
     assert_eq!(updated_count, 1);
     let refreshed = folder::mounted_books(&kobo_pb_dev, kobo_touch, folder::Storage::Main).unwrap();
     assert_eq!(refreshed[0].title, "EPUB_PB: Azbooka Tale");
@@ -1153,14 +1147,8 @@ fn mounted_resend_requires_an_identified_book_even_after_metadata_refresh() {
         fs::write(&cache, serde_json::to_vec(&[row]).unwrap()).unwrap();
         refuse();
         assert_eq!(
-            folder::update_mounted_metadata(
-                &device,
-                &library,
-                &folder::Profile::folder(),
-                folder::Storage::Main,
-                &[id]
-            )
-            .unwrap(),
+            folder::update_mounted_metadata(&device, &library, &folder::Profile::folder(), &[id])
+                .unwrap(),
             1
         );
         refuse();

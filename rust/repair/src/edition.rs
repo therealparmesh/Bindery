@@ -1,6 +1,5 @@
 //! Ebook edition evidence from shared metadata readers and EPUB copyright pages.
 use regex::Regex;
-use roxmltree::Document;
 use scraper::{Html, Selector};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -163,14 +162,7 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
     let pkg = bindery_formats::epub_package_path(&mut z)?;
     let opf = entry(&mut z, &pkg, 2_000_000)?;
     let opf = bindery_formats::decode_xml_text(&opf, &pkg)?;
-    let doc = Document::parse_with_options(
-        &opf,
-        roxmltree::ParsingOptions {
-            allow_dtd: true,
-            ..Default::default()
-        },
-    )
-    .map_err(|e| e.to_string())?;
+    let doc = bindery_formats::parse_xml_dtd(&opf).map_err(|e| e.to_string())?;
     let m = doc
         .descendants()
         .find(|n| n.tag_name().name() == "metadata")

@@ -2894,8 +2894,7 @@ fn prefs_dirty_metadata_numbers_enum_escape_status_and_annotations_confirm() {
     assert_eq!(rt.state.tools.prefs.auto_convert, !before);
     // Stale PrefsLoaded result must be ignored while dirty.
     let stale = crate::prefs_ui::LoadedPrefs::load(true);
-    rt.state
-        .apply_update(Ok(crate::Update::PrefsLoaded(Box::new(stale))), None);
+    rt.state.apply_loaded_prefs(stale);
     assert_eq!(rt.state.tools.prefs.auto_convert, !before);
 
     // 3. Metadata editor: numeric equality ("2.0" vs "2"), uncommitted invalid NumberField text,
@@ -3312,8 +3311,7 @@ fn pass2_audit_regressions() {
     rt.state
         .apply_update(Ok(crate::Update::OutputFormatSaved("AZW3".into())), None);
     let stale = crate::prefs_ui::LoadedPrefs::load(true);
-    rt.state
-        .apply_update(Ok(crate::Update::PrefsLoaded(Box::new(stale))), None);
+    rt.state.apply_loaded_prefs(stale);
     assert!(
         rt.state.tools.prefs.auto_convert,
         "unsaved AddingPrefs edit must survive OutputFormatSaved + PrefsLoaded"
@@ -7862,7 +7860,6 @@ fn responsive_780px_tools_protected_and_devices_stay_within_bounds() {
             collections: vec!["Favorites".into()],
             kobo: Some(Box::new(bindery_devices::kobo_catalogue::KoboBook {
                 content_id: "file:///mnt/onboard/kobo.kepub.epub".into(),
-                mime: "application/epub+zip".into(),
                 available_file: true,
                 sideloaded: true,
                 allows_shelves: true,

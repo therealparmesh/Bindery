@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Comparison {
+enum Comparison {
     Equal,
     Different,
     Greater,
@@ -15,7 +15,7 @@ pub(super) enum Comparison {
     AtMost,
 }
 impl Comparison {
-    pub(super) fn split(s: &str) -> (Self, &str) {
+    fn split(s: &str) -> (Self, &str) {
         for (prefix, op) in [
             ("!=", Self::Different),
             (">=", Self::AtLeast),

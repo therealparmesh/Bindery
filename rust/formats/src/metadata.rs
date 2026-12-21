@@ -134,8 +134,7 @@ pub(crate) fn xml(z: &mut ZipArchive<File>, name: &str) -> Result<String, String
     Ok(xml_source(z, name)?.0)
 }
 
-/// Resolve a manifest URI against the containing entry in the ZIP namespace.
-/// Resolve a local package reference relative to its containing file.
+/// Resolve a local package reference relative to its containing file in the ZIP namespace.
 pub fn resolve(base: &str, href: &str) -> Option<String> {
     let path = percent_decode_str(href.split(['#', '?']).next()?)
         .decode_utf8()
@@ -157,7 +156,7 @@ pub fn resolve(base: &str, href: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
-fn attr<'a>(n: Node<'a, 'a>, name: &str) -> Option<&'a str> {
+pub(crate) fn attr<'a>(n: Node<'a, 'a>, name: &str) -> Option<&'a str> {
     n.attribute((OPF, name))
         .or_else(|| n.attribute((OPF12, name)))
         .or_else(|| n.attribute(name))
@@ -268,7 +267,8 @@ pub(crate) fn is_series_collection(metadata: Node<'_, '_>, n: Node<'_, '_>) -> b
         && refined(metadata, n, "collection-type").is_none_or(|t| t.eq_ignore_ascii_case("series"))
 }
 
-pub(crate) fn parse_xml_dtd(src: &str) -> Result<Document<'_>, roxmltree::Error> {
+/// Parse XML while allowing `<!DOCTYPE ...>` declarations.
+pub fn parse_xml_dtd(src: &str) -> Result<Document<'_>, roxmltree::Error> {
     Document::parse_with_options(
         src,
         roxmltree::ParsingOptions {
@@ -276,6 +276,44 @@ pub(crate) fn parse_xml_dtd(src: &str) -> Result<Document<'_>, roxmltree::Error>
             ..Default::default()
         },
     )
+}
+
+/// Byte offset immediately after the `>` closing `n`'s opening tag.
+pub(crate) fn opening_tag_end(src: &str, n: Node<'_, '_>) -> Option<usize> {
+    let range = n.range();
+    let after_attrs = n
+        .attributes()
+        .next_back()
+        .map_or(range.start, |a| a.range().end);
+    Some(after_attrs + src[after_attrs..range.end].find('>')? + 1)
+}
+
+/// Byte range of a non-self-closing element's inner content (between `>` and `</`).
+pub(crate) fn element_inner_range(src: &str, n: Node<'_, '_>) -> Option<std::ops::Range<usize>> {
+    let range = n.range();
+    if src[range.clone()].ends_with("/>") {
+        return None;
+    }
+    let content_start = opening_tag_end(src, n)?;
+    let close_rel = src[content_start..range.end].rfind("</")?;
+    Some(content_start..content_start + close_rel)
+}
+
+/// Replacement `(range, text)` to expand a self-closing `<tag .../>` element around `body`.
+pub(crate) fn expand_self_closing(
+    src: &str,
+    n: Node<'_, '_>,
+    body: &str,
+) -> Option<(std::ops::Range<usize>, String)> {
+    let range = n.range();
+    let raw = &src[range.clone()];
+    if !raw.ends_with("/>") {
+        return None;
+    }
+    let tag_name = raw[1..]
+        .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
+        .next()?;
+    Some((range.end - 2..range.end, format!(">{body}</{tag_name}>")))
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -764,7 +802,7 @@ pub(crate) fn extz_art(doc: &Document<'_>, package: &str) -> Option<String> {
         })
         .and_then(|s| resolve(package, s))
 }
-pub(crate) fn epub(path: &Path) -> Result<BookMetadata, String> {
+fn epub(path: &Path) -> Result<BookMetadata, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
     let extz = matches!(super::format(path)?.as_str(), "txtz" | "htmlz" | "oebzip");
@@ -868,10 +906,7 @@ pub fn read_opf_metadata(path: &Path) -> Result<BookMetadata, String> {
         .find(|n| n.tag_name().name() == "metadata")
         .ok_or("Missing OPF metadata")?;
     let mut data = opf_metadata(node);
-    let directory = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
+    let directory = crate::destination_parent(path)
         .canonicalize()
         .map_err(|e| e.to_string())?;
     let local = |name: &str| {

@@ -3,8 +3,8 @@ use crate::{
     State, Update,
     theme::{self, Palette},
     ui::{
-        BadgeTone, badge, button, card, filled_button, headline, muted, status_banner,
-        text_input_control, title_sm, top_bar,
+        BadgeTone, badge, button, card, filled_button, headline, muted, text_input_control,
+        title_sm, top_bar,
     },
 };
 use bindery_catalogue::full_text::Results;
@@ -293,15 +293,8 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                 .child(content)
                 .child(rune::el().grow(1.)),
         );
-    if !s.message.is_empty() {
-        root = root.child(
-            row()
-                .key("fulltext-status")
-                .w_full()
-                .px(20.)
-                .pb(12.)
-                .child(status_banner(&s.message, s.message_level, s.busy, p)),
-        );
+    if let Some(footer) = crate::ui::status_banner_footer(s, "fulltext-status", 20., p) {
+        root = root.child(footer);
     }
     root
 }

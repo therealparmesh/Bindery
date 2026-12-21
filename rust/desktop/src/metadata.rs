@@ -6,7 +6,7 @@ use crate::{
     theme::{self, Palette},
     ui::{
         button, card, danger_button, field_label, filled_button, headline, muted, section,
-        segmented_control, status_banner, text_field, title_sm, top_bar,
+        segmented_control, text_field, title_sm, top_bar,
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, el, row};
@@ -2587,15 +2587,8 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                     .scroll_bar(kit),
             ),
     );
-    if !s.message.is_empty() {
-        root = root.child(
-            row()
-                .key("metadata-status")
-                .w_full()
-                .px(16.)
-                .pb(12.)
-                .child(status_banner(&s.message, s.message_level, s.busy, p)),
-        );
+    if let Some(footer) = crate::ui::status_banner_footer(s, "metadata-status", 16., p) {
+        root = root.child(footer);
     }
     root
 }

@@ -1,4 +1,4 @@
-use super::{Batch, Edition, language, normalize};
+use super::{Batch, Edition, language, normalize_isbn};
 use roxmltree::Node;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -17,7 +17,7 @@ fn only(ids: impl Iterator<Item = String>, key: &str) -> bool {
 fn strings(n: &Value) -> impl Iterator<Item = &str> {
     n.as_array().into_iter().flatten().filter_map(Value::as_str)
 }
-pub(super) fn keyed(bytes: &[u8], key: &str) -> Result<Vec<Edition>, String> {
+fn keyed(bytes: &[u8], key: &str) -> Result<Vec<Edition>, String> {
     let j: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for v in j["items"].as_array().into_iter().flatten() {
@@ -27,7 +27,7 @@ pub(super) fn keyed(bytes: &[u8], key: &str) -> Result<Vec<Edition>, String> {
             .into_iter()
             .flatten()
             .filter(|i| matches!(i["type"].as_str(), Some("ISBN_10" | "ISBN_13")))
-            .filter_map(|i| normalize(i["identifier"].as_str()?));
+            .filter_map(|i| normalize_isbn(i["identifier"].as_str()?));
         if !only(ids, key) || v["saleInfo"]["isEbook"] != true {
             continue;
         }
@@ -62,12 +62,12 @@ fn children<'a>(n: Node<'a, 'a>, name: &'a str) -> impl Iterator<Item = Node<'a,
     n.children()
         .filter(move |c| c.is_element() && c.tag_name().name() == name)
 }
-pub(super) fn feed_detail(bytes: &[u8], gid: &str, key: &str) -> Result<Option<Edition>, String> {
+fn feed_detail(bytes: &[u8], gid: &str, key: &str) -> Result<Option<Edition>, String> {
     let doc = roxmltree::Document::parse(std::str::from_utf8(bytes).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     let root = doc.root_element();
-    let ids =
-        children(root, "identifier").filter_map(|n| normalize(n.text()?.strip_prefix("ISBN:")?));
+    let ids = children(root, "identifier")
+        .filter_map(|n| normalize_isbn(n.text()?.strip_prefix("ISBN:")?));
     let links: std::collections::HashMap<_, _> = children(root, "link")
         .filter_map(|n| {
             Some((

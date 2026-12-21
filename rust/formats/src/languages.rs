@@ -112,15 +112,22 @@ pub(crate) fn locale(
     Some((language, script, country))
 }
 
-pub(crate) fn bcp47(raw: &str) -> Option<String> {
-    let (code, script, country) = locale(raw)?;
-    let code2 = short_code(code).unwrap_or(code);
-    Some(match (script, country) {
+fn format_bcp47(code2: &str, script: Option<&str>, country: Option<&str>) -> String {
+    match (script, country) {
         (Some(sc), Some(region)) => format!("{code2}-{sc}-{region}"),
         (Some(sc), None) => format!("{code2}-{sc}"),
         (None, Some(region)) => format!("{code2}-{region}"),
         (None, None) => code2.into(),
-    })
+    }
+}
+
+pub(crate) fn bcp47(raw: &str) -> Option<String> {
+    let (code, script, country) = locale(raw)?;
+    Some(format_bcp47(
+        short_code(code).unwrap_or(code),
+        script,
+        country,
+    ))
 }
 
 /// OPF updates keep a publisher's script/country suffix unless the new metadata specifies one.
@@ -139,12 +146,7 @@ pub fn for_opf<'a>(original: impl Iterator<Item = &'a str>, requested: &str) -> 
             } else {
                 originals.get(code).copied().unwrap_or((None, None))
             };
-            match (script, country) {
-                (Some(sc), Some(region)) => format!("{code2}-{sc}-{region}"),
-                (Some(sc), None) => format!("{code2}-{sc}"),
-                (None, Some(region)) => format!("{code2}-{region}"),
-                (None, None) => code2.into(),
-            }
+            format_bcp47(code2, script, country)
         })
         .collect()
 }

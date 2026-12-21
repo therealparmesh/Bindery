@@ -42,28 +42,24 @@ fn part(rels: &str, kind: &str) -> Result<Option<String>> {
     Ok(None)
 }
 /// Replace selected direct children while retaining unrelated properties and extension markup.
-fn children(
+fn children_in_doc(
     src: &str,
+    d: &Document<'_>,
     drop: impl Fn(roxmltree::Node<'_, '_>) -> bool,
     add: &str,
 ) -> Result<String> {
-    let d = Document::parse(src).map_err(|e| e.to_string())?;
     let root = d.root_element();
     let mut out = src.to_owned();
-    let range = root.range();
-    let end = &src[range.clone()];
-    let remove: Vec<_> = root
-        .children()
-        .filter(|n| n.is_element() && drop(*n))
-        .map(|n| n.range())
-        .collect();
-    if end.ends_with("/>") {
-        let name = end[1..]
-            .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
-            .next()
-            .ok_or("Invalid XML root")?;
-        out.replace_range(range.end - 2..range.end, &format!(">{add}</{name}>"));
+    if let Some((range, expanded)) = metadata::expand_self_closing(src, root, add) {
+        out.replace_range(range, &expanded);
     } else {
+        let range = root.range();
+        let end = &src[range.clone()];
+        let remove: Vec<_> = root
+            .children()
+            .filter(|n| n.is_element() && drop(*n))
+            .map(|n| n.range())
+            .collect();
         let pos = end.rfind("</").ok_or("Missing XML closing tag")? + range.start;
         out.insert_str(pos, add);
         for range in remove.into_iter().rev() {
@@ -72,6 +68,14 @@ fn children(
     }
     Document::parse(&out).map_err(|e| e.to_string())?;
     Ok(out)
+}
+fn children(
+    src: &str,
+    drop: impl Fn(roxmltree::Node<'_, '_>) -> bool,
+    add: &str,
+) -> Result<String> {
+    let d = Document::parse(src).map_err(|e| e.to_string())?;
+    children_in_doc(src, &d, drop, add)
 }
 fn relationship(rels: &mut String, kind: &str, target: Option<&str>) -> Result<()> {
     let old = Document::parse(rels).map_err(|e| e.to_string())?;
@@ -110,8 +114,9 @@ fn relationship(rels: &mut String, kind: &str, target: Option<&str>) -> Result<(
             xml_escape(t)
         )
     });
-    *rels = children(
+    *rels = children_in_doc(
         rels,
+        &old,
         |r| r.attribute("Type").is_some_and(|v| v.ends_with(&suffix)),
         &add,
     )?;
@@ -186,21 +191,17 @@ fn props(
     let source = original
         .as_ref()
         .map_or(default.as_str(), |(s, _)| s.as_str());
-    if Document::parse(source)
-        .map_err(|e| e.to_string())?
-        .root_element()
-        .tag_name()
-        .name()
-        != root
-    {
+    let doc = Document::parse(source).map_err(|e| e.to_string())?;
+    if doc.root_element().tag_name().name() != root {
         return Err("Unexpected document properties part".into());
     }
     let inserted = values
         .iter()
         .map(|(ns, key, val)| format!("<{key} xmlns=\"{ns}\">{}</{key}>", xml_escape(val)))
         .collect::<String>();
-    let text = children(
+    let text = children_in_doc(
         source,
+        &doc,
         |n| {
             values
                 .iter()

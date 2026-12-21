@@ -30,14 +30,6 @@ pub struct Settings {
     pub series_index_template: String,
     #[serde(deserialize_with = "nullable_bool_false")]
     pub update_bookstats: bool,
-    #[serde(deserialize_with = "nullable_text")]
-    pub bookstats_pagecount_template: String,
-    #[serde(deserialize_with = "nullable_text")]
-    pub bookstats_wordcount_template: String,
-    #[serde(deserialize_with = "nullable_text")]
-    pub bookstats_timetoread_lower_template: String,
-    #[serde(deserialize_with = "nullable_text")]
-    pub bookstats_timetoread_upper_template: String,
 }
 
 impl Default for Settings {
@@ -53,25 +45,21 @@ impl Default for Settings {
             use_series_index_template: false,
             series_index_template: String::new(),
             update_bookstats: false,
-            bookstats_pagecount_template: String::new(),
-            bookstats_wordcount_template: String::new(),
-            bookstats_timetoread_lower_template: String::new(),
-            bookstats_timetoread_upper_template: String::new(),
         }
     }
 }
 
 impl Settings {
     pub fn load() -> io::Result<Self> {
-        Self::load_for_device("KOBOTOUCH")
+        let raw = Self::load_raw_for_device("KOBOTOUCH")?;
+        Self::from_raw(raw)
     }
 
-    pub(crate) fn load_raw_for_device(device: &str) -> io::Result<Value> {
+    fn load_raw_for_device(device: &str) -> io::Result<Value> {
         folder::config_file(&format!("device_drivers_{device}.py.json"))
     }
 
-    pub(crate) fn load_for_device(device: &str) -> io::Result<Self> {
-        let raw = Self::load_raw_for_device(device)?;
+    fn from_raw(raw: Value) -> io::Result<Self> {
         if raw.is_null() {
             return Ok(Self::default());
         }
@@ -83,7 +71,6 @@ impl Settings {
 pub struct SyncReport {
     pub matched: usize,
     pub updated: usize,
-    pub skipped: usize,
 }
 
 fn formatted(value: &Value, sep: &str) -> String {
@@ -475,11 +462,7 @@ pub(crate) fn sync_for_device_storage(
         return Ok(SyncReport::default());
     }
     let raw_prefs = Settings::load_raw_for_device(device)?;
-    let settings = if raw_prefs.is_null() {
-        Settings::default()
-    } else {
-        serde_json::from_value(raw_prefs.clone()).map_err(io::Error::other)?
-    };
+    let settings = Settings::from_raw(raw_prefs.clone())?;
     if !settings.update_device_metadata {
         return Ok(SyncReport::default());
     }
@@ -525,13 +508,11 @@ pub(crate) fn sync_for_device_storage(
 
     for book in books {
         let Some((_, raw_meta)) = resolve_library_book(&lib_db, library, book)? else {
-            report.skipped += 1;
             continue;
         };
         let Some(content_id) =
             find_content_id(&kobo_db, book, storage).map_err(io::Error::other)?
         else {
-            report.skipped += 1;
             continue;
         };
         report.matched += 1;

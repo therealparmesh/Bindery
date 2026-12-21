@@ -2,8 +2,8 @@ use crate::{
     State, Update,
     theme::Palette,
     ui::{
-        button, card, danger_button, filled_button, heading, headline, muted, section,
-        status_banner, text_field, tonal_button, top_bar,
+        button, card, danger_button, filled_button, heading, headline, muted, section, text_field,
+        tonal_button, top_bar,
     },
 };
 use bindery_catalogue::{export::Options, plugboard};
@@ -603,15 +603,8 @@ pub fn view(s: &State, e: &Editor, p: Palette) -> El {
             920.,
             p,
         ));
-    if !s.message.is_empty() {
-        root = root.child(
-            row()
-                .key("export-status")
-                .w_full()
-                .px(16.)
-                .pb(12.)
-                .child(status_banner(&s.message, s.message_level, busy, p)),
-        );
+    if let Some(footer) = crate::ui::status_banner_footer(s, "export-status", 16., p) {
+        root = root.child(footer);
     }
     root
 }

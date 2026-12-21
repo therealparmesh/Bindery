@@ -32,8 +32,8 @@ pub use edit::{edit_epub, join_authors, split_authors, split_identifier_pairs};
 pub use kepub::{kepubify_staged, unkepubify_staged};
 pub use metadata::{
     BookMetadata, epub_has_encrypted_content, opf_metadata as metadata_from_opf_node,
-    package_path as epub_package_path, read_metadata, read_opf_metadata, read_opf_text,
-    resolve as resolve_package_href,
+    package_path as epub_package_path, parse_xml_dtd, read_metadata, read_opf_metadata,
+    read_opf_text, resolve as resolve_package_href,
 };
 pub use search_text::searchable_text;
 
@@ -186,7 +186,7 @@ pub(crate) fn destination_parent(destination: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-pub(crate) fn write_file_atomic(
+fn write_file_atomic(
     destination: &Path,
     write: impl FnOnce(&mut fs::File) -> Result<(), String>,
 ) -> Result<(), String> {

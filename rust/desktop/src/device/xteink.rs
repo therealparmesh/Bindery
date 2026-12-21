@@ -177,11 +177,7 @@ pub(crate) struct Response {
 }
 impl Response {
     pub(super) fn prepend_warning(&mut self, warning: &str) {
-        self.message = if self.message.is_empty() {
-            warning.to_owned()
-        } else {
-            format!("{warning} {}", self.message)
-        };
+        self.message = super::convert::prepend_warning(warning, &self.message);
         self.level = crate::theme::StatusLevel::Error;
     }
 }
@@ -396,13 +392,7 @@ impl State {
                 let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
                 let book = tmp.path().join(&name);
                 session.download(&path, &book).map_err(|e| e.to_string())?;
-                let (_, warning) =
-                    bindery_catalogue::import_file(&root, &book).map_err(|e| e.to_string())?;
-                let (msg, level) = match warning {
-                    Some(w) => (w, crate::theme::StatusLevel::Info),
-                    None => (format!("Added {name}."), crate::theme::StatusLevel::Success),
-                };
-                Ok(Update::Catalogue(crate::Library::open(&root)?, msg, level))
+                super::import_staged_device_book(&root, &book, format!("Added {name}."), None)
             });
         } else {
             tx.save_file(

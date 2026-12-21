@@ -1,6 +1,7 @@
 //! Lossless Kobo KEPUB instrumentation and stripping on a staged EPUB copy.
 use crate::metadata::{
-    epub_has_encrypted_content, package_path, parse_xml_dtd, resolve, save_edited, xml_source,
+    element_inner_range, epub_has_encrypted_content, opening_tag_end, package_path, parse_xml_dtd,
+    resolve, save_edited, xml_source,
 };
 use roxmltree::Node;
 use std::{
@@ -83,14 +84,9 @@ fn unwrap_tag(node: Node<'_, '_>, cuts: &mut Vec<Range<usize>>) {
     // Adjacent text and CDATA can share a node with a truncated source range.
     // Start after all attributes so a quoted '>' cannot end the opening tag.
     let src = node.document().input_text();
-    let after_attrs = node
-        .attributes()
-        .next_back()
-        .map_or(range.start, |a| a.range().end);
-    let Some(end) = src[after_attrs..range.end].find('>') else {
+    let Some(content) = opening_tag_end(src, node) else {
         return;
     };
-    let content = after_attrs + end + 1;
     if let Some(close) = src[content..range.end].rfind("</") {
         cuts.extend([range.start..content, content + close..range.end]);
     } else if src[range.clone()].ends_with("/>") {
@@ -470,22 +466,10 @@ fn instrument_html(src: &str) -> Result<String, String> {
     else {
         return Ok(src.to_owned());
     };
-    let range = body.range();
-    if src[range.clone()].ends_with("/>") {
-        return Ok(src.to_owned());
-    }
-    let after_attrs = body
-        .attributes()
-        .next_back()
-        .map_or(range.start, |a| a.range().end);
-    let Some(open_rel) = src[after_attrs..range.end].find('>') else {
+    let Some(inner) = element_inner_range(src, body) else {
         return Ok(src.to_owned());
     };
-    let content_start = after_attrs + open_rel + 1;
-    let Some(close_rel) = src[content_start..range.end].rfind("</") else {
-        return Ok(src.to_owned());
-    };
-    let content_end = content_start + close_rel;
+    let (content_start, content_end) = (inner.start, inner.end);
 
     let prefix = tag_prefix(src, body);
     let div_tag = qualified(prefix, "div");
@@ -555,21 +539,17 @@ fn spine_chapters(src: &str, package: &str) -> Result<HashSet<String>, String> {
     Ok(chapters)
 }
 
-/// Losslessly instrument a staged EPUB copy with Kobo `#book-columns` /
-/// `#book-inner` wrappers and `koboSpan` sentence spans while copying OPF,
-/// `toc.ncx`, `nav.xhtml`, CSS, fonts, and images byte-for-byte.
-pub fn kepubify_staged(path: &Path) -> Result<(), String> {
-    if epub_has_encrypted_content(path)? {
-        return Err("This EPUB has encrypted content and cannot be converted.".into());
-    }
-    let mut archive =
-        ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let package = package_path(&mut archive)?;
-    let (opf_src, _) = xml_source(&mut archive, &package)?;
-    let chapters = spine_chapters(&opf_src, &package)?;
-    if chapters.is_empty() {
-        return Err("EPUB has no spine chapters to instrument".into());
-    }
+enum EntryAction {
+    Skip,
+    Copy,
+    Replace(Vec<u8>),
+}
+
+fn rewrite_staged_zip(
+    path: &Path,
+    mut archive: ZipArchive<File>,
+    mut transform: impl FnMut(&mut ZipArchive<File>, &str) -> Result<EntryAction, String>,
+) -> Result<(), String> {
     save_edited(path, move |out| {
         let mut writer = ZipWriter::new(out);
         writer
@@ -585,26 +565,54 @@ pub fn kepubify_staged(path: &Path) -> Result<(), String> {
             if name == "META-INF/signatures.xml" {
                 continue;
             }
-            let data = if chapters.contains(&name) {
-                let (text, codec) = xml_source(&mut archive, &name)?;
-                let instrumented = instrument_html(&text).map_err(|e| format!("{name}: {e}"))?;
-                (instrumented != text).then(|| codec.encode(&instrumented))
-            } else {
-                None
-            };
-            let entry = archive.by_index(i).map_err(|e| e.to_string())?;
-            if let Some(bytes) = data {
-                writer
-                    .start_file(name, entry.options())
-                    .map_err(|e| e.to_string())?;
-                writer.write_all(&bytes).map_err(|e| e.to_string())?;
-            } else {
-                writer.raw_copy_file(entry).map_err(|e| e.to_string())?;
+            let action = transform(&mut archive, &name)?;
+            match action {
+                EntryAction::Skip => continue,
+                EntryAction::Replace(bytes) => {
+                    let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+                    writer
+                        .start_file(name, entry.options())
+                        .map_err(|e| e.to_string())?;
+                    writer.write_all(&bytes).map_err(|e| e.to_string())?;
+                }
+                EntryAction::Copy => {
+                    let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+                    writer.raw_copy_file(entry).map_err(|e| e.to_string())?;
+                }
             }
         }
         writer.finish().map_err(|e| e.to_string())?;
         drop(archive);
         Ok(())
+    })
+}
+
+/// Losslessly instrument a staged EPUB copy with Kobo `#book-columns` /
+/// `#book-inner` wrappers and `koboSpan` sentence spans while copying OPF,
+/// `toc.ncx`, `nav.xhtml`, CSS, fonts, and images byte-for-byte.
+pub fn kepubify_staged(path: &Path) -> Result<(), String> {
+    if epub_has_encrypted_content(path)? {
+        return Err("This EPUB has encrypted content and cannot be converted.".into());
+    }
+    let mut archive =
+        ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let package = package_path(&mut archive)?;
+    let (opf_src, _) = xml_source(&mut archive, &package)?;
+    let chapters = spine_chapters(&opf_src, &package)?;
+    if chapters.is_empty() {
+        return Err("EPUB has no spine chapters to instrument".into());
+    }
+    rewrite_staged_zip(path, archive, move |archive, name| {
+        if !chapters.contains(name) {
+            return Ok(EntryAction::Copy);
+        }
+        let (text, codec) = xml_source(archive, name)?;
+        let instrumented = instrument_html(&text).map_err(|e| format!("{name}: {e}"))?;
+        Ok(if instrumented != text {
+            EntryAction::Replace(codec.encode(&instrumented))
+        } else {
+            EntryAction::Copy
+        })
     })
 }
 
@@ -621,48 +629,35 @@ pub fn unkepubify_staged(path: &Path) -> Result<(), String> {
     let mut removed = HashSet::new();
     let mut documents = HashMap::new();
     let opf = clean_package(&src, &package, &mut removed, &mut documents)?;
-    save_edited(path, move |out| {
-        let mut writer = ZipWriter::new(out);
-        writer
-            .set_raw_comment(archive.comment().to_vec().into_boxed_slice())
-            .map_err(|e| e.to_string())?;
-        for i in 0..archive.len() {
-            let name = archive
-                .by_index(i)
-                .map_err(|e| e.to_string())?
-                .name()
-                .map_err(|e| e.to_string())?
-                .into_owned();
-            if removed.contains(&name) || name == "META-INF/signatures.xml" {
-                continue;
-            }
-            let data = if name == package {
-                (opf != src).then(|| encoding.encode(&opf))
-            } else if let Some(sheet) = documents.get(&name) {
-                if *sheet {
-                    let raw = crate::metadata::entry(&mut archive, &name, 16 * 1024 * 1024)?;
-                    restore_css_bytes(&raw)
-                } else {
-                    let (text, codec) = xml_source(&mut archive, &name)?;
-                    let cleaned = clean_html(&text).map_err(|e| format!("{name}: {e}"))?;
-                    (cleaned != text).then(|| codec.encode(&cleaned))
-                }
-            } else {
-                None
-            };
-            let entry = archive.by_index(i).map_err(|e| e.to_string())?;
-            if let Some(bytes) = data {
-                writer
-                    .start_file(name, entry.options())
-                    .map_err(|e| e.to_string())?;
-                writer.write_all(&bytes).map_err(|e| e.to_string())?;
-            } else {
-                writer.raw_copy_file(entry).map_err(|e| e.to_string())?;
-            }
+    let opf_bytes = (opf != src).then(|| encoding.encode(&opf));
+    rewrite_staged_zip(path, archive, move |archive, name| {
+        if removed.contains(name) {
+            return Ok(EntryAction::Skip);
         }
-        writer.finish().map_err(|e| e.to_string())?;
-        drop(archive);
-        Ok(())
+        if name == package {
+            return Ok(match &opf_bytes {
+                Some(bytes) => EntryAction::Replace(bytes.clone()),
+                None => EntryAction::Copy,
+            });
+        }
+        let Some(&is_sheet) = documents.get(name) else {
+            return Ok(EntryAction::Copy);
+        };
+        if is_sheet {
+            let raw = crate::metadata::entry(archive, name, 16 * 1024 * 1024)?;
+            Ok(match restore_css_bytes(&raw) {
+                Some(bytes) => EntryAction::Replace(bytes),
+                None => EntryAction::Copy,
+            })
+        } else {
+            let (text, codec) = xml_source(archive, name)?;
+            let cleaned = clean_html(&text).map_err(|e| format!("{name}: {e}"))?;
+            Ok(if cleaned != text {
+                EntryAction::Replace(codec.encode(&cleaned))
+            } else {
+                EntryAction::Copy
+            })
+        }
     })
 }
 

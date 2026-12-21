@@ -194,13 +194,7 @@ fn replace_children(
     Ok(body)
 }
 pub(crate) fn export_cover(xml: &str, name: Option<&str>) -> Result<String> {
-    let doc = Document::parse_with_options(
-        xml,
-        bindery_formats::xml::ParsingOptions {
-            allow_dtd: true,
-            ..Default::default()
-        },
-    )?;
+    let doc = bindery_formats::parse_xml_dtd(xml)?;
     let root = doc.root_element();
     let reference = name
         .map(|n| {
@@ -240,13 +234,7 @@ pub(crate) fn bytes(db: &Connection, id: i64, dir: &Path) -> Result<Vec<u8>> {
         }
         Err(e) => return Err(e.into()),
     };
-    let (source, doc) = match Document::parse_with_options(
-        &source,
-        bindery_formats::xml::ParsingOptions {
-            allow_dtd: true,
-            ..Default::default()
-        },
-    ) {
+    let (source, doc) = match bindery_formats::parse_xml_dtd(&source) {
         Ok(doc)
             if doc
                 .root_element()

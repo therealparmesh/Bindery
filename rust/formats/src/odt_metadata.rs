@@ -666,23 +666,12 @@ fn ensure_manifest_has_meta(raw: &[u8]) -> Result<(Option<Vec<u8>>, Option<Strin
             }
         }
     };
-    let root_raw = &text[root.range()];
-    if root_raw.ends_with("/>") {
-        let tag_name = root_raw[1..]
-            .split(|c: char| c.is_whitespace() || c == '/')
-            .next()
-            .unwrap_or("manifest");
-        let close_slash = root.range().end - 2;
-        let mut updated = String::with_capacity(text.len() + entry.len() + tag_name.len() + 4);
-        updated.push_str(&text[..close_slash]);
-        updated.push('>');
-        updated.push_str(&entry);
-        updated.push_str("</");
-        updated.push_str(tag_name);
-        updated.push('>');
-        updated.push_str(&text[root.range().end..]);
+    if let Some((range, expanded)) = crate::metadata::expand_self_closing(&text, root, &entry) {
+        let mut updated = text.clone();
+        updated.replace_range(range, &expanded);
         return Ok((Some(encoding.encode(&updated)), version));
     }
+    let root_raw = &text[root.range()];
     if let Some(rel_idx) = root_raw.rfind("</") {
         let idx = root.range().start + rel_idx;
         let mut updated = String::with_capacity(text.len() + entry.len());

@@ -5,8 +5,7 @@ use crate::{
     theme::{self, Palette},
     ui::{
         BadgeTone, badge, button, card, danger_button, filled_button, heading, headline, muted,
-        segmented_control, status_banner, text_field, text_input_control, title_sm, tonal_button,
-        top_bar,
+        segmented_control, text_field, text_input_control, title_sm, tonal_button, top_bar,
     },
 };
 use bindery_catalogue::annotations::{Annotation, NewAnnotation};
@@ -828,7 +827,6 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
     {
         let kit = theme::kit_ref(p);
         let key = format!("ann-edit-note-{id}");
-        let focus_key = key.clone();
         let note_area = rune_kit::TextArea::new(edit_te)
             .width(None)
             .rows(3)
@@ -844,9 +842,6 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
                 } else {
                     &mut s.scratch_edit
                 }
-            })
-            .on_focus_change(move |s: &mut State, focused, _| {
-                s.set_input_focus(&focus_key, focused)
             })
             .build(kit)
             .key(key);
@@ -1066,15 +1061,8 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             960.,
             p,
         ));
-    if !s.message.is_empty() {
-        root = root.child(
-            row()
-                .key("annotations-status")
-                .w_full()
-                .px(16.)
-                .pb(12.)
-                .child(status_banner(&s.message, s.message_level, s.busy, p)),
-        );
+    if let Some(footer) = crate::ui::status_banner_footer(s, "annotations-status", 16., p) {
+        root = root.child(footer);
     }
     root
 }

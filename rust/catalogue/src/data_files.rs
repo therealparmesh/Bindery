@@ -192,11 +192,7 @@ impl BookData {
 
 /// Stage in the destination directory so a write failure leaves the original intact.
 pub fn save_to(input: &mut impl Read, dest: &Path, replace: bool) -> Result<()> {
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(crate::destination_parent(dest))?;
     io::copy(input, &mut tmp)?;
     tmp.as_file().sync_all()?;
     if replace {

@@ -199,12 +199,7 @@ fn target_directory(
         .ok_or_else(|| "cargo metadata missing target_directory".into())
 }
 
-fn build_desktop(
-    rust: &Path,
-    target: Option<&str>,
-    strip_symbols: bool,
-    offline: bool,
-) -> Result<PathBuf, String> {
+fn build_desktop(rust: &Path, target: Option<&str>, offline: bool) -> Result<PathBuf, String> {
     let manifest = rust.join("desktop/Cargo.toml");
     let default_target_dir = env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
@@ -221,9 +216,7 @@ fn build_desktop(
     if let Some(t) = target {
         cmd.args(["--target", t]);
     }
-    if strip_symbols {
-        cmd.env("CARGO_PROFILE_RELEASE_STRIP", "symbols");
-    }
+    cmd.env("CARGO_PROFILE_RELEASE_STRIP", "symbols");
     run_checked(&mut cmd, "cargo build")?;
     let td = target_directory(&manifest, Some(&default_target_dir))?;
     let exe_name = if target.is_some_and(|t| t.contains("windows")) {
@@ -358,9 +351,16 @@ fn windows_arch_for_target(target: &str) -> Result<&'static str, String> {
     }
 }
 
-fn validate_windows_target(target: &str) -> Result<(), String> {
-    windows_arch_for_target(target)?;
-    Ok(())
+fn prepare_output_staging(output: &Path) -> Result<tempfile::TempDir, String> {
+    let parent = output_parent(output)?;
+    if fs::symlink_metadata(output).is_ok() {
+        return Err(format!(
+            "output already exists: {} (remove it or pass --output)",
+            output.display()
+        ));
+    }
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    tempfile::tempdir_in(parent).map_err(|e| e.to_string())
 }
 
 fn linux_arch_for_target(target: &str) -> Result<&'static str, String> {
@@ -369,13 +369,6 @@ fn linux_arch_for_target(target: &str) -> Result<&'static str, String> {
         "x86_64-unknown-linux-gnu" => Ok("x86_64"),
         other => Err(format!("unsupported Linux target: {other}")),
     }
-}
-
-fn validate_linux_target(target: Option<&str>) -> Result<(), String> {
-    if let Some(t) = target {
-        linux_arch_for_target(t)?;
-    }
-    Ok(())
 }
 
 fn codesign_args(identity: &str) -> Vec<&str> {
@@ -408,15 +401,7 @@ fn package_macos(
     let triple = target.clone().map_or_else(notices::host_target, Ok)?;
     let arch = macos_arch_for_target(&triple)?;
     let output = output.unwrap_or_else(|| rust.join("dist/Standalone/macOS/Bindery.app"));
-    let parent = output_parent(&output)?;
-    if fs::symlink_metadata(&output).is_ok() {
-        return Err(format!(
-            "output already exists: {} (remove it or pass --output)",
-            output.display()
-        ));
-    }
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let stage = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    let stage = prepare_output_staging(&output)?;
     let app_name = output.file_name().ok_or("invalid output bundle name")?;
     let app = stage.path().join(app_name);
     let mac = app.join("Contents/MacOS");
@@ -426,7 +411,7 @@ fn package_macos(
 
     let built = match bin_dir {
         Some(dir) => dir.join("bindery"),
-        None => build_desktop(rust, target.as_deref(), true, offline)?,
+        None => build_desktop(rust, target.as_deref(), offline)?,
     };
     let desktop = mac.join("bindery");
     fs::copy(&built, &desktop).map_err(|e| e.to_string())?;
@@ -559,18 +544,10 @@ fn package_linux(
     let folder = format!("bindery-standalone-linux-{arch}");
     let archive =
         output.unwrap_or_else(|| rust.join(format!("dist/Standalone/Linux/{folder}.tar.gz")));
-    let parent = output_parent(&archive)?;
-    if fs::symlink_metadata(&archive).is_ok() {
-        return Err(format!(
-            "output already exists: {} (remove it or pass --output)",
-            archive.display()
-        ));
-    }
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let scratch = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    let scratch = prepare_output_staging(&archive)?;
     let binary = match bin_dir {
         Some(dir) => dir.join("bindery"),
-        None => build_desktop(rust, target.as_deref(), true, offline)?,
+        None => build_desktop(rust, target.as_deref(), offline)?,
     };
     check_elf(&binary, arch)?;
 
@@ -612,18 +589,10 @@ fn package_windows(
     let arch = windows_arch_for_target(&target)?;
     let name = format!("Bindery-Standalone-Windows-{arch}");
     let output = output.unwrap_or_else(|| rust.join(format!("dist/Standalone/Windows/{name}.zip")));
-    let parent = output_parent(&output)?;
-    if fs::symlink_metadata(&output).is_ok() {
-        return Err(format!(
-            "output already exists: {} (remove it or pass --output)",
-            output.display()
-        ));
-    }
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let scratch = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    let scratch = prepare_output_staging(&output)?;
     let exe = match bin_dir {
         Some(dir) => dir.join("bindery.exe"),
-        None => build_desktop(rust, Some(&target), true, offline)?,
+        None => build_desktop(rust, Some(&target), offline)?,
     };
     check_pe32_plus(&exe, arch)?;
     let notices = scratch.path().join("Third-party notices.txt");
@@ -761,7 +730,9 @@ where
             if sign_identity.is_some() {
                 return Err("--sign-identity is only supported for macos".into());
             }
-            validate_linux_target(target.as_deref())?;
+            if let Some(t) = &target {
+                linux_arch_for_target(t)?;
+            }
             Ok(CliCommand::Linux {
                 target,
                 bin_dir,
@@ -774,7 +745,7 @@ where
                 return Err("--sign-identity is only supported for macos".into());
             }
             let target = target.unwrap_or_else(|| default_windows_target().into());
-            validate_windows_target(&target)?;
+            windows_arch_for_target(&target)?;
             Ok(CliCommand::Windows {
                 target,
                 bin_dir,

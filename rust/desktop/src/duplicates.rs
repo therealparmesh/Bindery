@@ -4,7 +4,7 @@ use crate::{
     theme::Palette,
     ui::{
         BadgeTone, badge, button, card, elevated_card, filled_button, heading, headline, muted,
-        status_banner, title_sm, tonal_button, top_bar,
+        title_sm, tonal_button, top_bar,
     },
 };
 use bindery_catalogue::{add, add_unless_same_title, read_import, update_duplicate_with_status};
@@ -438,15 +438,8 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
             880.,
             p,
         ));
-    if !s.message.is_empty() {
-        root = root.child(
-            row()
-                .key("duplicates-status")
-                .w_full()
-                .px(16.)
-                .pb(12.)
-                .child(status_banner(&s.message, s.message_level, s.busy, p)),
-        );
+    if let Some(footer) = crate::ui::status_banner_footer(s, "duplicates-status", 16., p) {
+        root = root.child(footer);
     }
     root
 }

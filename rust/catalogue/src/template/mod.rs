@@ -92,7 +92,7 @@ impl Context<'_> {
         returned(state.eval(&tree))
     }
     /// Simple template mode supplies the current field as the first function parameter.
-    pub(crate) fn simple_call(&self, name: &str, current: &str, args: &str) -> Result<String> {
+    fn simple_call(&self, name: &str, current: &str, args: &str) -> Result<String> {
         let mut values = vec![current.to_owned()];
         if matches!(
             name,

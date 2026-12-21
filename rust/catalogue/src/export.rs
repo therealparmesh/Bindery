@@ -525,11 +525,7 @@ fn components(
 /// Resolve the chosen parent once. Reject links at the filename itself and
 /// keep user-selected downloads and single-file exports out of the open library.
 pub fn file_destination(library: Option<&Path>, dest: &Path) -> Result<PathBuf> {
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .canonicalize()?;
+    let parent = crate::destination_parent(dest).canonicalize()?;
     if let Some(root) = library
         && parent.starts_with(root.canonicalize()?)
     {
