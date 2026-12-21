@@ -185,20 +185,32 @@ fn mdns(host: &str, options: &Options, port: u16) -> io::Result<(ServiceDaemon, 
 
 // Port zero means automatic in the SmartDevice preferences. A fixed
 // port must fail visibly if another service already owns it.
-fn bind_listener(bind: Ipv4Addr, port: u16) -> io::Result<TcpListener> {
-    if port != 0 {
-        return TcpListener::bind(SocketAddrV4::new(bind, port));
-    }
+// Windows returns `PermissionDenied` (WSAEACCES / 10013) when a port falls inside
+// a Hyper-V / WinNAT excluded range, so automatic selection retries those too and
+// falls back to OS-assigned port 0 if every sampled candidate is unavailable.
+fn bind_auto_with<T>(mut try_bind: impl FnMut(u16) -> io::Result<T>) -> io::Result<T> {
     let mut candidate = 9090;
-    for attempt in 0..100 {
-        match TcpListener::bind(SocketAddrV4::new(bind, candidate)) {
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempt < 99 => {
+    for _ in 0..100 {
+        match try_bind(candidate) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                ) =>
+            {
                 candidate = fastrand::u16(8192..=65525);
             }
             result => return result,
         }
     }
-    Err(io::ErrorKind::AddrInUse.into())
+    try_bind(0)
+}
+
+fn bind_listener(bind: Ipv4Addr, port: u16) -> io::Result<TcpListener> {
+    if port != 0 {
+        return TcpListener::bind(SocketAddrV4::new(bind, port));
+    }
+    bind_auto_with(|candidate| TcpListener::bind(SocketAddrV4::new(bind, candidate)))
 }
 
 impl Wireless {
@@ -491,14 +503,43 @@ mod tests {
     #[test]
     fn automatic_port_falls_back_while_fixed_port_reports_a_conflict() {
         let ip = Ipv4Addr::LOCALHOST;
-        let _busy = TcpListener::bind((ip, 9090)).ok();
+        let busy = TcpListener::bind((ip, 0)).unwrap();
+        let fixed_port = busy.local_addr().unwrap().port();
         assert_eq!(
-            bind_listener(ip, 9090).unwrap_err().kind(),
+            bind_listener(ip, fixed_port).unwrap_err().kind(),
             io::ErrorKind::AddrInUse
         );
+
+        let _busy_default = TcpListener::bind((ip, 9090)).ok();
         let listener = bind_listener(ip, 0).unwrap();
         let port = listener.local_addr().unwrap().port();
         assert_ne!(port, 9090);
-        assert!((8192..=65525).contains(&port));
+        assert_ne!(port, 0);
+
+        // Retries on both AddrInUse and Windows-style PermissionDenied (WSAEACCES),
+        // and falls back to OS-assigned port 0 if all sampled candidates are blocked.
+        let mut seen = Vec::new();
+        let picked = bind_auto_with(|p| {
+            seen.push(p);
+            match seen.len() {
+                1 => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                2 => Err(io::Error::from(io::ErrorKind::AddrInUse)),
+                _ => Ok(p),
+            }
+        })
+        .unwrap();
+        assert_eq!(seen[0], 9090);
+        assert_eq!(seen.len(), 3);
+        assert_eq!(picked, seen[2]);
+
+        let fallback = bind_auto_with(|p| {
+            if p == 0 {
+                Ok(42424)
+            } else {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+        })
+        .unwrap();
+        assert_eq!(fallback, 42424);
     }
 }
