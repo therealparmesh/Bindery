@@ -643,9 +643,7 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
         }
         if (prefer_kf8 || primary.authors.is_empty()) && !kf8.authors.is_empty() {
             primary.authors = kf8.authors;
-            if kf8.author_sort.is_some() {
-                primary.author_sort = kf8.author_sort;
-            }
+            primary.author_sort = kf8.author_sort;
         }
         if (prefer_kf8 || primary.tags.is_empty()) && !kf8.tags.is_empty() {
             primary.tags = kf8.tags;

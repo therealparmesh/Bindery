@@ -38,15 +38,15 @@ fn markup(path: &std::path::Path, length: u32) -> Option<Vec<u8>> {
     if first[12..14] != [0, 0] || records >= count || !matches!(compression, 1 | 2 | 0x4448) {
         return None;
     }
-    let mut flags = [0; 2];
+    let mut flags = [0; 4];
     if offset(1)?.checked_sub(offset(0)?)? >= 244
         && &header[60..68] != b"TEXTREAD"
-        && (0xe4..=500).contains(&super::word(&first, 20)?)
+        && super::word(&first, 20)? >= 228
     {
-        file.seek(SeekFrom::Start(offset(0)? + 242)).ok()?;
+        file.seek(SeekFrom::Start(offset(0)? + 240)).ok()?;
         file.read_exact(&mut flags).ok()?;
     }
-    let flags = u16::from_be_bytes(flags);
+    let flags = u32::from_be_bytes(flags);
     let tables = if compression == 0x4448 {
         if offset(1)?.checked_sub(offset(0)?)? < 120 {
             return None;
@@ -90,27 +90,14 @@ fn markup(path: &std::path::Path, length: u32) -> Option<Vec<u8>> {
     let mut html = Vec::new();
     let mut budget = 4 * length as usize + 4096;
     for i in 1..=records {
-        let mut data = read_record(i)?;
-        // Each flagged trailer encodes its own length backwards in 7-bit groups.
-        for _ in 0..(flags >> 1).count_ones() {
-            let mut size = 0;
-            for (j, b) in data.iter().rev().take(4).enumerate() {
-                size |= usize::from(b & 0x7f) << (7 * j);
-                if b & 0x80 != 0 {
-                    break;
-                }
-            }
-            data.truncate(data.len().checked_sub(size)?);
-        }
-        if flags & 1 != 0 {
-            data.truncate(data.len().checked_sub(usize::from(data.last()? & 3) + 1)?);
-        }
+        let raw_record = read_record(i)?;
+        let data = huff::strip_mobi_trailers(&raw_record, flags)?;
         if let Some(dict) = &dictionary {
-            dict.unpack(&data, &mut html, length as usize + 4096, &mut budget, 32)?;
+            dict.unpack(data, &mut html, length as usize + 4096, &mut budget, 32)?;
         } else if compression == 2 {
-            html.extend(bindery_formats::ebook_rs::decompress_palmdoc(&data));
+            html.extend(bindery_formats::ebook_rs::decompress_palmdoc(data));
         } else {
-            html.extend_from_slice(&data);
+            html.extend_from_slice(data);
         }
         if html.len() >= length as usize {
             break;

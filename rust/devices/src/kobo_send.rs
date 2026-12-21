@@ -10,7 +10,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
-use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+use zip::{ZipArchive, ZipWriter};
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -174,6 +174,47 @@ fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
 }
 
+fn inject_head_style(html: &str, css: &str) -> Option<String> {
+    if css.trim().is_empty() {
+        return None;
+    }
+    let style_block = format!("\n<style type=\"text/css\">\n{css}\n</style>\n");
+    if let Some(pos) = find_ascii_case_insensitive(html, "</head>") {
+        let mut updated = html.to_owned();
+        updated.insert_str(pos, &style_block);
+        return Some(updated);
+    }
+    if let Ok(doc) = bindery_formats::xml::Document::parse_with_options(
+        html,
+        bindery_formats::xml::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        },
+    ) && let Some(head) = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("head"))
+    {
+        let range = head.range();
+        let raw = &html[range.clone()];
+        let mut updated = html.to_owned();
+        if raw.ends_with("/>") {
+            let tag_name = raw[1..]
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .next()?;
+            updated.replace_range(
+                range.end - 2..range.end,
+                &format!(">{style_block}</{tag_name}>"),
+            );
+            return Some(updated);
+        }
+        if let Some(close_rel) = raw.rfind("</") {
+            updated.insert_str(range.start + close_rel, &style_block);
+            return Some(updated);
+        }
+    }
+    None
+}
+
 fn style_book(
     source: &Path,
     dest: &Path,
@@ -197,7 +238,7 @@ fn style_book(
         }
     }
     let mut writer = ZipWriter::new(File::create(dest)?);
-    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let _ = writer.set_raw_comment(archive.comment().to_vec().into_boxed_slice());
     let overrides = css::Overrides::new(extra_css);
     let safe_css = (kepub || !has_css).then(|| bindery_formats::sanitize_extra_css(extra_css));
     let mut modified = false;
@@ -207,42 +248,56 @@ fn style_book(
         let sheet = name.to_ascii_lowercase().ends_with(".css");
         let html = safe_css.is_some() && is_html_entry(&name);
         if !entry.is_dir() && ((sheet && (!kepub || overrides.active())) || html) {
+            let opts = entry.options();
             let mut data = Vec::new();
             entry.read_to_end(&mut data)?;
+            let mut entry_changed = false;
             if sheet {
                 if overrides.active()
                     && let Ok(text) = std::str::from_utf8(&data)
                 {
-                    data = overrides.apply(text, kepub).into_bytes();
+                    let next = overrides.apply(text, kepub);
+                    if next != text {
+                        data = next.into_bytes();
+                        entry_changed = true;
+                    }
                 }
-                if !kepub {
+                if !kepub && !extra_css.is_empty() {
                     data.extend_from_slice(b"\n\n");
                     data.extend_from_slice(extra_css.as_bytes());
                     data.push(b'\n');
+                    entry_changed = true;
+                }
+            } else if let Some(css) = safe_css.as_deref()
+                && let Ok(Some(reencoded)) =
+                    bindery_formats::transform_xml_bytes(&data, &name, |text| {
+                        let mut updated = if kepub && (overrides.active() || justify) {
+                            overrides.inline(text, justify)
+                        } else {
+                            text.to_owned()
+                        };
+                        if let Some(with_style) = inject_head_style(&updated, css) {
+                            updated = with_style;
+                        }
+                        updated
+                    })
+            {
+                data = reencoded;
+                entry_changed = true;
+            }
+            if entry_changed {
+                modified = true;
+                writer.start_file(&name, opts).map_err(io::Error::other)?;
+                writer.write_all(&data)?;
+            } else {
+                // Re-open to raw-copy untouched entries without re-deflating.
+                drop(entry);
+                let raw_entry = archive.by_index(i).map_err(io::Error::other)?;
+                writer.raw_copy_file(raw_entry).map_err(io::Error::other)?;
+                if html && justify {
                     modified = true;
                 }
-            } else if let (Ok(text), Some(css)) = (std::str::from_utf8(&data), safe_css.as_deref())
-            {
-                let mut updated = if kepub && (overrides.active() || justify) {
-                    overrides.inline(text, justify)
-                } else {
-                    text.to_owned()
-                };
-                if !css.trim().is_empty()
-                    && let Some(pos) = find_ascii_case_insensitive(&updated, "</head>")
-                {
-                    updated.insert_str(
-                        pos,
-                        &format!("\n<style type=\"text/css\">\n{css}\n</style>\n"),
-                    );
-                }
-                modified |= justify || updated != text;
-                data = updated.into_bytes();
             }
-            writer
-                .start_file(&name, deflated)
-                .map_err(io::Error::other)?;
-            writer.write_all(&data)?;
         } else {
             writer.raw_copy_file(entry).map_err(io::Error::other)?;
         }
@@ -726,5 +781,35 @@ mod tests {
         };
         assert!(!condition_matches("{rating}", &make_book(0.0)));
         assert!(condition_matches("{rating}", &make_book(6.0)));
+    }
+
+    #[test]
+    fn style_book_handles_utf16_chapters_and_self_closing_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("utf16.kepub.epub");
+        let dst = dir.path().join("styled.kepub.epub");
+        let xhtml = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head/><body><p><span class=\"koboSpan\" id=\"kobo.1.1\"> Hello. </span></p></body></html>";
+        let mut utf16 = vec![0xffu8, 0xfe];
+        for u in xhtml.encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        {
+            let mut z = ZipWriter::new(File::create(&src).unwrap());
+            z.start_file("ch1.xhtml", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(&utf16).unwrap();
+            z.finish().unwrap();
+        }
+        assert!(style_book(&src, &dst, "body { margin: 0; }", true, true).unwrap());
+        let mut z = ZipArchive::new(File::open(&dst).unwrap()).unwrap();
+        let mut out_bytes = Vec::new();
+        z.by_name("ch1.xhtml")
+            .unwrap()
+            .read_to_end(&mut out_bytes)
+            .unwrap();
+        assert_eq!(&out_bytes[..2], &[0xff, 0xfe]);
+        let decoded = bindery_formats::decode_xml_text(&out_bytes, "ch1.xhtml").unwrap();
+        assert!(decoded.contains("body { margin: 0; }"));
+        assert!(decoded.contains(" <span class=\"koboSpan\" id=\"kobo.1.1\">Hello.</span> "));
     }
 }

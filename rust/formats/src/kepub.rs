@@ -315,15 +315,27 @@ fn collect_span_edits(
     node: Node<'_, '_>,
     src: &str,
     span_tag: &str,
+    body_content: Range<usize>,
     para_idx: &mut usize,
     sent_idx: &mut usize,
     edits: &mut Vec<(Range<usize>, String)>,
-) {
+) -> Result<(), String> {
+    let parent_range = node.range();
     for child in node.children() {
         if child.is_text() {
             let range = child.range();
+            if range.start < body_content.start
+                || range.end > body_content.end
+                || range.start < parent_range.start
+                || range.end > parent_range.end
+            {
+                return Err("Internal DTD entity expansion cannot be instrumented in place".into());
+            }
             let raw = &src[range.clone()];
-            if raw.trim().is_empty() || raw.starts_with("<![CDATA[") {
+            if raw.trim().is_empty()
+                || raw.starts_with("<![CDATA[")
+                || src[range.end..].starts_with("<![CDATA[")
+            {
                 continue;
             }
             if *para_idx == 0 {
@@ -352,27 +364,46 @@ fn collect_span_edits(
             edits.push((range, wrapped));
             continue;
         }
-        if !child.is_element() {
+        if !child.is_element() || !is_xhtml_node(child) {
             continue;
         }
         let name = child.tag_name().name();
         if is_skip_container(name) {
             continue;
         }
-        if is_xhtml_node(child)
-            && (is_block_container(name)
-                || (name == "div"
-                    && child
-                        .children()
-                        .any(|c| c.is_text() && !src[c.range()].trim().is_empty())))
+        if is_block_container(name)
+            || (name == "div"
+                && child.children().any(|c| {
+                    c.is_text()
+                        && c.range().start >= child.range().start
+                        && c.range().end <= child.range().end
+                        && !src[c.range()].trim().is_empty()
+                }))
         {
             *para_idx += 1;
             *sent_idx = 0;
-            collect_span_edits(child, src, span_tag, para_idx, sent_idx, edits);
+            collect_span_edits(
+                child,
+                src,
+                span_tag,
+                body_content.clone(),
+                para_idx,
+                sent_idx,
+                edits,
+            )?;
         } else {
-            collect_span_edits(child, src, span_tag, para_idx, sent_idx, edits);
+            collect_span_edits(
+                child,
+                src,
+                span_tag,
+                body_content.clone(),
+                para_idx,
+                sent_idx,
+                edits,
+            )?;
         }
     }
+    Ok(())
 }
 
 fn instrument_html(src: &str) -> Result<String, String> {
@@ -420,10 +451,11 @@ fn instrument_html(src: &str) -> Result<String, String> {
         body,
         src,
         &span_tag,
+        content_start..content_end,
         &mut para_idx,
         &mut sent_idx,
         &mut edits,
-    );
+    )?;
     edits.push((
         content_start..content_start,
         format!("<{div_tag} id=\"book-columns\"><{div_tag} id=\"book-inner\">"),
@@ -493,6 +525,9 @@ pub fn kepubify_staged(path: &Path) -> Result<(), String> {
     }
     save_edited(path, move |out| {
         let mut writer = ZipWriter::new(out);
+        writer
+            .set_raw_comment(archive.comment().to_vec().into_boxed_slice())
+            .map_err(|e| e.to_string())?;
         for i in 0..archive.len() {
             let name = archive
                 .by_index(i)
@@ -500,6 +535,9 @@ pub fn kepubify_staged(path: &Path) -> Result<(), String> {
                 .name()
                 .map_err(|e| e.to_string())?
                 .into_owned();
+            if name == "META-INF/signatures.xml" {
+                continue;
+            }
             let data = if chapters.contains(&name) {
                 let (text, codec) = xml_source(&mut archive, &name)?;
                 let instrumented = instrument_html(&text).map_err(|e| format!("{name}: {e}"))?;
@@ -538,6 +576,9 @@ pub fn unkepubify_staged(path: &Path) -> Result<(), String> {
     let opf = clean_package(&src, &package, &mut removed, &mut documents)?;
     save_edited(path, move |out| {
         let mut writer = ZipWriter::new(out);
+        writer
+            .set_raw_comment(archive.comment().to_vec().into_boxed_slice())
+            .map_err(|e| e.to_string())?;
         for i in 0..archive.len() {
             let name = archive
                 .by_index(i)
@@ -545,7 +586,7 @@ pub fn unkepubify_staged(path: &Path) -> Result<(), String> {
                 .name()
                 .map_err(|e| e.to_string())?
                 .into_owned();
-            if removed.contains(&name) {
+            if removed.contains(&name) || name == "META-INF/signatures.xml" {
                 continue;
             }
             let data = if name == package {
@@ -791,5 +832,58 @@ mod tests {
         unkepubify_staged(&path).unwrap();
         let mut z = ZipArchive::new(File::open(&path).unwrap()).unwrap();
         assert_eq!(xml(&mut z, "OPS/ch1.xhtml").unwrap(), chapter);
+    }
+
+    #[test]
+    fn kepubify_guards_dtd_entities_skips_foreign_ns_and_strips_signatures() {
+        let dtd_entity = concat!(
+            "<!DOCTYPE html [ <!ENTITY nbsp '&#160;'> ]>",
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head/>",
+            "<body><p>&nbsp;Hello world.</p></body></html>"
+        );
+        assert!(
+            instrument_html(dtd_entity).is_err(),
+            "internal DTD entity expansion must not corrupt DOCTYPE"
+        );
+
+        let foreign = concat!(
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head/><body>",
+            "<p>Normal.</p>",
+            "<widget xmlns=\"http://example.com/custom\">Foreign text.</widget>",
+            "</body></html>"
+        );
+        let instrumented = instrument_html(foreign).unwrap();
+        assert!(
+            instrumented
+                .contains("<widget xmlns=\"http://example.com/custom\">Foreign text.</widget>")
+        );
+        assert_eq!(clean_html(&instrumented).unwrap(), foreign);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signed.kepub.epub");
+        {
+            let mut z = ZipWriter::new(File::create(&path).unwrap());
+            let o = SimpleFileOptions::default();
+            for (name, body) in [
+                ("mimetype", b"application/epub+zip".as_slice()),
+                (
+                    "META-INF/container.xml",
+                    br#"<container><rootfile full-path="content.opf"/></container>"#,
+                ),
+                ("META-INF/signatures.xml", br#"<signatures/>"#),
+                (
+                    "content.opf",
+                    br#"<package><metadata/><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#,
+                ),
+                ("c.xhtml", foreign.as_bytes()),
+            ] {
+                z.start_file(name, o).unwrap();
+                z.write_all(body).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        kepubify_staged(&path).unwrap();
+        let z = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        assert!(z.index_for_name("META-INF/signatures.xml").is_none());
     }
 }

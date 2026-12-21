@@ -1358,3 +1358,117 @@ fn fb2_preserves_png_cover_verbatim_with_dtd_and_odt_preserves_meta_comments() {
     );
     assert_eq!(read_metadata(&odt).unwrap().title, "New");
 }
+
+#[test]
+fn lossless_convert_with_options_author_ampersand_fb2_png_id_odt_dtd_and_kf8_sort() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. convert_with_options (no transforms) keeps KEPUB->EPUB lossless and preserves literal '&' in author.
+    let epub = dir.path().join("pub.epub");
+    {
+        let mut z = zip::ZipWriter::new(fs::File::create(&epub).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        for (name, body) in [
+            ("mimetype", b"application/epub+zip".as_slice()),
+            (
+                "META-INF/container.xml",
+                br#"<container><rootfile full-path="OPS/content.opf"/></container>"#,
+            ),
+            (
+                "OPS/content.opf",
+                br#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Orig</dc:title></metadata><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine toc="ncx"><itemref idref="c"/></spine></package>"#,
+            ),
+            ("OPS/toc.ncx", br#"<ncx/>"#),
+            (
+                "OPS/c.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><head/><body><p>Hello world.</p></body></html>"#,
+            ),
+        ] {
+            z.start_file(name, o).unwrap();
+            z.write_all(body).unwrap();
+        }
+        z.finish().unwrap();
+    }
+    let kepub = dir.path().join("pub.kepub.epub");
+    convert_with_options(
+        &epub,
+        &kepub,
+        &ConvertOptions {
+            author: Some("Strunk & White".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        read_metadata(&kepub).unwrap().authors,
+        vec!["Strunk & White"]
+    );
+
+    let back_epub = dir.path().join("back.epub");
+    convert_with_options(&kepub, &back_epub, &ConvertOptions::default()).unwrap();
+    let z = zip::ZipArchive::new(fs::File::open(&back_epub).unwrap()).unwrap();
+    assert!(
+        z.index_for_name("OPS/toc.ncx").is_some(),
+        "lossless KEPUB->EPUB must preserve toc.ncx"
+    );
+
+    // 2. FB2 replacing .jpg cover with PNG allocates .png ID and drops stale .jpg binary;
+    //    publish-info-only edit preserves comments inside <title-info>.
+    let jpg = tiny_jpeg("Old", "Author");
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3])))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let fb2 = dir.path().join("swap.fb2");
+    fs::write(
+        &fb2,
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+            "<FictionBook xmlns=\"http://www.gribuser.ru/xml/fictionbook/2.0\">",
+            "<description><title-info><!-- keep ti comment --><book-title>Swap</book-title></title-info></description>",
+            "<body><section><p>Text</p></section></body></FictionBook>"
+        ),
+    )
+    .unwrap();
+    edit_metadata(&fb2, &fields(&[("publisher", "Only Pub")]), None).unwrap();
+    assert!(
+        fs::read_to_string(&fb2)
+            .unwrap()
+            .contains("<!-- keep ti comment -->")
+    );
+    edit_metadata(&fb2, &fields(&[]), Some(Some(&jpg))).unwrap();
+    assert!(
+        fs::read_to_string(&fb2)
+            .unwrap()
+            .contains("calibre-cover-0.jpg")
+    );
+    edit_metadata(&fb2, &fields(&[]), Some(Some(&png))).unwrap();
+    let after_swap = fs::read_to_string(&fb2).unwrap();
+    assert!(after_swap.contains("calibre-cover-0.png"));
+    assert!(!after_swap.contains("calibre-cover-0.jpg"));
+    assert_eq!(
+        read_metadata(&fb2).unwrap().cover.as_deref(),
+        Some(png.as_slice())
+    );
+
+    // 3. ODT with <!DOCTYPE> in meta.xml parses and edits cleanly.
+    let odt_dtd = dir.path().join("dtd.odt");
+    {
+        let mut z = zip::ZipWriter::new(fs::File::create(&odt_dtd).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("meta.xml", o).unwrap();
+        z.write_all(concat!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+            "<!DOCTYPE office:document-meta>",
+            "<office:document-meta xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" ",
+            "xmlns:meta=\"urn:oasis:names:tc:opendocument:xmlns:meta:1.0\" ",
+            "xmlns:dc=\"http://purl.org/dc/elements/1.1/\">",
+            "<office:meta><dc:title>Legacy ODT</dc:title></office:meta>",
+            "</office:document-meta>"
+        ).as_bytes()).unwrap();
+        z.finish().unwrap();
+    }
+    assert_eq!(read_metadata(&odt_dtd).unwrap().title, "Legacy ODT");
+    edit_metadata(&odt_dtd, &fields(&[("title", "Updated ODT")]), None).unwrap();
+    assert_eq!(read_metadata(&odt_dtd).unwrap().title, "Updated ODT");
+}

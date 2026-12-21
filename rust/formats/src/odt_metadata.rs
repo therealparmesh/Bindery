@@ -118,7 +118,7 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
     }
     let bytes = crate::metadata::entry(&mut zip, "meta.xml", 16 * 1024 * 1024)?;
     let raw = crate::decode_xml_text(&bytes, "meta.xml")?;
-    let doc = roxmltree::Document::parse(&raw).map_err(|e| e.to_string())?;
+    let doc = crate::metadata::parse_xml_dtd(&raw).map_err(|e| e.to_string())?;
     let find = |ns: &str, name: &str| -> Option<String> {
         doc.descendants()
             .find(|n| n.tag_name().namespace() == Some(ns) && n.tag_name().name() == name)
@@ -357,7 +357,7 @@ fn qualified_attr(node: roxmltree::Node<'_, '_>, attr: roxmltree::Attribute<'_, 
 }
 
 fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u8>, String> {
-    let doc = roxmltree::Document::parse(raw).map_err(|e| e.to_string())?;
+    let doc = crate::metadata::parse_xml_dtd(raw).map_err(|e| e.to_string())?;
     let root = doc.root_element();
     let version = root.attribute((OFFICENS, "version")).unwrap_or("1.3");
     let mut remove_tags: Vec<(&str, &str)> = Vec::new();
@@ -622,7 +622,7 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
 
 fn ensure_manifest_has_meta(raw: &[u8]) -> Result<(Option<Vec<u8>>, Option<String>), String> {
     let (text, encoding) = crate::metadata::decode_xml(raw, "META-INF/manifest.xml")?;
-    let doc = roxmltree::Document::parse(&text)
+    let doc = crate::metadata::parse_xml_dtd(&text)
         .map_err(|e| format!("Invalid ODT META-INF/manifest.xml: {e}"))?;
     let root = doc.root_element();
     let version = root

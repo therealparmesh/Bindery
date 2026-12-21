@@ -127,6 +127,11 @@ impl Overrides {
         ) else {
             return html.to_owned();
         };
+        let is_css_style = |n: &bindery_formats::xml::Node<'_, '_>| {
+            n.is_element()
+                && n.tag_name().name() == "style"
+                && n.attribute("type").unwrap_or("text/css") == "text/css"
+        };
         let mut out = html.to_owned();
         for node in doc
             .descendants()
@@ -134,7 +139,9 @@ impl Overrides {
                 n.is_element()
                     && match n.tag_name().name() {
                         "style" => {
-                            self.active() && n.attribute("type").unwrap_or("text/css") == "text/css"
+                            self.active()
+                                && is_css_style(n)
+                                && !n.ancestors().skip(1).any(|a| is_css_style(&a))
                         }
                         "span" => justify && n.attribute("class") == Some("koboSpan"),
                         _ => false,
@@ -153,29 +160,56 @@ impl Overrides {
                 {
                     let span = node.range();
                     let inner = text.range();
+                    if inner.start < span.start
+                        || inner.end > span.end
+                        || html[inner.clone()].starts_with("<![CDATA[")
+                        || html[inner.end..].starts_with("<![CDATA[")
+                    {
+                        continue;
+                    }
+                    let start = &html[span.start..inner.start];
+                    let end = &html[inner.end..span.end];
+                    if !start.ends_with('>') || !end.starts_with("</") {
+                        continue;
+                    }
                     let raw = &html[inner.clone()];
                     let trimmed = raw.trim();
                     if !trimmed.is_empty() && raw != trimmed {
                         let before = &raw[..raw.len() - raw.trim_start().len()];
                         let after = &raw[raw.trim_end().len()..];
-                        let start = &html[span.start..inner.start];
-                        let end = &html[inner.end..span.end];
                         out.replace_range(span, &format!("{before}{start}{trimmed}{end}{after}"));
                     }
                 }
                 continue;
             }
-            for text in node.children().rev().filter(|c| c.is_text()) {
-                let range = text.range();
-                let raw = &html[range.clone()];
-                if let Some(css) = raw
-                    .strip_prefix("<![CDATA[")
-                    .and_then(|s| s.strip_suffix("]]>"))
-                {
-                    out.replace_range(range, &format!("<![CDATA[{}]]>", self.apply(css, true)));
-                } else {
-                    out.replace_range(range, &self.apply(raw, true));
-                }
+            let range = node.range();
+            let raw_el = &html[range.clone()];
+            if raw_el.ends_with("/>") {
+                continue;
+            }
+            let after_attrs = node
+                .attributes()
+                .next_back()
+                .map_or(range.start, |a| a.range().end);
+            let Some(open_rel) = html[after_attrs..range.end].find('>') else {
+                continue;
+            };
+            let content_start = after_attrs + open_rel + 1;
+            let Some(close_rel) = html[content_start..range.end].rfind("</") else {
+                continue;
+            };
+            let content_end = content_start + close_rel;
+            let raw = &html[content_start..content_end];
+            if let Some(css) = raw
+                .strip_prefix("<![CDATA[")
+                .and_then(|s| s.strip_suffix("]]>"))
+            {
+                out.replace_range(
+                    content_start..content_end,
+                    &format!("<![CDATA[{}]]>", self.apply(css, true)),
+                );
+            } else {
+                out.replace_range(content_start..content_end, &self.apply(raw, true));
             }
         }
         out
@@ -289,5 +323,30 @@ mod tests {
         let out = rules.inline(html, true);
         assert!(out.contains("-calibre-removed-css-for-kobo-widows:2"));
         assert!(out.contains(" <span class=\"koboSpan\" id=\"kobo.1.1\">Hello.</span> "));
+    }
+
+    #[test]
+    fn inline_guards_dtd_entity_span_cdata_span_and_cdata_comment_style() {
+        let rules = Overrides::new("body { widows: 1; }");
+
+        // Internal DTD entity at span start must not panic.
+        let dtd_span = concat!(
+            "<!DOCTYPE html [ <!ENTITY sp '&#160; '> ]>",
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>",
+            "<p><span class=\"koboSpan\" id=\"kobo.1.1\">&sp;Hello</span></p></body></html>"
+        );
+        assert_eq!(rules.inline(dtd_span, true), dtd_span);
+
+        // Text + CDATA inside a span must not corrupt whitespace around CDATA.
+        let cdata_span = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p><span class="koboSpan" id="kobo.1.1"> a <![CDATA[b]]></span></p></body></html>"#;
+        assert_eq!(rules.inline(cdata_span, true), cdata_span);
+
+        // /*<![CDATA[*/ ... /*]]>*/ style wrapper must still have widows disabled.
+        let cdata_style = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><style>/*<![CDATA[*/\np { widows: 2; }\n/*]]>*/</style></head><body/></html>";
+        let out = rules.inline(cdata_style, false);
+        assert!(
+            out.contains("-calibre-removed-css-for-kobo-widows: 2"),
+            "expected widows disabled inside CDATA-commented style: {out}"
+        );
     }
 }

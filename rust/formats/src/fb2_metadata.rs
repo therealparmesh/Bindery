@@ -454,7 +454,34 @@ pub(crate) fn edit(
                 (v, "image/jpeg", "jpg")
             }
         };
-        let mut id = ti.and_then(cover_id).unwrap_or_default().to_owned();
+        let old_id = ti.and_then(cover_id).unwrap_or_default();
+        let ext_matches = old_id.rsplit_once('.').is_some_and(|(_, ext)| {
+            (default_ext == "png" && ext.eq_ignore_ascii_case("png"))
+                || (default_ext == "jpg"
+                    && (ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg")))
+        });
+        let old_id_used_in_body = !old_id.is_empty()
+            && r.descendants().any(|n| {
+                n.is_element()
+                    && n.tag_name().name() == "image"
+                    && n.attribute((XL, "href")).and_then(|h| h.strip_prefix('#')) == Some(old_id)
+                    && !n
+                        .ancestors()
+                        .any(|a| a.is_element() && a.tag_name().name() == "coverpage")
+            });
+        let mut id = if !old_id.is_empty() && (ext_matches || old_id_used_in_body) {
+            old_id.to_owned()
+        } else {
+            if !old_id.is_empty() {
+                for old_bin in named(r, "binary").filter(|n| n.attribute("id") == Some(old_id)) {
+                    changes.edits.push((old_bin.range(), String::new()));
+                }
+            }
+            (0..)
+                .map(|i| format!("calibre-cover-{i}.{default_ext}"))
+                .find(|id| !r.descendants().any(|v| v.attribute("id") == Some(id)))
+                .unwrap()
+        };
         if id.is_empty() {
             id = (0..)
                 .map(|i| format!("calibre-cover-{i}.{default_ext}"))
@@ -480,65 +507,68 @@ pub(crate) fn edit(
             extra += &bin;
         }
     }
-    let mut ti_children: Vec<(usize, String)> = Vec::new();
-    if let Some(n) = ti {
-        for ch in n.children().filter(Node::is_element) {
-            let name = ch.tag_name().name();
-            if !replaced_ti_tags.contains(&name) {
-                ti_children.push((title_info_order(name), xml[ch.range()].to_owned()));
-            }
-        }
-    }
-    for (name, markup) in new_ti_items {
-        ti_children.push((title_info_order(name), markup));
-    }
-    ti_children.sort_by_key(|(order, _)| *order);
-    let ordered_ti: String = ti_children.into_iter().map(|(_, s)| s).collect();
-
-    fn open_tag_end(raw: &str) -> Option<usize> {
-        let mut quote: Option<u8> = None;
-        for (i, b) in raw.bytes().enumerate() {
-            match quote {
-                Some(q) if b == q => quote = None,
-                Some(_) => {}
-                None if b == b'"' || b == b'\'' => quote = Some(b),
-                None if b == b'>' => return Some(i),
-                None => {}
-            }
-        }
-        None
-    }
-
-    // Reorder children in place while preserving original `<title-info ...>` attributes & namespaces.
     let mut sections = String::new();
-    if let Some(n) = ti {
-        let range = n.range();
-        let raw_ti = &xml[range.clone()];
-        if raw_ti.ends_with("/>") {
-            if !ordered_ti.is_empty() {
-                let tag_name = raw_ti[1..]
-                    .split(|c: char| c.is_whitespace() || c == '/')
-                    .next()
-                    .unwrap_or("title-info");
-                changes.edits.push((
-                    range.end - 2..range.end,
-                    format!(">{ordered_ti}</{tag_name}>"),
-                ));
+    if !replaced_ti_tags.is_empty() || !new_ti_items.is_empty() {
+        let mut ti_children: Vec<(usize, String)> = Vec::new();
+        if let Some(n) = ti {
+            for ch in n.children().filter(Node::is_element) {
+                let name = ch.tag_name().name();
+                if !replaced_ti_tags.contains(&name) {
+                    ti_children.push((title_info_order(name), xml[ch.range()].to_owned()));
+                }
             }
-        } else if let (Some(open_end), Some(close_rel)) = (open_tag_end(raw_ti), raw_ti.rfind("</"))
-            && open_end < close_rel
-        {
-            changes.edits.push((
-                range.start + open_end + 1..range.start + close_rel,
-                ordered_ti,
-            ));
-        } else {
-            changes
-                .edits
-                .push((range, tag("title-info", &ordered_ti, ns)));
         }
-    } else if !ordered_ti.is_empty() {
-        sections += &tag("title-info", &ordered_ti, ns);
+        for (name, markup) in new_ti_items {
+            ti_children.push((title_info_order(name), markup));
+        }
+        ti_children.sort_by_key(|(order, _)| *order);
+        let ordered_ti: String = ti_children.into_iter().map(|(_, s)| s).collect();
+
+        fn open_tag_end(raw: &str) -> Option<usize> {
+            let mut quote: Option<u8> = None;
+            for (i, b) in raw.bytes().enumerate() {
+                match quote {
+                    Some(q) if b == q => quote = None,
+                    Some(_) => {}
+                    None if b == b'"' || b == b'\'' => quote = Some(b),
+                    None if b == b'>' => return Some(i),
+                    None => {}
+                }
+            }
+            None
+        }
+
+        // Reorder children in place while preserving original `<title-info ...>` attributes & namespaces.
+        if let Some(n) = ti {
+            let range = n.range();
+            let raw_ti = &xml[range.clone()];
+            if raw_ti.ends_with("/>") {
+                if !ordered_ti.is_empty() {
+                    let tag_name = raw_ti[1..]
+                        .split(|c: char| c.is_whitespace() || c == '/')
+                        .next()
+                        .unwrap_or("title-info");
+                    changes.edits.push((
+                        range.end - 2..range.end,
+                        format!(">{ordered_ti}</{tag_name}>"),
+                    ));
+                }
+            } else if let (Some(open_end), Some(close_rel)) =
+                (open_tag_end(raw_ti), raw_ti.rfind("</"))
+                && open_end < close_rel
+            {
+                changes.edits.push((
+                    range.start + open_end + 1..range.start + close_rel,
+                    ordered_ti,
+                ));
+            } else {
+                changes
+                    .edits
+                    .push((range, tag("title-info", &ordered_ti, ns)));
+            }
+        } else if !ordered_ti.is_empty() {
+            sections += &tag("title-info", &ordered_ti, ns);
+        }
     }
     if let Some(n) = pi {
         changes.add(n, &publishing)?;

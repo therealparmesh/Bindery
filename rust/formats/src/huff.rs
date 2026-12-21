@@ -5,6 +5,25 @@ fn word(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
 }
 
+/// Strip MOBI trailing extra-data entries indicated by the 32-bit `extra_flags` field.
+pub fn strip_mobi_trailers(mut data: &[u8], flags: u32) -> Option<&[u8]> {
+    for _ in 0..(flags >> 1).count_ones() {
+        let mut size = 0usize;
+        for (j, b) in data.iter().rev().take(4).enumerate() {
+            size |= usize::from(b & 0x7f) << (7 * j);
+            if b & 0x80 != 0 {
+                break;
+            }
+        }
+        data = data.get(..data.len().checked_sub(size)?)?;
+    }
+    if flags & 1 != 0 {
+        let trim = usize::from(*data.last()? & 3) + 1;
+        data = data.get(..data.len().checked_sub(trim)?)?;
+    }
+    Some(data)
+}
+
 pub struct Dictionary<'a> {
     prefixes: &'a [u8],
     ranges: &'a [u8],
