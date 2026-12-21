@@ -18,7 +18,7 @@ pub(crate) struct Editor {
     pid: u16,
 }
 fn parse_per_device_css(raw: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
-    serde_json::from_str(if raw.is_empty() { "{}" } else { raw }).map_err(|e| e.to_string())
+    serde_json::from_str(if raw.trim().is_empty() { "{}" } else { raw }).map_err(|e| e.to_string())
 }
 
 impl Editor {

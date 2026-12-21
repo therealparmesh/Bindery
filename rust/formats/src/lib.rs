@@ -580,7 +580,9 @@ fn python_replacement_to_rust(replacement: &str) -> String {
                 'g' if i + 2 < chars.len() && chars[i + 2] == '<' => {
                     if let Some(close) = chars[i + 3..].iter().position(|&c| c == '>') {
                         let name: String = chars[i + 3..i + 3 + close].iter().collect();
-                        if !name.is_empty() {
+                        if !name.is_empty()
+                            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        {
                             out.push_str("${");
                             out.push_str(&name);
                             out.push('}');
@@ -671,7 +673,10 @@ impl BookTransform for EnsureHeadTransform {
         static OPEN_HTML: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)<html\b[^>]*>").unwrap());
         static PREAMBLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"(?is)^(?:\s|<!--.*?-->|<\?.*?\?>|<!DOCTYPE\b[^>]*>)*").unwrap()
+            regex::Regex::new(
+                r"(?is)^(?:\s|<!--.*?-->|<\?.*?\?>|<!DOCTYPE\b(?:[^>\[]|\[[^\]]*\])*>)*",
+            )
+            .unwrap()
         });
         static STARTS_BODY: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^<body\b").unwrap());

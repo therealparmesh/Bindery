@@ -436,6 +436,21 @@ fn date(s: &str) -> Option<String> {
     Some(dt.to_rfc3339())
 }
 
+fn read_kfx_fallback(path: &Path) -> Option<BookMetadata> {
+    const FALLBACK_LIMIT: u64 = 256 * 1024 * 1024;
+    let file = File::open(path).ok()?;
+    if file.metadata().ok()?.len() > FALLBACK_LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(FALLBACK_LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > FALLBACK_LIMIT {
+        return None;
+    }
+    let book = ebook_rs::KfxBook::parse(&bytes).ok()?;
+    Some(crate::metadata::from_ebook_rs(&book, "kfx"))
+}
+
 pub fn read(path: &Path) -> Result<BookMetadata, String> {
     let record_result = record(path, true);
     let mut m = match record_result {
@@ -479,9 +494,7 @@ pub fn read(path: &Path) -> Result<BookMetadata, String> {
             m
         }
         Err(err) => {
-            let bytes = fs::read(path).map_err(|_| err.clone())?;
-            let book = ebook_rs::KfxBook::parse(&bytes).map_err(|_| err)?;
-            let mut m = crate::metadata::from_ebook_rs(&book, "kfx");
+            let mut m = read_kfx_fallback(path).ok_or(err)?;
             if m.authors.is_empty() {
                 m.authors.push("Unknown".into());
             }
@@ -489,10 +502,8 @@ pub fn read(path: &Path) -> Result<BookMetadata, String> {
         }
     };
     if m.title.is_empty()
-        && let Ok(bytes) = fs::read(path)
-        && let Ok(book) = ebook_rs::KfxBook::parse(&bytes)
+        && let Some(fallback) = read_kfx_fallback(path)
     {
-        let fallback = crate::metadata::from_ebook_rs(&book, "kfx");
         if !fallback.title.is_empty() {
             m.title = fallback.title;
         }

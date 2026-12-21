@@ -1426,7 +1426,7 @@ fn convert_with_options_author_ampersand_fb2_png_id_and_odt_dtd() {
             ),
             (
                 "OPS/c3.xhtml",
-                br#"<?xml version="1.0" encoding="utf-8"?><body><p>Preamble body fragment.</p></body>"#,
+                br#"<?xml version="1.0" encoding="utf-8"?><!DOCTYPE html [ <!ENTITY note "ok"> ]><body><p>Preamble body fragment.</p></body>"#,
             ),
         ] {
             z.start_file(name, o).unwrap();
