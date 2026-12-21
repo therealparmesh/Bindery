@@ -3,6 +3,7 @@
 
 pub mod annotations;
 pub mod cover;
+pub mod huff;
 pub mod kfx_metadata;
 pub mod languages;
 
@@ -71,12 +72,13 @@ pub fn escape_xml_text(s: &str) -> String {
     out
 }
 
-/// All input formats supported natively by `ebook-rs` (plus zipped FictionBook `fbz`).
+/// All input formats supported natively by `ebook-rs` (plus zipped FictionBook `fbz`,
+/// embedded-PDF `azw4`, and HUFF/CDIC-compressed MOBI).
 pub const INPUT_FORMATS: &[&str] = &[
-    "adoc", "asciidoc", "azw", "azw3", "azw4", "cbz", "docx", "epub", "fb2", "fbz", "htm", "html",
-    "htmlz", "kepub", "kfx", "latex", "lit", "markdown", "md", "mobi", "odt", "oeb", "oebzip",
-    "opf", "org", "pdb", "pdf", "pmlz", "pobi", "pptx", "prc", "rb", "rst", "rtf", "tcr", "tex",
-    "txt", "txtz", "typ", "typst", "xhtml", "zip",
+    "adoc", "asciidoc", "azw", "azw3", "azw4", "cbz", "docm", "docx", "epub", "fb2", "fbz", "htm",
+    "html", "htmlz", "kepub", "kfx", "latex", "lit", "markdown", "md", "mobi", "odt", "oeb",
+    "oebzip", "opf", "org", "pdb", "pdf", "pmlz", "pobi", "pptx", "prc", "rb", "rst", "rtf",
+    "shtm", "shtml", "tcr", "tex", "text", "txt", "txtz", "typ", "typst", "xhtm", "xhtml", "zip",
 ];
 
 /// All canonical output formats supported natively by `ebook-rs`.
@@ -268,6 +270,204 @@ fn replace_path_atomic(staged: &Path, destination: &Path) -> Result<(), String> 
     Ok(())
 }
 
+fn open_azw4(path: &Path) -> Result<Book, String> {
+    const AZW4_LIMIT: u64 = 256 * 1024 * 1024;
+    let file =
+        fs::File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > AZW4_LIMIT {
+        return Err("AZW4 file exceeds the size limit".into());
+    }
+    let mut raw = Vec::new();
+    file.take(AZW4_LIMIT + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if raw.len() as u64 > AZW4_LIMIT {
+        return Err("AZW4 file exceeds the size limit".into());
+    }
+    if raw.starts_with(b"%PDF-") {
+        return Book::from_file(path)
+            .map_err(|e| format!("Could not open {}: {e}", path.display()));
+    }
+    let mut scan_from = 0usize;
+    if raw.len() >= 78 && &raw[60..68] == b"BOOKMOBI" {
+        let count = usize::from(u16::from_be_bytes([raw[76], raw[77]]));
+        if count > 0 && raw.len() >= 78 + count * 8 {
+            let rec0_start = u32::from_be_bytes(raw[78..82].try_into().unwrap()) as usize;
+            if let Some(enc) = raw.get(rec0_start + 12..rec0_start + 14)
+                && enc != [0, 0]
+            {
+                return Err("This AZW4 book is encrypted and cannot be converted.".into());
+            }
+            if count > 1 {
+                let rec1_start = u32::from_be_bytes(raw[86..90].try_into().unwrap()) as usize;
+                if rec1_start < raw.len() {
+                    scan_from = rec1_start;
+                }
+            }
+        }
+    }
+    let pdf_rel = raw[scan_from..]
+        .windows(5)
+        .position(|w| w == b"%PDF-")
+        .ok_or_else(|| format!("No embedded PDF found in {}", path.display()))?;
+    let pdf_start = scan_from + pdf_rel;
+    let eof_rel = raw[pdf_start..]
+        .windows(5)
+        .rposition(|w| w == b"%%EOF")
+        .ok_or_else(|| format!("Truncated embedded PDF in {}", path.display()))?;
+    let mut pdf_end = pdf_start + eof_rel + 5;
+    while matches!(raw.get(pdf_end), Some(b'\r' | b'\n')) {
+        pdf_end += 1;
+    }
+    let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("eBook");
+    Book::from_bytes_with_title(&raw[pdf_start..pdf_end], title)
+        .map_err(|e| format!("Could not open {}: {e}", path.display()))
+}
+
+fn try_open_huff_mobi(path: &Path) -> Result<Option<Book>, String> {
+    const MOBI_LIMIT: u64 = 256 * 1024 * 1024;
+    const TEXT_LIMIT: usize = 64 * 1024 * 1024;
+    const DICT_LIMIT: usize = 32 * 1024 * 1024;
+    let file =
+        fs::File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    if !(86..=MOBI_LIMIT).contains(&file_len) {
+        return Ok(None);
+    }
+    let mut raw = Vec::new();
+    file.take(MOBI_LIMIT + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if raw.len() as u64 > MOBI_LIMIT || raw.get(60..68) != Some(b"BOOKMOBI") {
+        return Ok(None);
+    }
+    let count = usize::from(u16::from_be_bytes([raw[76], raw[77]]));
+    let dir_end = 78 + count * 8;
+    if count < 4 || dir_end > raw.len() {
+        return Ok(None);
+    }
+    let mut offsets = Vec::with_capacity(count + 1);
+    for i in 0..count {
+        offsets.push(u32::from_be_bytes(raw[78 + i * 8..82 + i * 8].try_into().unwrap()) as usize);
+    }
+    offsets.push(raw.len());
+    if offsets[0] < dir_end || !offsets.is_sorted() {
+        return Ok(None);
+    }
+    let rec0 = &raw[offsets[0]..offsets[1]];
+    if rec0.len() < 120 {
+        return Ok(None);
+    }
+    let compression = u16::from_be_bytes([rec0[0], rec0[1]]);
+    if compression != 0x4448 {
+        return Ok(None);
+    }
+    if rec0[12..14] != [0, 0] {
+        return Err("This Kindle book is encrypted and cannot be converted.".into());
+    }
+    let text_length = u32::from_be_bytes(rec0[4..8].try_into().unwrap()) as usize;
+    let text_records = usize::from(u16::from_be_bytes([rec0[8], rec0[9]]));
+    if text_records == 0 || text_records >= count || text_length > TEXT_LIMIT {
+        return Err("Invalid HUFF/CDIC Kindle text record table.".into());
+    }
+    let header_len = u32::from_be_bytes(rec0[20..24].try_into().unwrap());
+    let has_flags = rec0.len() >= 244 && (0xe4..=500).contains(&header_len);
+    let flags = if has_flags {
+        u16::from_be_bytes([rec0[242], rec0[243]])
+    } else {
+        0
+    };
+    let huff_start = u32::from_be_bytes(rec0[112..116].try_into().unwrap()) as usize;
+    let huff_count = u32::from_be_bytes(rec0[116..120].try_into().unwrap()) as usize;
+    if huff_start <= text_records
+        || huff_count < 2
+        || huff_start.checked_add(huff_count).is_none_or(|e| e > count)
+    {
+        return Err("Invalid HUFF/CDIC dictionary range.".into());
+    }
+    let mut dict_records = Vec::with_capacity(huff_count);
+    let mut dict_budget = DICT_LIMIT;
+    for i in huff_start..huff_start + huff_count {
+        let slice = &raw[offsets[i]..offsets[i + 1]];
+        dict_budget = dict_budget
+            .checked_sub(slice.len())
+            .ok_or("HUFF/CDIC dictionary exceeds the size limit.")?;
+        dict_records.push(slice.to_vec());
+    }
+    let dict = huff::Dictionary::load(&dict_records)
+        .ok_or("Invalid HUFF/CDIC dictionary in Kindle book.")?;
+
+    let mut unpacked_records = Vec::with_capacity(text_records);
+    let mut total_unpacked = 0usize;
+    let mut budget = text_length.saturating_mul(4).saturating_add(4096);
+    for i in 1..=text_records {
+        let mut data = &raw[offsets[i]..offsets[i + 1]];
+        for _ in 0..(flags >> 1).count_ones() {
+            let mut size = 0usize;
+            for (j, b) in data.iter().rev().take(4).enumerate() {
+                size |= usize::from(b & 0x7f) << (7 * j);
+                if b & 0x80 != 0 {
+                    break;
+                }
+            }
+            data = data
+                .get(
+                    ..data
+                        .len()
+                        .checked_sub(size)
+                        .ok_or("Invalid MOBI trailer.")?,
+                )
+                .ok_or("Invalid MOBI trailer.")?;
+        }
+        if flags & 1 != 0 {
+            let last = *data.last().ok_or("Truncated MOBI multibyte trailer.")?;
+            let trim = usize::from(last & 3) + 1;
+            data = data
+                .get(
+                    ..data
+                        .len()
+                        .checked_sub(trim)
+                        .ok_or("Invalid MOBI trailer.")?,
+                )
+                .ok_or("Invalid MOBI trailer.")?;
+        }
+        let mut out = Vec::new();
+        let remaining_limit = TEXT_LIMIT
+            .checked_sub(total_unpacked)
+            .ok_or("Decompressed MOBI text exceeds the size limit.")?;
+        dict.unpack(data, &mut out, remaining_limit, &mut budget, 32)
+            .ok_or("Could not decompress HUFF/CDIC Kindle text records.")?;
+        total_unpacked += out.len();
+        unpacked_records.push(out);
+    }
+
+    // Rebuild an in-memory uncompressed BOOKMOBI so ebook-rs preserves EXTH, images, and TOC.
+    let mut new_rec0 = rec0.to_vec();
+    new_rec0[0..2].copy_from_slice(&1u16.to_be_bytes());
+    if has_flags {
+        new_rec0[242..244].copy_from_slice(&0u16.to_be_bytes());
+    }
+    let gap = &raw[dir_end..offsets[0]];
+    let mut rebuilt = Vec::with_capacity(raw.len() + total_unpacked);
+    rebuilt.extend_from_slice(&raw[..dir_end]);
+    rebuilt.extend_from_slice(gap);
+    for i in 0..count {
+        let pos = u32::try_from(rebuilt.len()).map_err(|_| "Rebuilt Kindle book exceeds 4 GiB")?;
+        rebuilt[78 + i * 8..82 + i * 8].copy_from_slice(&pos.to_be_bytes());
+        if i == 0 {
+            rebuilt.extend_from_slice(&new_rec0);
+        } else if i <= text_records {
+            rebuilt.extend_from_slice(&unpacked_records[i - 1]);
+        } else {
+            rebuilt.extend_from_slice(&raw[offsets[i]..offsets[i + 1]]);
+        }
+    }
+    let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("eBook");
+    Book::from_bytes_with_title(&rebuilt, title)
+        .map(Some)
+        .map_err(|e| format!("Could not open {}: {e}", path.display()))
+}
+
 pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
     if ext == "fbz" {
         const FBZ_LIMIT: u64 = 64 * 1024 * 1024;
@@ -306,6 +506,14 @@ pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
         fs::write(&tmp_fb2, bytes).map_err(|e| e.to_string())?;
         return Book::from_file(&tmp_fb2)
             .map_err(|e| format!("Could not open {}: {e}", path.display()));
+    }
+    if ext == "azw4" {
+        return open_azw4(path);
+    }
+    if matches!(ext, "mobi" | "azw" | "azw3" | "prc" | "pobi")
+        && let Some(book) = try_open_huff_mobi(path)?
+    {
+        return Ok(book);
     }
     Book::from_file(path).map_err(|e| format!("Could not open {}: {e}", path.display()))
 }
@@ -475,7 +683,31 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
             Ok(())
         });
     }
-    let book = open_ebook_rs(source, &input)?;
+    if input == "kepub" && output == "epub" {
+        let dir =
+            tempfile::tempdir_in(destination_parent(destination)).map_err(|e| e.to_string())?;
+        let staged = dir.path().join("book.epub");
+        fs::copy(source, &staged).map_err(|e| e.to_string())?;
+        if kepub::unkepubify_staged(&staged).is_ok() {
+            fs::rename(&staged, destination).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    }
+    let staged_kepub = if input == "kepub" && output != "kepub" {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let staged = dir.path().join("book.epub");
+        if fs::copy(source, &staged).is_ok() && kepub::unkepubify_staged(&staged).is_ok() {
+            Some((dir, staged))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let book = match staged_kepub.as_ref() {
+        Some((_, staged)) => open_ebook_rs(staged, "epub")?,
+        None => open_ebook_rs(source, &input)?,
+    };
     if output == "oeb" {
         return export_oeb_atomic(&book, destination);
     }
@@ -496,7 +728,21 @@ pub fn convert_with_options(
     if matches!(input.as_str(), "epub" | "kepub") {
         metadata::check_epub_content(source)?;
     }
-    let book = open_ebook_rs(source, &input)?;
+    let staged_kepub = if input == "kepub" && output != "kepub" {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let staged = dir.path().join("book.epub");
+        if fs::copy(source, &staged).is_ok() && kepub::unkepubify_staged(&staged).is_ok() {
+            Some((dir, staged))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let book = match staged_kepub.as_ref() {
+        Some((_, staged)) => open_ebook_rs(staged, "epub")?,
+        None => open_ebook_rs(source, &input)?,
+    };
     let mut pipeline = TransformPipeline::new();
     if opts.smarten_punctuation {
         pipeline.add(SmartTypographyTransform);
@@ -514,12 +760,21 @@ pub fn convert_with_options(
                 .map_err(|e| e.to_string())?;
         pipeline.add(transform);
     }
+    const PARAGRAPH_SPACING_CSS: &str =
+        "p { margin-top: 0; margin-bottom: 0; text-indent: 1.5em; }";
+    let combined_css = match (opts.remove_paragraph_spacing, opts.extra_css.as_deref()) {
+        (true, Some(user)) if !user.trim().is_empty() => {
+            Some(format!("{PARAGRAPH_SPACING_CSS}\n{user}"))
+        }
+        (true, _) => Some(PARAGRAPH_SPACING_CSS.to_owned()),
+        (false, user) => user.map(str::to_owned),
+    };
     let defaults = ConversionOptions::default();
     let conv_opts = ConversionOptions {
         title: opts.title.clone(),
         author: opts.author.clone(),
         cover_image: opts.cover_image.clone(),
-        extra_css: opts.extra_css.as_deref().map(sanitize_extra_css),
+        extra_css: combined_css.as_deref().map(sanitize_extra_css),
         pdf_page_width: opts.pdf_page_width.unwrap_or(defaults.pdf_page_width),
         pdf_page_height: opts.pdf_page_height.unwrap_or(defaults.pdf_page_height),
         pdf_margin: opts.pdf_margin.unwrap_or(defaults.pdf_margin),

@@ -928,16 +928,8 @@ pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
     {
         return Ok(info);
     }
-    let docx = if ext == "docx" {
-        Some(super::docx_metadata::read(path)?)
-    } else {
-        None
-    };
-    if let Some(m) = &docx
-        && !m.title.is_empty()
-        && m.cover.is_some()
-    {
-        return Ok(m.clone());
+    if matches!(ext.as_str(), "docx" | "docm") {
+        return super::docx_metadata::read(path);
     }
     let book = match ebook_rs::Book::from_file(path) {
         Ok(b) => b,
@@ -947,21 +939,9 @@ pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
             {
                 return Ok(m);
             }
-            return docx.ok_or_else(|| format!("Could not open {}: {e}", path.display()));
+            return Err(format!("Could not open {}: {e}", path.display()));
         }
     };
-    if let Some(mut m) = docx {
-        if m.title.is_empty() {
-            m.title = book.metadata().title.clone();
-        }
-        if m.authors.is_empty() {
-            m.authors = book.metadata().creators.clone();
-        }
-        if m.cover.is_none() {
-            m.cover = book.cover_image().map(|(bytes, _)| bytes);
-        }
-        return Ok(m);
-    }
     Ok(from_ebook_rs(&book, &ext))
 }
 
@@ -975,7 +955,7 @@ pub(crate) fn from_ebook_rs(book: &ebook_rs::Book, ext: &str) -> BookMetadata {
         identifier(&mut identifiers, None, id);
     }
     let languages = match ext {
-        "htm" | "html" | "xhtml" => html_languages(book),
+        "htm" | "html" | "shtm" | "shtml" | "xhtm" | "xhtml" => html_languages(book),
         _ => {
             let mut langs = Vec::new();
             for code in &source.languages {

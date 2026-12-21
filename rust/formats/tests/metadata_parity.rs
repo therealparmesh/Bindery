@@ -321,7 +321,7 @@ fn prefixed_opf_emits_prefixed_meta_and_item() {
     let updated = read_zip_string(&path, "content.opf");
     assert!(updated.contains("<opf:meta property=\"belongs-to-collection\""));
     assert!(updated.contains("<opf:meta property=\"dcterms:modified\""));
-    assert!(updated.contains("<opf:item id=\"rune-cover\""));
+    assert!(updated.contains("<opf:item id=\"bindery-cover\""));
     assert!(updated.contains("<opf:meta name=\"cover\""));
 }
 

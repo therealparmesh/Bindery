@@ -3616,6 +3616,29 @@ fn rename_merge_composites_plugboard_restore_title_sort_and_pdb_convert() {
             "converted HTML from PDB must preserve author metadata: {html}"
         );
     }
+
+    // 6. Converting Kindle MOBI -> non-writable format (`.html`) preserves all co-authors.
+    {
+        let (dir, lib) = new_library();
+        let seed_txt = dir.path().join("seed.txt");
+        fs::write(&seed_txt, "Chapter 1\n\nHello from Kindle.\n").unwrap();
+        let mobi_path = dir.path().join("kindle.mobi");
+        bindery_formats::convert(&seed_txt, &mobi_path).unwrap();
+
+        let id = add(
+            &lib,
+            &mobi_path,
+            &import("Kindle Coauthors", &["Ada Lovelace", "Grace Hopper"], &[]),
+        )
+        .unwrap();
+        let html_out = dir.path().join("kindle_out.html");
+        conversion::convert(&lib, id, &mobi_path, &html_out).unwrap();
+        let html = fs::read_to_string(&html_out).unwrap();
+        assert!(
+            html.contains("Ada Lovelace") && html.contains("Grace Hopper"),
+            "converted HTML from MOBI must preserve all co-authors: {html}"
+        );
+    }
 }
 
 #[test]

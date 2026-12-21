@@ -6,7 +6,7 @@ license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
-ebook-rs = { git = "https://github.com/SV-stark/ebook-rs", tag = "v0.21.0", default-features = false, features = ["pdf"] }
+ebook-rs = { git = "https://github.com/SV-stark/ebook-rs", tag = "v0.22.0", default-features = false, features = ["pdf"] }
 lopdf = { version = "=0.48.0", default-features = false }
 hayro = "=0.9.0"
 sha1 = "0.10"

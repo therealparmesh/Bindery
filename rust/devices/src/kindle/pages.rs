@@ -1,5 +1,5 @@
 //! APNX page-map offsets for sideloaded Kindle books.
-mod huff;
+use bindery_formats::huff;
 
 use crate::TransferBook;
 use serde_json::Value;

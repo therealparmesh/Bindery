@@ -1,6 +1,6 @@
 # Format Support and Conversion
 
-`bindery-formats` is Bindery's in-process ebook engine, built on [ebook-rs](https://github.com/SV-stark/ebook-rs) (`v0.21.0`). It handles format conversion, Kobo KEPUB export, full-text extraction, in-place metadata reading and writing, and cover generation.
+`bindery-formats` is Bindery's in-process ebook engine, built on [ebook-rs](https://github.com/SV-stark/ebook-rs) (`v0.22.0`). It handles format conversion, Kobo KEPUB export, full-text extraction, in-place metadata reading and writing, and cover generation.
 
 ## Supported Formats
 
@@ -13,9 +13,9 @@
 | **Classic E-Readers** | `lit`, `pdb` (PalmDOC), `pmlz`, `rb` (RocketBook), `tcr` |
 | **Plain Text** | `txt`, `txtz` |
 
-### Input Formats (42 Extensions)
+### Input Formats (47 Extensions)
 
-`adoc`, `asciidoc`, `azw`, `azw3`, `azw4`, `cbz`, `docx`, `epub`, `fb2`, `fbz`, `htm`, `html`, `htmlz`, `kepub`, `kfx`, `latex`, `lit`, `markdown`, `md`, `mobi`, `odt`, `oeb`, `oebzip`, `opf`, `org`, `pdb`, `pdf`, `pmlz`, `pobi`, `pptx`, `prc`, `rb`, `rst`, `rtf`, `tcr`, `tex`, `txt`, `txtz`, `typ`, `typst`, `xhtml`, `zip`.
+`adoc`, `asciidoc`, `azw`, `azw3`, `azw4`, `cbz`, `docm`, `docx`, `epub`, `fb2`, `fbz`, `htm`, `html`, `htmlz`, `kepub`, `kfx`, `latex`, `lit`, `markdown`, `md`, `mobi`, `odt`, `oeb`, `oebzip`, `opf`, `org`, `pdb`, `pdf`, `pmlz`, `pobi`, `pptx`, `prc`, `rb`, `rst`, `rtf`, `shtm`, `shtml`, `tcr`, `tex`, `text`, `txt`, `txtz`, `typ`, `typst`, `xhtm`, `xhtml`, `zip`.
 
 Not supported: Sony LRF/LRX, Amazon Topaz (`tpz`/`azw1`), and Python news recipes.
 
@@ -26,7 +26,7 @@ Not supported: Sony LRF/LRX, Amazon Topaz (`tpz`/`azw1`), and Python news recipe
 | Format | Behavior |
 | --- | --- |
 | **EPUB 2 / EPUB 3 / KEPUB** | Updates OPF metadata (including EPUB 3 `belongs-to-collection`, `file-as`, `dcterms:modified`, custom identifiers, and `calibre:user_metadata`) and cover/SVG wrappers in place while preserving unrelated archive entries, OPF nodes, and encoding. Signed EPUBs are left untouched. |
-| **AZW3 / MOBI** | Updates Palm record directories, EXTH headers (preserving `mobi-asin` on ISBN edits), MOBI6 NCX tables of contents, and cover/thumbnail records across MOBI6, KF8, and dual-format files. |
+| **AZW3 / MOBI** | Updates Palm record directories, EXTH headers (preserving `mobi-asin` on ISBN edits), and cover/thumbnail records across MOBI6, KF8, and dual-format files. |
 | **KFX** | Losslessly reads and updates bibliographic entities (`title`, `authors`, `comments`, `publisher`, `pubdate`, `languages`, `ASIN`/`content_id`) and covers inside DRM-free KFX `CONT` containers while preserving body entities, symbol tables, and trailer hashes. DRM-protected containers are left untouched. |
 | **PDF** | Reads and writes the Info dictionary and XMP metadata (`<?xpacket?>`, `calibre:series`, `calibre:custom_metadata`) and extracts page-1 covers. |
 | **DOCX** | Updates Word document properties and package thumbnails without touching body content. |
@@ -36,7 +36,7 @@ Not supported: Sony LRF/LRX, Amazon Topaz (`tpz`/`azw1`), and Python news recipe
 
 ## Engine Capabilities
 
-- **Conversion:** Supports smart typography, empty-paragraph stripping, regex search-and-replace (including Python-style `\1` and `\g<name>` backreferences), custom CSS, EPUB optimization, and atomic writes via a sibling temporary file.
+- **Conversion:** Supports smart typography, paragraph-spacing removal (empty-paragraph stripping plus CSS margin collapse), regex search-and-replace (including Python-style `\1` and `\g<name>` backreferences), custom CSS, EPUB optimization, lossless KEPUB-to-EPUB stripping, `.fbz`/`.azw4`/HUFF-CDIC MOBI unwrapping, and atomic writes via a sibling temporary file.
 - **OEB exports** use a folder. Choose a new folder if you added files to an earlier export. Bindery refuses to replace a folder that contains files outside its package manifest.
 - **Metadata preservation:** Library conversions pass title, authors, and cover into `ebook-rs`, then run Bindery's metadata writer on writable outputs so series, publisher, tags, languages, dates, comments, ratings, identifiers, sort fields, and custom columns match the library.
 - **Kobo KEPUB and CSS on send:** Injects CSS in place for existing EPUB/KEPUB archives to avoid re-serialization, converts EPUB to KEPUB when configured, and applies library metadata and plugboards to the transferred copy.

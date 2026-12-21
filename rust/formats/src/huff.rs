@@ -1,15 +1,18 @@
-//! MOBI HUFF/CDIC text records for APNX. Based on calibre's
-//! ebooks/mobi/huffcdic.py (Kovid Goyal, GPLv3).
-use super::super::word;
+//! MOBI HUFF/CDIC text record decompressor.
+//! Based on calibre's `ebooks/mobi/huffcdic.py` (Kovid Goyal, GPL-3.0).
 
-pub(super) struct Dictionary<'a> {
+fn word(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+
+pub struct Dictionary<'a> {
     prefixes: &'a [u8],
     ranges: &'a [u8],
     phrases: Vec<(bool, &'a [u8])>,
 }
 
 impl<'a> Dictionary<'a> {
-    pub(super) fn load(records: &'a [Vec<u8>]) -> Option<Self> {
+    pub fn load(records: &'a [Vec<u8>]) -> Option<Self> {
         let (header, dictionaries) = records.split_first()?;
         if !header.starts_with(b"HUFF\0\0\0\x18") {
             return None;
@@ -66,9 +69,9 @@ impl<'a> Dictionary<'a> {
         Some((width, max.checked_sub(bits >> (32 - width))? as usize))
     }
 
-    // A phrase can itself contain compressed symbols. Bound both recursion
-    // and work, even for cyclic dictionaries or repeated empty phrases.
-    pub(super) fn unpack(
+    /// A phrase can itself contain compressed symbols. Bound both recursion
+    /// and work, even for cyclic dictionaries or repeated empty phrases.
+    pub fn unpack(
         &self,
         data: &[u8],
         out: &mut Vec<u8>,

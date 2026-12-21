@@ -935,3 +935,371 @@ fn kfx_edit_rejects_drm_without_modifying_file() {
     assert!(err.contains("DRM"), "expected DRM rejection, got: {err}");
     assert_eq!(fs::read(&scheme_path).unwrap(), scheme_cont);
 }
+
+#[test]
+fn kepub_to_epub_strips_kobo_spans_in_convert_and_convert_with_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_epub = dir.path().join("source.epub");
+    sample_epub(&src_epub);
+    let kepub = dir.path().join("source.kepub.epub");
+    convert(&src_epub, &kepub).unwrap();
+
+    let chapter_text = |path: &Path| {
+        let mut zip = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+        let mut combined = String::new();
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            if name.ends_with(".xhtml") || name.ends_with(".html") {
+                std::io::Read::read_to_string(&mut entry, &mut combined).unwrap();
+            }
+        }
+        combined
+    };
+
+    let kepub_html = chapter_text(&kepub);
+    assert!(
+        kepub_html.contains("koboSpan"),
+        "expected Kobo spans in KEPUB"
+    );
+    assert!(kepub_html.contains("book-columns"));
+
+    let plain_epub = dir.path().join("plain.epub");
+    convert(&kepub, &plain_epub).unwrap();
+    let plain_html = chapter_text(&plain_epub);
+    assert!(
+        !plain_html.contains("koboSpan"),
+        "koboSpan leaked: {plain_html}"
+    );
+    assert!(!plain_html.contains("book-columns"));
+    assert!(plain_html.contains("brass lantern"));
+
+    let opts_epub = dir.path().join("opts.epub");
+    convert_with_options(
+        &kepub,
+        &opts_epub,
+        &ConvertOptions {
+            smarten_punctuation: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let opts_html = chapter_text(&opts_epub);
+    assert!(
+        !opts_html.contains("koboSpan"),
+        "koboSpan leaked in opts: {opts_html}"
+    );
+    assert!(!opts_html.contains("book-columns"));
+    assert!(opts_html.contains("brass lantern"));
+}
+
+#[test]
+fn azw4_embedded_pdf_unwraps_for_conversion_and_fts() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("inner.pdf");
+    sample_pdf(&pdf, "Print Replica Prose");
+    let pdf_bytes = fs::read(&pdf).unwrap();
+
+    let build_azw4 = |encrypted: bool| {
+        let mut rec0 = vec![0u8; 248];
+        rec0[0..2].copy_from_slice(&1u16.to_be_bytes());
+        if encrypted {
+            rec0[12..14].copy_from_slice(&2u16.to_be_bytes());
+        }
+        rec0[16..20].copy_from_slice(b"MOBI");
+        rec0[20..24].copy_from_slice(&232u32.to_be_bytes());
+        let mut file = vec![0u8; 78 + 2 * 8];
+        file[60..68].copy_from_slice(b"BOOKMOBI");
+        file[76..78].copy_from_slice(&2u16.to_be_bytes());
+        let off0 = file.len() as u32;
+        file[78..82].copy_from_slice(&off0.to_be_bytes());
+        file.extend_from_slice(&rec0);
+        let off1 = file.len() as u32;
+        file[86..90].copy_from_slice(&off1.to_be_bytes());
+        file.extend_from_slice(&pdf_bytes);
+        file
+    };
+
+    let azw4 = dir.path().join("replica.azw4");
+    fs::write(&azw4, build_azw4(false)).unwrap();
+    let out_txt = dir.path().join("replica.txt");
+    convert(&azw4, &out_txt).unwrap();
+    let txt = fs::read_to_string(&out_txt).unwrap();
+    assert!(
+        txt.contains("Print Replica Prose"),
+        "unexpected text: {txt:?}"
+    );
+    assert!(
+        searchable_text(&azw4)
+            .unwrap()
+            .contains("Print Replica Prose")
+    );
+
+    let locked = dir.path().join("locked.azw4");
+    fs::write(&locked, build_azw4(true)).unwrap();
+    let err = convert(&locked, &dir.path().join("locked.txt")).unwrap_err();
+    assert!(
+        err.contains("encrypted"),
+        "expected encrypted rejection: {err}"
+    );
+}
+
+#[test]
+fn huff_cdic_mobi_decompresses_for_conversion_and_fts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut huff = vec![0u8; 1048 + 256];
+    huff[..8].copy_from_slice(b"HUFF\0\0\0\x18");
+    huff[8..12].copy_from_slice(&24u32.to_be_bytes());
+    huff[12..16].copy_from_slice(&1048u32.to_be_bytes());
+    for i in 0..256 {
+        let entry = if i == 128 { 9u32 } else { 0xff88 };
+        huff[24 + 4 * i..28 + 4 * i].copy_from_slice(&entry.to_be_bytes());
+    }
+    huff[1112..1116].copy_from_slice(&256u32.to_be_bytes());
+    huff[1116..1120].copy_from_slice(&259u32.to_be_bytes());
+
+    let mut cdic = b"CDIC\0\0\0\x10\0\0\0\x04\0\0\0\x02".to_vec();
+    cdic.extend([0; 8]);
+    let mut len = 0u32;
+    for (i, phrase) in [
+        b"\xfe\xfd".as_slice(),
+        b"<html><body><p>HUFF CDIC beacon text.</p>".as_slice(),
+        b"<p>Second phrase.</p>".as_slice(),
+        b"</body></html>".as_slice(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let offset = (cdic.len() - 16) as u16;
+        cdic[16 + 2 * i..18 + 2 * i].copy_from_slice(&offset.to_be_bytes());
+        let mut size = phrase.len() as u16;
+        if i != 0 {
+            len += phrase.len() as u32;
+            size |= 0x8000;
+        }
+        cdic.extend(size.to_be_bytes());
+        cdic.extend(phrase);
+    }
+    let mut header = vec![0u8; 248];
+    header[..2].copy_from_slice(b"DH"); // 0x4448 = 17480 HUFF/CDIC
+    header[4..8].copy_from_slice(&len.to_be_bytes());
+    header[8..10].copy_from_slice(&1u16.to_be_bytes());
+    header[16..20].copy_from_slice(b"MOBI");
+    header[20..24].copy_from_slice(&232u32.to_be_bytes());
+    header[28..32].copy_from_slice(&65001u32.to_be_bytes());
+    header[112..116].copy_from_slice(&2u32.to_be_bytes());
+    header[116..120].copy_from_slice(&2u32.to_be_bytes());
+
+    let mut file = vec![0u8; 78 + 4 * 8];
+    file[60..68].copy_from_slice(b"BOOKMOBI");
+    file[76..78].copy_from_slice(&4u16.to_be_bytes());
+    for (i, record) in [header.as_slice(), &[0xff, 0x80, 0], &huff, &cdic]
+        .into_iter()
+        .enumerate()
+    {
+        let offset = file.len() as u32;
+        file[78 + 8 * i..82 + 8 * i].copy_from_slice(&offset.to_be_bytes());
+        file.extend_from_slice(record);
+    }
+
+    let mobi = dir.path().join("huff.mobi");
+    fs::write(&mobi, &file).unwrap();
+    let txt_path = dir.path().join("huff.txt");
+    convert(&mobi, &txt_path).unwrap();
+    let txt = fs::read_to_string(&txt_path).unwrap();
+    assert!(txt.contains("HUFF CDIC beacon text."), "got: {txt:?}");
+    assert!(searchable_text(&mobi).unwrap().contains("Second phrase."));
+}
+
+#[test]
+fn remove_paragraph_spacing_injects_margin_collapse_css_before_user_css() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("book.epub");
+    sample_epub(&src);
+    let dst = dir.path().join("collapsed.epub");
+    convert_with_options(
+        &src,
+        &dst,
+        &ConvertOptions {
+            remove_paragraph_spacing: true,
+            extra_css: Some("p { color: navy; }".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut zip = zip::ZipArchive::new(fs::File::open(&dst).unwrap()).unwrap();
+    let mut found_css = String::new();
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        if name.ends_with(".xhtml") || name.ends_with(".html") || name.ends_with(".css") {
+            std::io::Read::read_to_string(&mut entry, &mut found_css).unwrap();
+        }
+    }
+    let collapse_pos = found_css
+        .find("margin-top: 0; margin-bottom: 0; text-indent: 1.5em;")
+        .expect("expected paragraph margin collapse CSS");
+    let user_pos = found_css
+        .find("color: navy;")
+        .expect("expected user extra_css preserved");
+    assert!(
+        collapse_pos < user_pos,
+        "margin-collapse rule must precede user extra_css so user rules win"
+    );
+}
+
+#[test]
+fn docx_and_odt_extract_embedded_covers_and_input_aliases_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let cover = tiny_jpeg("Cover", "Author");
+    let other = tiny_jpeg("Other", "Author");
+
+    // DOCX with no OPC thumbnail falls back to word/media/ (preferring cover-named image).
+    let docx = dir.path().join("media.docx");
+    {
+        let mut z = zip::ZipWriter::new(fs::File::create(&docx).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("_rels/.rels", o).unwrap();
+        z.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#).unwrap();
+        z.start_file("word/document.xml", o).unwrap();
+        z.write_all(br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Macro word prose</w:t></w:r></w:p></w:body></w:document>"#).unwrap();
+        z.start_file("word/media/image1.jpg", o).unwrap();
+        z.write_all(&other).unwrap();
+        z.start_file("word/media/cover.jpg", o).unwrap();
+        z.write_all(&cover).unwrap();
+        z.finish().unwrap();
+    }
+    let docx_meta = read_metadata(&docx).unwrap();
+    assert_eq!(docx_meta.cover.as_deref(), Some(cover.as_slice()));
+
+    // .docm alias reads metadata and converts cleanly.
+    let docm = dir.path().join("macro.docm");
+    fs::copy(&docx, &docm).unwrap();
+    assert_eq!(
+        read_metadata(&docm).unwrap().cover.as_deref(),
+        Some(cover.as_slice())
+    );
+    let docm_txt = dir.path().join("docm.txt");
+    convert(&docm, &docm_txt).unwrap();
+    assert!(
+        fs::read_to_string(&docm_txt)
+            .unwrap()
+            .contains("Macro word prose")
+    );
+
+    // ODT extracts cover from Pictures/ (preferring cover-named image) or Thumbnails/thumbnail.png.
+    let odt = dir.path().join("pics.odt");
+    {
+        let mut z = zip::ZipWriter::new(fs::File::create(&odt).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("Pictures/a.jpg", o).unwrap();
+        z.write_all(&other).unwrap();
+        z.start_file("Pictures/my_cover.jpg", o).unwrap();
+        z.write_all(&cover).unwrap();
+        z.finish().unwrap();
+    }
+    assert_eq!(
+        read_metadata(&odt).unwrap().cover.as_deref(),
+        Some(cover.as_slice())
+    );
+
+    // Additional HTML and plain-text input aliases work end-to-end.
+    for (ext, body, needle) in [
+        (
+            "shtm",
+            "<html lang=\"fr\"><body><p>Bonjour shtm</p></body></html>",
+            "Bonjour shtm",
+        ),
+        (
+            "shtml",
+            "<html lang=\"de\"><body><p>Hallo shtml</p></body></html>",
+            "Hallo shtml",
+        ),
+        (
+            "xhtm",
+            "<html lang=\"es\"><body><p>Hola xhtm</p></body></html>",
+            "Hola xhtm",
+        ),
+        ("text", "Plain text alias body.", "Plain text alias body."),
+    ] {
+        assert!(INPUT_FORMATS.contains(&ext), "missing alias {ext}");
+        let p = dir.path().join(format!("sample.{ext}"));
+        fs::write(&p, body).unwrap();
+        let out = dir.path().join(format!("sample_{ext}.txt"));
+        convert(&p, &out).unwrap();
+        assert!(fs::read_to_string(&out).unwrap().contains(needle));
+    }
+    assert_eq!(
+        read_metadata(&dir.path().join("sample.shtm"))
+            .unwrap()
+            .languages,
+        vec!["fra"]
+    );
+}
+
+#[test]
+fn dual_mobi_read_uses_kf8_utf8_and_cover_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let cover = tiny_jpeg("KF8 Cover", "Author");
+
+    let build_header = |codec: u32, title: &[u8], first_img: u32, exth_entries: &[(u32, &[u8])]| {
+        let mut exth = b"EXTH\0\0\0\0\0\0\0\0".to_vec();
+        exth[8..12].copy_from_slice(&(exth_entries.len() as u32).to_be_bytes());
+        for (id, val) in exth_entries {
+            exth.extend_from_slice(&id.to_be_bytes());
+            exth.extend_from_slice(&((val.len() + 8) as u32).to_be_bytes());
+            exth.extend_from_slice(val);
+        }
+        while !exth.len().is_multiple_of(4) {
+            exth.push(0);
+        }
+        let exth_len = exth.len() as u32;
+        exth[4..8].copy_from_slice(&exth_len.to_be_bytes());
+
+        let mut rec = vec![0u8; 248];
+        rec[0..2].copy_from_slice(&1u16.to_be_bytes());
+        rec[16..20].copy_from_slice(b"MOBI");
+        rec[20..24].copy_from_slice(&232u32.to_be_bytes());
+        rec[28..32].copy_from_slice(&codec.to_be_bytes());
+        rec[108..112].copy_from_slice(&first_img.to_be_bytes());
+        rec[128..132].copy_from_slice(&0x40u32.to_be_bytes());
+        rec.extend_from_slice(&exth);
+        let title_off = rec.len() as u32;
+        rec[84..88].copy_from_slice(&title_off.to_be_bytes());
+        rec[88..92].copy_from_slice(&(title.len() as u32).to_be_bytes());
+        rec.extend_from_slice(title);
+        rec
+    };
+
+    // Record 0: CP1252 MOBI6 pointing EXTH 121 to record 2 (preceded by BOUNDARY at record 1).
+    let rec0 = build_header(
+        1252,
+        b"Lodz?",
+        u32::MAX,
+        &[(121, &2u32.to_be_bytes()), (100, b"Author One")],
+    );
+    let rec1 = b"BOUNDARY".to_vec();
+    // Record 2: UTF-8 KF8 header with true Unicode title and cover at record 3.
+    let rec2 = build_header(
+        65001,
+        "Łódź — Chronicle".as_bytes(),
+        3,
+        &[(201, &0u32.to_be_bytes()), (101, b"KF8 Press")],
+    );
+
+    let mut file = vec![0u8; 78 + 4 * 8];
+    file[60..68].copy_from_slice(b"BOOKMOBI");
+    file[76..78].copy_from_slice(&4u16.to_be_bytes());
+    for (i, rec) in [&rec0, &rec1, &rec2, &cover].into_iter().enumerate() {
+        let off = file.len() as u32;
+        file[78 + 8 * i..82 + 8 * i].copy_from_slice(&off.to_be_bytes());
+        file.extend_from_slice(rec);
+    }
+
+    let path = dir.path().join("dual.azw3");
+    fs::write(&path, &file).unwrap();
+    let meta = read_metadata(&path).unwrap();
+    assert_eq!(meta.title, "Łódź — Chronicle");
+    assert_eq!(meta.publisher.as_deref(), Some("KF8 Press"));
+    assert_eq!(meta.cover.as_deref(), Some(cover.as_slice()));
+}

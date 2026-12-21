@@ -241,6 +241,35 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
             m.cover = Some(b);
         }
     }
+    if m.cover.is_none() {
+        let mut media: Vec<String> = (0..z.len())
+            .filter_map(|i| {
+                let entry = z.by_index(i).ok()?;
+                if entry.is_dir() || entry.size() > 32 << 20 {
+                    return None;
+                }
+                let name = entry.name().ok()?.into_owned();
+                name.starts_with("word/media/").then_some(name)
+            })
+            .collect();
+        media.sort_by(|a, b| {
+            let a_cov = !a.to_ascii_lowercase().contains("cover");
+            let b_cov = !b.to_ascii_lowercase().contains("cover");
+            a_cov.cmp(&b_cov).then_with(|| a.cmp(b))
+        });
+        for name in media {
+            if let Ok(file) = z.by_name(&name) {
+                let mut b = Vec::new();
+                if file.take((32 << 20) + 1).read_to_end(&mut b).is_ok()
+                    && b.len() <= 32 << 20
+                    && image::guess_format(&b).is_ok()
+                {
+                    m.cover = Some(b);
+                    break;
+                }
+            }
+        }
+    }
     Ok(m)
 }
 

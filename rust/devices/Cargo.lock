@@ -494,10 +494,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
- "js-sys",
  "num-traits",
- "serde",
- "wasm-bindgen",
  "windows-link",
 ]
 
@@ -867,8 +864,8 @@ dependencies = [
 
 [[package]]
 name = "ebook-rs"
-version = "0.21.0"
-source = "git+https://github.com/SV-stark/ebook-rs?tag=v0.21.0#db75e842606f00ec416396291e0e3d3694fdd04b"
+version = "0.22.0"
+source = "git+https://github.com/SV-stark/ebook-rs?tag=v0.22.0#d06c0051bee14656f1f01a859b374aae4e6e5e70"
 dependencies = [
  "aes 0.9.4",
  "ahash",
@@ -3697,20 +3694,20 @@ dependencies = [
 
 [[package]]
 name = "unpdf"
-version = "0.51.0"
+version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8817e406863858d19abee982e31ad6c406029942af13c6065d51a1938d0a748a"
+checksum = "6ce4ca18d56aea612f0fde90ed6752ae06e8d6f6877660fd8ce697dccfdf986b"
 dependencies = [
  "aes 0.9.4",
  "cbc",
  "chardetng",
- "chrono",
  "crc32fast",
  "crossbeam-channel",
  "encoding_rs",
  "flate2",
  "hayro-ccitt 0.3.0",
  "hayro-jbig2 0.3.1",
+ "jiff",
  "log",
  "md-5",
  "rayon",

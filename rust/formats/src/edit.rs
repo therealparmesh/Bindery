@@ -274,7 +274,7 @@ fn write_epub3_authors(
         .filter_map(|n| n.attribute("id"))
         .collect();
     let mut ids = (1..)
-        .map(|i| format!("rune-author-{i}"))
+        .map(|i| format!("bindery-author-{i}"))
         .filter(|s| !used.contains(s.as_str()));
     let ns_attr = if opf_el_prefix.is_some() {
         String::new()
@@ -380,7 +380,7 @@ fn write_epub2_authors(
                 format!(" {prefix}:file-as=\"{}\"", xml_escape(sv))
             } else {
                 format!(
-                    " xmlns:runeopf=\"{OPF}\" runeopf:file-as=\"{}\"",
+                    " xmlns:binderyopf=\"{OPF}\" binderyopf:file-as=\"{}\"",
                     xml_escape(sv)
                 )
             }
@@ -482,7 +482,7 @@ fn apply_file_as(
                 .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
                 .unwrap_or(0)
             + 1;
-        let prefix = n.lookup_prefix(OPF).unwrap_or("runeopf");
+        let prefix = n.lookup_prefix(OPF).unwrap_or("binderyopf");
         let decl = if n.lookup_prefix(OPF).is_some() {
             String::new()
         } else {
@@ -843,13 +843,13 @@ fn modify_cover(
             };
             (bytes.to_vec(), ext, format.to_mime_type())
         };
-    let id = unique_id(doc, "rune-cover");
+    let id = unique_id(doc, "bindery-cover");
     let (href, path) = (0..)
         .find_map(|i| {
             let href = if i == 0 {
-                format!("rune-cover.{ext}")
+                format!("bindery-cover.{ext}")
             } else {
-                format!("rune-cover-{i}.{ext}")
+                format!("bindery-cover-{i}.{ext}")
             };
             let path = resolve(package, &href)?;
             archive
@@ -932,9 +932,9 @@ fn extz_cover(
     let path = (0..)
         .map(|i| {
             if i == 0 {
-                format!("rune-cover.{ext}")
+                format!("bindery-cover.{ext}")
             } else {
-                format!("rune-cover-{i}.{ext}")
+                format!("bindery-cover-{i}.{ext}")
             }
         })
         .find(|p| archive.index_for_name(p).is_none() || previous.as_ref() == Some(p))

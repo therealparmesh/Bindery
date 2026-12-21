@@ -539,9 +539,7 @@ fn picture(db: &mut Database, index: usize) -> Result<Option<Vec<u8>>, String> {
     }
     db.record(index, 128 << 20).map(Some)
 }
-pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
-    let mut db = Database::open(path)?;
-    let header = Header::parse(db.record(0, 16 << 20)?)?;
+fn read_header_metadata(db: &mut Database, header: &Header) -> Result<BookMetadata, String> {
     let first = |k| header.strings(k).into_iter().next();
     let title = first(503).unwrap_or_else(|| {
         header
@@ -595,7 +593,7 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
     }
     let cover = (read32(&header.raw, 108)? as usize)
         .checked_add(header.index(201).unwrap_or_default())
-        .map(|index| picture(&mut db, index))
+        .map(|index| picture(db, index))
         .transpose()?
         .flatten();
     let copy = crate::kindle_authors::copy_authors();
@@ -623,6 +621,59 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
         pubdate: first(106),
         ..Default::default()
     })
+}
+
+pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
+    let mut db = Database::open(path)?;
+    let header = Header::parse(db.record(0, 16 << 20)?)?;
+    let mut primary = read_header_metadata(&mut db, &header)?;
+    if let Some(index) = header.index(121)
+        && index > 0
+        && db
+            .record(index - 1, 16)
+            .is_ok_and(|b| b.as_slice() == b"BOUNDARY")
+        && let Ok(raw_kf8) = db.record(index, 16 << 20)
+        && let Ok(kf8_header) = Header::parse(raw_kf8)
+        && let Ok(kf8) = read_header_metadata(&mut db, &kf8_header)
+    {
+        let prefer_kf8 =
+            header.codec != encoding_rs::UTF_8 && kf8_header.codec == encoding_rs::UTF_8;
+        if (prefer_kf8 || primary.title.trim().is_empty()) && !kf8.title.trim().is_empty() {
+            primary.title = kf8.title;
+        }
+        if (prefer_kf8 || primary.authors.is_empty()) && !kf8.authors.is_empty() {
+            primary.authors = kf8.authors;
+            if kf8.author_sort.is_some() {
+                primary.author_sort = kf8.author_sort;
+            }
+        }
+        if (prefer_kf8 || primary.tags.is_empty()) && !kf8.tags.is_empty() {
+            primary.tags = kf8.tags;
+        }
+        if (prefer_kf8 || primary.languages.is_empty()) && !kf8.languages.is_empty() {
+            primary.languages = kf8.languages;
+        }
+        if (prefer_kf8 || primary.publisher.is_none()) && kf8.publisher.is_some() {
+            primary.publisher = kf8.publisher;
+        }
+        if (prefer_kf8 || primary.comments.is_none()) && kf8.comments.is_some() {
+            primary.comments = kf8.comments;
+        }
+        if (prefer_kf8 || primary.pubdate.is_none()) && kf8.pubdate.is_some() {
+            primary.pubdate = kf8.pubdate;
+        }
+        for (k, v) in kf8.identifiers {
+            if prefer_kf8 {
+                primary.identifiers.insert(k, v);
+            } else {
+                primary.identifiers.entry(k).or_insert(v);
+            }
+        }
+        if primary.cover.is_none() && kf8.cover.is_some() {
+            primary.cover = kf8.cover;
+        }
+    }
+    Ok(primary)
 }
 pub(crate) fn edit(
     path: &Path,

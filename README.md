@@ -18,7 +18,7 @@ cargo run --locked --manifest-path rust/desktop/Cargo.toml
 
 ## Capabilities and Scope
 
-- **Included:** Calibre-compatible SQLite libraries, metadata and cover editing, bulk editing, full-text search, format conversion (42 input / 29 output formats), PDF support, annotation import, online metadata/cover downloads, edition-verified metadata repair, Calibre template expressions, and USB/MTP/wireless/folder reader transfers.
+- **Included:** Calibre-compatible SQLite libraries, metadata and cover editing, bulk editing, full-text search, format conversion (47 input / 29 output formats), PDF support, annotation import, online metadata/cover downloads, edition-verified metadata repair, Calibre template expressions, and USB/MTP/wireless/folder reader transfers.
 - **Opening books:** Use **Open** to launch a book in your system's default reader.
 - **Out of scope:** Built-in ebook viewer, ebook editor, content server, CLI, news recipes, bookstore search, email delivery, social/AI features, Python templates, third-party plugins, Sony LRF, and Amazon Topaz.
 

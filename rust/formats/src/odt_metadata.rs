@@ -4,7 +4,7 @@ use crate::metadata::{BookMetadata, save_edited};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::Write,
+    io::{Read, Write},
     path::Path,
 };
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
@@ -69,11 +69,52 @@ fn iso639_3(lang: &str) -> String {
     code.split(['-', '_']).next().unwrap_or(&code).to_owned()
 }
 
+fn extract_cover(zip: &mut ZipArchive<File>) -> Option<Vec<u8>> {
+    const LIMIT: u64 = 32 << 20;
+    let mut candidates: Vec<(u8, String)> = (0..zip.len())
+        .filter_map(|i| {
+            let entry = zip.by_index(i).ok()?;
+            if entry.is_dir() || entry.size() > LIMIT {
+                return None;
+            }
+            let name = entry.name().ok()?.into_owned();
+            if name.starts_with("Pictures/") {
+                let rank = if name.to_ascii_lowercase().contains("cover") {
+                    0
+                } else {
+                    1
+                };
+                Some((rank, name))
+            } else if name == "Thumbnails/thumbnail.png" {
+                Some((2, name))
+            } else {
+                None
+            }
+        })
+        .collect();
+    candidates.sort();
+    for (_, name) in candidates {
+        if let Ok(file) = zip.by_name(&name) {
+            let mut bytes = Vec::new();
+            if file.take(LIMIT + 1).read_to_end(&mut bytes).is_ok()
+                && bytes.len() as u64 <= LIMIT
+                && image::guess_format(&bytes).is_ok()
+            {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut zip = ZipArchive::new(file).map_err(|e| e.to_string())?;
     if zip.index_for_name("meta.xml").is_none() {
-        return Ok(BookMetadata::default());
+        return Ok(BookMetadata {
+            cover: extract_cover(&mut zip),
+            ..Default::default()
+        });
     }
     let bytes = crate::metadata::entry(&mut zip, "meta.xml", 16 * 1024 * 1024)?;
     let raw = crate::decode_xml_text(&bytes, "meta.xml")?;
@@ -183,6 +224,7 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
             meta.rating = Some(v);
         }
     }
+    meta.cover = extract_cover(&mut zip);
     Ok(meta)
 }
 
