@@ -19,7 +19,7 @@
 
 Not supported: Sony LRF/LRX, Amazon Topaz (`tpz`/`azw1`), and Python news recipes.
 
-## Embedded Metadata (18 Extensions)
+## Embedded Metadata (20 Extensions)
 
 **Update metadata inside files** replaces the selected books’ writable files in the library. Back up any originals you want to keep. Conversions, **Save single format copy…**, and reader transfers apply metadata to a separate copy. The fields, custom columns, and cover art a copy can carry depend on the format. Bindery also reads standalone `metadata.opf` sidecars.
 
@@ -29,8 +29,8 @@ Not supported: Sony LRF/LRX, Amazon Topaz (`tpz`/`azw1`), and Python news recipe
 | **AZW3 / MOBI** | Updates Palm record directories, EXTH headers (preserving `mobi-asin` on ISBN edits), and cover/thumbnail records across MOBI6, KF8, and dual-format files. |
 | **KFX** | Losslessly reads and updates bibliographic entities (`title`, `authors`, `comments`, `publisher`, `pubdate`, `languages`, `ASIN`/`content_id`) and covers inside DRM-free KFX `CONT` containers while preserving body entities, symbol tables, and trailer hashes. DRM-protected containers are left untouched. |
 | **PDF** | Reads and writes the Info dictionary and XMP metadata (`<?xpacket?>`, `calibre:series`, `calibre:custom_metadata`) and extracts page-1 covers. |
-| **DOCX** | Updates Word document properties and package thumbnails without touching body content. |
-| **HTMLZ / TXTZ** | Updates the embedded OPF sidecar and cover inside the archive. |
+| **DOCX / DOCM** | Updates Word document properties and package thumbnails without touching body content. |
+| **HTMLZ / TXTZ / OEBZIP** | Updates the embedded OPF sidecar and cover inside the archive. |
 | **FB2 / FBZ** | Updates FictionBook metadata and embedded cover binary. |
 | **ODT / RTF / PDB** | Reads and writes native document metadata fields. |
 

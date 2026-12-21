@@ -961,9 +961,15 @@ pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
     if matches!(
         ext.as_str(),
         "mobi" | "azw" | "azw3" | "azw4" | "prc" | "pobi"
-    ) && let Ok(info) = super::kindle_metadata::read(path)
-    {
-        return Ok(info);
+    ) {
+        if let Ok(info) = super::kindle_metadata::read(path) {
+            return Ok(info);
+        }
+        if ext == "azw4"
+            && let Ok(info) = crate::pdf_metadata::read(path)
+        {
+            return Ok(info);
+        }
     }
     if matches!(ext.as_str(), "docx" | "docm") {
         return super::docx_metadata::read(path);

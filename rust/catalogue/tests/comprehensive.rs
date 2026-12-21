@@ -2392,7 +2392,7 @@ fn conversion_preserves_library_metadata_across_writable_formats_without_touchin
 
     for ext in [
         "epub", "kepub", "azw3", "mobi", "pdf", "docx", "fb2", "odt", "rtf", "pdb", "htmlz",
-        "txtz", "kfx",
+        "txtz", "oebzip", "kfx",
     ] {
         let dest = dir.path().join(format!("out.{ext}"));
         bindery_catalogue::conversion::convert(&lib, id, &src, &dest)
@@ -2414,7 +2414,7 @@ fn conversion_preserves_library_metadata_across_writable_formats_without_touchin
                 parsed.authors
             );
         }
-        if matches!(ext, "epub" | "kepub" | "htmlz" | "txtz") {
+        if matches!(ext, "epub" | "kepub" | "htmlz" | "txtz" | "oebzip") {
             assert_eq!(
                 parsed.series.as_deref(),
                 Some("Analytical Engines"),

@@ -817,8 +817,8 @@ pub fn convert_with_options(
 /// Formats with a native embedded metadata writer. Some device drivers (notably
 /// POBI) intentionally pass formats through when stock has no registered writer.
 pub const WRITABLE_METADATA: &[&str] = &[
-    "azw", "azw3", "azw4", "docx", "epub", "fb2", "fbz", "htmlz", "kepub", "kfx", "mobi", "odt",
-    "pdb", "pdf", "pobi", "prc", "rtf", "txtz",
+    "azw", "azw3", "azw4", "docm", "docx", "epub", "fb2", "fbz", "htmlz", "kepub", "kfx", "mobi",
+    "odt", "oebzip", "pdb", "pdf", "pobi", "prc", "rtf", "txtz",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -892,7 +892,7 @@ pub fn edit_library_metadata(
         fields.retain(|k, _| pdb_metadata::FIELDS.contains(&k.as_str()));
     } else if ext == "kfx" {
         fields.retain(|k, _| kfx_metadata::FIELDS.contains(&k.as_str()));
-    } else if ext == "docx" {
+    } else if matches!(ext.as_str(), "docx" | "docm") {
         fields.retain(|key, _| {
             matches!(
                 key.as_str(),
@@ -902,7 +902,7 @@ pub fn edit_library_metadata(
         if for_device {
             return docx_metadata::edit(path, &fields, None);
         }
-    } else if matches!(ext.as_str(), "epub" | "kepub" | "htmlz" | "txtz") {
+    } else if matches!(ext.as_str(), "epub" | "kepub" | "htmlz" | "txtz" | "oebzip") {
         fields.retain(|key, _| {
             matches!(
                 key.as_str(),
@@ -934,8 +934,8 @@ pub fn edit_metadata(
     cover: Option<Option<&[u8]>>,
 ) -> Result<(), String> {
     match format(path)?.as_str() {
-        "epub" | "kepub" | "htmlz" | "txtz" => edit_epub(path, fields, cover),
-        "docx" => docx_metadata::edit(path, fields, cover),
+        "epub" | "kepub" | "htmlz" | "txtz" | "oebzip" => edit_epub(path, fields, cover),
+        "docx" | "docm" => docx_metadata::edit(path, fields, cover),
         "fb2" | "fbz" => fb2_metadata::edit(path, fields, cover),
         "pdf" => pdf_metadata::edit(path, fields),
         "odt" => odt_metadata::edit(path, fields),

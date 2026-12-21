@@ -100,6 +100,8 @@ fn registries_exclude_legacy_lrf_topaz_and_include_pdf_and_are_sorted() {
     assert!(OUTPUT_FORMATS.windows(2).all(|w| w[0] < w[1]));
     assert!(WRITABLE_METADATA.windows(2).all(|w| w[0] < w[1]));
     assert!(WRITABLE_METADATA.contains(&"kfx"));
+    assert!(WRITABLE_METADATA.contains(&"docm"));
+    assert!(WRITABLE_METADATA.contains(&"oebzip"));
     for excluded in ["lrf", "lrx", "tpz", "azw1"] {
         assert!(!OUTPUT_FORMATS.contains(&excluded), "output {excluded}");
         assert!(!INPUT_FORMATS.contains(&excluded), "input {excluded}");
@@ -609,19 +611,29 @@ fn fbz_htmlz_and_txtz_embedded_metadata_roundtrip() {
     assert_eq!(fbz_meta.title, "FBZ Title");
     assert_eq!(fbz_meta.authors, vec!["Archive Author"]);
 
-    for (ext, title) in [("htmlz", "HTMLZ Title"), ("txtz", "TXTZ Title")] {
+    for (ext, title) in [
+        ("htmlz", "HTMLZ Title"),
+        ("txtz", "TXTZ Title"),
+        ("oebzip", "OEBZIP Title"),
+    ] {
         let out = dir.path().join(format!("book.{ext}"));
         convert(&src, &out).unwrap();
+        let cover = (ext == "oebzip").then(|| tiny_jpeg("OEB", "Author"));
         edit_library_metadata(
             &out,
             fields(&[("title", title), ("authors", "Archive Author")]),
-            None,
+            cover.as_deref().map(Some),
             MetadataTarget::Library,
         )
         .unwrap();
         let meta = read_metadata(&out).unwrap();
         assert_eq!(meta.title, title, "{ext}");
         assert_eq!(meta.authors, vec!["Archive Author"], "{ext}");
+        if let Some(expected) = cover.as_deref() {
+            assert_eq!(meta.cover.as_deref(), Some(expected), "{ext} cover");
+            edit_library_metadata(&out, fields(&[]), Some(None), MetadataTarget::Library).unwrap();
+            assert!(read_metadata(&out).unwrap().cover.is_none(), "{ext} remove");
+        }
     }
 }
 
@@ -1042,6 +1054,19 @@ fn azw4_embedded_pdf_unwraps_for_conversion_and_fts() {
         err.contains("encrypted"),
         "expected encrypted rejection: {err}"
     );
+
+    // Raw-PDF .azw4 falls back to pdf_metadata::read, matching open_azw4.
+    edit_metadata(
+        &pdf,
+        &fields(&[("title", "Raw Replica Title"), ("authors", "Ada Lovelace")]),
+        None,
+    )
+    .unwrap();
+    let raw_azw4 = dir.path().join("raw_pdf.azw4");
+    fs::copy(&pdf, &raw_azw4).unwrap();
+    let raw_meta = read_metadata(&raw_azw4).unwrap();
+    assert_eq!(raw_meta.title, "Raw Replica Title");
+    assert_eq!(raw_meta.authors, vec!["Ada Lovelace"]);
 }
 
 #[test]
@@ -1159,6 +1184,11 @@ fn docx_and_odt_extract_embedded_covers_and_input_aliases_work() {
     {
         let mut z = zip::ZipWriter::new(fs::File::create(&docx).unwrap());
         let o = zip::write::SimpleFileOptions::default();
+        z.start_file("[Content_Types].xml", o).unwrap();
+        z.write_all(
+            br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
+        )
+        .unwrap();
         z.start_file("_rels/.rels", o).unwrap();
         z.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#).unwrap();
         z.start_file("word/document.xml", o).unwrap();
@@ -1172,13 +1202,24 @@ fn docx_and_odt_extract_embedded_covers_and_input_aliases_work() {
     let docx_meta = read_metadata(&docx).unwrap();
     assert_eq!(docx_meta.cover.as_deref(), Some(cover.as_slice()));
 
-    // .docm alias reads metadata and converts cleanly.
+    // .docm alias reads metadata, edits metadata/cover in place, and converts cleanly.
     let docm = dir.path().join("macro.docm");
     fs::copy(&docx, &docm).unwrap();
     assert_eq!(
         read_metadata(&docm).unwrap().cover.as_deref(),
         Some(cover.as_slice())
     );
+    edit_library_metadata(
+        &docm,
+        fields(&[("title", "Macro Book"), ("authors", "Grace Hopper")]),
+        Some(Some(&other)),
+        MetadataTarget::Library,
+    )
+    .unwrap();
+    let docm_meta = read_metadata(&docm).unwrap();
+    assert_eq!(docm_meta.title, "Macro Book");
+    assert_eq!(docm_meta.authors, vec!["Grace Hopper"]);
+    assert_eq!(docm_meta.cover.as_deref(), Some(other.as_slice()));
     let docm_txt = dir.path().join("docm.txt");
     convert(&docm, &docm_txt).unwrap();
     assert!(

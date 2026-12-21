@@ -945,7 +945,7 @@ pub fn edit_epub(
     cover: Option<Option<&[u8]>>,
 ) -> Result<(), String> {
     let format = crate::format(path)?;
-    let extz = matches!(format.as_str(), "txtz" | "htmlz");
+    let extz = matches!(format.as_str(), "txtz" | "htmlz" | "oebzip");
     if !extz && !matches!(format.as_str(), "epub" | "kepub") {
         return Err("Embedded edits require EPUB or KEPUB.".into());
     }
@@ -985,8 +985,18 @@ pub fn edit_epub(
         })
         .ok_or("Missing EPUB metadata")?;
     let mut edits = fields::modify_fields(metadata, fields)?;
+    let has_epub_structure = doc
+        .root_element()
+        .children()
+        .any(|n| n.tag_name().name() == "metadata")
+        && doc
+            .root_element()
+            .children()
+            .any(|n| n.tag_name().name() == "manifest");
     let cover_update = match cover {
-        Some(value) if extz => extz_cover(&doc, &src, &mut archive, &package, value, &mut edits)?,
+        Some(value) if extz && !(format == "oebzip" && has_epub_structure) => {
+            extz_cover(&doc, &src, &mut archive, &package, value, &mut edits)?
+        }
         Some(value) => modify_cover(&doc, &src, &package, &mut archive, value, &mut edits)?,
         None => None,
     };
