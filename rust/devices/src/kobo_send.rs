@@ -9,15 +9,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
     #[serde(deserialize_with = "nullable_bool_true")]
     pub kepubify: bool,
     #[serde(deserialize_with = "nullable_text")]
     pub template_for_kepubify: String,
-    #[serde(deserialize_with = "nullable_bool_true")]
-    pub override_kobo_replace_existing: bool,
     #[serde(deserialize_with = "nullable_bool_false")]
     pub modify_css: bool,
     #[serde(deserialize_with = "nullable_bool_false")]
@@ -53,7 +51,6 @@ impl Default for Settings {
         Self {
             kepubify: true,
             template_for_kepubify: String::new(),
-            override_kobo_replace_existing: true,
             modify_css: false,
             affect_hyphenation: false,
             disable_hyphenation: false,

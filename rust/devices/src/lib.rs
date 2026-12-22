@@ -105,7 +105,7 @@ impl DeviceBook {
     }
 }
 
-pub static EXTENSIONS: LazyLock<Vec<String>> = LazyLock::new(|| {
+pub(crate) static EXTENSIONS: LazyLock<Vec<String>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../data/extensions.json")).expect("calibre format inventory")
 });
 pub static DRIVERS: LazyLock<Vec<Driver>> = LazyLock::new(|| {

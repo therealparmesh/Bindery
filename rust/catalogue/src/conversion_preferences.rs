@@ -238,10 +238,6 @@ impl Defaults {
         })
     }
 
-    pub fn pdf_page_size(&self) -> PdfPageSize {
-        self.pdf_output.page_size()
-    }
-
     /// Load Bindery's editable conversion preferences (`smarten_punctuation` and
     /// `pdf_page_size`) independently of `search_and_replace.py` so an invalid
     /// search/replace file never resets valid look-and-feel or PDF settings.
@@ -572,7 +568,7 @@ mod tests {
         assert_eq!(pdf_6x9["unit"], "inch");
         assert!(!pdf_6x9.contains_key("paper_size"));
         assert_eq!(
-            Defaults::load().unwrap().pdf_page_size(),
+            Defaults::load().unwrap().pdf_output.page_size(),
             PdfPageSize::Trade6x9
         );
 

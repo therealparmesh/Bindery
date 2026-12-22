@@ -95,14 +95,6 @@ pub fn filename_with_ext(s: &str, ext: &str) -> String {
         });
     format!("{}{v}.{ext}", if reserved { "_" } else { "" })
 }
-pub fn filename(s: &str) -> String {
-    if let Some((stem, ext)) = s.rsplit_once('.')
-        && super::supported(ext)
-    {
-        return filename_with_ext(stem, ext);
-    }
-    filename_with_ext(s, "epub")
-}
 pub(super) fn join(dir: &str, name: &str) -> String {
     format!("{}/{name}", dir.trim_end_matches('/'))
 }

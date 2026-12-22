@@ -1056,7 +1056,7 @@ impl State {
             Update::WirelessAutostart(desired) => self.apply_wireless_autostart(desired),
             Update::ReplaceDuplicateFormats(value) => {
                 if let Some(batch) = self.duplicate_review.as_mut() {
-                    batch.set_replace(value);
+                    batch.replace = value;
                 }
                 self.set_success(if value {
                     "Existing duplicate formats will be replaced."

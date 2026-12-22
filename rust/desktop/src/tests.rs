@@ -2970,13 +2970,7 @@ fn offloaded_clipboard_and_author_sort_guard() {
         rt.frame(0.5);
     };
 
-    // 1. Export preferences tab works inline in Tools even before opening a book.
-    rt.state.open_tools();
-    click(&mut rt, "prefs-export");
-    assert!(rt.find("prefs-export-card").is_some());
-    rt.state.tools_visible = false;
-
-    // 2. Copy cover to clipboard offloads decoding and copies via tx in poll_job.
+    // 1. Copy cover to clipboard offloads decoding and copies via tx in poll_job.
     rt.state.edit();
     click(&mut rt, "toggle-cover-tools");
     click(&mut rt, "copy-cover");
@@ -2997,7 +2991,7 @@ fn offloaded_clipboard_and_author_sort_guard() {
     assert!(copied);
     assert_eq!(rt.state.message, "Copied cover image to clipboard.");
 
-    // 3. AuthorSortComputed ignores stale results for a different book_id.
+    // 2. AuthorSortComputed ignores stale results for a different book_id.
     let before = rt
         .state
         .editor
@@ -3330,7 +3324,7 @@ fn pass3_audit_regressions() {
     discard_draft(&mut rt);
     assert!(rt.state.focused_inputs.is_empty());
 
-    // 5. trash-restore-all reports StatusLevel::Error when a trashed item fails to restore.
+    // 4. trash-restore-all reports StatusLevel::Error when a trashed item fails to restore.
     rt.state.open_tools();
     rt.state.tools.set_trash(vec![], vec![999_999]);
     rt.frame(0.5);
@@ -3749,11 +3743,7 @@ fn pass3a_wireless_autostart_background_loaders_filter_and_step_edit_guards() {
     assert!(s.message.contains("recent list"));
     s.devices.disconnect();
 
-    // 3. Update::ReplaceDuplicateFormats updates active duplicate review state cleanly.
-    s.apply_update(Ok(crate::Update::ReplaceDuplicateFormats(true)), None);
-    assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
-
-    // 4. Background trash_loader error must not clobber foreground saving_editor / pending_edit_book or busy label.
+    // 3. Background trash_loader error must not clobber foreground saving_editor / pending_edit_book or busy label.
     s.saving_editor = true;
     s.pending_edit_book = Some(1);
     s.busy = true;
@@ -3772,7 +3762,7 @@ fn pass3a_wireless_autostart_background_loaders_filter_and_step_edit_guards() {
     s.pending_edit_book = None;
     s.busy = false;
 
-    // 5. catalogue::filter() preserves Details state when selected book stays unchanged.
+    // 4. catalogue::filter() preserves Details state when selected book stays unchanged.
     s.details_description_expanded = true;
     s.details_tags_expanded = true;
     s.conversion_visible = true;
@@ -3894,7 +3884,7 @@ fn pass3b_tools_escape_categories_catalogue_and_devices_polish() {
     assert!(rt.find("wireless-network-settings").is_some());
     assert!(rt.find("wireless-bind").is_none());
     assert!(rt.find("advanced-device-settings").is_some());
-    assert!(rt.find("reading-app-usb-kindle").is_none());
+    assert!(rt.find("reading-app-usb/segment0").is_none());
     click(&mut rt, "wireless-network-settings");
     assert!(rt.find("wireless-bind").is_some());
     assert!(rt.find("wireless-port").is_some());
@@ -4377,7 +4367,7 @@ fn round4_tools_set_tab_clears_confirmations_and_escape_dismisses_sub_editors() 
     );
     assert!(rt.find("repair-key-cancel").is_none());
 
-    // 5. Back to maintenance returns via set_tab, and final Escape closes Tools.
+    // 4. Back to maintenance returns via set_tab, and final Escape closes Tools.
     click(&mut rt, "repair-close");
     assert!(rt.find("tools-tab-Library").is_some());
     rt.key(rune::Key::Escape.into());
@@ -4817,7 +4807,7 @@ fn round6_hidden_details_attachments_escape_and_format_switch() {
     let mut rt = rune::Runtime::new(
         State::default(),
         ui::view,
-        (1200., 800.),
+        (1200., 1200.),
         rune::Env::new(false, 1.),
     );
     rt.state.set_library(Library::open(&lib_path).unwrap());
@@ -4836,14 +4826,7 @@ fn round6_hidden_details_attachments_escape_and_format_switch() {
     assert!(!rt.state.convert_target_combo.is_open());
     assert!(!rt.state.has_focused_library_input());
 
-    // 2. When attachments is open (confirm=false), Escape closes attachments directly.
-    rt.invalidate();
-    rt.frame(0.5);
-    rt.key(rune::Key::Escape.into());
-    rt.frame(0.5);
-    assert!(rt.state.attachments.is_none());
-
-    // 3. toggle_details_pane hiding Details clears confirming_removal,
+    // 2. toggle_details_pane hiding Details clears confirming_removal,
     //    format_change, and attachments.confirm.
     let mut att = crate::attachments::Pane::default();
     att.confirm = true;
@@ -4864,7 +4847,7 @@ fn round6_hidden_details_attachments_escape_and_format_switch() {
         "hiding Details must clear armed attachments.confirm"
     );
 
-    // 4. Hidden Details sub-states must not swallow Escape when bulk_panel is open.
+    // 3. Hidden Details sub-states must not swallow Escape when bulk_panel is open.
     if let Some(a) = rt.state.attachments.as_mut() {
         a.confirm = true;
     }
@@ -4879,7 +4862,8 @@ fn round6_hidden_details_attachments_escape_and_format_switch() {
         "hidden Details sub-state must not swallow Escape meant for visible bulk_panel"
     );
 
-    // 5. Switching detail-formats to a non-convertible format closes convert_target_combo.
+    // 4. Clicking detail-formats dismisses an open convert_target_combo, and switching
+    //    to a non-convertible format hides the conversion target combobox and shows the note.
     let djvu = dir.path().join("extra.djvu");
     fs::write(&djvu, b"AT&TFORM").unwrap();
     bindery_catalogue::attach_format(&lib_path, book_id, &djvu, true).unwrap();
@@ -4896,33 +4880,32 @@ fn round6_hidden_details_attachments_escape_and_format_switch() {
     let conv_idx = 1 - non_conv_idx;
     rt.state.format = conv_idx;
     rt.state.conversion_visible = true;
+    rt.state
+        .convert_target_combo
+        .step(rune_kit::ComboboxEvent::Toggle { current: None });
+    assert!(rt.state.convert_target_combo.is_open());
     rt.invalidate();
     rt.frame(0.5);
 
-    let fmt_rect = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("detail-formats"))
-        .expect("detail-formats segmented control")
-        .rect;
-    let fx = fmt_rect[0] + fmt_rect[2] * (non_conv_idx as f32 + 0.5) / 2.0;
-    let fy = fmt_rect[1] + fmt_rect[3] * 0.5;
+    let seg_key = format!("detail-formats/segments/#0/segment{non_conv_idx}");
+    let (fx, fy) = rt.find(&seg_key).expect("non-convertible format segment");
     rt.pointer_down(fx, fy);
     rt.pointer_up(fx, fy);
     rt.frame(0.5);
-    assert_eq!(rt.state.format, non_conv_idx);
+    assert!(!rt.state.busy, "click must not pick a combobox option");
     assert!(
         !rt.state.convert_target_combo.is_open(),
-        "switching to non-convertible format must close convert_target_combo"
+        "clicking detail-formats must dismiss open convert_target_combo"
     );
-
-    rt.state.saved_searches_open = true;
-    rt.invalidate();
-    rt.frame(0.5);
-    rt.key(rune::Key::Escape.into());
-    rt.frame(0.5);
-    assert!(!rt.state.saved_searches_open);
-    assert!(!rt.state.conversion_visible);
+    if rt.state.format != non_conv_idx {
+        let (fx, fy) = rt.find(&seg_key).expect("non-convertible format segment");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(0.5);
+    }
+    assert_eq!(rt.state.format, non_conv_idx);
+    assert!(rt.find("convert-target-trigger").is_none());
+    assert!(rt.find("convert-disabled-note").is_some());
 }
 
 #[test]
@@ -5177,7 +5160,9 @@ fn round7_async_preference_save_updates_state_and_wireless_autostart() {
     drain_job(&mut s);
     s.devices.disconnect();
 
+    s.duplicate_review = Some(crate::duplicates::Batch::default());
     s.apply_update(Ok(crate::Update::ReplaceDuplicateFormats(true)), None);
+    assert!(s.duplicate_review.as_ref().unwrap().replace);
     assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
 }
 

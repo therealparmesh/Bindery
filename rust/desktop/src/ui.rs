@@ -9,10 +9,10 @@ use rune_kit::{
 
 pub(crate) use crate::theme::{
     BadgeTone, badge, button, card, danger_button, elevated_card, field_label, filled_button,
-    heading, headline, muted, section, segmented_control, segmented_tabs, status_banner,
-    text_field, text_input_control, title_sm, tonal_button, top_bar,
+    heading, headline, muted, section, segmented_control, segmented_tabs, text_field,
+    text_input_control, title_sm, tonal_button, top_bar,
 };
-use crate::theme::{display, surface_card};
+use crate::theme::{display, status_banner, surface_card};
 
 fn mount_overlays(
     s: &State,

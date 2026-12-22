@@ -1422,7 +1422,6 @@ pub fn is_undefined_datetime(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("none")
-        || trimmed.starts_with("0101-01-01")
         || trimmed.starts_with("0101-")
         || trimmed == "0101"
     {

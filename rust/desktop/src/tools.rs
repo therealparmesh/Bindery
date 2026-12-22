@@ -171,11 +171,7 @@ impl State {
     }
 
     fn set_tools_tab(&mut self, tab: Tab) {
-        if matches!(
-            tab,
-            Tab::AddingPrefs | Tab::ConversionPrefs | Tab::MetadataPrefs | Tab::ExportPrefs
-        ) && !self.tools.prefs.loaded
-        {
+        if is_global_pref_tab(&tab) && !self.tools.prefs.loaded {
             self.reload_prefs();
         }
         self.tools.set_tab(tab);

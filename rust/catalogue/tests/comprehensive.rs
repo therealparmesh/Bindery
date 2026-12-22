@@ -716,19 +716,11 @@ fn data_files_crud_export_and_path_traversal_rejection() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "notes/map.txt");
 
-    let mut read_back = Vec::new();
-    data.get("notes/map.txt", &mut read_back).unwrap();
-    assert_eq!(read_back, b"hello notes");
-
     data.rename("notes/map.txt", "notes/chart.txt", false)
         .unwrap();
-    let export_dir = dir.path().join("exported_data");
-    fs::create_dir_all(&export_dir).unwrap();
-    data.export(&export_dir).unwrap();
-    assert_eq!(
-        fs::read(export_dir.join("data/notes/chart.txt")).unwrap(),
-        b"hello notes"
-    );
+    let saved_copy = dir.path().join("chart-copy.txt");
+    data.save("notes/chart.txt", &saved_copy, false).unwrap();
+    assert_eq!(fs::read(&saved_copy).unwrap(), b"hello notes");
 
     data.remove("notes/chart.txt", true).unwrap();
     assert!(data.list().unwrap().is_empty());
@@ -750,14 +742,16 @@ fn export_save_book_and_plugboard_roundtrip() {
     );
     let existing = plugboard::for_library(&lib).unwrap();
     assert!(existing.is_object());
-    plugboard::save(
-        &lib,
-        "epub",
-        "save_to_disk",
-        &Value::Null,
-        vec![("{series} - {title}".into(), "title".into())],
+    let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO preferences(key,val) VALUES('plugboards',?)",
+        [
+            serde_json::json!({"epub": {"save_to_disk": [["{series} - {title}", "title"]]}})
+                .to_string(),
+        ],
     )
     .unwrap();
+    drop(db);
     let updated = plugboard::for_library(&lib).unwrap();
     let book_meta = metadata(&lib, id).unwrap();
     let transformed =
@@ -5091,30 +5085,4 @@ fn saving_an_attachment_cannot_change_the_library_through_a_file_or_link() {
         );
         assert!(!lib.join("leak.txt").exists());
     }
-}
-
-#[test]
-fn standalone_attachment_export_checks_the_entire_set_before_replacing_files() {
-    let (dir, lib) = new_library();
-    let id = add_txt(
-        &lib,
-        dir.path(),
-        "book.txt",
-        "book",
-        import("Test", &["A"], &[]),
-    );
-    let data = data_files::BookData::open(&lib, id).unwrap();
-    data.add("a.txt", &b"new"[..], false).unwrap();
-    data.add("z.txt", &b"attachment"[..], false).unwrap();
-    let out = dir.path().join("copies");
-    fs::create_dir_all(out.join("data/z.txt")).unwrap();
-    fs::write(out.join("data/a.txt"), "original").unwrap();
-    assert!(data.export(&out).is_err());
-    assert_eq!(fs::read(out.join("data/a.txt")).unwrap(), b"original");
-    assert!(data.export(&lib).is_err());
-    assert!(!lib.join("data").exists());
-    fs::remove_dir(out.join("data/z.txt")).unwrap();
-    data.export(&out).unwrap();
-    assert_eq!(fs::read(out.join("data/a.txt")).unwrap(), b"new");
-    assert_eq!(fs::read(out.join("data/z.txt")).unwrap(), b"attachment");
 }

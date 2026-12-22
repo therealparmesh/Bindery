@@ -558,14 +558,6 @@ fn export_directory(path: &Path, library: Option<&Path>) -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub(crate) fn save_attachments(data: &BookData, library: &Path, out: &Path) -> Result<()> {
-    let dir = export_directory(out, Some(library))?;
-    let folder = transaction::Folder::open(&dir, library)?;
-    let stage = tempfile::tempdir_in(&dir)?;
-    data.stage(stage.path())?;
-    folder.publish(stage, &mut BTreeSet::new())
-}
-
 #[derive(Default)]
 pub struct SaveReport {
     pub saved: usize,

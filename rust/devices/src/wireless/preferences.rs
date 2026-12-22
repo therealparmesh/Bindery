@@ -2,7 +2,7 @@
 use crate::folder;
 use std::io;
 pub const FILE: &str = "device_drivers_SMART_DEVICE_APP.py.json";
-pub const IGNORE_FREE_SPACE: usize = 17;
+pub(super) const IGNORE_FREE_SPACE: usize = 17;
 
 fn edit_extra_customization(
     min_index: usize,

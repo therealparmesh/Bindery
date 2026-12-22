@@ -867,9 +867,6 @@ impl State {
         }
         Ok(())
     }
-    pub fn open_device_folder(tx: &mut Tx) {
-        Self::open_mounted(None, tx);
-    }
     fn open_mounted(model: Option<Mounted>, tx: &mut Tx) {
         tx.open_folder(
             dialog("Connected reader storage"),
@@ -2000,7 +1997,7 @@ fn folder_card(s: &State, p: Palette) -> El {
             "Connect folder…",
             p,
             !s.busy,
-            |_, tx| State::open_device_folder(tx),
+            |_, tx| State::open_mounted(None, tx),
         )));
     let Some(folder) = &d.folder else {
         return card_el;

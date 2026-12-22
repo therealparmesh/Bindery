@@ -296,7 +296,7 @@ fn nullable_letterbox_color<'de, D: serde::Deserializer<'de>>(
 }
 
 /// Cover upload preferences stored in the Kobo and KoboTouch driver configuration files.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     #[serde(deserialize_with = "crate::folder::nullable_bool_false")]
@@ -352,11 +352,6 @@ impl Preferences {
             legacy,
         ))
     }
-    pub fn save(&self, legacy: bool) -> std::io::Result<()> {
-        crate::folder::edit_config_json(Self::filename(legacy), |object| {
-            self.update(object, legacy)
-        })
-    }
     fn ensure_legacy_options(
         object: &mut serde_json::Map<String, Value>,
     ) -> std::io::Result<&mut Vec<Value>> {
@@ -389,30 +384,6 @@ impl Preferences {
             }
             Ok(())
         })
-    }
-
-    fn update(
-        &self,
-        object: &mut serde_json::Map<String, Value>,
-        legacy: bool,
-    ) -> std::io::Result<()> {
-        use std::io::Error;
-        if legacy {
-            let arr = Self::ensure_legacy_options(object)?;
-            arr[1] = self.upload_covers.into();
-            arr[2] = self.upload_grayscale.into();
-        } else {
-            let c = &self.letterbox_fs_covers_color;
-            if c.len() != 7 || !c.starts_with('#') || !c[1..].bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                return Err(Error::other("Enter a letterbox color such as #000000"));
-            }
-            let Value::Object(fields) = serde_json::to_value(self)? else {
-                unreachable!()
-            };
-            object.extend(fields);
-        }
-        Ok(())
     }
 }
 
@@ -616,28 +587,23 @@ pub(crate) fn write(
 mod tests {
     use super::*;
     #[test]
-    fn settings_round_trip_preserves_unrelated_driver_settings() {
-        use serde_json::json;
-        for legacy in [false, true] {
-            let mut settings = json!({"save_template":"Existing template","extra_customization":["tags",true,true,false,false,true,false,"custom"]});
-            let mut p = Preferences::from_config(&settings, legacy);
-            assert_eq!(p.upload_covers, legacy);
-            p.upload_covers = true;
-            p.upload_grayscale = false;
-            p.keep_cover_aspect = true;
-            p.letterbox_fs_covers_color = "#3f2233".into();
-            p.update(settings.as_object_mut().unwrap(), legacy).unwrap();
-            let loaded = Preferences::from_config(&settings, legacy);
-            assert!(loaded.upload_covers);
-            assert!(!loaded.upload_grayscale);
-            assert_eq!(settings["save_template"], "Existing template");
-            assert_eq!(settings["extra_customization"][7], "custom");
-            if !legacy {
-                assert!(loaded.keep_cover_aspect);
-                assert_eq!(loaded.letterbox_fs_covers_color, "#3f2233");
-                assert_eq!(settings["extra_customization"][2], true);
-            }
-        }
+    fn ensure_legacy_options_normalizes_null_and_preserves_extra_entries() {
+        let mut obj = serde_json::Map::from_iter([(
+            "extra_customization".to_owned(),
+            serde_json::Value::Null,
+        )]);
+        Preferences::ensure_legacy_options(&mut obj).unwrap()[1] = false.into();
+        let arr = obj["extra_customization"].as_array().unwrap();
+        assert_eq!(arr[1], serde_json::json!(false));
+        assert_eq!(arr[2], serde_json::json!(true));
+
+        let mut custom = serde_json::Map::from_iter([(
+            "extra_customization".to_owned(),
+            serde_json::json!(["tags", true, true, false, false, true, false, "custom"]),
+        )]);
+        Preferences::ensure_legacy_options(&mut custom).unwrap()[1] = false.into();
+        assert_eq!(custom["extra_customization"][1], false);
+        assert_eq!(custom["extra_customization"][7], "custom");
     }
     #[test]
     fn card_uses_only_the_unique_main_on_its_own_usb_reader() {
@@ -729,22 +695,5 @@ mod tests {
             .unwrap();
         }
         assert_eq!(fs::read_dir(&legacy_images).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn legacy_preferences_update_normalizes_null_extra_customization() {
-        let mut obj = serde_json::Map::from_iter([(
-            "extra_customization".to_owned(),
-            serde_json::Value::Null,
-        )]);
-        let prefs = Preferences {
-            upload_covers: false,
-            upload_grayscale: true,
-            ..Preferences::default()
-        };
-        prefs.update(&mut obj, true).unwrap();
-        let arr = obj["extra_customization"].as_array().unwrap();
-        assert_eq!(arr[1], serde_json::json!(false));
-        assert_eq!(arr[2], serde_json::json!(true));
     }
 }

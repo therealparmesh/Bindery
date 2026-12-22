@@ -156,10 +156,6 @@ fn is_removed(raw_data: &Value) -> bool {
 /// Parse a timestamp string (RFC 3339, SQLite/KOReader, or Kindle date/datetime)
 /// into a finite, representable UTC epoch timestamp in seconds.
 pub fn parse_timestamp_str(raw: &str) -> Option<f64> {
-    parse_timestamp_str_epoch(raw)
-}
-
-fn parse_timestamp_str_epoch(raw: &str) -> Option<f64> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
@@ -211,7 +207,7 @@ fn parse_timestamp_epoch(value: &Value) -> Option<f64> {
     if let Some(n) = value.as_f64().and_then(valid_epoch) {
         return Some(n);
     }
-    parse_timestamp_str_epoch(value.as_str()?)
+    parse_timestamp_str(value.as_str()?)
 }
 
 fn build_searchable_text(text: &str, notes: &str, title: &str) -> String {
@@ -1140,10 +1136,7 @@ fn import_extracted(
             );
             (title, sid)
         };
-        let timestamp = item
-            .timestamp
-            .as_deref()
-            .and_then(parse_timestamp_str_epoch);
+        let timestamp = item.timestamp.as_deref().and_then(parse_timestamp_str);
         batch.push(NewAnnotation {
             book_id,
             format: format.to_owned(),

@@ -1012,7 +1012,6 @@ impl Profile {
             config: self.config.clone(),
             format_map: self.formats_from(&settings),
             save_template: self.send_template(&settings),
-            read_metadata: self.read_metadata(&settings),
             use_subdirs: self.supports_subdirs
                 && settings["use_subdirs"].as_bool().unwrap_or(self.subdirs),
             supports_subdirs: self.supports_subdirs,
@@ -2562,7 +2561,6 @@ pub struct DriverPreferences {
     pub config: String,
     pub format_map: Vec<String>,
     pub save_template: String,
-    pub read_metadata: bool,
     pub use_subdirs: bool,
     pub supports_subdirs: bool,
 }
@@ -2923,7 +2921,6 @@ mod driver_prefs_tests {
         assert_eq!(profile.config, "FOLDER_DEVICE_FOR_CONFIG");
         let mut prefs = profile.driver_preferences().unwrap();
         assert!(!prefs.use_subdirs);
-        assert!(!prefs.read_metadata);
         prefs.format_map = vec!["EPUB".into(), "azw3".into(), "epub".into()];
         prefs.save_template = "{authors}/{title}".into();
         prefs.use_subdirs = true;
@@ -2932,9 +2929,7 @@ mod driver_prefs_tests {
         let reloaded = profile.driver_preferences().unwrap();
         assert_eq!(reloaded.format_map, vec!["epub", "azw3"]);
         assert_eq!(reloaded.save_template, "{authors}/{title}");
-        // Saving updated use_subdirs takes effect while read_metadata remains untouched.
         assert!(reloaded.use_subdirs);
-        assert!(!reloaded.read_metadata);
         // Saving a flat template with use_subdirs = false disables subdirs cleanly.
         prefs.save_template = "{title} - {authors}".into();
         prefs.use_subdirs = false;

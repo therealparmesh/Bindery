@@ -798,13 +798,11 @@ fn xteink_supports_txt_and_replaces_modified_file_cleanly() {
         return;
     }
 
-    assert_eq!(xteink::filename("Notes.txt"), "Notes.txt");
-    assert_eq!(xteink::filename("Book.epub"), "Book.epub");
+    assert_eq!(xteink::filename_with_ext("My.Notes", "txt"), "My.Notes.txt");
     assert_eq!(
-        xteink::filename("Title: With/Slash"),
+        xteink::filename_with_ext("Title: With/Slash", "epub"),
         "Title_ With_Slash.epub"
     );
-    assert_eq!(xteink::filename_with_ext("My.Notes", "txt"), "My.Notes.txt");
 
     // Mock XTEINK X4 HTTP server
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

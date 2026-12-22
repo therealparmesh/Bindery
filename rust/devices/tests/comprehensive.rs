@@ -129,10 +129,6 @@ fn xteink_split_file_and_folder_path_validate_and_reject_traversal() {
     assert_eq!(xteink::folder_path("/Books/").unwrap(), "/Books");
     assert_eq!(xteink::folder_path("/").unwrap(), "/");
     assert!(xteink::folder_path("/Books/../secret").is_err());
-
-    let leaf = xteink::filename("Title: With/Slash");
-    assert!(leaf.ends_with(".epub"), "{leaf}");
-    assert!(!leaf.contains('/'), "{leaf}");
 }
 
 #[test]
@@ -504,18 +500,23 @@ fn kobo_shelves_retries_transient_sqlite_lock_instead_of_failing_busy() {
     holder.join().unwrap();
 }
 
+fn seed_plugboards(lib: &std::path::Path, boards: serde_json::Value) {
+    let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO preferences(key,val) VALUES('plugboards',?)",
+        [boards.to_string()],
+    )
+    .unwrap();
+}
+
 #[test]
 fn parity_plugboard_metadata_cache_shorten_and_kobo_db_visibility() {
     // 1. Plugboards propagate into `.metadata.calibre` on folder send
     let (dir, lib, id) = setup_library();
-    bindery_catalogue::plugboard::save(
+    seed_plugboards(
         &lib,
-        "any format",
-        "FOLDER_DEVICE",
-        &serde_json::Value::Null,
-        vec![("PB: {title}".into(), "title".into())],
-    )
-    .unwrap();
+        serde_json::json!({"any format": {"FOLDER_DEVICE": [["PB: {title}", "title"]]}}),
+    );
     let device = dir.path().join("Reader");
     fs::create_dir_all(&device).unwrap();
     let sent = send_to_folder(&device, &lib, id).unwrap();
@@ -530,7 +531,6 @@ fn parity_plugboard_metadata_cache_shorten_and_kobo_db_visibility() {
     let short = folder::shorten_components_to(120, &parts, true);
     assert!(short.iter().all(|p| !p.is_empty()), "{short:?}");
     assert!(short.last().unwrap().ends_with(".kepub.epub"), "{short:?}");
-    assert_eq!(folder::sanitize_windows_reserved("CON"), "CON_");
 
     // 3. Kobo DB version 65 with NULL ___ExpirationStatus keeps sideloaded books visible
     let kobo = dir.path().join("Kobo65");
@@ -853,22 +853,13 @@ fn reserved_names_kepub_scan_covers_truncated_mobi_and_kobo_nulls() {
     );
 
     // 9. KoboTouch plugboard selection falls back to epub when kepub plugboard is for another device
-    bindery_catalogue::plugboard::save(
+    seed_plugboards(
         &lib,
-        "kepub",
-        "OTHER_DEVICE",
-        &serde_json::Value::Null,
-        vec![("OTHER: {title}".into(), "title".into())],
-    )
-    .unwrap();
-    bindery_catalogue::plugboard::save(
-        &lib,
-        "epub",
-        "KOBOTOUCH",
-        &serde_json::Value::Null,
-        vec![("EPUB_PB: {title}".into(), "title".into())],
-    )
-    .unwrap();
+        serde_json::json!({
+            "kepub": {"OTHER_DEVICE": [["OTHER: {title}", "title"]]},
+            "epub": {"KOBOTOUCH": [["EPUB_PB: {title}", "title"]]}
+        }),
+    );
     let kobo_pb_dev = dir.path().join("KoboPlugboard");
     fs::create_dir_all(&kobo_pb_dev).unwrap();
     let sent_kobo =
@@ -886,22 +877,13 @@ fn reserved_names_kepub_scan_covers_truncated_mobi_and_kobo_nulls() {
     assert_eq!(refreshed[0].title, "EPUB_PB: Azbooka Tale");
 
     // 10. Folder Device plugboard exact-format FOLDER_DEVICE beats any-format FOLDER_DEVICE_FOR_CONFIG
-    bindery_catalogue::plugboard::save(
+    seed_plugboards(
         &lib,
-        "any format",
-        "FOLDER_DEVICE_FOR_CONFIG",
-        &serde_json::Value::Null,
-        vec![("ANY_CFG: {title}".into(), "title".into())],
-    )
-    .unwrap();
-    bindery_catalogue::plugboard::save(
-        &lib,
-        "epub",
-        "FOLDER_DEVICE",
-        &serde_json::Value::Null,
-        vec![("EXACT_FOLDER: {title}".into(), "title".into())],
-    )
-    .unwrap();
+        serde_json::json!({
+            "any format": {"FOLDER_DEVICE_FOR_CONFIG": [["ANY_CFG: {title}", "title"]]},
+            "epub": {"FOLDER_DEVICE": [["EXACT_FOLDER: {title}", "title"]]}
+        }),
+    );
     let folder_pb_dev = dir.path().join("FolderPlugboard");
     fs::create_dir_all(&folder_pb_dev).unwrap();
     let sent_folder = folder::send_to_folder(&folder_pb_dev, &lib, az_id).unwrap();

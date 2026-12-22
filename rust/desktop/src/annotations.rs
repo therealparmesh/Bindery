@@ -826,15 +826,13 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
         && edit_id == id
     {
         let kit = theme::kit_ref(p);
-        let key = format!("ann-edit-note-{id}");
-        let note_area = rune_kit::TextArea::new(edit_te)
-            .width(None)
-            .rows(3)
-            .caret_color(p.primary)
-            .label("Edit note")
-            .placeholder("Write a note…")
-            .disabled(!ready)
-            .on_edit(|s: &mut State| {
+        let note_area = theme::prose_field(
+            edit_te,
+            format!("ann-edit-note-{id}"),
+            "Edit note",
+            p,
+            ready,
+            |s: &mut State| {
                 if let Some(a) = s.annotations.as_mut()
                     && let Some((_, te)) = a.editing.as_mut()
                 {
@@ -842,9 +840,8 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
                 } else {
                     &mut s.scratch_edit
                 }
-            })
-            .build(kit)
-            .key(key);
+            },
+        );
         item_card
             .child(Field::new().label("Note").control(note_area).build(kit))
             .child(

@@ -270,82 +270,6 @@ fn is_multiple_value(v: &Value) -> bool {
     }
 }
 
-pub const DESTINATIONS: &[&str] = &[
-    "authors",
-    "author_sort",
-    "language",
-    "pubdate",
-    "publisher",
-    "series",
-    "series_index",
-    "tags",
-    "title",
-    "title_sort",
-    "comments",
-];
-
-fn is_valid_destination(field: &str) -> bool {
-    if DESTINATIONS.contains(&field) {
-        return true;
-    }
-    if let Some(label) = field.strip_prefix('#') {
-        let mut chars = label.chars();
-        return chars.next().is_some_and(|c| c.is_lowercase())
-            && chars.all(|c| c.is_lowercase() || c.is_numeric() || c == '_');
-    }
-    false
-}
-
-/// Only replace the selected combination of format and reader. Retain concurrent edits to other combinations.
-pub fn save(
-    root: &Path,
-    format: &str,
-    device: &str,
-    expected: &Value,
-    rules: Vec<(String, String)>,
-) -> Result<()> {
-    if format.is_empty() || device.is_empty() {
-        return Err("Choose a format and a destination".into());
-    }
-    if rules
-        .iter()
-        .any(|(s, field)| s.trim().is_empty() || !is_valid_destination(field))
-    {
-        return Err(format!(
-            "Enter a template and a destination field ({}, or #custom)",
-            DESTINATIONS.join(", ")
-        )
-        .into());
-    }
-    crate::journal::recover(root)?;
-    let _lock = crate::journal::LibraryLock::take(root)?;
-    let mut db = crate::connect(root)?;
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let mut all = read(&tx)?;
-    if &all[format][device] != expected {
-        return Err("These rules changed in another window. Reopen them before saving.".into());
-    }
-    if rules.is_empty() {
-        if let Some(devices) = all[format].as_object_mut() {
-            devices.remove(device);
-            if devices.is_empty()
-                && let Some(map) = all.as_object_mut()
-            {
-                map.remove(format);
-            }
-        }
-    } else {
-        all[format][device] = json!(rules);
-    }
-    tx.execute(
-        "INSERT OR REPLACE INTO preferences(key,val) VALUES('plugboards',?)",
-        [serde_json::to_string(&all)?],
-    )?;
-    tx.commit()?;
-    crate::recovery::backup_settings(&db, root)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,39 +281,6 @@ mod tests {
         device: &str,
     ) -> Result<Cow<'a, Value>> {
         apply_with_stored(book, boards, format, device, None)
-    }
-    #[test]
-    fn saving_rules_merges_other_destinations_and_detects_stale_edits() {
-        let root = tempfile::tempdir().unwrap();
-        crate::create(root.path()).unwrap();
-        let title = vec![("{series} {title}".to_owned(), "title".to_owned())];
-        save(
-            root.path(),
-            "epub",
-            "FOLDER_DEVICE",
-            &Value::Null,
-            title.clone(),
-        )
-        .unwrap();
-        save(
-            root.path(),
-            "epub",
-            "save_to_disk",
-            &Value::Null,
-            title.clone(),
-        )
-        .unwrap();
-        assert!(save(root.path(), "epub", "FOLDER_DEVICE", &Value::Null, vec![]).is_err());
-        let expected = json!(title);
-        save(root.path(), "epub", "FOLDER_DEVICE", &expected, vec![]).unwrap();
-        let remaining = for_library(root.path()).unwrap();
-        assert_eq!(remaining, json!({"epub":{"save_to_disk":expected}}));
-        // Auto-synced metadata_db_prefs_backup.json reflects the committed plugboards.
-        let backup: Value = serde_json::from_slice(
-            &std::fs::read(root.path().join("metadata_db_prefs_backup.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(backup["plugboards"], remaining);
     }
 
     #[test]
@@ -421,38 +312,16 @@ mod tests {
     }
 
     #[test]
-    fn save_accepts_pubdate_and_custom_columns_and_apply_splits_multiple_custom() {
-        let root = tempfile::tempdir().unwrap();
-        crate::create(root.path()).unwrap();
-        let rules = vec![
-            ("{pubdate}".to_owned(), "pubdate".to_owned()),
-            ("Sci-Fi, Classic".to_owned(), "#genres".to_owned()),
-            ("Alice & Bob && Co".to_owned(), "#editors".to_owned()),
-        ];
-        save(root.path(), "epub", "any device", &Value::Null, rules).unwrap();
-        // Invalid custom destination names are still rejected.
-        assert!(
-            save(
-                root.path(),
-                "epub",
-                "other",
-                &Value::Null,
-                vec![("{title}".into(), "#Bad-Name".into())]
-            )
-            .is_err()
-        );
-        assert!(
-            save(
-                root.path(),
-                "epub",
-                "other",
-                &Value::Null,
-                vec![("{title}".into(), "#".into())]
-            )
-            .is_err()
-        );
-
-        let boards = for_library(root.path()).unwrap();
+    fn apply_handles_pubdate_and_splits_multiple_custom_columns() {
+        let boards = json!({
+            "epub": {
+                "any device": [
+                    ["{pubdate}", "pubdate"],
+                    ["Sci-Fi, Classic", "#genres"],
+                    ["Alice & Bob && Co", "#editors"]
+                ]
+            }
+        });
         let book = json!({
             "title": "Dune",
             "pubdate": "1965-08-01",

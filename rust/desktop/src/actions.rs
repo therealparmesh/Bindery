@@ -112,22 +112,14 @@ fn validated_library_entry(root: &Path, path: &Path, want_dir: bool) -> Result<s
     Ok(target)
 }
 
-pub fn validated_library_file(root: &Path, path: &Path) -> Result<std::path::PathBuf> {
-    validated_library_entry(root, path, false)
-}
-
-pub fn validated_library_dir(root: &Path, dir: &Path) -> Result<std::path::PathBuf> {
-    validated_library_entry(root, dir, true)
-}
-
 pub fn open_with_system(root: &Path, path: &Path, tx: &mut rune::Tx) -> Result<()> {
-    let target = validated_library_file(root, path)?;
+    let target = validated_library_entry(root, path, false)?;
     tx.open_path(&target)
         .map_err(|e| format!("Could not open book in default reader app: {e}"))
 }
 
 pub fn open_folder_with_system(root: &Path, dir: &Path, tx: &mut rune::Tx) -> Result<()> {
-    let target = validated_library_dir(root, dir)?;
+    let target = validated_library_entry(root, dir, true)?;
     tx.reveal_path(&target)
         .map_err(|e| format!("Could not reveal book folder: {e}"))
 }

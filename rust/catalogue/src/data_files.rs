@@ -4,20 +4,17 @@ use crate::{
     journal::{LibraryLock, path_inside},
 };
 use rusqlite::OptionalExtension;
-use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs,
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
 };
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Debug)]
 pub struct Entry {
     pub name: String,
     pub size: u64,
-    pub mtime: f64,
 }
 
 /// Hold the library's existing file-operation lock while finding the book and changing its files.
@@ -125,23 +122,13 @@ impl BookData {
         }
         Ok(p)
     }
-    pub fn add(&self, name: &str, data: impl Read, replace: bool) -> Result<()> {
-        if self.attach(name, data, replace)? {
-            return Ok(());
-        }
-        Err(format!("Cannot add data file (it may already exist): {name}").into())
-    }
-    pub fn attach(&self, name: &str, mut data: impl Read, replace: bool) -> Result<bool> {
+    pub fn add(&self, name: &str, mut data: impl Read, replace: bool) -> Result<()> {
         let dest = self.destination(name)?;
         if !replace && dest.try_exists()? {
-            return Ok(false);
+            return Err(format!("Cannot add data file (it may already exist): {name}").into());
         }
         fs::create_dir_all(dest.parent().ok_or("Missing parent directory")?)?;
         save_to(&mut data, &dest, replace)?;
-        Ok(true)
-    }
-    pub fn get(&self, name: &str, mut out: impl Write) -> Result<()> {
-        io::copy(&mut fs::File::open(self.existing(name)?)?, &mut out)?;
         Ok(())
     }
     pub fn save(&self, name: &str, dest: &Path, replace: bool) -> Result<()> {
@@ -228,14 +215,9 @@ fn scan(
                 .map(|s| s.to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/");
-            let mtime = match stat.modified()?.duration_since(UNIX_EPOCH) {
-                Ok(v) => v.as_secs_f64(),
-                Err(e) => -e.duration().as_secs_f64(),
-            };
             out.push(Entry {
                 name,
                 size: stat.len(),
-                mtime,
             });
         }
     }
@@ -260,9 +242,6 @@ fn export_file(dir: &Path, rel: &str, mut reader: impl Read) -> Result<()> {
     save_to(&mut reader, &dest, true)
 }
 impl BookData {
-    pub fn export(&self, dir: &Path) -> Result<()> {
-        crate::export::save_attachments(self, &self.library, dir)
-    }
     pub(crate) fn stage(&self, dir: &Path) -> Result<()> {
         for item in self.list()? {
             let source = fs::File::open(self.existing(&item.name)?)?;

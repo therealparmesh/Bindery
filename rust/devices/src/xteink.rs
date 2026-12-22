@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
-pub use transport::{Entry, Reader, address, filename, filename_with_ext, folder_path};
+pub use transport::{Entry, Reader, address, filename_with_ext, folder_path};
 use unicase::UniCase;
 
 const FORMATS: [&str; 2] = ["epub", "txt"];

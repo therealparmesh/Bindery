@@ -76,13 +76,13 @@ pub struct KoboBook {
 
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(default)]
-pub struct Visibility {
+struct Visibility {
     #[serde(deserialize_with = "crate::folder::nullable_bool_false")]
-    pub show_archived_books: bool,
+    show_archived_books: bool,
     #[serde(deserialize_with = "crate::folder::nullable_bool_false")]
-    pub show_previews: bool,
+    show_previews: bool,
     #[serde(deserialize_with = "crate::folder::nullable_bool_false")]
-    pub show_recommendations: bool,
+    show_recommendations: bool,
 }
 
 fn field(r: &Row<'_>, name: &str) -> Option<String> {

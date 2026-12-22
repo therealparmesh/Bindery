@@ -413,14 +413,13 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
             assert_eq!(noop_report.updated, 0);
 
             // device_db plugboard transforms metadata written to KoboReader.sqlite
-            bindery_catalogue::plugboard::save(
-                &lib,
-                "device_db",
-                "KOBOTOUCH",
-                &serde_json::Value::Null,
-                vec![("[{series} {series_index}] {title}".into(), "title".into())],
-            )
-            .unwrap();
+            Connection::open(lib.join("metadata.db"))
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO preferences(key,val) VALUES('plugboards',?)",
+                    [json!({"device_db": {"KOBOTOUCH": [["[{series} {series_index}] {title}", "title"]]}}).to_string()],
+                )
+                .unwrap();
             let prefs_path = cfg.join("device_drivers_KOBOTOUCH.py.json");
             let mut prefs: serde_json::Value =
                 serde_json::from_slice(&fs::read(&prefs_path).unwrap()).unwrap();
@@ -1496,7 +1495,6 @@ fn kobo_calibre_compat_connect_mode_null_configs_extended_fallback_css_firmware_
             // Verify null-tolerant deserialization & KOBOTOUCHEXTENDED fallback across all Kobo structs
             let send_s = bindery_devices::kobo_send::Settings::load().unwrap();
             assert!(!send_s.kepubify);
-            assert!(send_s.override_kobo_replace_existing);
             assert!(!send_s.modify_css);
             let cover_p = bindery_devices::kobo_covers::Preferences::load(false).unwrap();
             assert!(cover_p.upload_covers);
@@ -1811,14 +1809,13 @@ fn sony_reconnect_normalizes_timestamps_and_empty_fields_without_device_lock() {
                 .profile
                 .clone()
                 .unwrap();
-            bindery_catalogue::plugboard::save(
-                &lib,
-                "device_db",
-                "PRST1",
-                &serde_json::Value::Null,
-                vec![("Reader {title}".into(), "title".into())],
-            )
-            .unwrap();
+            Connection::open(lib.join("metadata.db"))
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO preferences(key,val) VALUES('plugboards',?)",
+                    [json!({"device_db": {"PRST1": [["Reader {title}", "title"]]}}).to_string()],
+                )
+                .unwrap();
             folder::send_mounted(&dev, &lib, id, &sony_prof, folder::Storage::Main).unwrap();
             let db_title = || {
                 Connection::open(&sony_db)
@@ -1976,14 +1973,23 @@ fn kobo_sync_keeps_store_series_language_and_numeric_order_with_format_rules() {
             let config = cfg.join("device_drivers_KOBOTOUCH.py.json");
             fs::write(&config, json!({"update_core_metadata":true,"use_series_index_template":true,"series_index_template":"99"}).to_string()).unwrap();
             let save_rule = |format: &str| {
-                bindery_catalogue::plugboard::save(
-                    &lib,
-                    format,
-                    "KOBOTOUCH",
-                    &serde_json::Value::Null,
-                    vec![(format!("{format} {{title}}"), "title".into())],
-                )
-                .unwrap();
+                let lib_db = Connection::open(lib.join("metadata.db")).unwrap();
+                let mut all: serde_json::Value = lib_db
+                    .query_row(
+                        "SELECT val FROM preferences WHERE key='plugboards'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_else(|| json!({}));
+                all[format]["KOBOTOUCH"] = json!([[format!("{format} {{title}}"), "title"]]);
+                lib_db
+                    .execute(
+                        "INSERT OR REPLACE INTO preferences(key,val) VALUES('plugboards',?)",
+                        [all.to_string()],
+                    )
+                    .unwrap();
             };
             let read = || {
                 db.query_row("SELECT Title,SeriesNumber,SeriesNumberFloat,SeriesID,Language FROM content WHERE ContentID='file:///mnt/onboard/book.kepub.epub'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,f64>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).unwrap()
@@ -2685,9 +2691,7 @@ fn kobotouch_migrates_three_legacy_layouts_without_rewriting_on_read() {
                 assert_eq!(fs::read_to_string(&path).unwrap(), raw);
                 assert!(!cfg.join(name).exists());
             }
-            let mut cover = bindery_devices::kobo_covers::Preferences::load(false).unwrap();
-            cover.upload_covers = false;
-            cover.save(false).unwrap();
+            bindery_devices::kobo_covers::Preferences::set_upload_covers(false, false).unwrap();
             let saved = folder::config_file(name).unwrap();
             assert_eq!(saved["upload_covers"], false);
             assert_eq!(saved["save_template"], "Books/{title}");

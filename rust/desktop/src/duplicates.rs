@@ -34,7 +34,7 @@ pub struct Batch {
     skipped: usize,
     notes: Vec<String>,
     had_errors: bool,
-    replace: bool,
+    pub(crate) replace: bool,
 }
 
 pub enum Choice {
@@ -52,9 +52,6 @@ fn external_file(file: &Path, canonical_root: &Path) -> bindery_catalogue::Resul
 }
 
 impl Batch {
-    pub(crate) fn set_replace(&mut self, replace: bool) {
-        self.replace = replace;
-    }
     pub fn read(root: &Path, files: Vec<PathBuf>) -> Self {
         let mut batch = Self {
             replace: bindery_catalogue::preferences::replace_duplicate_formats(),

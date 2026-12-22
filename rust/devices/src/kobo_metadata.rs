@@ -3,11 +3,11 @@
 use crate::DeviceBook;
 use crate::folder::{self, nullable_bool_false, nullable_bool_true, nullable_text};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, types::Value as Sql};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, io, path::Path};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     #[serde(deserialize_with = "nullable_bool_true")]
@@ -67,7 +67,7 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SyncReport {
     pub matched: usize,
     pub updated: usize,

@@ -2,7 +2,7 @@
 use crate::{Result, metadata_with_definitions};
 use std::{collections::BTreeMap, fs, path::Path};
 
-pub use bindery_formats::WRITABLE_METADATA as WRITABLE;
+use bindery_formats::WRITABLE_METADATA as WRITABLE;
 pub fn can_embed(path: &Path) -> bool {
     path.extension()
         .and_then(|v| v.to_str())

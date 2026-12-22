@@ -864,7 +864,7 @@ pub fn prose_field(
 ) -> El {
     let key = key.into();
     let focus_key = key.clone();
-    let mut area = TextArea::new(edit)
+    let area = TextArea::new(edit)
         .width(None)
         .rows(3)
         .caret_color(p.primary)
@@ -873,9 +873,6 @@ pub fn prose_field(
         .disabled(!enabled)
         .on_edit(on_edit)
         .on_focus_change(move |s: &mut State, focused, _| s.set_input_focus(&focus_key, focused));
-    if edit.is_secure() {
-        area = area.secure();
-    }
     area.build(kit_ref(p)).key(key)
 }
 
