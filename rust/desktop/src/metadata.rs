@@ -2455,6 +2455,7 @@ fn metadata_top_bar(s: &State, editor: &Editor, p: Palette, ready: bool) -> Tool
             .center_y()
             .gap(8.)
             .min_w(0.)
+            .shrink()
             .child(headline("Edit metadata", p))
             .child(
                 theme::title_sm(title_preview, p)

@@ -168,9 +168,11 @@ pub(crate) fn plan(
         {
             use rusqlite::OptionalExtension;
             let id = db
-                .query_row("SELECT id,path FROM books WHERE uuid=?", [uuid], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-                })
+                .query_row(
+                    "SELECT id,path FROM books WHERE uuid=? COLLATE NOCASE",
+                    [uuid],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                )
                 .optional()
                 .map_err(io::Error::other)?;
             if let Some((id, dir)) = id {

@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, row};
-use rune_kit::{Field, MasterDetail, ScrollBar, Sidebar, SidebarRow, SidebarSection};
+use rune_kit::{Field, ScrollBar, Sidebar, SidebarRow, SidebarSection};
 
 #[path = "repair_ui.rs"]
 mod repair_ui;
@@ -244,9 +244,6 @@ impl State {
     pub(crate) fn mark_export_prefs_dirty(&mut self) {
         self.tools.prefs.export_dirty = true;
         self.prefs_loader.cancel();
-    }
-    pub(crate) fn preferences_saved(&mut self, message: impl Into<String>) {
-        self.set_success(message);
     }
 
     pub(crate) fn calibre_migrated(
@@ -601,8 +598,9 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
         };
     let has_lib = s.library.is_some();
     col()
-        .w_full()
+        .w(212.)
         .h_full()
+        .shrink_by(0.)
         .min_h(0.)
         .padding(4.)
         .radius(14.)
@@ -2137,16 +2135,14 @@ pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             .scroll_bar(kit)
     };
 
-    MasterDetail::new(sidebar, content)
+    row()
         .key("tools-layout")
-        .master_width(212.)
-        .detail_min_width(480.)
-        .gap(16.)
-        .stacked_master_max_height(220.)
-        .build(kit)
         .w_full()
         .grow(1.)
         .min_h(0.)
+        .gap(16.)
+        .child(sidebar)
+        .child(content)
         .key_layer(handle_tools_key)
 }
 

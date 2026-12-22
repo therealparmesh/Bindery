@@ -33,8 +33,13 @@ pub(crate) fn local(path: &str) -> bool {
 }
 
 fn connection(root: &Path, path: &str) -> io::Result<Connection> {
-    let path = crate::folder::verify_no_symlinks_within(root, &root.join(path))
-        .map_err(|_| io::Error::other("Reader database is outside the mounted storage"))?;
+    let path = crate::folder::verify_no_symlinks_within(root, &root.join(path)).map_err(|e| {
+        if e.kind() == io::ErrorKind::Other {
+            io::Error::other("Reader database is outside the mounted storage")
+        } else {
+            e
+        }
+    })?;
     crate::folder::open_sqlite(
         &path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

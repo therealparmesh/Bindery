@@ -89,7 +89,13 @@ pub(crate) fn t1(
     let store = if storage == Storage::Main { 0i64 } else { 1 };
     let file =
         crate::folder::verify_no_symlinks_within(root, &root.join("Sony_Reader/database/books.db"))
-            .map_err(|_| io::Error::other("Sony database points outside the selected reader"))?;
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::Other {
+                    io::Error::other("Sony database points outside the selected reader")
+                } else {
+                    e
+                }
+            })?;
     let mut db = crate::folder::open_sqlite(&file, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(io::Error::other)?;
     let tx = db
@@ -790,7 +796,13 @@ pub(crate) fn reconnect(
             root,
             &root.join("Sony_Reader/database/books.db"),
         )
-        .map_err(|_| io::Error::other("Sony database points outside the reader"))?;
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::Other {
+                io::Error::other("Sony database points outside the reader")
+            } else {
+                e
+            }
+        })?;
         let mut db = crate::folder::open_sqlite(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(io::Error::other)?;
         let tx = db

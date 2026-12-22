@@ -578,7 +578,11 @@ pub(crate) fn edit(
     }
     changes.add(r, &extra)?;
     let mut updated = changes.finish()?;
-    if !updated.trim_start().starts_with("<?xml") {
+    let has_xml_decl = updated
+        .trim_start()
+        .strip_prefix("<?xml")
+        .is_some_and(|rest| rest.starts_with([' ', '\t', '\r', '\n']));
+    if !has_xml_decl {
         updated.insert_str(
             0,
             &format!("<?xml version=\"1.0\" encoding=\"{}\"?>\n", encoding.name()),

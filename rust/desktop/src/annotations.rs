@@ -974,6 +974,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
     });
     let mut title_bar = row()
         .min_w(0.)
+        .shrink()
         .center_y()
         .gap(10.)
         .child(headline("Annotations", p));

@@ -718,6 +718,7 @@ pub fn date_field(
     let mut field = DateField::new(state)
         .key(key)
         .label(label)
+        .width(None)
         .disabled(!enabled)
         .on_edit(on_edit);
     if let Some(today) = local_today_date() {

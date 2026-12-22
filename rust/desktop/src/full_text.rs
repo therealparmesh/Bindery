@@ -165,10 +165,26 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                 .map(|b| b.title.as_str())
                 .unwrap_or("Untitled book");
             let snippet = hit.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+            let title_owned = title.to_owned();
+            let snippet_display = snippet.clone();
+            let a11y_label = format!("{title} ({})", hit.format);
             list_inner = list_inner.child(
-                rune_kit::ListRow::new(title)
+                rune_kit::ListRow::new(a11y_label)
                     .key(format!("text-hit-{id}-{}", hit.format))
-                    .description(snippet)
+                    .title_with(move |font, ink| {
+                        col()
+                            .w_full()
+                            .min_w(0.)
+                            .gap(4.)
+                            .child(
+                                rune::text(title_owned)
+                                    .font(font)
+                                    .color(ink)
+                                    .truncate()
+                                    .w_full(),
+                            )
+                            .child(muted(snippet_display, p).wrap_anywhere().w_full())
+                    })
                     .trailing_accessory(badge(&hit.format, BadgeTone::Subtle, p))
                     .disabled(!ready)
                     .on_press(move |s: &mut State| {
@@ -177,6 +193,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                         }
                     })
                     .build(theme::kit_ref(p))
+                    .description(snippet)
                     .padding(14.)
                     .radius(12.)
                     .fill(p.surface_container_low)

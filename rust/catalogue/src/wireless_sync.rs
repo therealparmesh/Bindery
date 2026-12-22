@@ -204,7 +204,7 @@ fn decide(
         return Ok(result);
     };
     let Some((id, modified)) = tx
-        .prepare_cached("SELECT id,last_modified FROM books WHERE uuid=?")?
+        .prepare_cached("SELECT id,last_modified FROM books WHERE uuid=? COLLATE NOCASE")?
         .query_row([uuid], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         })

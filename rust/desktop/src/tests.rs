@@ -3612,9 +3612,6 @@ fn pass3b_tools_escape_categories_catalogue_and_devices_polish() {
         (1200., 860.),
         rune::Env::new(false, 1.),
     );
-    // ScrollArea hover updates use Tx::live_only while Combobox overlays mount/unmount during this
-    // synthetic pointer sequence; disable the live-only heuristic for this Escape-routing test.
-    rt.check_live_only(false);
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.state.open_tools();
 
@@ -5124,6 +5121,26 @@ fn round8_zero_result_status_level_info_and_menu_embed_guard() {
         None,
     );
     assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Info);
+    rt.state.apply_update(
+        Ok(crate::Update::ReaderAnnotations(
+            Library::open(&root).unwrap(),
+            vec![],
+            "Imported 0 reader annotations.".into(),
+            crate::theme::StatusLevel::Info,
+        )),
+        None,
+    );
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Info);
+    rt.state.apply_update(
+        Ok(crate::Update::ReaderAnnotations(
+            Library::open(&root).unwrap(),
+            vec![],
+            "Imported 2 reader annotations.".into(),
+            crate::theme::StatusLevel::Success,
+        )),
+        None,
+    );
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Success);
     rt.state.annotations = None;
 
     // 2. menu-embed-metadata guard on empty book + embed_metadata_for zero-result Info.
@@ -6898,6 +6915,12 @@ fn responsive_780px_library_overlays_and_status_banner_stay_within_bounds() {
         )]);
     rt.invalidate();
     rt.frame(0.5);
+    let title_rect = assert_key_within(&rt, "metadata-title");
+    let save_rect = assert_key_within(&rt, "save");
+    assert!(
+        title_rect[0] + title_rect[2] <= save_rect[0] + 1.0,
+        "metadata-title ({title_rect:?}) must not overlap save ({save_rect:?})"
+    );
     assert_text_within(&rt, "→", "lookup diff text");
     rt.state.editor = None;
 
@@ -6940,6 +6963,7 @@ fn responsive_780px_library_overlays_and_status_banner_stay_within_bounds() {
     }
     rt.invalidate();
     rt.frame(0.5);
+    assert_key_within(&rt, "annotations-close");
     assert_key_within(&rt, &format!("ann-item-{ann_id}"));
     assert_key_within(&rt, &format!("ann-location-{ann_id}"));
     assert_text_within(&rt, "Add annotation to", "annotations add heading");
@@ -7638,7 +7662,7 @@ fn audit_regressions_annotations_attachments_and_prefs() {
     rt.state.open_attachments();
     assert!(rt.state.busy, "open_attachments must start load job");
     drain_job(&mut rt.state);
-    click(&mut rt, "data-row-notes-txt");
+    click(&mut rt, "data-row-0-notes-txt");
     rt.state.attachments.as_mut().unwrap().name = TextEdit::new("  notes.txt  ");
     rt.invalidate();
     rt.frame(0.5);

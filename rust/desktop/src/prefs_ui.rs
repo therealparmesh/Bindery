@@ -452,10 +452,25 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| label.clone());
             let path = lib_path.clone();
+            let name_display = name.clone();
+            let label_display = label.clone();
             libs_col = libs_col.child(
                 rune_kit::ListRow::new(name)
                     .key(format!("pref-calibre-lib-{i}"))
-                    .description(&label)
+                    .title_with(move |font, ink| {
+                        col()
+                            .w_full()
+                            .min_w(0.)
+                            .gap(2.)
+                            .child(
+                                rune::text(name_display)
+                                    .font(font)
+                                    .color(ink)
+                                    .truncate()
+                                    .w_full(),
+                            )
+                            .child(muted(label_display, p).truncate().w_full())
+                    })
                     .trailing(tonal_button(
                         &format!("pref-open-calibre-lib-{i}"),
                         "Open library",
@@ -467,6 +482,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
                         },
                     ))
                     .build(kit)
+                    .description(label.clone())
                     .help(label),
             );
         }

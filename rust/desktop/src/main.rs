@@ -224,19 +224,41 @@ impl UiState {
         st
     }
 
-    fn save_to_prefs(&self, prefs: &mut rune::prefs::Prefs) {
-        let _ = prefs.set("theme_override", &self.theme_override);
-        let _ = prefs.set("cover_grid", &self.cover_grid);
-        let _ = prefs.set("details_visible", &self.details_visible);
-        let _ = prefs.set("tag_browser_open", &self.tag_browser_open);
-        let _ = prefs.set("tag_browser_sort_count", &self.tag_browser_sort_count);
-        let _ = prefs.set("tag_browser_match_any", &self.tag_browser_match_any);
-        let _ = prefs.set("sort_order", &self.sort_order);
-        let _ = prefs.set("sort_desc", &self.sort_desc);
-        let cols: Vec<String> = self.list_columns.iter().cloned().collect();
-        let _ = prefs.set("list_columns", &cols);
-        let _ = prefs.set("tag_split", &self.tag_split);
-        let _ = prefs.set("details_split", &self.details_split);
+    fn save_to_prefs(&self, prev: Option<&Self>, prefs: &mut rune::prefs::Prefs) {
+        if prev.is_none_or(|p| p.theme_override != self.theme_override) {
+            let _ = prefs.set("theme_override", &self.theme_override);
+        }
+        if prev.is_none_or(|p| p.cover_grid != self.cover_grid) {
+            let _ = prefs.set("cover_grid", &self.cover_grid);
+        }
+        if prev.is_none_or(|p| p.details_visible != self.details_visible) {
+            let _ = prefs.set("details_visible", &self.details_visible);
+        }
+        if prev.is_none_or(|p| p.tag_browser_open != self.tag_browser_open) {
+            let _ = prefs.set("tag_browser_open", &self.tag_browser_open);
+        }
+        if prev.is_none_or(|p| p.tag_browser_sort_count != self.tag_browser_sort_count) {
+            let _ = prefs.set("tag_browser_sort_count", &self.tag_browser_sort_count);
+        }
+        if prev.is_none_or(|p| p.tag_browser_match_any != self.tag_browser_match_any) {
+            let _ = prefs.set("tag_browser_match_any", &self.tag_browser_match_any);
+        }
+        if prev.is_none_or(|p| p.sort_order != self.sort_order) {
+            let _ = prefs.set("sort_order", &self.sort_order);
+        }
+        if prev.is_none_or(|p| p.sort_desc != self.sort_desc) {
+            let _ = prefs.set("sort_desc", &self.sort_desc);
+        }
+        if prev.is_none_or(|p| p.list_columns != self.list_columns) {
+            let cols: Vec<String> = self.list_columns.iter().cloned().collect();
+            let _ = prefs.set("list_columns", &cols);
+        }
+        if prev.is_none_or(|p| p.tag_split != self.tag_split) {
+            let _ = prefs.set("tag_split", &self.tag_split);
+        }
+        if prev.is_none_or(|p| p.details_split != self.details_split) {
+            let _ = prefs.set("details_split", &self.details_split);
+        }
     }
 }
 
@@ -528,7 +550,7 @@ impl State {
         if self.last_saved_ui_state.as_ref() != Some(&current)
             && let Some(prefs) = self.ui_prefs.as_mut()
         {
-            current.save_to_prefs(prefs);
+            current.save_to_prefs(self.last_saved_ui_state.as_ref(), prefs);
             self.last_saved_ui_state = Some(current);
         }
     }
@@ -986,25 +1008,25 @@ impl State {
             }
             Update::AddingPrefsSaved => {
                 self.tools.prefs.adding_dirty = false;
-                self.preferences_saved("Saved adding books preferences.");
+                self.set_success("Saved adding books preferences.");
             }
             Update::ConversionPrefsSaved(fmt, auto_convert) => {
                 self.tools.prefs.output_format = fmt;
                 self.tools.prefs.auto_convert = auto_convert;
                 self.devices.auto_convert = auto_convert;
                 self.tools.prefs.conversion_dirty = false;
-                self.preferences_saved("Saved conversion preferences.");
+                self.set_success("Saved conversion preferences.");
             }
             Update::MetadataPrefsSaved => {
                 self.tools.prefs.metadata_dirty = false;
-                self.preferences_saved("Saved metadata download preferences.");
+                self.set_success("Saved metadata download preferences.");
             }
             Update::ExportPrefsSaved(template, single_dir) => {
                 self.tools.prefs.export_original_template = template;
                 self.tools.prefs.export_single_dir = single_dir;
                 self.tools.prefs.export_layout_dirty = false;
                 self.tools.prefs.export_dirty = false;
-                self.preferences_saved("Saved export preferences.");
+                self.set_success("Saved export preferences.");
             }
             Update::CalibreMigrated(report) => self.calibre_migrated(report),
             Update::DriverPrefsSaved => {
@@ -1157,7 +1179,9 @@ impl State {
 
     pub(crate) fn leave_transient_screens(&mut self) {
         self.full_text = None;
-        self.annotations = None;
+        if self.annotations.take().is_some_and(|a| a.dirty) {
+            self.pending_refresh = true;
+        }
         self.attachments = None;
         self.duplicate_review = None;
         self.editor = None;

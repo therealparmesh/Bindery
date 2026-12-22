@@ -377,9 +377,40 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
         for (book, uuid) in resolved_candidates {
             let id = book.id;
             let cand_authors = theme::display_authors(&book.authors);
-            let mut row_item = rune_kit::ListRow::new(&book.title)
+            let title_display = book.title.clone();
+            let authors_display = cand_authors.clone();
+            let formats: Vec<String> = book.formats.iter().map(|f| f.name.clone()).collect();
+            let mut desc = cand_authors;
+            if !formats.is_empty() {
+                if !desc.is_empty() {
+                    desc.push_str(" — ");
+                }
+                desc.push_str(&formats.join(", "));
+            }
+            let row_item = rune_kit::ListRow::new(&book.title)
                 .key(format!("duplicate-candidate-{id}"))
-                .description(cand_authors)
+                .title_with(move |font, ink| {
+                    let mut body = col()
+                        .w_full()
+                        .min_w(0.)
+                        .gap(4.)
+                        .child(
+                            rune::text(title_display)
+                                .font(font)
+                                .color(ink)
+                                .truncate()
+                                .w_full(),
+                        )
+                        .child(muted(authors_display, p).truncate().w_full());
+                    if !formats.is_empty() {
+                        let mut fmt_badges = row().w_full().gap(4.).flex_wrap();
+                        for fmt in &formats {
+                            fmt_badges = fmt_badges.child(badge(fmt, BadgeTone::Subtle, p));
+                        }
+                        body = body.child(fmt_badges);
+                    }
+                    body
+                })
                 .trailing(tonal_button(
                     &format!("duplicate-update-{id}"),
                     "Update",
@@ -387,16 +418,10 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
                     ready,
                     move |s, _| s.resolve_duplicate(Choice::Update(id, uuid.clone())),
                 ));
-            if !book.formats.is_empty() {
-                let mut fmt_badges = row().gap(4.).flex_wrap();
-                for fmt in &book.formats {
-                    fmt_badges = fmt_badges.child(badge(&fmt.name, BadgeTone::Subtle, p));
-                }
-                row_item = row_item.trailing_accessory(fmt_badges);
-            }
             existing = existing.child(
                 row_item
                     .build(kit)
+                    .description(desc)
                     .padding(12.)
                     .radius(10.)
                     .fill(p.surface_container),

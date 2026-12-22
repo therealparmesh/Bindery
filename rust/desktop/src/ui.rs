@@ -11,9 +11,9 @@ use rune_kit::{
 pub(crate) use crate::theme::{
     BadgeTone, badge, button, card, danger_button, elevated_card, field_label, filled_button,
     heading, headline, muted, section, segmented_control, segmented_tabs, text_field, title_sm,
-    tonal_button, top_bar,
+    tonal_button,
 };
-use crate::theme::{display, status_banner, surface_card};
+use crate::theme::{display, status_banner, surface_card, top_bar};
 
 fn mount_overlays(
     s: &State,

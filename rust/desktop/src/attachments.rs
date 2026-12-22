@@ -135,7 +135,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         );
     } else {
         let mut list = rune::col().w_full().gap(4.);
-        for file in &pane.entries {
+        for (i, file) in pane.entries.iter().enumerate() {
             let name = file.name.clone();
             let active = pane.selected.as_deref() == Some(file.name.as_str());
             list = list.child(
@@ -152,7 +152,10 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                         }
                     })
                     .build(crate::theme::kit_ref(p))
-                    .key(format!("data-row-{}", crate::theme::key_slug(&file.name))),
+                    .key(format!(
+                        "data-row-{i}-{}",
+                        crate::theme::key_slug(&file.name)
+                    )),
             );
         }
         el = el
