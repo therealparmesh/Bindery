@@ -3,15 +3,31 @@ use crate::folder;
 use serde_json::{Value, json};
 use std::io;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
     Android,
     Mtp,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadingApp {
     Kindle,
     GenericEpub,
+}
+
+pub fn current(transport: Transport) -> ReadingApp {
+    let name = match transport {
+        Transport::Android => "device_drivers_ANDROID.py.json",
+        Transport::Mtp => "mtp_devices.json",
+    };
+    let is_kindle = folder::config_file(name)
+        .ok()
+        .and_then(|v| v["format_map"][0].as_str().map(str::to_owned))
+        .is_some_and(|fmt| fmt.eq_ignore_ascii_case("azw3"));
+    if is_kindle {
+        ReadingApp::Kindle
+    } else {
+        ReadingApp::GenericEpub
+    }
 }
 
 pub fn apply(transport: Transport, app: ReadingApp) -> io::Result<()> {

@@ -33,11 +33,6 @@ fn edit_extra_customization(
 pub fn set_autostart(value: bool) -> io::Result<()> {
     edit_extra_customization(0, |opts| opts[0] = value.into())
 }
-pub fn set_ignore_free_space(value: bool) -> io::Result<()> {
-    edit_extra_customization(IGNORE_FREE_SPACE, |opts| {
-        opts[IGNORE_FREE_SPACE] = value.into();
-    })
-}
 pub fn set_connection(password: &str, port: &str, bind: &str) -> io::Result<()> {
     save_connection(password, port, bind, false)
 }

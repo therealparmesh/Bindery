@@ -28,35 +28,162 @@ pub(crate) struct Mounted {
     pub profile: Box<folder::Profile>,
     pub storage: folder::Storage,
 }
+const DRIVER_LAYOUT_PRESETS: [(&str, &str); 2] = [
+    ("Author / Title", "{author_sort}/{title} - {authors}"),
+    ("Title - Author", "{title} - {authors}"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DriverLayout {
+    AuthorTitle,
+    TitleAuthor,
+    Custom,
+}
+
+impl DriverLayout {
+    fn from_prefs(prefs: &folder::DriverPreferences) -> (Self, String) {
+        let trimmed = prefs.save_template.trim();
+        let flat = !prefs.supports_subdirs || !prefs.use_subdirs;
+        if flat {
+            let leaf = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
+            if leaf == DRIVER_LAYOUT_PRESETS[1].1 {
+                return (Self::TitleAuthor, leaf.to_owned());
+            }
+            return (Self::Custom, leaf.to_owned());
+        }
+        let layout = if trimmed == DRIVER_LAYOUT_PRESETS[0].1 {
+            Self::AuthorTitle
+        } else if trimmed == DRIVER_LAYOUT_PRESETS[1].1 {
+            Self::TitleAuthor
+        } else {
+            Self::Custom
+        };
+        (layout, prefs.save_template.clone())
+    }
+
+    fn index(self, supports_subdirs: bool) -> usize {
+        if supports_subdirs {
+            match self {
+                Self::AuthorTitle => 0,
+                Self::TitleAuthor => 1,
+                Self::Custom => 2,
+            }
+        } else {
+            match self {
+                Self::TitleAuthor => 0,
+                Self::AuthorTitle | Self::Custom => 1,
+            }
+        }
+    }
+
+    fn from_index(idx: usize, supports_subdirs: bool) -> Self {
+        if supports_subdirs {
+            match idx {
+                0 => Self::AuthorTitle,
+                1 => Self::TitleAuthor,
+                _ => Self::Custom,
+            }
+        } else {
+            match idx {
+                0 => Self::TitleAuthor,
+                _ => Self::Custom,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KoboTransferOptions {
+    legacy: bool,
+    kepubify: Option<bool>,
+    upload_covers: bool,
+}
+
 pub(crate) struct DriverEditor {
     prefs: folder::DriverPreferences,
-    formats: TextEdit,
+    available_formats: Vec<String>,
+    selected_formats: std::collections::BTreeSet<String>,
+    layout: DriverLayout,
+    layout_dirty: bool,
     template: TextEdit,
+    kobo: Option<KoboTransferOptions>,
 }
 
 impl DriverEditor {
     fn open(profile: &folder::Profile) -> std::io::Result<Self> {
         let prefs = profile.driver_preferences()?;
-        let formats = TextEdit::new(prefs.format_map.join(", "));
-        let template = TextEdit::new(&prefs.save_template);
+        let mut available_formats = Vec::new();
+        for ext in profile.formats.iter().chain(prefs.format_map.iter()) {
+            let lower = ext.trim().to_ascii_lowercase();
+            if !lower.is_empty() && !available_formats.contains(&lower) {
+                available_formats.push(lower);
+            }
+        }
+        let selected_formats: std::collections::BTreeSet<String> = prefs
+            .format_map
+            .iter()
+            .map(|f| f.trim().to_ascii_lowercase())
+            .filter(|f| !f.is_empty())
+            .collect();
+        let (layout, tpl) = DriverLayout::from_prefs(&prefs);
+        let template = TextEdit::new(&tpl);
+        let kobo = if profile.kobo() {
+            let legacy = profile.config == "KOBO";
+            let cover = bindery_devices::kobo_covers::Preferences::load(legacy)?;
+            let kepubify = (!legacy)
+                .then(bindery_devices::kobo_send::Settings::load)
+                .transpose()?
+                .map(|s| s.kepubify);
+            Some(KoboTransferOptions {
+                legacy,
+                kepubify,
+                upload_covers: cover.upload_covers,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             prefs,
-            formats,
+            available_formats,
+            selected_formats,
+            layout,
+            layout_dirty: false,
             template,
+            kobo,
         })
     }
 
-    fn prepared(&self) -> folder::DriverPreferences {
+    fn resolved_template(&self) -> String {
+        match self.layout {
+            DriverLayout::AuthorTitle => DRIVER_LAYOUT_PRESETS[0].1.to_owned(),
+            DriverLayout::TitleAuthor => DRIVER_LAYOUT_PRESETS[1].1.to_owned(),
+            DriverLayout::Custom => self.template.text.trim().to_owned(),
+        }
+    }
+
+    fn prepared(&self) -> (folder::DriverPreferences, Option<KoboTransferOptions>) {
         let mut next = self.prefs.clone();
-        next.format_map = self
-            .formats
-            .text
-            .split(',')
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        next.save_template = self.template.text.trim().to_owned();
-        next
+        // Preserve existing priority order for retained formats, then append newly enabled formats.
+        let mut ordered = Vec::new();
+        for ext in &self.prefs.format_map {
+            let lower = ext.trim().to_ascii_lowercase();
+            if self.selected_formats.contains(&lower) && !ordered.contains(&lower) {
+                ordered.push(lower);
+            }
+        }
+        for ext in &self.available_formats {
+            if self.selected_formats.contains(ext) && !ordered.contains(ext) {
+                ordered.push(ext.clone());
+            }
+        }
+        next.format_map = ordered;
+        if self.layout_dirty {
+            next.save_template = self.resolved_template();
+            if next.supports_subdirs {
+                next.use_subdirs = next.save_template.contains('/');
+            }
+        }
+        (next, self.kobo)
     }
 }
 
@@ -73,9 +200,6 @@ pub(crate) struct Devices {
     pub(crate) driver_editor: Option<DriverEditor>,
     pub(crate) storage_edit: Option<TextEdit>,
     kobo_shelf: TextEdit,
-    pub(crate) kobo_visibility: Option<bindery_devices::kobo_catalogue::Visibility>,
-    pub(crate) kobo_cover: Option<kobo::CoverEditor>,
-    pub(crate) kobo_epub: Option<kobo::epub::Editor>,
     pub books: Vec<DeviceBook>,
     pub(crate) mounted_filter: TextEdit,
     pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -83,7 +207,6 @@ pub(crate) struct Devices {
     pub(crate) wireless_copy: rune_kit::CopyButtonState,
     stopping: Option<std::thread::JoinHandle<()>>,
     wireless_autostart: bool,
-    pub(crate) ignore_reader_space: bool,
     startup_library: Option<PathBuf>,
     reader: Option<String>,
     accepted: Vec<String>,
@@ -98,6 +221,8 @@ pub(crate) struct Devices {
     status: String,
     mtp: mtp::Panel,
     xteink: xteink::Panel,
+    android_usb_app: bindery_devices::presets::ReadingApp,
+    android_mtp_app: bindery_devices::presets::ReadingApp,
     network_settings_open: bool,
     advanced_open: bool,
     inventory_visible: bool,
@@ -119,9 +244,6 @@ impl Default for Devices {
             driver_editor: None,
             storage_edit: None,
             kobo_shelf: TextEdit::new(""),
-            kobo_visibility: None,
-            kobo_cover: None,
-            kobo_epub: None,
             books: vec![],
             mounted_filter: TextEdit::new(""),
             waker: None,
@@ -129,7 +251,6 @@ impl Default for Devices {
             wireless_copy: rune_kit::CopyButtonState::new(),
             stopping: None,
             wireless_autostart: false,
-            ignore_reader_space: false,
             startup_library: None,
             reader: None,
             accepted: vec![],
@@ -144,6 +265,8 @@ impl Default for Devices {
             status: String::new(),
             mtp: Default::default(),
             xteink: Default::default(),
+            android_usb_app: bindery_devices::presets::ReadingApp::GenericEpub,
+            android_mtp_app: bindery_devices::presets::ReadingApp::GenericEpub,
             network_settings_open: false,
             advanced_open: false,
             inventory_visible: false,
@@ -246,13 +369,28 @@ impl Devices {
         self.books = books;
     }
 
+    pub(crate) fn set_reading_app(
+        &mut self,
+        transport: bindery_devices::presets::Transport,
+        app: bindery_devices::presets::ReadingApp,
+    ) {
+        match transport {
+            bindery_devices::presets::Transport::Android => self.android_usb_app = app,
+            bindery_devices::presets::Transport::Mtp => self.android_mtp_app = app,
+        }
+    }
+
+    pub(crate) fn refresh_reading_apps(&mut self) {
+        self.android_usb_app =
+            bindery_devices::presets::current(bindery_devices::presets::Transport::Android);
+        self.android_mtp_app =
+            bindery_devices::presets::current(bindery_devices::presets::Transport::Mtp);
+    }
+
     fn clear_mounted_editors(&mut self) {
         self.mounted_selected = None;
         self.driver_editor = None;
         self.storage_edit = None;
-        self.kobo_cover = None;
-        self.kobo_epub = None;
-        self.kobo_visibility = None;
         self.confirm_mounted = None;
     }
     pub(crate) fn dismiss_inline_state(&mut self) -> bool {
@@ -278,15 +416,6 @@ impl Devices {
             dismissed = true;
         }
         if self.driver_editor.take().is_some() {
-            dismissed = true;
-        }
-        if self.kobo_cover.take().is_some() {
-            dismissed = true;
-        }
-        if self.kobo_epub.take().is_some() {
-            dismissed = true;
-        }
-        if self.kobo_visibility.take().is_some() {
             dismissed = true;
         }
         if self.storage_edit.take().is_some() {
@@ -492,17 +621,12 @@ impl State {
             return;
         }
         self.devices.drivers = bindery_devices::drivers();
-        self.devices.ignore_reader_space = false;
         self.devices.wireless_autostart = false;
         self.devices.password = TextEdit::new("").secure();
         self.devices.bind = TextEdit::new("0.0.0.0");
         let mut fixed_port: u16 = 0;
         if let Ok(v) = folder::config_file(bindery_devices::wireless::preferences::FILE) {
             let prefs = &v["extra_customization"];
-            self.devices.ignore_reader_space = prefs
-                [bindery_devices::wireless::preferences::IGNORE_FREE_SPACE]
-                .as_bool()
-                .unwrap_or(false);
             // A missing profile enables startup. Invalid credentials must
             // never turn a configured listener into a passwordless one.
             self.devices.wireless_autostart = match v.get("extra_customization") {
@@ -537,6 +661,7 @@ impl State {
         }
         self.devices.port = NumberFieldState::new(Some(f64::from(fixed_port)));
         self.devices.auto_convert = bindery_devices::conversion::auto_confirm().unwrap_or(false);
+        self.devices.refresh_reading_apps();
         self.devices.loaded = true;
     }
     pub(crate) fn init_device_connections(&mut self) {
@@ -776,14 +901,6 @@ impl State {
         }
     }
     pub(super) fn read_mounted(&mut self, dir: PathBuf, model: Option<Mounted>) {
-        self.read_mounted_with_notice(dir, model, None);
-    }
-    pub(crate) fn read_mounted_with_notice(
-        &mut self,
-        dir: PathBuf,
-        model: Option<Mounted>,
-        notice: Option<(String, crate::theme::StatusLevel)>,
-    ) {
         let library = self.root();
         self.run("Reading reader storage…", move || {
             let mut model = model;
@@ -802,8 +919,13 @@ impl State {
             {
                 m.name = name;
             }
-            let (msg, level) = notice.unwrap_or((String::new(), crate::theme::StatusLevel::Info));
-            Ok(Update::Folder(dir, books, model, msg, level))
+            Ok(Update::Folder(
+                dir,
+                books,
+                model,
+                String::new(),
+                crate::theme::StatusLevel::Info,
+            ))
         });
     }
     fn rename_mounted(&mut self) {
@@ -1290,21 +1412,6 @@ fn wireless_card(s: &State, p: Palette) -> El {
             !s.busy,
             |s| s.toggle_wireless_startup(),
         )));
-    let storage_check = row().child(crate::theme::switch_control(
-        "wireless-storage-check",
-        "Check available storage before sending",
-        !d.ignore_reader_space,
-        p,
-        !s.busy,
-        |s| {
-            let ignore = !s.devices.ignore_reader_space;
-            s.run("Saving wireless storage setting…", move || {
-                bindery_devices::wireless::preferences::set_ignore_free_space(ignore)
-                    .map_err(|e| e.to_string())?;
-                Ok(Update::WirelessStorageCheck(ignore))
-            });
-        },
-    ));
     if let Some(w) = &d.wireless {
         let mut active = col().key("wireless-active-body").w_full().gap(10.);
         let addresses = w
@@ -1562,79 +1669,62 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 .key("wireless-waiting"),
             );
         }
-        active = active
-            .child(
-                Collapsible::new("Network settings", d.network_settings_open)
-                    .arrow_always()
-                    .arrow_end()
-                    .on_toggle(|s: &mut State| {
-                        s.devices.network_settings_open = !s.devices.network_settings_open
-                    })
-                    .child(col().w_full().pt(6.).child(storage_check))
-                    .build(kit)
-                    .key("wireless-network-settings"),
-            )
-            .child(row().child(danger_button(
-                "stop-wireless",
-                "Stop wireless connection",
-                p,
-                !s.busy,
-                false,
-                |s, _| {
-                    s.devices.disconnect();
-                    s.sync_on_device_filter();
-                },
-            )));
+        active = active.child(row().child(danger_button(
+            "stop-wireless",
+            "Stop wireless connection",
+            p,
+            !s.busy,
+            false,
+            |s, _| {
+                s.devices.disconnect();
+                s.sync_on_device_filter();
+            },
+        )));
         card_el = card_el.child(active);
     } else {
-        let network_fields = col()
-            .w_full()
-            .pt(6.)
-            .gap(10.)
-            .child(
-                row()
-                    .w_full()
-                    .gap(10.)
-                    .items_start()
-                    .child(
-                        Field::new()
-                            .label("Listen address")
-                            .control(text_field(
-                                &d.bind,
-                                "wireless-bind",
-                                "Listen address",
-                                "0.0.0.0",
-                                p,
-                                !s.busy,
-                                |s: &mut State| &mut s.devices.bind,
-                            ))
-                            .build(kit)
-                            .grow(2.)
-                            .min_w(0.),
-                    )
-                    .child(
-                        Field::new()
-                            .label("Port (0 = auto)")
-                            .control(
-                                NumberField::new(&d.port)
-                                    .label("Port")
-                                    .placeholder("0")
-                                    .integer()
-                                    .range(0.0..=65535.0)
-                                    .allow_empty(false)
-                                    .step(1.0)
-                                    .width(None)
-                                    .caret_color(p.primary)
-                                    .disabled(s.busy)
-                                    .on_edit(|s: &mut State| &mut s.devices.port)
-                                    .build(kit)
-                                    .key("wireless-port"),
-                            )
-                            .build(kit)
-                            .w(140.),
-                    ),
-            )
-            .child(storage_check);
+        let network_fields = col().w_full().pt(6.).gap(10.).child(
+            row()
+                .w_full()
+                .gap(10.)
+                .items_start()
+                .child(
+                    Field::new()
+                        .label("Listen address")
+                        .control(text_field(
+                            &d.bind,
+                            "wireless-bind",
+                            "Listen address",
+                            "0.0.0.0",
+                            p,
+                            !s.busy,
+                            |s: &mut State| &mut s.devices.bind,
+                        ))
+                        .build(kit)
+                        .grow(2.)
+                        .min_w(0.),
+                )
+                .child(
+                    Field::new()
+                        .label("Port (0 = auto)")
+                        .control(
+                            NumberField::new(&d.port)
+                                .label("Port")
+                                .placeholder("0")
+                                .integer()
+                                .range(0.0..=65535.0)
+                                .allow_empty(false)
+                                .step(1.0)
+                                .width(None)
+                                .caret_color(p.primary)
+                                .disabled(s.busy)
+                                .on_edit(|s: &mut State| &mut s.devices.port)
+                                .build(kit)
+                                .key("wireless-port"),
+                        )
+                        .build(kit)
+                        .w(140.),
+                ),
+        );
         let idle = col()
             .key("wireless-idle-body")
             .w_full()
@@ -1717,30 +1807,72 @@ fn folder_driver_settings(s: &State, p: Palette) -> El {
         .as_ref()
         .map(|m| m.name.as_str())
         .unwrap_or("Folder");
+
+    let mut format_switches = row().w_full().gap(12.).flex_wrap();
+    for ext in &ed.available_formats {
+        let on = ed.selected_formats.contains(ext);
+        let ext_owned = ext.clone();
+        format_switches = format_switches.child(crate::theme::switch_control(
+            format!("driver-fmt-{ext}"),
+            ext.to_uppercase(),
+            on,
+            p,
+            !s.busy,
+            move |s| {
+                if let Some(ed) = s.devices.driver_editor.as_mut()
+                    && !ed.selected_formats.remove(&ext_owned)
+                {
+                    ed.selected_formats.insert(ext_owned.clone());
+                }
+            },
+        ));
+    }
+
+    let supports_subdirs = ed.prefs.supports_subdirs;
+    let layout_labels: &[&str] = if supports_subdirs {
+        &["Author / Title", "Title - Author", "Custom"]
+    } else {
+        &["Title - Author", "Custom"]
+    };
+    let layout_control = crate::ui::segmented_control(
+        "driver-layout",
+        "Folder layout",
+        layout_labels,
+        ed.layout.index(supports_subdirs),
+        p,
+        !s.busy,
+        move |s, idx, _| {
+            if let Some(ed) = s.devices.driver_editor.as_mut() {
+                ed.layout = DriverLayout::from_index(idx, supports_subdirs);
+                ed.layout_dirty = true;
+                if ed.layout != DriverLayout::Custom {
+                    let next = ed.resolved_template();
+                    ed.template = TextEdit::new(next);
+                }
+            }
+        },
+    );
+
     let mut box_el = crate::theme::inset_panel(p)
         .key("device-driver-editor")
         .child(heading(format!("Transfer settings ({driver_name})"), 15., p).wrap())
         .child(
             Field::new()
-                .label("Accepted formats (priority order)")
-                .control(text_field(
-                    &ed.formats,
-                    "driver-formats",
-                    "Accepted formats",
-                    "epub, azw3, mobi, pdf",
-                    p,
-                    !s.busy,
-                    |s: &mut State| {
-                        if let Some(ed) = s.devices.driver_editor.as_mut() {
-                            &mut ed.formats
-                        } else {
-                            &mut s.scratch_edit
-                        }
-                    },
-                ))
-                .build(kit),
+                .label("Accepted formats")
+                .control(format_switches)
+                .build(kit)
+                .key("driver-formats-box"),
         )
         .child(
+            Field::new()
+                .label("Folder layout")
+                .control(row().child(layout_control))
+                .build(kit)
+                .key("driver-layout-box"),
+        );
+
+    if ed.layout == DriverLayout::Custom {
+        box_el = box_el.child(
             Field::new()
                 .label("Save template")
                 .control(text_field(
@@ -1752,47 +1884,62 @@ fn folder_driver_settings(s: &State, p: Palette) -> El {
                     !s.busy,
                     |s: &mut State| {
                         if let Some(ed) = s.devices.driver_editor.as_mut() {
+                            ed.layout_dirty = true;
                             &mut ed.template
                         } else {
                             &mut s.scratch_edit
                         }
                     },
                 ))
-                .build(kit),
+                .build(kit)
+                .key("driver-template-box"),
         );
-    if ed.prefs.can_choose_metadata_source() {
-        box_el = box_el
-            .child(row().child(crate::theme::switch_control(
-                "driver-read-metadata",
-                "Read metadata from new book files",
-                ed.prefs.read_metadata,
+    }
+
+    if let Some(kobo) = ed.kobo {
+        let mut kobo_row = row().w_full().gap(14.).flex_wrap();
+        if let Some(kepubify) = kobo.kepubify {
+            kobo_row = kobo_row.child(crate::theme::switch_control(
+                "driver-kobo-kepubify",
+                "Convert EPUB to Kobo format (KEPUB)",
+                kepubify,
                 p,
                 !s.busy,
                 |s| {
-                    if let Some(ed) = s.devices.driver_editor.as_mut() {
-                        ed.prefs.read_metadata = !ed.prefs.read_metadata;
+                    if let Some(k) = s
+                        .devices
+                        .driver_editor
+                        .as_mut()
+                        .and_then(|ed| ed.kobo.as_mut())
+                        && let Some(v) = k.kepubify.as_mut()
+                    {
+                        *v = !*v;
                     }
                 },
-            )))
-            .child(muted(
-                "When off, the save template determines the title and authors from the filename.",
-                p,
             ));
-    }
-    if ed.prefs.supports_subdirs {
-        box_el = box_el.child(row().child(crate::theme::switch_control(
-            "driver-use-subdirs",
-            "Use subfolders",
-            ed.prefs.use_subdirs,
+        }
+        kobo_row = kobo_row.child(crate::theme::switch_control(
+            "driver-kobo-covers",
+            "Upload book covers",
+            kobo.upload_covers,
             p,
             !s.busy,
             |s| {
-                if let Some(ed) = s.devices.driver_editor.as_mut() {
-                    ed.prefs.use_subdirs = !ed.prefs.use_subdirs;
+                if let Some(k) = s
+                    .devices
+                    .driver_editor
+                    .as_mut()
+                    .and_then(|ed| ed.kobo.as_mut())
+                {
+                    k.upload_covers = !k.upload_covers;
                 }
             },
-        )));
+        ));
+        box_el = box_el
+            .child(crate::ui::section("Kobo options", p))
+            .child(kobo_row);
     }
+
     box_el.child(
         row()
             .gap(8.)
@@ -1805,12 +1952,24 @@ fn folder_driver_settings(s: &State, p: Palette) -> El {
                 p,
                 !s.busy,
                 |s, _| {
-                    let Some(next) = s.devices.driver_editor.as_ref().map(DriverEditor::prepared)
+                    let Some((next, kobo)) =
+                        s.devices.driver_editor.as_ref().map(DriverEditor::prepared)
                     else {
                         return;
                     };
                     s.run("Saving transfer settings…", move || {
                         next.save().map_err(|e| e.to_string())?;
+                        if let Some(kobo) = kobo {
+                            if let Some(kepubify) = kobo.kepubify {
+                                bindery_devices::kobo_send::Settings::set_kepubify(kepubify)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            bindery_devices::kobo_covers::Preferences::set_upload_covers(
+                                kobo.legacy,
+                                kobo.upload_covers,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
                         Ok(Update::DriverPrefsSaved)
                     });
                 },
@@ -2179,37 +2338,58 @@ fn reading_app_presets(s: &State, p: Palette) -> El {
             "Choose default book formats for Android devices. Individual device settings take priority.",
             p,
         ));
-    for (key, label, transport) in [
-        ("usb", "USB storage", Transport::Android),
-        ("mtp", "Direct USB (MTP)", Transport::Mtp),
+    for (key, label, transport, current) in [
+        (
+            "usb",
+            "USB storage",
+            Transport::Android,
+            s.devices.android_usb_app,
+        ),
+        (
+            "mtp",
+            "Direct USB (MTP)",
+            Transport::Mtp,
+            s.devices.android_mtp_app,
+        ),
     ] {
-        let mut controls = row()
-            .w_full()
-            .center_y()
-            .gap(8.)
-            .flex_wrap()
-            .child(muted(label, p).grow(1.));
-        for (id, name, app) in [
-            ("kindle", "Kindle", ReadingApp::Kindle),
-            ("epub", "EPUB", ReadingApp::GenericEpub),
-        ] {
-            controls = controls.child(tonal_button(
-                &format!("reading-app-{key}-{id}"),
-                name,
-                p,
-                !s.busy && s.devices.driver_editor.is_none(),
-                move |s, _| {
-                    s.run("Saving transfer settings…", move || {
-                        apply(transport, app).map_err(|e| e.to_string())?;
-                        Ok(Update::Notice(
-                            format!("{label} now uses the {name} defaults."),
-                            crate::theme::StatusLevel::Success,
-                        ))
-                    })
-                },
-            ));
-        }
-        panel = panel.child(controls);
+        let selected = usize::from(current == ReadingApp::Kindle);
+        let control = crate::ui::segmented_control(
+            format!("reading-app-{key}"),
+            format!("{label} reading app"),
+            &["EPUB", "Kindle"],
+            selected,
+            p,
+            !s.busy && s.devices.driver_editor.is_none(),
+            move |s, idx, _| {
+                let app = if idx == 1 {
+                    ReadingApp::Kindle
+                } else {
+                    ReadingApp::GenericEpub
+                };
+                let name = if app == ReadingApp::Kindle {
+                    "Kindle"
+                } else {
+                    "EPUB"
+                };
+                s.run("Saving transfer settings…", move || {
+                    apply(transport, app).map_err(|e| e.to_string())?;
+                    Ok(Update::ReadingAppSaved(
+                        transport,
+                        app,
+                        format!("{label} now uses the {name} defaults."),
+                    ))
+                });
+            },
+        );
+        panel = panel.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.)
+                .flex_wrap()
+                .child(muted(label, p).grow(1.))
+                .child(control),
+        );
     }
     panel
 }
@@ -2380,21 +2560,49 @@ pub(crate) fn view(s: &State, p: Palette, width: f32, overlays: &mut Vec<El>) ->
 }
 
 #[cfg(test)]
-mod wireless_storage_tests {
+mod reading_app_and_kobo_tests {
     use super::*;
     use rune::{Env, Runtime};
     use std::{env, fs, process::Command};
 
+    fn drain(ui: &mut Runtime<State>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut tx = crate::Tx::default();
+        while ui.state.busy && std::time::Instant::now() < deadline {
+            if ui.state.poll_job(&mut tx) {
+                ui.invalidate();
+                ui.frame(1. / 60.);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!ui.state.busy, "Device UI job timed out");
+    }
+
+    fn click(ui: &mut Runtime<State>, key: &str) {
+        ui.frame(0.5);
+        let (x, y) = ui
+            .find(key)
+            .unwrap_or_else(|| panic!("missing device control {key}"));
+        ui.pointer_down(x, y);
+        ui.pointer_up(x, y);
+        ui.frame(1. / 60.);
+    }
+
     #[test]
-    fn reading_app_buttons_update_only_the_selected_driver() {
+    fn reading_app_segmented_controls_update_only_the_selected_driver() {
         let child = "BINDERY_RUNE_READING_APPS";
         if env::var_os(child).is_none() {
             let cfg = tempfile::tempdir().unwrap();
             let status = Command::new(env::current_exe().unwrap())
-                .args(["--exact", "device::wireless_storage_tests::reading_app_buttons_update_only_the_selected_driver"])
+                .args([
+                    "--exact",
+                    "device::reading_app_and_kobo_tests::reading_app_segmented_controls_update_only_the_selected_driver",
+                ])
                 .env(child, "1")
                 .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-                .status().unwrap();
+                .status()
+                .unwrap();
             assert!(status.success());
             return;
         }
@@ -2410,30 +2618,14 @@ mod wireless_storage_tests {
                 system_dark: false,
             },
         );
-        for (index, (button, usb, mtp)) in [
-            ("usb-kindle", true, false),
-            ("mtp-kindle", true, true),
-            ("usb-epub", false, true),
-            ("mtp-epub", false, false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            ui.invalidate();
-            ui.frame(index as f64);
-            let (x, y) = ui.find(&format!("reading-app-{button}")).unwrap();
-            ui.pointer_down(x, y);
-            ui.pointer_up(x, y);
-            ui.frame(index as f64 + 0.1);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let mut tx = crate::Tx::default();
-            while ui.state.busy && std::time::Instant::now() < deadline {
-                if ui.state.poll_job(&mut tx) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            assert!(!ui.state.busy);
+        for (segment, usb, mtp) in [
+            ("reading-app-usb/segment1", true, false),
+            ("reading-app-mtp/segment1", true, true),
+            ("reading-app-usb/segment0", false, true),
+            ("reading-app-mtp/segment0", false, false),
+        ] {
+            click(&mut ui, segment);
+            drain(&mut ui);
             for (file, expected) in [
                 ("device_drivers_ANDROID.py.json", usb),
                 ("mtp_devices.json", mtp),
@@ -2441,21 +2633,29 @@ mod wireless_storage_tests {
                 assert_eq!(
                     folder::config_file(file).unwrap()["format_map"][0] == "azw3",
                     expected,
-                    "{button}: {file}"
+                    "{segment}: {file}"
                 );
             }
+            assert_eq!(
+                ui.state.devices.android_usb_app == bindery_devices::presets::ReadingApp::Kindle,
+                usb
+            );
+            assert_eq!(
+                ui.state.devices.android_mtp_app == bindery_devices::presets::ReadingApp::Kindle,
+                mtp
+            );
         }
     }
 
     #[test]
-    fn rune_persists_wireless_storage_check() {
-        let child = "RUNE_WIRELESS_STORAGE_CONTROL_TEST";
+    fn unified_transfer_settings_saves_kobo_options_without_clobbering_other_keys() {
+        let child = "BINDERY_UNIFIED_KOBO_TRANSFER_TEST";
         if env::var_os(child).is_none() {
             let cfg = tempfile::tempdir().unwrap();
             let status = Command::new(env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "device::wireless_storage_tests::rune_persists_wireless_storage_check",
+                    "device::reading_app_and_kobo_tests::unified_transfer_settings_saves_kobo_options_without_clobbering_other_keys",
                     "--nocapture",
                 ])
                 .env(child, "1")
@@ -2465,62 +2665,63 @@ mod wireless_storage_tests {
             assert!(status.success());
             return;
         }
-        let dir = PathBuf::from(env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
-        let saved = dir.join(bindery_devices::wireless::preferences::FILE);
+        let cfg = PathBuf::from(env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+        let path = cfg.join("device_drivers_KOBOTOUCH.py.json");
         fs::write(
-            &saved,
-            r#"{"save_template":"Old/{title}","extra_customization":[false,"","remembered"]}"#,
+            &path,
+            br##"{"save_template":"Books/{title}","modify_css":true,"letterbox_fs_covers_color":"#123abc","read_metadata":false,"use_subdirs":false}"##,
         )
         .unwrap();
-        for expected in [true, false] {
-            let mut state = State::default();
-            state.show_devices();
-            assert_ne!(state.devices.ignore_reader_space, expected);
-            let mut ui = Runtime::new(
-                state,
-                |s, cx| {
-                    let mut overlays = Vec::new();
-                    let base = view(
-                        s,
-                        crate::theme::palette(cx.system_dark()),
-                        cx.window_size().0,
-                        &mut overlays,
-                    );
-                    rune_kit::root(base, overlays)
-                },
-                (1000., 700.),
-                Env {
-                    scale: 1.,
-                    system_dark: false,
-                },
-            );
-            ui.frame(0.);
-            let (nx, ny) = ui.find("wireless-network-settings").unwrap();
-            ui.pointer_down(nx, ny);
-            ui.pointer_up(nx, ny);
-            ui.frame(1. / 60.);
-            let (x, y) = ui.find("wireless-storage-check").unwrap();
-            ui.pointer_down(x, y);
-            ui.pointer_up(x, y);
-            ui.frame(1. / 60.);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let mut tx = crate::Tx::default();
-            while ui.state.busy && std::time::Instant::now() < deadline {
-                if ui.state.poll_job(&mut tx) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            assert!(!ui.state.busy);
-            assert_eq!(ui.state.devices.ignore_reader_space, expected);
-            let config: serde_json::Value =
-                serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
-            let settings = &config["extra_customization"];
-            assert_eq!(settings[17], expected);
-            assert_eq!(settings[2], "remembered");
-            assert_eq!(settings[12], true);
-            assert_eq!(config["save_template"], "Old/{title}");
-        }
+
+        let profile = bindery_devices::drivers()
+            .into_iter()
+            .filter_map(|d| d.profile)
+            .find(|p| p.config == "KOBOTOUCH")
+            .unwrap();
+        let mut state = State::default();
+        state.devices.model = Some(Mounted {
+            name: "Kobo Libra 2".into(),
+            profile: Box::new(profile),
+            storage: folder::Storage::Main,
+        });
+        let mut ui = Runtime::new(
+            state,
+            |s, cx| {
+                rune_kit::root(
+                    folder_driver_settings(s, crate::theme::palette(cx.system_dark())),
+                    Vec::new(),
+                )
+            },
+            (960., 680.),
+            Env {
+                scale: 1.,
+                system_dark: false,
+            },
+        );
+        click(&mut ui, "driver-settings-open");
+        click(&mut ui, "driver-kobo-kepubify");
+        click(&mut ui, "driver-kobo-covers");
+        click(&mut ui, "driver-save");
+        drain(&mut ui);
+
+        assert!(ui.state.devices.driver_editor.is_none());
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["kepubify"], false);
+        assert_eq!(saved["upload_covers"], true);
+        assert_eq!(saved["save_template"], "Books/{title}");
+        assert_eq!(saved["modify_css"], true);
+        assert_eq!(saved["letterbox_fs_covers_color"], "#123abc");
+        assert_eq!(saved["read_metadata"], false);
+        assert_eq!(saved["use_subdirs"], false);
+
+        // Explicitly choosing Author / Title updates save_template and enables use_subdirs.
+        click(&mut ui, "driver-settings-open");
+        click(&mut ui, "driver-layout/segment0");
+        click(&mut ui, "driver-save");
+        drain(&mut ui);
+        let saved2: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved2["save_template"], "{author_sort}/{title} - {authors}");
+        assert_eq!(saved2["use_subdirs"], true);
     }
 }
 
@@ -2590,11 +2791,6 @@ mod transfer_tests {
         assert!(first.devices.wireless.is_some());
         drop(first);
         assert!(!local.join(FILE).exists());
-        bindery_devices::wireless::preferences::set_ignore_free_space(true).unwrap();
-        let mut saved = State::default();
-        saved.load_device_settings();
-        assert!(saved.devices.wireless_autostart && saved.devices.ignore_reader_space);
-        fs::remove_file(local.join(FILE)).unwrap();
         for options in [
             serde_json::json!([false]),
             serde_json::json!([true, "", 42]),
@@ -2975,7 +3171,6 @@ mod transfer_tests {
         s.load_device_settings();
         assert_eq!(s.devices.bind.text, "127.0.0.1");
         assert_eq!(s.devices.password.text, "secret");
-        assert!(s.devices.ignore_reader_space);
         assert!(s.devices.wireless_autostart);
 
         fs::write(
@@ -2990,7 +3185,6 @@ mod transfer_tests {
         s.load_device_settings();
         assert_eq!(s.devices.bind.text, "0.0.0.0");
         assert_eq!(s.devices.password.text, "");
-        assert!(!s.devices.ignore_reader_space);
         assert!(!s.devices.wireless_autostart);
     }
 

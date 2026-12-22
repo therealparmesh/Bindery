@@ -853,18 +853,6 @@ pub fn text_field(
         .key(key)
 }
 
-/// Multi-line Outlined Text Area backed directly by [`rune_kit::TextArea`].
-pub fn multiline_field(
-    edit: &TextEdit,
-    key: impl Into<String>,
-    label: impl Into<String>,
-    p: Palette,
-    enabled: bool,
-    on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
-) -> El {
-    multiline_field_inner(edit, key, label, p, enabled, false, on_edit)
-}
-
 /// Multi-line Outlined Text Area with OS spellcheck enabled for prose (descriptions, notes).
 pub fn prose_field(
     edit: &TextEdit,
@@ -874,18 +862,6 @@ pub fn prose_field(
     enabled: bool,
     on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
 ) -> El {
-    multiline_field_inner(edit, key, label, p, enabled, true, on_edit)
-}
-
-fn multiline_field_inner(
-    edit: &TextEdit,
-    key: impl Into<String>,
-    label: impl Into<String>,
-    p: Palette,
-    enabled: bool,
-    spellcheck: bool,
-    on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
-) -> El {
     let key = key.into();
     let focus_key = key.clone();
     let mut area = TextArea::new(edit)
@@ -893,12 +869,10 @@ fn multiline_field_inner(
         .rows(3)
         .caret_color(p.primary)
         .label(label)
+        .spellcheck(true)
         .disabled(!enabled)
         .on_edit(on_edit)
         .on_focus_change(move |s: &mut State, focused, _| s.set_input_focus(&focus_key, focused));
-    if spellcheck {
-        area = area.spellcheck(true);
-    }
     if edit.is_secure() {
         area = area.secure();
     }

@@ -1190,18 +1190,16 @@ fn kobo_elipsa_2e_dimensions_and_color_png_covers_and_kepub_modify_css() {
 }
 
 #[test]
-fn kobo_visibility_save_rejects_non_object_json() {
+fn kobo_transfer_save_rejects_non_object_json() {
     run_in_isolated_config(
-        "kobo_visibility_save_rejects_non_object_json",
+        "kobo_transfer_save_rejects_non_object_json",
         "BINDERY_PARITY_KOBO_VIS_CHILD",
         |cfg| {
             fs::write(cfg.join("device_drivers_KOBOTOUCH.py.json"), b"[1, 2, 3]").unwrap();
-            let vis = kobo_catalogue::Visibility {
-                show_archived_books: true,
-                show_previews: false,
-                show_recommendations: false,
-            };
-            assert!(vis.save().is_err());
+            assert!(bindery_devices::kobo_send::Settings::set_kepubify(false).is_err());
+            assert!(
+                bindery_devices::kobo_covers::Preferences::set_upload_covers(false, true).is_err()
+            );
         },
     );
 }

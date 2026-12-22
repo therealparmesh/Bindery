@@ -9,8 +9,8 @@ use rune_kit::{
 
 pub(crate) use crate::theme::{
     BadgeTone, badge, button, card, danger_button, elevated_card, field_label, filled_button,
-    heading, headline, multiline_field, muted, section, segmented_control, segmented_tabs,
-    status_banner, text_field, text_input_control, title_sm, tonal_button, top_bar,
+    heading, headline, muted, section, segmented_control, segmented_tabs, status_banner,
+    text_field, text_input_control, title_sm, tonal_button, top_bar,
 };
 use crate::theme::{display, surface_card};
 
@@ -57,8 +57,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         (crate::full_text::view(s, pane, p), false)
     } else if let Some(pane) = &s.annotations {
         (crate::annotations::view(s, pane, p), false)
-    } else if let Some(editor) = &s.export_editor {
-        (crate::export_settings::view(s, editor, p), false)
     } else if let Some(batch) = &s.duplicate_review {
         (crate::duplicates::view(s, batch, p), false)
     } else if in_library && let Some(editor) = &s.editor {
@@ -584,7 +582,6 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         || s.annotations.is_some()
         || s.editor.is_some()
         || s.full_text.is_some()
-        || s.export_editor.is_some()
         || s.duplicate_review.is_some()
         || s.library.is_none()
     {
@@ -602,20 +599,9 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
             a.confirm = false;
             return true;
         }
-        if s.details_visible
-            && s.attachments.is_none()
-            && s.conversion_visible
-            && s.conversion_editor.is_some()
-            && s.selected_format_convertible()
-        {
-            s.conversion_editor = None;
-            s.focused_inputs.clear();
-            return true;
-        }
         if s.confirming_removal
             || s.bulk_panel.is_some()
             || s.conversion_visible
-            || s.conversion_editor.is_some()
             || s.saved_searches_open
             || s.format_change.is_some()
             || s.attachments.is_some()
@@ -625,7 +611,6 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
             s.bulk_convert_combo.close();
             s.conversion_visible = false;
             s.convert_target_combo.close();
-            s.conversion_editor = None;
             s.saved_searches_open = false;
             s.format_change = None;
             s.attachments = None;
@@ -2892,7 +2877,6 @@ fn details_formats_section(
                     |s, idx, _| {
                         s.format = idx;
                         if !s.selected_format_convertible() {
-                            s.conversion_editor = None;
                             s.convert_target_combo.close();
                         }
                     },
@@ -2921,7 +2905,6 @@ fn details_formats_section(
                             s.conversion_visible = !s.conversion_visible;
                             if !s.conversion_visible {
                                 s.convert_target_combo.close();
-                                s.conversion_editor = None;
                             }
                         },
                     )
@@ -3004,8 +2987,13 @@ fn details_formats_section(
                     .key("conversion-panel")
                     .child(section("Choose target format", p))
                     .child(combo)
-                    .child(Divider::horizontal().build(kit).opacity(0.5))
-                    .child(crate::conversion_settings::view(s, p)),
+                    .child(row().child(button(
+                        "open-conversion-prefs",
+                        "Conversion preferences…",
+                        p,
+                        !s.busy,
+                        |s, _| s.open_conversion_preferences(),
+                    ))),
             );
         }
     }

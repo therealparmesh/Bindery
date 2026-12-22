@@ -8,11 +8,9 @@ mod annotations;
 mod attachments;
 mod bulk_edit;
 mod catalogue;
-mod conversion_settings;
 mod cover;
 mod device;
 mod duplicates;
-mod export_settings;
 mod full_text;
 mod menu;
 mod metadata;
@@ -81,30 +79,18 @@ enum Update {
     LibraryCheck(bindery_catalogue::check::Report),
     DeviceSendPrompt(Box<device::convert::Prompt>),
     DeviceConverted(Library, device::convert::AfterConversion, Option<String>),
-    ConversionEditorLoaded(Box<bindery_catalogue::conversion_preferences::Defaults>),
-    ConversionSettingsSaved,
-    ExportEditorLoaded(export_settings::Loaded),
-    PlugboardRulesLoaded(
-        PathBuf,
-        String,
-        String,
-        Vec<(String, String)>,
-        serde_json::Value,
-    ),
-    ExportPrefsSaved,
-    PlugboardsSaved(Vec<(String, String, usize)>),
-    AddingPrefsSaved(bool),
-    OutputFormatSaved(String),
-    InputOrderSaved(String),
+    AddingPrefsSaved,
+    ConversionPrefsSaved(String, bool),
     MetadataPrefsSaved,
+    ExportPrefsSaved(String, bool),
     CalibreMigrated(bindery_catalogue::preferences::MigrationReport),
     DriverPrefsSaved,
-    KoboCoverSaved,
-    KoboEpubLoaded(Box<device::kobo::epub::Editor>),
-    KoboEpubSaved,
-    KoboVisibilitySaved,
+    ReadingAppSaved(
+        bindery_devices::presets::Transport,
+        bindery_devices::presets::ReadingApp,
+        String,
+    ),
     WirelessStarted(Box<bindery_devices::wireless::Wireless>),
-    WirelessStorageCheck(bool),
     WirelessAutostart(bool),
     ReplaceDuplicateFormats(bool),
     BulkSrPreview(Vec<(i64, String, String)>),
@@ -325,8 +311,6 @@ struct State {
     popup_menu: Option<rune::PopupMenuRequest>,
     format: usize,
     conversion_visible: bool,
-    conversion_editor: Option<conversion_settings::Editor>,
-    export_editor: Option<export_settings::Editor>,
     scratch_edit: TextEdit,
     scratch_date: rune_kit::DateFieldState,
     scratch_number: rune_kit::NumberFieldState,
@@ -417,8 +401,6 @@ impl Default for State {
             popup_menu: None,
             format: 0,
             conversion_visible: false,
-            conversion_editor: None,
-            export_editor: None,
             scratch_edit: TextEdit::new(""),
             scratch_date: rune_kit::DateFieldState::empty(),
             scratch_number: rune_kit::NumberFieldState::empty(),
@@ -650,7 +632,6 @@ impl State {
             self.format_change = None;
             self.confirming_removal = false;
             self.conversion_visible = false;
-            self.conversion_editor = None;
             self.format = 0;
             self.devices.disconnect();
             if self.library.is_some() {
@@ -768,7 +749,6 @@ impl State {
         }
         if !self.selected_format_convertible() {
             self.conversion_visible = false;
-            self.conversion_editor = None;
             self.convert_target_combo.close();
         }
         if self.bulk_panel == Some(BulkPanel::Convert) && !self.any_selected_book_convertible() {
@@ -840,7 +820,6 @@ impl State {
             self.conversion_visible = !self.conversion_visible;
             if !self.conversion_visible {
                 self.convert_target_combo.close();
-                self.conversion_editor = None;
             }
         }
         true
@@ -857,7 +836,6 @@ impl State {
         self.attachments = None;
         self.format_change = None;
         self.format = 0;
-        self.conversion_editor = None;
         self.conversion_visible = false;
         self.convert_target_combo.close();
         self.editor = None;
@@ -1040,103 +1018,43 @@ impl State {
             Update::DeviceConverted(library, job, warning) => {
                 self.device_converted(library, job, warning)
             }
-            Update::ConversionEditorLoaded(defaults) => {
-                self.conversion_editor =
-                    Some(conversion_settings::Editor::from_defaults(*defaults));
-                self.clear_message();
-            }
-            Update::ConversionSettingsSaved => {
-                self.conversion_editor = None;
-                self.set_success("Saved conversion settings.");
-            }
-            Update::ExportEditorLoaded(loaded) => {
-                if self.root().as_deref() == Some(loaded.root()) {
-                    self.export_editor = Some(export_settings::Editor::from_loaded(loaded));
-                }
-                self.clear_message();
-            }
-            Update::PlugboardRulesLoaded(root, format, device, rows, expected) => {
-                if let Some(ed) = self.export_editor.as_mut()
-                    && ed.root_matches(&root)
-                {
-                    ed.on_rules_loaded(format, device, rows, expected);
-                }
-                self.clear_message();
-            }
-            Update::ExportPrefsSaved => {
-                self.set_success("Saved export settings.");
-            }
-            Update::PlugboardsSaved(existing) => {
-                if let Some(ed) = self.export_editor.as_mut() {
-                    ed.on_plugboards_saved(existing);
-                }
-                self.set_success("Saved the metadata rules for this library.");
-            }
-            Update::AddingPrefsSaved(auto_convert) => {
-                self.devices.auto_convert = auto_convert;
+            Update::AddingPrefsSaved => {
                 self.tools.prefs.adding_dirty = false;
-                self.preferences_saved("Saved adding books & device preferences.");
+                self.preferences_saved("Saved adding books preferences.");
             }
-            Update::OutputFormatSaved(fmt) => {
-                self.tools.prefs.output_format = fmt.clone();
-                self.preferences_saved(format!("Preferred output format set to {fmt}."));
-            }
-            Update::InputOrderSaved(normalized) => {
-                self.tools.prefs.input_order = TextEdit::new(normalized);
+            Update::ConversionPrefsSaved(fmt, auto_convert) => {
+                self.tools.prefs.output_format = fmt;
+                self.tools.prefs.auto_convert = auto_convert;
+                self.devices.auto_convert = auto_convert;
                 self.tools.prefs.conversion_dirty = false;
-                self.preferences_saved("Saved preferred input format order.");
+                self.preferences_saved("Saved conversion preferences.");
             }
             Update::MetadataPrefsSaved => {
                 self.tools.prefs.metadata_dirty = false;
                 self.preferences_saved("Saved metadata download preferences.");
             }
+            Update::ExportPrefsSaved(template, single_dir) => {
+                self.tools.prefs.export_original_template = template;
+                self.tools.prefs.export_single_dir = single_dir;
+                self.tools.prefs.export_layout_dirty = false;
+                self.tools.prefs.export_dirty = false;
+                self.preferences_saved("Saved export preferences.");
+            }
             Update::CalibreMigrated(report) => self.calibre_migrated(report),
             Update::DriverPrefsSaved => {
                 self.devices.driver_editor = None;
+                self.devices.refresh_reading_apps();
                 self.set_success("Saved transfer settings.");
             }
-            Update::KoboCoverSaved => {
-                self.devices.kobo_cover = None;
-                self.set_success("Kobo cover settings saved.");
-            }
-            Update::KoboEpubLoaded(editor) => {
-                self.devices.kobo_epub = Some(*editor);
-                self.clear_message();
-            }
-            Update::KoboEpubSaved => {
-                self.devices.kobo_epub = None;
-                self.set_success("Kobo EPUB settings saved.");
-            }
-            Update::KoboVisibilitySaved => {
-                self.devices.kobo_visibility = None;
-                if let Some(path) = self.devices.folder.clone() {
-                    self.read_mounted_with_notice(
-                        path,
-                        self.devices.model.clone(),
-                        Some((
-                            "Kobo store visibility saved.".into(),
-                            theme::StatusLevel::Success,
-                        )),
-                    );
-                } else {
-                    self.set_success("Kobo store visibility saved.");
-                }
+            Update::ReadingAppSaved(transport, app, msg) => {
+                self.devices.set_reading_app(transport, app);
+                self.set_success(msg);
             }
             Update::WirelessStarted(service) => {
                 self.on_wireless_started(*service);
             }
-            Update::WirelessStorageCheck(ignore) => {
-                self.devices.ignore_reader_space = ignore;
-                self.set_success(if ignore {
-                    "Reader free-space check disabled for wireless sends."
-                } else {
-                    "Reader free-space check enabled for wireless sends."
-                });
-            }
             Update::WirelessAutostart(desired) => self.apply_wireless_autostart(desired),
             Update::ReplaceDuplicateFormats(value) => {
-                self.prefs_loader.cancel();
-                self.tools.prefs.adding.replace_duplicate_formats = value;
                 if let Some(batch) = self.duplicate_review.as_mut() {
                     batch.set_replace(value);
                 }
@@ -1270,7 +1188,6 @@ impl State {
         self.full_text = None;
         self.annotations = None;
         self.attachments = None;
-        self.export_editor = None;
         self.duplicate_review = None;
         self.protected = Default::default();
         self.editor = None;
@@ -1315,7 +1232,6 @@ impl State {
         self.details_visible = !self.details_visible;
         if !self.details_visible {
             self.convert_target_combo.close();
-            self.conversion_editor = None;
             self.confirming_removal = false;
             self.format_change = None;
             if let Some(a) = &mut self.attachments {
@@ -1754,9 +1670,6 @@ impl State {
                 self.bulk_panel == Some(BulkPanel::Convert)
                     && !self.selected_books.is_empty()
                     && self.any_selected_book_convertible()
-            }
-            key if key.starts_with("conv-") => {
-                self.conversion_visible && self.conversion_editor.is_some() && self.details_visible
             }
             _ => false,
         })
@@ -2242,7 +2155,6 @@ impl State {
         else {
             return;
         };
-        self.conversion_editor = None;
         self.conversion_visible = false;
         self.run("Converting for the library…", move || {
             let temp = tempfile::tempdir().map_err(|e| e.to_string())?;

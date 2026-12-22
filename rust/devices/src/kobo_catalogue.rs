@@ -4,7 +4,7 @@ use crate::{DeviceBook, device_db, folder::Profile, kobo_covers};
 use rusqlite::{Connection, Row, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeSet, io, path::Path};
+use std::{collections::BTreeSet, path::Path};
 
 // KoboTouch used three positional layouts before switching to named options.
 // Leave the original file alone until the user actually saves their settings.
@@ -74,7 +74,7 @@ pub struct KoboBook {
     pub metadata: std::collections::BTreeMap<String, String>,
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize)]
 #[serde(default)]
 pub struct Visibility {
     #[serde(deserialize_with = "crate::folder::nullable_bool_false")]
@@ -83,20 +83,6 @@ pub struct Visibility {
     pub show_previews: bool,
     #[serde(deserialize_with = "crate::folder::nullable_bool_false")]
     pub show_recommendations: bool,
-}
-impl Visibility {
-    const FILE: &'static str = "device_drivers_KOBOTOUCH.py.json";
-    pub fn load() -> io::Result<Self> {
-        Ok(serde_json::from_value(crate::folder::config_file(Self::FILE)?).unwrap_or_default())
-    }
-    pub fn save(self) -> io::Result<()> {
-        crate::folder::edit_config_json(Self::FILE, |obj| {
-            for (name, v) in serde_json::to_value(self)?.as_object().unwrap() {
-                obj.insert(name.clone(), v.clone());
-            }
-            Ok(())
-        })
-    }
 }
 
 fn field(r: &Row<'_>, name: &str) -> Option<String> {

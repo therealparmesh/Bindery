@@ -217,7 +217,6 @@ fn convert_with_options_runs_transform_pipeline_and_conversion_options() {
             (r"(brass) (lantern)".into(), r"\g<2> \1 ($5)".into()),
             ("cafe accents".into(), "harbour notes".into()),
         ],
-        optimize_epub: true,
         title: Some("Overridden Title".into()),
         author: Some("Overridden Author".into()),
         cover_image: Some((art, "jpg".into())),
@@ -1473,7 +1472,6 @@ fn convert_with_options_author_ampersand_fb2_png_id_and_odt_dtd() {
         &re_kepub,
         &ConvertOptions {
             extra_css: Some("body { margin: 0; }".into()),
-            optimize_epub: true,
             ..Default::default()
         },
     )

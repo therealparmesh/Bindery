@@ -81,14 +81,9 @@ impl Settings {
     pub fn load() -> io::Result<Self> {
         Self::from_config(&folder::config_file(Self::FILE)?)
     }
-    pub fn save(&self) -> io::Result<()> {
-        let _: std::collections::BTreeMap<String, String> =
-            serde_json::from_str(&self.per_device_css).map_err(io::Error::other)?;
+    pub fn set_kepubify(enabled: bool) -> io::Result<()> {
         folder::edit_config_json(Self::FILE, |dst| {
-            let Value::Object(fields) = serde_json::to_value(self)? else {
-                unreachable!()
-            };
-            dst.extend(fields);
+            dst.insert("kepubify".into(), Value::Bool(enabled));
             Ok(())
         })
     }

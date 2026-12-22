@@ -295,7 +295,7 @@ fn nullable_letterbox_color<'de, D: serde::Deserializer<'de>>(
         .unwrap_or_else(|| "#000000".into()))
 }
 
-/// Native editor for the original Kobo and KoboTouch driver configuration files.
+/// Cover upload preferences stored in the Kobo and KoboTouch driver configuration files.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -357,6 +357,40 @@ impl Preferences {
             self.update(object, legacy)
         })
     }
+    fn ensure_legacy_options(
+        object: &mut serde_json::Map<String, Value>,
+    ) -> std::io::Result<&mut Vec<Value>> {
+        let options = object
+            .entry("extra_customization")
+            .or_insert_with(|| serde_json::json!([]));
+        if options.is_null() {
+            *options = serde_json::json!([]);
+        }
+        let arr = options
+            .as_array_mut()
+            .ok_or_else(|| std::io::Error::other("Invalid original Kobo options"))?;
+        for default in serde_json::json!(["tags", true, true, true, false, false, false])
+            .as_array()
+            .unwrap()
+            .iter()
+            .skip(arr.len())
+        {
+            arr.push(default.clone());
+        }
+        Ok(arr)
+    }
+
+    pub fn set_upload_covers(legacy: bool, enabled: bool) -> std::io::Result<()> {
+        crate::folder::edit_config_json(Self::filename(legacy), |object| {
+            if legacy {
+                Self::ensure_legacy_options(object)?[1] = enabled.into();
+            } else {
+                object.insert("upload_covers".into(), enabled.into());
+            }
+            Ok(())
+        })
+    }
+
     fn update(
         &self,
         object: &mut serde_json::Map<String, Value>,
@@ -364,23 +398,7 @@ impl Preferences {
     ) -> std::io::Result<()> {
         use std::io::Error;
         if legacy {
-            let options = object
-                .entry("extra_customization")
-                .or_insert_with(|| serde_json::json!([]));
-            if options.is_null() {
-                *options = serde_json::json!([]);
-            }
-            let arr = options
-                .as_array_mut()
-                .ok_or_else(|| Error::other("Invalid original Kobo options"))?;
-            for default in serde_json::json!(["tags", true, true, true, false, false, false])
-                .as_array()
-                .unwrap()
-                .iter()
-                .skip(arr.len())
-            {
-                arr.push(default.clone());
-            }
+            let arr = Self::ensure_legacy_options(object)?;
             arr[1] = self.upload_covers.into();
             arr[2] = self.upload_grayscale.into();
         } else {

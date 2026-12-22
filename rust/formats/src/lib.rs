@@ -109,7 +109,6 @@ pub struct ConvertOptions {
     pub smarten_punctuation: bool,
     pub remove_paragraph_spacing: bool,
     pub search_replace: Vec<(String, String)>,
-    pub optimize_epub: bool,
     pub pdf_page_width: Option<f32>,
     pub pdf_page_height: Option<f32>,
     pub pdf_margin: Option<f32>,
@@ -1149,7 +1148,7 @@ pub fn convert_with_options(
         pdf_page_height: opts.pdf_page_height.unwrap_or(defaults.pdf_page_height),
         pdf_margin: opts.pdf_margin.unwrap_or(defaults.pdf_margin),
         pdf_font_size: opts.pdf_font_size.unwrap_or(defaults.pdf_font_size),
-        optimize_epub: opts.optimize_epub && output == "epub",
+        optimize_epub: false,
     };
     let export_fmt = if already_kepub {
         "epub"

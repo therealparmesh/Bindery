@@ -1101,7 +1101,7 @@ impl Peer {
     fn check_space(&mut self, len: u64) -> io::Result<()> {
         let settings =
             folder::config_file(super::preferences::FILE).map_err(TransferRefused::wrap)?;
-        let ignore_space = settings["extra_customization"][17]
+        let ignore_space = settings["extra_customization"][super::preferences::IGNORE_FREE_SPACE]
             .as_bool()
             .unwrap_or(false);
         if !ignore_space {

@@ -2572,10 +2572,6 @@ fn requires_metadata(config: &str) -> bool {
 }
 
 impl DriverPreferences {
-    pub fn can_choose_metadata_source(&self) -> bool {
-        !requires_metadata(&self.config)
-    }
-
     pub fn save(&self) -> io::Result<()> {
         let mut seen = std::collections::BTreeSet::new();
         let formats: Vec<String> = self
@@ -2587,7 +2583,7 @@ impl DriverPreferences {
         if formats.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Enter at least one accepted format.",
+                "Choose at least one accepted format.",
             ));
         }
         let template = self.save_template.trim();
@@ -2609,14 +2605,11 @@ impl DriverPreferences {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
             obj.insert("format_map".into(), serde_json::json!(formats));
-            if self.can_choose_metadata_source() {
-                obj.insert("read_metadata".into(), Value::Bool(self.read_metadata));
-            }
             if had_driver_template || global_template != Some(template) {
                 obj.insert("save_template".into(), Value::from(template));
             }
             if self.supports_subdirs {
-                obj.insert("use_subdirs".into(), Value::from(self.use_subdirs));
+                obj.insert("use_subdirs".into(), Value::Bool(self.use_subdirs));
             }
             Ok(())
         })
@@ -2922,24 +2915,34 @@ mod driver_prefs_tests {
         let legacy_file = dir.join("device_drivers_FOLDER_DEVICE.py.json");
         fs::write(
             &legacy_file,
-            r#"{"extra_customization": ["preserve-me", true]}"#,
+            r#"{"extra_customization": ["preserve-me", true], "read_metadata": false, "use_subdirs": false}"#,
         )
         .unwrap();
 
         let profile = Profile::folder();
         assert_eq!(profile.config, "FOLDER_DEVICE_FOR_CONFIG");
         let mut prefs = profile.driver_preferences().unwrap();
+        assert!(!prefs.use_subdirs);
+        assert!(!prefs.read_metadata);
         prefs.format_map = vec!["EPUB".into(), "azw3".into(), "epub".into()];
         prefs.save_template = "{authors}/{title}".into();
-        prefs.use_subdirs = false;
-        prefs.read_metadata = false;
+        prefs.use_subdirs = true;
         prefs.save().unwrap();
 
         let reloaded = profile.driver_preferences().unwrap();
         assert_eq!(reloaded.format_map, vec!["epub", "azw3"]);
         assert_eq!(reloaded.save_template, "{authors}/{title}");
-        assert!(!reloaded.use_subdirs);
+        // Saving updated use_subdirs takes effect while read_metadata remains untouched.
+        assert!(reloaded.use_subdirs);
         assert!(!reloaded.read_metadata);
+        // Saving a flat template with use_subdirs = false disables subdirs cleanly.
+        prefs.save_template = "{title} - {authors}".into();
+        prefs.use_subdirs = false;
+        prefs.save().unwrap();
+        assert!(!profile.driver_preferences().unwrap().use_subdirs);
+        prefs.save_template = "{authors}/{title}".into();
+        prefs.use_subdirs = true;
+        prefs.save().unwrap();
         let reader = tempfile::tempdir().unwrap();
         let file = reader.path().join("The_New_Title.epub");
         fs::write(

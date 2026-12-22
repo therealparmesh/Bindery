@@ -1,6 +1,4 @@
-use crate::{
-    BulkPanel, Library, PAGE_SIZE, Sort, State, actions, export_settings, parse_library_arg, ui,
-};
+use crate::{BulkPanel, Library, PAGE_SIZE, Sort, State, actions, parse_library_arg, ui};
 use rune::TextEdit;
 use std::{collections::BTreeMap, ffi::OsString, fs, path::PathBuf};
 
@@ -306,14 +304,12 @@ fn state_switching_library_clears_transient_panes_and_query() {
     state.query = TextEdit::new("tags:=Even");
     state.filter();
     assert_eq!(state.matches.len(), 1);
-    export_settings::Editor::open(&mut state);
-    drain_job(&mut state);
-    assert!(state.export_editor.is_some());
+    state.full_text = Some(Default::default());
 
     state.set_library(Library::open(&lib2).unwrap());
     assert_eq!(state.query.text, "");
     assert_eq!(state.matches.len(), 1);
-    assert!(state.export_editor.is_none());
+    assert!(state.full_text.is_none());
     assert_eq!(state.root().as_deref(), Some(lib2.as_path()));
 }
 
@@ -358,22 +354,17 @@ fn ui_view_switches_between_welcome_library_tools_export_and_devices_panes() {
     rt.frame(0.5);
     assert!(rt.find("pane-library").is_some());
 
-    // Tools panel visible.
+    // Tools panel visible, including inline Export preferences tab.
     rt.state.open_tools();
     rt.invalidate();
     rt.frame(0.5);
     assert!(rt.find("pane-tools").is_some());
-
-    // Export settings editor open.
-    export_settings::Editor::open(&mut rt.state);
-    drain_job(&mut rt.state);
+    rt.state.tools.set_tab(crate::tools::Tab::ExportPrefs);
     rt.invalidate();
     rt.frame(0.5);
-    assert!(rt.state.export_editor.is_some());
-    assert!(rt.find("pane-tools").is_none());
+    assert!(rt.find("prefs-export-card").is_some());
 
-    // Devices panel visible after closing export editor.
-    rt.state.export_editor = None;
+    // Devices panel visible after closing tools.
     rt.state.tools_visible = false;
     rt.state.devices.visible = true;
     rt.invalidate();
@@ -422,18 +413,18 @@ fn system_open_command_and_library_boundary_validation() {
     assert_eq!(reveal_reqs[0].action, rune::PathAction::Reveal);
     assert!(reveal_reqs[0].path.starts_with(lib.canonicalize().unwrap()));
 
-    // Verify Conversion settings panel opens and renders cleanly.
+    // Verify per-book Convert drawer links cleanly to global Conversion preferences.
     rt.state.conversion_visible = true;
-    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        Default::default(),
-    ));
     rt.invalidate();
     rt.frame(1. / 60.);
-    assert!(rt.find("conv-save").is_some(), "missing conv-save button");
-    assert!(
-        rt.find("conv-smarten").is_some(),
-        "missing conv-smarten button"
-    );
+    let (px, py) = rt
+        .find("open-conversion-prefs")
+        .expect("missing open-conversion-prefs button");
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    rt.frame(1. / 60.);
+    assert!(rt.state.tools_visible);
+    assert!(rt.find("prefs-conversion-panel").is_some());
 }
 
 #[test]
@@ -531,73 +522,6 @@ fn pdf_enables_conversion_controls_and_unsupported_format_disables_them() {
     }
     assert!(!rt.state.conversion_visible);
     assert!(rt.find("convert-target-trigger").is_none());
-}
-
-#[test]
-fn conversion_settings_toggles_smarten_and_remove_spacing() {
-    let (_dir, lib) = make_library(1);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1100., 1200.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
-    rt.state.set_library(Library::open(&lib).unwrap());
-    rt.state.conversion_visible = true;
-    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        Default::default(),
-    ));
-    rt.invalidate();
-    rt.frame(1. / 60.);
-
-    let click = |rt: &mut rune::Runtime<State>, key: &str| {
-        let (x, y) = rt
-            .find(key)
-            .unwrap_or_else(|| panic!("missing button {key}"));
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1. / 60.);
-    };
-    click(&mut rt, "conv-smarten");
-    let lf = &rt
-        .state
-        .conversion_editor
-        .as_ref()
-        .unwrap()
-        .prefs()
-        .look_and_feel;
-    assert!(lf.smarten_punctuation);
-    assert!(!lf.remove_paragraph_spacing);
-    click(&mut rt, "conv-remove-spacing");
-    let lf = &rt
-        .state
-        .conversion_editor
-        .as_ref()
-        .unwrap()
-        .prefs()
-        .look_and_feel;
-    assert!(lf.smarten_punctuation);
-    assert!(lf.remove_paragraph_spacing);
-    assert!(!lf.optimize_epub);
-    click(&mut rt, "conv-optimize-epub");
-    assert!(
-        rt.state
-            .conversion_editor
-            .as_ref()
-            .unwrap()
-            .prefs()
-            .look_and_feel
-            .optimize_epub
-    );
-    assert!(rt.find("conv-pdf-preset/segment1").is_some());
-    assert!(rt.find("conv-pdf-width").is_some());
-    assert!(rt.find("conv-pdf-font").is_some());
-    click(&mut rt, "conv-sr-add");
-    assert!(rt.find("conv-sr-pat-0").is_some());
-    assert!(rt.find("conv-sr-rep-0").is_some());
 }
 
 #[test]
@@ -1351,7 +1275,8 @@ fn preferences_tabs_adding_conversion_and_metadata_render_and_toggle() {
     click(&mut rt, "pref-automerge-mode/segment1");
     assert_eq!(rt.state.tools.prefs.adding.automerge, "overwrite");
 
-    // 2. Conversion preferences tab exposes preferred output format Combobox, input order, and active settings
+    // 2. Conversion preferences tab exposes unified controls (output format, auto-convert,
+    //    smarten punctuation, PDF page size) with a single Save preferences button.
     click(&mut rt, "prefs-conversion");
     assert!(rt.find("prefs-conversion-panel").is_some());
     assert!(rt.find("pref-output-format-trigger").is_some());
@@ -1359,8 +1284,15 @@ fn preferences_tabs_adding_conversion_and_metadata_render_and_toggle() {
     assert!(rt.find("pref-output-format-option-epub").is_some());
     assert!(rt.find("pref-output-format-option-kepub").is_some());
     click(&mut rt, "pref-output-format-trigger");
-    assert!(rt.find("pref-input-format-order").is_some());
-    assert!(rt.find("conversion-options").is_some());
+    let smarten_before = rt.state.tools.prefs.smarten_punctuation;
+    click(&mut rt, "pref-smarten-punctuation");
+    assert_eq!(rt.state.tools.prefs.smarten_punctuation, !smarten_before);
+    click(&mut rt, "pref-pdf-page-size/segment1");
+    assert_eq!(
+        rt.state.tools.prefs.pdf_page_size,
+        bindery_catalogue::conversion_preferences::PdfPageSize::A4
+    );
+    assert!(rt.find("pref-save-conversion").is_some());
 
     // 3. Metadata download preferences tab toggles sources (Switch) and Amazon region (Select)
     click(&mut rt, "prefs-metadata");
@@ -1382,6 +1314,21 @@ fn preferences_tabs_adding_conversion_and_metadata_render_and_toggle() {
     click(&mut rt, "pref-amazon-domain-trigger");
     click(&mut rt, "pref-amazon-domain-option-uk");
     assert_eq!(rt.state.tools.prefs.metadata.amazon_domain, "uk");
+
+    // 4. Export preferences tab lives inline in Preferences with structured layout & format controls.
+    click(&mut rt, "prefs-export");
+    assert!(rt.find("prefs-export-card").is_some());
+    click(&mut rt, "pref-export-layout/segment2");
+    assert_eq!(
+        rt.state.tools.prefs.export_layout,
+        crate::prefs_ui::ExportLayout::TitleAuthor
+    );
+    assert!(rt.find("pref-export-template").is_none());
+    click(&mut rt, "pref-export-layout/segment3");
+    assert!(rt.find("pref-export-template").is_some());
+    click(&mut rt, "pref-export-formats-mode/segment1");
+    assert!(rt.find("pref-export-fmt-epub").is_some());
+    assert!(rt.find("pref-save-export").is_some());
 }
 
 #[test]
@@ -2885,14 +2832,14 @@ fn prefs_dirty_metadata_numbers_enum_escape_status_and_annotations_confirm() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(rt.state.tools.prefs.loaded);
-    click(&mut rt, "prefs-adding");
+    click(&mut rt, "prefs-conversion");
     let before = rt.state.tools.prefs.auto_convert;
     click(&mut rt, "pref-auto-convert-send");
     assert_eq!(rt.state.tools.prefs.auto_convert, !before);
-    assert!(rt.state.tools.prefs.adding_dirty);
+    assert!(rt.state.tools.prefs.conversion_dirty);
     // Switching tabs must not wipe the unsaved edit.
     click(&mut rt, "prefs-metadata");
-    click(&mut rt, "prefs-adding");
+    click(&mut rt, "prefs-conversion");
     assert_eq!(rt.state.tools.prefs.auto_convert, !before);
     // Stale PrefsLoaded result must be ignored while dirty.
     let stale = crate::prefs_ui::LoadedPrefs::load(true);
@@ -2970,7 +2917,7 @@ fn prefs_dirty_metadata_numbers_enum_escape_status_and_annotations_confirm() {
 }
 
 #[test]
-fn offloaded_settings_plugboards_clipboard_and_author_sort_guard() {
+fn offloaded_clipboard_and_author_sort_guard() {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("AsyncLib");
     actions::create(&lib).unwrap();
@@ -3023,36 +2970,13 @@ fn offloaded_settings_plugboards_clipboard_and_author_sort_guard() {
         rt.frame(0.5);
     };
 
-    // 1. Opening Export & Plugboards and loading plugboard rules both offload to background jobs.
+    // 1. Export preferences tab works inline in Tools even before opening a book.
     rt.state.open_tools();
-    click(&mut rt, "export-settings");
-    assert!(rt.state.busy);
-    assert!(rt.state.export_editor.is_none());
-    drain_job(&mut rt.state);
-    assert!(rt.state.export_editor.is_some());
-    click(&mut rt, "edit-rules");
-    assert!(rt.state.busy);
-    drain_job(&mut rt.state);
-    rt.invalidate();
-    rt.frame(0.5);
-    assert!(rt.find("export-rules-card").is_some());
-    rt.state.export_editor = None;
+    click(&mut rt, "prefs-export");
+    assert!(rt.find("prefs-export-card").is_some());
     rt.state.tools_visible = false;
 
-    // 2. Opening Conversion settings offloads Defaults::load() onto a background job.
-    rt.state.conversion_visible = true;
-    click(&mut rt, "conversion-options");
-    assert!(rt.state.busy);
-    assert!(rt.state.conversion_editor.is_none());
-    drain_job(&mut rt.state);
-    rt.invalidate();
-    rt.frame(0.5);
-    assert!(rt.state.conversion_editor.is_some());
-    assert!(rt.find("conversion-editor").is_some());
-    rt.state.conversion_editor = None;
-    rt.state.conversion_visible = false;
-
-    // 3. Copy cover to clipboard offloads decoding and copies via tx in poll_job.
+    // 2. Copy cover to clipboard offloads decoding and copies via tx in poll_job.
     rt.state.edit();
     click(&mut rt, "toggle-cover-tools");
     click(&mut rt, "copy-cover");
@@ -3073,7 +2997,7 @@ fn offloaded_settings_plugboards_clipboard_and_author_sort_guard() {
     assert!(copied);
     assert_eq!(rt.state.message, "Copied cover image to clipboard.");
 
-    // 4. AuthorSortComputed ignores stale results for a different book_id.
+    // 3. AuthorSortComputed ignores stale results for a different book_id.
     let before = rt
         .state
         .editor
@@ -3306,17 +3230,19 @@ fn pass2_audit_regressions() {
     );
     assert!(!rt.state.flush_pending_refresh());
 
-    // 5. Per-tab PrefsState dirty tracking: saving OutputFormat must not wipe unsaved AddingPrefs.
+    // 5. Per-tab PrefsState dirty tracking: saving ConversionPrefs must not wipe unsaved AddingPrefs.
     rt.state.tools.prefs.loaded = false;
-    rt.state.tools.prefs.auto_convert = true;
+    rt.state.tools.prefs.adding.add_formats_to_existing = true;
     rt.state.mark_adding_prefs_dirty();
-    rt.state
-        .apply_update(Ok(crate::Update::OutputFormatSaved("AZW3".into())), None);
+    rt.state.apply_update(
+        Ok(crate::Update::ConversionPrefsSaved("AZW3".into(), true)),
+        None,
+    );
     let stale = crate::prefs_ui::LoadedPrefs::load(true);
     rt.state.apply_loaded_prefs(stale);
     assert!(
-        rt.state.tools.prefs.auto_convert,
-        "unsaved AddingPrefs edit must survive OutputFormatSaved + PrefsLoaded"
+        rt.state.tools.prefs.adding.add_formats_to_existing,
+        "unsaved AddingPrefs edit must survive ConversionPrefsSaved + PrefsLoaded"
     );
     assert!(rt.state.tools.prefs.adding_dirty);
 }
@@ -3552,9 +3478,6 @@ fn desktop_controls_fit_small_and_regular_windows() {
         rt.state.clear_selection();
         rt.state.tag_browser_open = false;
         rt.state.conversion_visible = true;
-        rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-            Default::default(),
-        ));
         check(&mut rt, &["toggle-details-pane"]);
         rt.state.full_text = Some(Default::default());
         check(&mut rt, &["book-text-go"]);
@@ -3728,22 +3651,9 @@ fn pass3a_command_keys_escape_and_welcome_recent_libraries() {
         "Key::Command('f') must focus search input"
     );
 
-    // 3. Escape works even while a library input is focused and steps back one layer at a time.
+    // 3. Escape works even while a library input is focused and closes open drawers.
     rt.state.conversion_visible = true;
-    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        Default::default(),
-    ));
     rt.state.saved_searches_open = true;
-    rt.key(rune::Key::Escape.into());
-    rt.frame(0.5);
-    assert!(
-        rt.state.conversion_editor.is_none(),
-        "first Escape must clear nested conversion_editor"
-    );
-    assert!(
-        rt.state.conversion_visible,
-        "first Escape must keep conversion_visible open until next Escape"
-    );
     rt.key(rune::Key::Escape.into());
     rt.frame(0.5);
     assert!(!rt.state.conversion_visible);
@@ -3839,12 +3749,9 @@ fn pass3a_wireless_autostart_background_loaders_filter_and_step_edit_guards() {
     assert!(s.message.contains("recent list"));
     s.devices.disconnect();
 
-    // 3. Update::ReplaceDuplicateFormats syncs tools.prefs.adding and cancels prefs_loader.
-    s.reload_prefs();
+    // 3. Update::ReplaceDuplicateFormats updates active duplicate review state cleanly.
     s.apply_update(Ok(crate::Update::ReplaceDuplicateFormats(true)), None);
-    assert!(s.tools.prefs.adding.replace_duplicate_formats);
-    std::thread::sleep(std::time::Duration::from_millis(30));
-    assert!(s.prefs_loader.take().is_none());
+    assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
 
     // 4. Background trash_loader error must not clobber foreground saving_editor / pending_edit_book or busy label.
     s.saving_editor = true;
@@ -4130,9 +4037,6 @@ fn round2_switching_to_empty_library_resets_attachments_and_details_state() {
     });
     state.confirming_removal = true;
     state.conversion_visible = true;
-    state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        bindery_catalogue::conversion_preferences::Defaults::default(),
-    ));
     state.format = 2;
 
     // Switch to empty Library B.
@@ -4143,7 +4047,6 @@ fn round2_switching_to_empty_library_resets_attachments_and_details_state() {
     assert!(state.format_change.is_none());
     assert!(!state.confirming_removal);
     assert!(!state.conversion_visible);
-    assert!(state.conversion_editor.is_none());
     assert_eq!(state.format, 0);
 
     let mut rt = rune::Runtime::new(state, ui::view, (1200., 800.), rune::Env::new(false, 1.));
@@ -4239,9 +4142,6 @@ fn round3_reveal_library_book_resets_previous_book_state_and_loads_cover() {
         fmt: "TXT".into(),
     });
     state.conversion_visible = true;
-    state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        bindery_catalogue::conversion_preferences::Defaults::default(),
-    ));
     state.cover_lightbox = true;
     state
         .convert_target_combo
@@ -4256,7 +4156,6 @@ fn round3_reveal_library_book_resets_previous_book_state_and_loads_cover() {
     assert!(!state.confirming_removal);
     assert!(state.format_change.is_none());
     assert!(!state.conversion_visible);
-    assert!(state.conversion_editor.is_none());
     assert!(!state.cover_lightbox);
     assert!(!state.convert_target_combo.is_open());
 
@@ -4463,32 +4362,7 @@ fn round4_tools_set_tab_clears_confirmations_and_escape_dismisses_sub_editors() 
         "set_tab must clear armed empty-trash confirmation"
     );
 
-    // 3. On ConversionPrefs, Escape dismisses conversion_editor before closing Tools,
-    //    and switching away from ConversionPrefs clears conversion_editor.
-    click(&mut rt, "prefs-conversion");
-    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        bindery_catalogue::conversion_preferences::Defaults::default(),
-    ));
-    rt.invalidate();
-    rt.frame(0.5);
-    rt.key(rune::Key::Escape.into());
-    rt.frame(0.5);
-    assert!(
-        rt.state.tools_visible,
-        "first Escape should dismiss conversion_editor, not close Tools"
-    );
-    assert!(rt.state.conversion_editor.is_none());
-
-    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        bindery_catalogue::conversion_preferences::Defaults::default(),
-    ));
-    click(&mut rt, "prefs-adding");
-    assert!(
-        rt.state.conversion_editor.is_none(),
-        "leaving ConversionPrefs must clear conversion_editor"
-    );
-
-    // 4. On Repair, Escape dismisses repair settings before closing Tools.
+    // 3. On Repair, Escape dismisses repair settings before closing Tools.
     click(&mut rt, "library-settings");
     click(&mut rt, "edition-repair");
     rt.state.on_repair_settings_loaded(false);
@@ -4638,20 +4512,13 @@ fn round4_status_banners_pinned_outside_scroll_viewports() {
         );
     };
 
-    // 1. Export settings screen
-    crate::export_settings::Editor::open(&mut rt.state);
-    drain_job(&mut rt.state);
-    rt.state.set_error("Export status pinned.");
-    assert_pinned_outside(&mut rt, "export-settings-scroll", "export-status");
-    rt.state.export_editor = None;
-
-    // 2. Annotations screen
+    // 1. Annotations screen
     rt.state.annotations = Some(crate::annotations::Pane::new(Some(book_id)));
     rt.state.set_error("Annotations status pinned.");
     assert_pinned_outside(&mut rt, "ann-scroll", "annotations-status");
     rt.state.annotations = None;
 
-    // 3. Duplicates screen
+    // 2. Duplicates screen
     let dup_file = dir.path().join("Shared Title.txt");
     fs::write(&dup_file, "duplicate test prose").unwrap();
     let mut batch = crate::duplicates::Batch::default();
@@ -4689,28 +4556,10 @@ fn round5_tools_recover_escape_close_tools_and_stale_confirmations() {
     rt.frame(0.5);
     assert!(!rt.state.tools_visible);
 
-    // 2. close_tools() clears conversion_editor when leaving Tools via primary navigation,
-    //    and toggling convert-library off in Library also clears conversion_editor.
+    // 2. Toggling convert-library off in Library closes conversion_visible cleanly.
     rt.state.set_library(Library::open(&lib_path).unwrap());
-    rt.state.open_tools();
-    rt.state.tools.set_tab(crate::tools::Tab::ConversionPrefs);
-    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        bindery_catalogue::conversion_preferences::Defaults::default(),
-    ));
-    rt.invalidate();
-    rt.frame(0.5);
-    rt.state.close_tools();
-    assert!(!rt.state.tools_visible);
-    assert!(
-        rt.state.conversion_editor.is_none(),
-        "close_tools must clear conversion_editor"
-    );
-
     rt.state.details_visible = true;
     rt.state.conversion_visible = true;
-    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        bindery_catalogue::conversion_preferences::Defaults::default(),
-    ));
     rt.invalidate();
     rt.frame(0.5);
     let (cx, cy) = rt.find("convert-library").expect("convert-library");
@@ -4718,10 +4567,6 @@ fn round5_tools_recover_escape_close_tools_and_stale_confirmations() {
     rt.pointer_up(cx, cy);
     rt.frame(0.5);
     assert!(!rt.state.conversion_visible);
-    assert!(
-        rt.state.conversion_editor.is_none(),
-        "toggling convert-library off must clear conversion_editor"
-    );
 
     // 3. Clearing trash via set_trash clears confirm_empty_trash so Escape closes Tools directly.
     rt.state.open_tools();
@@ -4801,18 +4646,6 @@ fn round5_nested_library_escape_and_modified_escape_fullscreen() {
     let mut shifted_esc = rune::KeyEvent::from(rune::Key::Escape);
     shifted_esc.mods.shift = true;
 
-    // Export settings
-    crate::export_settings::Editor::open(&mut rt.state);
-    drain_job(&mut rt.state);
-    rt.invalidate();
-    rt.frame(0.5);
-    rt.key(shifted_esc.clone());
-    rt.frame(0.5);
-    assert!(rt.state.export_editor.is_some());
-    rt.key(rune::Key::Escape.into());
-    rt.frame(0.5);
-    assert!(rt.state.export_editor.is_none());
-
     // Annotations
     rt.state.annotations = Some(crate::annotations::Pane::new(Some(book_id)));
     rt.invalidate();
@@ -4890,7 +4723,7 @@ fn round5_devices_stale_confirmations_and_xteink_collapse() {
     );
     rt.state.set_library(Library::open(&lib_path).unwrap());
     rt.state.devices.visible = true;
-    rt.state.devices.kobo_visibility = Some(Default::default());
+    rt.state.devices.storage_edit = Some(TextEdit::new("Stale"));
     rt.state.devices.set_mounted_folder(
         device_dir.path().to_path_buf(),
         vec![
@@ -4916,8 +4749,8 @@ fn round5_devices_stale_confirmations_and_xteink_collapse() {
         None,
     );
     assert!(
-        rt.state.devices.kobo_visibility.is_none(),
-        "set_mounted_folder -> clear_mounted_editors must clear kobo_visibility"
+        rt.state.devices.storage_edit.is_none(),
+        "set_mounted_folder -> clear_mounted_editors must clear storage_edit"
     );
     rt.state.devices.mounted_selected = Some(0);
     rt.invalidate();
@@ -4990,47 +4823,32 @@ fn round6_hidden_details_attachments_escape_and_format_switch() {
     rt.state.set_library(Library::open(&lib_path).unwrap());
     let book_id = rt.state.selected.unwrap();
 
-    // 1. open_attachments clears conversion_editor, convert_target_combo, and focused_inputs.
+    // 1. open_attachments clears convert_target_combo and focused_inputs.
     rt.state.conversion_visible = true;
-    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        Default::default(),
-    ));
     rt.state
         .convert_target_combo
         .step(rune_kit::ComboboxEvent::Toggle { current: None });
     assert!(rt.state.convert_target_combo.is_open());
-    rt.state.set_input_focus("conv-title", true);
+    rt.state.set_input_focus("convert-target", true);
     rt.state.open_attachments();
     drain_job(&mut rt.state);
     assert!(rt.state.attachments.is_some());
-    assert!(rt.state.conversion_editor.is_none());
     assert!(!rt.state.convert_target_combo.is_open());
     assert!(!rt.state.has_focused_library_input());
 
-    // 2. When attachments is open (confirm=false) alongside a stale conversion_editor,
-    //    Escape closes attachments directly instead of being swallowed by hidden conversion_editor.
-    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        Default::default(),
-    ));
+    // 2. When attachments is open (confirm=false), Escape closes attachments directly.
     rt.invalidate();
     rt.frame(0.5);
     rt.key(rune::Key::Escape.into());
     rt.frame(0.5);
-    assert!(
-        rt.state.attachments.is_none(),
-        "Escape must close visible attachments pane instead of only clearing hidden conversion_editor"
-    );
-    assert!(rt.state.conversion_editor.is_none());
+    assert!(rt.state.attachments.is_none());
 
-    // 3. toggle_details_pane hiding Details clears conversion_editor, confirming_removal,
+    // 3. toggle_details_pane hiding Details clears confirming_removal,
     //    format_change, and attachments.confirm.
     let mut att = crate::attachments::Pane::default();
     att.confirm = true;
     rt.state.attachments = Some(att);
     rt.state.conversion_visible = true;
-    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        Default::default(),
-    ));
     rt.state.confirming_removal = true;
     rt.state.format_change = Some(crate::attachments::FormatChange::Remove {
         root: lib_path.clone(),
@@ -5039,7 +4857,6 @@ fn round6_hidden_details_attachments_escape_and_format_switch() {
     });
     rt.state.toggle_details_pane();
     assert!(!rt.state.details_visible);
-    assert!(rt.state.conversion_editor.is_none());
     assert!(!rt.state.confirming_removal);
     assert!(rt.state.format_change.is_none());
     assert!(
@@ -5052,9 +4869,6 @@ fn round6_hidden_details_attachments_escape_and_format_switch() {
         a.confirm = true;
     }
     rt.state.conversion_visible = true;
-    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        Default::default(),
-    ));
     rt.state.bulk_panel = Some(BulkPanel::Remove);
     rt.invalidate();
     rt.frame(0.5);
@@ -5065,8 +4879,7 @@ fn round6_hidden_details_attachments_escape_and_format_switch() {
         "hidden Details sub-state must not swallow Escape meant for visible bulk_panel"
     );
 
-    // 5. Switching detail-formats to a non-convertible format clears conversion_editor & combo,
-    //    and Escape is not swallowed by a stale conversion_editor on a non-convertible format.
+    // 5. Switching detail-formats to a non-convertible format closes convert_target_combo.
     let djvu = dir.path().join("extra.djvu");
     fs::write(&djvu, b"AT&TFORM").unwrap();
     bindery_catalogue::attach_format(&lib_path, book_id, &djvu, true).unwrap();
@@ -5083,9 +4896,6 @@ fn round6_hidden_details_attachments_escape_and_format_switch() {
     let conv_idx = 1 - non_conv_idx;
     rt.state.format = conv_idx;
     rt.state.conversion_visible = true;
-    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        Default::default(),
-    ));
     rt.invalidate();
     rt.frame(0.5);
 
@@ -5102,29 +4912,17 @@ fn round6_hidden_details_attachments_escape_and_format_switch() {
     rt.frame(0.5);
     assert_eq!(rt.state.format, non_conv_idx);
     assert!(
-        rt.state.conversion_editor.is_none(),
-        "switching to non-convertible format must clear conversion_editor"
-    );
-    assert!(
         !rt.state.convert_target_combo.is_open(),
         "switching to non-convertible format must close convert_target_combo"
     );
 
-    // Stale conversion_editor while non-convertible format is selected must not swallow Escape.
-    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        Default::default(),
-    ));
     rt.state.saved_searches_open = true;
     rt.invalidate();
     rt.frame(0.5);
     rt.key(rune::Key::Escape.into());
     rt.frame(0.5);
-    assert!(
-        !rt.state.saved_searches_open,
-        "hidden conversion_editor on non-convertible format must not swallow Escape"
-    );
+    assert!(!rt.state.saved_searches_open);
     assert!(!rt.state.conversion_visible);
-    assert!(rt.state.conversion_editor.is_none());
 }
 
 #[test]
@@ -5164,7 +4962,6 @@ fn round6_close_devices_and_kobo_noop_level() {
     );
     rt.state.devices.mounted_selected = Some(0);
     rt.state.devices.storage_edit = Some(TextEdit::new("Renamed"));
-    rt.state.devices.kobo_visibility = Some(Default::default());
     rt.state.devices.arm_xteink_test_confirm(true);
     rt.invalidate();
     rt.frame(0.5);
@@ -5178,7 +4975,6 @@ fn round6_close_devices_and_kobo_noop_level() {
     rt.state.close_devices();
     assert!(!rt.state.devices.visible);
     assert!(rt.state.devices.storage_edit.is_none());
-    assert!(rt.state.devices.kobo_visibility.is_none());
     assert!(!rt.state.devices.has_xteink_confirm());
     rt.state.devices.visible = true;
     rt.invalidate();
@@ -5369,10 +5165,6 @@ fn round7_async_preference_save_updates_state_and_wireless_autostart() {
     let mut s = State::default();
     s.set_library(Library::open(&lib_path).unwrap());
 
-    s.apply_update(Ok(crate::Update::WirelessStorageCheck(true)), None);
-    assert!(s.devices.ignore_reader_space);
-    assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
-
     s.apply_update(Ok(crate::Update::WirelessAutostart(true)), None);
     assert!(!s.busy);
     assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
@@ -5386,7 +5178,6 @@ fn round7_async_preference_save_updates_state_and_wireless_autostart() {
     s.devices.disconnect();
 
     s.apply_update(Ok(crate::Update::ReplaceDuplicateFormats(true)), None);
-    assert!(s.tools.prefs.adding.replace_duplicate_formats);
     assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
 }
 
@@ -5573,15 +5364,11 @@ fn round8_pending_edit_book_syncs_page_and_set_library_clears_stale_state() {
     s.set_library(Library::open(&lib_path).unwrap());
     s.select(Some(empty_id));
     s.conversion_visible = true;
-    s.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        Default::default(),
-    ));
     s.convert_target_combo
         .step(rune_kit::ComboboxEvent::Toggle { current: None });
     assert!(s.convert_target_combo.is_open());
     s.set_library(Library::open(&lib_path).unwrap());
     assert!(!s.conversion_visible);
-    assert!(s.conversion_editor.is_none());
     assert!(!s.convert_target_combo.is_open());
 }
 
@@ -7047,14 +6834,11 @@ fn round12_conversion_pdf_preset_segments_disabled_when_busy() {
     let mut rt = rune::Runtime::new(
         State::default(),
         ui::view,
-        (1100., 1200.),
+        (1100., 900.),
         rune::Env::new(false, 1.),
     );
     rt.state.set_library(Library::open(&lib).unwrap());
-    rt.state.conversion_visible = true;
-    rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        Default::default(),
-    ));
+    rt.state.open_conversion_preferences();
     rt.invalidate();
     rt.frame(0.5);
 
@@ -7070,18 +6854,18 @@ fn round12_conversion_pdf_preset_segments_disabled_when_busy() {
     for i in 0..3 {
         assert!(segment_focusable(
             &rt,
-            &format!("/conv-pdf-preset/segment{i}")
+            &format!("/pref-pdf-page-size/segment{i}")
         ));
     }
     let (x1, y1) = rt
-        .find("conv-pdf-preset/segment1")
-        .expect("conv-pdf-preset/segment1");
+        .find("pref-pdf-page-size/segment1")
+        .expect("pref-pdf-page-size/segment1");
     rt.pointer_down(x1, y1);
     rt.pointer_up(x1, y1);
     rt.frame(0.5);
     assert_eq!(
-        rt.state.conversion_editor.as_ref().unwrap().page_preset(),
-        Some(1)
+        rt.state.tools.prefs.pdf_page_size,
+        bindery_catalogue::conversion_preferences::PdfPageSize::A4
     );
 
     // Busy: all 3 preset segments are disabled and clicking segment2 does nothing.
@@ -7090,19 +6874,19 @@ fn round12_conversion_pdf_preset_segments_disabled_when_busy() {
     rt.frame(0.5);
     for i in 0..3 {
         assert!(
-            !segment_focusable(&rt, &format!("/conv-pdf-preset/segment{i}")),
-            "conv-pdf-preset/segment{i} must be disabled while busy"
+            !segment_focusable(&rt, &format!("/pref-pdf-page-size/segment{i}")),
+            "pref-pdf-page-size/segment{i} must be disabled while busy"
         );
     }
     let (x2, y2) = rt
-        .find("conv-pdf-preset/segment2")
-        .expect("conv-pdf-preset/segment2");
+        .find("pref-pdf-page-size/segment2")
+        .expect("pref-pdf-page-size/segment2");
     rt.pointer_down(x2, y2);
     rt.pointer_up(x2, y2);
     rt.frame(0.5);
     assert_eq!(
-        rt.state.conversion_editor.as_ref().unwrap().page_preset(),
-        Some(1),
+        rt.state.tools.prefs.pdf_page_size,
+        bindery_catalogue::conversion_preferences::PdfPageSize::A4,
         "disabled PDF preset segment must ignore clicks while busy"
     );
 }
@@ -7571,29 +7355,20 @@ fn responsive_780px_library_overlays_and_status_banner_stay_within_bounds() {
     assert_text_within(&rt, &long_snippet, "full-text snippet");
     rt.state.full_text = None;
 
-    // 9. Narrow details conversion panel adds S&R rows and fits within 780px.
+    // 9. Narrow details conversion panel fits cleanly within 780px.
     let mut conv_rt = rune::Runtime::new(
         State::default(),
         ui::view,
-        (780., 1800.),
+        (780., 900.),
         rune::Env::new(false, 1.),
     );
     conv_rt.state.set_library(Library::open(&lib_path).unwrap());
     conv_rt.state.details_split = 0.72;
     conv_rt.state.conversion_visible = true;
-    conv_rt.state.conversion_editor = Some(crate::conversion_settings::Editor::from_defaults(
-        bindery_catalogue::conversion_preferences::Defaults::default(),
-    ));
     conv_rt.invalidate();
     conv_rt.frame(0.5);
     assert_key_within(&conv_rt, "convert-target-trigger");
-    let (x, y) = conv_rt.find("conv-sr-add").expect("conv-sr-add");
-    conv_rt.pointer_down(x, y);
-    conv_rt.pointer_up(x, y);
-    conv_rt.frame(0.5);
-    assert!(conv_rt.find("conv-sr-pat-0").is_some());
-    assert!(conv_rt.find("conv-sr-rep-0").is_some());
-    assert!(conv_rt.find("conv-sr-del-0").is_some());
+    assert_key_within(&conv_rt, "open-conversion-prefs");
 }
 
 #[test]

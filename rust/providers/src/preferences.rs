@@ -25,11 +25,6 @@ pub const AMAZON_DOMAINS: &[&str] = &[
 pub struct MetadataSourcePrefs {
     pub sources: BTreeMap<String, bool>,
     pub amazon_domain: String,
-    pub use_mobi_asin: bool,
-    pub max_tags: u32,
-    pub swap_author_names: bool,
-    pub append_comments: bool,
-    pub keep_dups: bool,
 }
 
 impl MetadataSourcePrefs {
@@ -51,22 +46,10 @@ impl MetadataSourcePrefs {
             .filter(|d| AMAZON_DOMAINS.contains(d))
             .unwrap_or("com")
             .to_owned();
-        let use_mobi_asin = amazon["use_mobi_asin"] == true;
-
-        let global = providers.prefs(Path::new("metadata_sources/global.json"));
-        let max_tags = global["max_tags"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(20);
 
         Self {
             sources,
             amazon_domain,
-            use_mobi_asin,
-            max_tags,
-            swap_author_names: global["swap_author_names"] == true,
-            append_comments: global["append_comments"] == true,
-            keep_dups: global["keep_dups"] == true,
         }
     }
 
@@ -102,26 +85,11 @@ impl MetadataSourcePrefs {
             obj.insert("disabled_plugins".into(), write_calibre_set(&disabled));
         })?;
 
-        // 2. Update metadata_sources/Amazon.com.json
+        // 2. Update metadata_sources/Amazon.com.json (preserving other keys like use_mobi_asin)
         edit_json_object(
             &providers.config.join("metadata_sources/Amazon.com.json"),
             |obj| {
                 obj.insert("domain".into(), Value::from(self.amazon_domain.clone()));
-                obj.insert("use_mobi_asin".into(), Value::from(self.use_mobi_asin));
-            },
-        )?;
-
-        // 3. Update metadata_sources/global.json
-        edit_json_object(
-            &providers.config.join("metadata_sources/global.json"),
-            |obj| {
-                obj.insert("max_tags".into(), Value::from(self.max_tags));
-                obj.insert(
-                    "swap_author_names".into(),
-                    Value::from(self.swap_author_names),
-                );
-                obj.insert("append_comments".into(), Value::from(self.append_comments));
-                obj.insert("keep_dups".into(), Value::from(self.keep_dups));
             },
         )?;
 
@@ -198,6 +166,18 @@ mod tests {
             now: Arc::new(std::time::SystemTime::now),
             sleep: Arc::new(|_: Duration| {}),
         };
+        fs::create_dir_all(providers.config.join("metadata_sources")).unwrap();
+        fs::write(
+            providers.config.join("metadata_sources/Amazon.com.json"),
+            r#"{"use_mobi_asin": true}"#,
+        )
+        .unwrap();
+        fs::write(
+            providers.config.join("metadata_sources/global.json"),
+            r#"{"max_tags": 12, "append_comments": true}"#,
+        )
+        .unwrap();
+
         let mut prefs = MetadataSourcePrefs::load(&providers);
         assert_eq!(prefs.amazon_domain, "com");
         assert_eq!(prefs.sources.get("Amazon.com"), Some(&true));
@@ -206,15 +186,22 @@ mod tests {
         prefs.sources.insert("Edelweiss".into(), true);
         prefs.sources.insert("Google".into(), false);
         prefs.amazon_domain = "uk".into();
-        prefs.use_mobi_asin = true;
-        prefs.max_tags = 12;
-        prefs.swap_author_names = true;
-        prefs.append_comments = true;
-        prefs.keep_dups = true;
         prefs.save(&providers).unwrap();
 
         let reloaded = MetadataSourcePrefs::load(&providers);
         assert_eq!(reloaded, prefs);
+        // Untouched Calibre keys in Amazon.com.json and global.json remain intact.
+        let amazon: Value = serde_json::from_slice(
+            &fs::read(providers.config.join("metadata_sources/Amazon.com.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(amazon["use_mobi_asin"], true);
+        let global: Value = serde_json::from_slice(
+            &fs::read(providers.config.join("metadata_sources/global.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(global["max_tags"], 12);
+        assert_eq!(global["append_comments"], true);
 
         // Lock files must live in Bindery's state dir, never inside the config dir.
         for dir_to_check in [

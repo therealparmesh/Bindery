@@ -335,7 +335,6 @@ pub const DEFAULT_INPUT_FORMAT_ORDER: &[&str] = &[
 pub struct AddingBooks {
     pub add_formats_to_existing: bool,
     pub automerge: String,
-    pub replace_duplicate_formats: bool,
 }
 
 impl AddingBooks {
@@ -350,7 +349,6 @@ impl AddingBooks {
         Self {
             add_formats_to_existing: global["add_formats_to_existing"] == true,
             automerge: automerge.to_owned(),
-            replace_duplicate_formats: gui[REPLACE_FORMATS].as_bool().unwrap_or(true),
         }
     }
 
@@ -370,10 +368,6 @@ impl AddingBooks {
         })?;
         edit_gui(&dir, |prefs| {
             prefs.insert("automerge".into(), mode.into());
-            prefs.insert(
-                REPLACE_FORMATS.to_owned(),
-                self.replace_duplicate_formats.into(),
-            );
             Ok(())
         })
     }
@@ -419,26 +413,6 @@ pub fn input_format_order() -> Vec<String> {
     } else {
         stored
     }
-}
-
-pub fn set_input_format_order(order: &[String]) -> io::Result<()> {
-    let dir = config_dir().ok_or_else(|| io::Error::other("No Bindery settings directory"))?;
-    let mut seen = std::collections::BTreeSet::new();
-    let cleaned: Vec<String> = order
-        .iter()
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
-        .collect();
-    if cleaned.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Enter at least one input format.",
-        ));
-    }
-    edit_config(&dir, "global.py.json", ".bindery-global.lock", |prefs| {
-        prefs.insert("input_format_order".into(), serde_json::json!(cleaned));
-        Ok(())
-    })
 }
 
 pub fn replace_duplicate_formats() -> bool {
@@ -748,7 +722,7 @@ pub fn migrate_calibre_preferences(
         }
     }
 
-    // 5. Supported plugin settings, if present.
+    // 5. Supported plugin settings and wireless content-server port file, if present.
     for plugin_rel in [
         "plugins/ebook_metadata_repair.json",
         "plugins/xteink_wifi.json",
@@ -757,6 +731,12 @@ pub fn migrate_calibre_preferences(
         if merge_json_object_file(&src_plugin, &dest_bindery_dir.join(plugin_rel))? {
             files_migrated.push(plugin_rel.into());
         }
+    }
+    let src_server_cfg = source_calibre_dir.join("server-config.txt");
+    let dst_server_cfg = dest_bindery_dir.join("server-config.txt");
+    if src_server_cfg.is_file() && !dst_server_cfg.exists() {
+        fs::copy(&src_server_cfg, &dst_server_cfg)?;
+        files_migrated.push("server-config.txt".into());
     }
 
     Ok(MigrationReport {
@@ -806,18 +786,25 @@ mod tests {
                 .map(|s| (*s).to_owned())
                 .collect::<Vec<_>>()
         );
-        assert!(set_input_format_order(&["  ".into()]).is_err());
-        set_input_format_order(&["azw3".into(), "epub".into(), "AZW3".into(), "mobi".into()])
-            .unwrap();
+        // Populated input_format_order in global.py.json is honored on read.
+        fs::write(
+            dir.join("global.py.json"),
+            r#"{"unrelated_global": 42, "input_format_order": ["AZW3", "EPUB", "MOBI"]}"#,
+        )
+        .unwrap();
         assert_eq!(input_format_order(), vec!["AZW3", "EPUB", "MOBI"]);
 
+        set_replace_duplicate_formats(false).unwrap();
         let prefs = AddingBooks {
             add_formats_to_existing: true,
             automerge: "overwrite".into(),
-            replace_duplicate_formats: false,
         };
         prefs.save().unwrap();
         assert_eq!(AddingBooks::load(), prefs);
+        assert!(
+            !replace_duplicate_formats(),
+            "AddingBooks::save must not overwrite duplicates_question_replace_formats"
+        );
 
         let global: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.join("global.py.json")).unwrap()).unwrap();
@@ -1205,9 +1192,9 @@ save_template_title_series_sorting = "strictly_alphabetic"
             AddingBooks {
                 add_formats_to_existing: true,
                 automerge: "overwrite".into(),
-                replace_duplicate_formats: false,
             }
         );
+        assert!(!replace_duplicate_formats());
         assert_eq!(
             read_json("global.py.json")["unknown_calibre_setting"],
             serde_json::json!([1, 2, 3])
@@ -1282,9 +1269,11 @@ next"""
 
         // Writing config prefs + conversion prefs + FTS index must not drop lock/index files in cal_dir.
         set_output_format("EPUB").unwrap();
-        crate::conversion_preferences::LookAndFeel::default()
-            .save()
-            .unwrap();
+        crate::conversion_preferences::Defaults::save_preferences(
+            true,
+            crate::conversion_preferences::PdfPageSize::Letter,
+        )
+        .unwrap();
         let lib_dir = tempfile::tempdir().unwrap();
         crate::create(lib_dir.path()).unwrap();
         let src = tempfile::tempdir().unwrap();

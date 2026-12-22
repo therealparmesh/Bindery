@@ -56,6 +56,7 @@ pub(super) enum Tab {
     AddingPrefs,
     ConversionPrefs,
     MetadataPrefs,
+    ExportPrefs,
 }
 impl Default for Tools {
     fn default() -> Self {
@@ -164,13 +165,15 @@ impl Tools {
     }
 }
 impl State {
+    pub(crate) fn open_conversion_preferences(&mut self) {
+        self.open_tools();
+        self.tools.set_tab(Tab::ConversionPrefs);
+    }
+
     fn set_tools_tab(&mut self, tab: Tab) {
-        if self.tools.tab == Tab::ConversionPrefs && tab != Tab::ConversionPrefs {
-            self.conversion_editor = None;
-        }
         if matches!(
             tab,
-            Tab::AddingPrefs | Tab::ConversionPrefs | Tab::MetadataPrefs
+            Tab::AddingPrefs | Tab::ConversionPrefs | Tab::MetadataPrefs | Tab::ExportPrefs
         ) && !self.tools.prefs.loaded
         {
             self.reload_prefs();
@@ -180,7 +183,6 @@ impl State {
 
     pub(crate) fn close_tools(&mut self) {
         self.tools_visible = false;
-        self.conversion_editor = None;
         self.tools.close_popovers();
         self.tools.clear_confirmations();
     }
@@ -188,7 +190,6 @@ impl State {
     pub(crate) fn open_tools(&mut self) {
         self.tools_visible = true;
         self.close_devices();
-        self.conversion_editor = None;
         self.tools.clear_confirmations();
         self.tools.check_report = None;
         self.tools.duplicate_groups = None;
@@ -227,6 +228,10 @@ impl State {
         self.tools.prefs.metadata_dirty = true;
         self.prefs_loader.cancel();
     }
+    pub(crate) fn mark_export_prefs_dirty(&mut self) {
+        self.tools.prefs.export_dirty = true;
+        self.prefs_loader.cancel();
+    }
     pub(crate) fn preferences_saved(&mut self, message: impl Into<String>) {
         if !self.tools.prefs.loaded {
             self.reload_prefs();
@@ -245,6 +250,7 @@ impl State {
             // apply_loaded_prefs keeps unsaved edits in each dirty section.
             self.tools.prefs.loaded = false;
             self.devices.invalidate_settings_if_idle();
+            self.devices.refresh_reading_apps();
             self.reload_prefs();
         }
         let msg = match (n_files, n_libs) {
@@ -672,11 +678,11 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
                             |s| s.set_tools_tab(Tab::MetadataPrefs),
                         ))
                         .row(nav_row(
-                            "export-settings",
-                            "Export & metadata rules…",
-                            false,
-                            ready && s.library.is_some(),
-                            crate::export_settings::Editor::open,
+                            "prefs-export",
+                            "Export",
+                            s.tools.tab == Tab::ExportPrefs,
+                            ready,
+                            |s| s.set_tools_tab(Tab::ExportPrefs),
                         )),
                 )
                 .build(kit),
@@ -1950,11 +1956,6 @@ fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool
                     return true;
                 }
             }
-            Tab::ConversionPrefs if s.conversion_editor.is_some() => {
-                s.conversion_editor = None;
-                s.focused_inputs.clear();
-                return true;
-            }
             Tab::Repair if s.library.is_some() && s.tools.repair.settings.is_some() => {
                 s.tools.repair.settings = None;
                 s.focused_inputs.clear();
@@ -1972,7 +1973,7 @@ fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool
 fn is_global_pref_tab(tab: &Tab) -> bool {
     matches!(
         tab,
-        Tab::AddingPrefs | Tab::ConversionPrefs | Tab::MetadataPrefs
+        Tab::AddingPrefs | Tab::ConversionPrefs | Tab::MetadataPrefs | Tab::ExportPrefs
     )
 }
 
@@ -2013,6 +2014,7 @@ pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             panel = panel.child(crate::prefs_ui::conversion_view(s, p, overlays))
         }
         Tab::MetadataPrefs => panel = panel.child(crate::prefs_ui::metadata_view(s, p, overlays)),
+        Tab::ExportPrefs => panel = panel.child(crate::prefs_ui::export_view(s, p)),
     }
 
     let content = col()

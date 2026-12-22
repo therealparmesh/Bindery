@@ -697,7 +697,9 @@ impl Options {
         }
         opts
     }
-    /// Update the desktop export defaults, leaving the device-send preferences in the same file intact.
+    /// Update the desktop export defaults Bindery exposes, leaving device-send and
+    /// other Calibre `save_to_disk.py.json` preferences intact. Clears `single_dir`
+    /// when `self.single_dir` is false and an existing file had `single_dir: true`.
     pub fn save_desktop(&self) -> Result<()> {
         let dir = crate::preferences::config_dir().ok_or("No Bindery settings directory")?;
         crate::preferences::edit_config(
@@ -705,24 +707,12 @@ impl Options {
             "save_to_disk.py.json",
             ".bindery-save-to-disk.lock",
             |prefs| {
-                for (k, v) in [
-                    ("template", &self.template),
-                    ("formats", &self.formats),
-                    ("timefmt", &self.timefmt),
-                ] {
-                    prefs.insert(k.into(), v.clone().into());
-                }
-                for (k, v) in [
-                    ("single_dir", self.single_dir),
-                    ("update_metadata", self.update),
-                    ("save_cover", self.cover),
-                    ("write_opf", self.opf),
-                    ("save_extra_files", self.extra_files),
-                    ("asciiize", self.asciiize),
-                    ("to_lowercase", self.lowercase),
-                    ("replace_whitespace", self.underscores),
-                ] {
-                    prefs.insert(k.into(), v.into());
+                prefs.insert("template".into(), self.template.clone().into());
+                prefs.insert("formats".into(), self.formats.clone().into());
+                prefs.insert("update_metadata".into(), self.update.into());
+                prefs.insert("save_cover".into(), self.cover.into());
+                if !self.single_dir && prefs.get("single_dir") == Some(&Value::Bool(true)) {
+                    prefs.insert("single_dir".into(), false.into());
                 }
                 Ok(())
             },
@@ -914,22 +904,41 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("save_to_disk.py.json"),
-            r#"{"send_timefmt": "%Y"}"#,
+            r#"{"send_timefmt": "%Y", "single_dir": true, "write_opf": false}"#,
         )
         .unwrap();
 
         let opts = Options {
+            template: "{title} - {authors}".into(),
+            formats: "epub".into(),
             single_dir: true,
+            update: true,
+            cover: false,
             ..Default::default()
         };
         opts.save_desktop().unwrap();
         let loaded = Options::desktop();
+        assert_eq!(loaded.template, "{title} - {authors}");
+        assert_eq!(loaded.formats, "epub");
+        assert!(loaded.update);
+        assert!(!loaded.cover);
+        // Untouched Calibre keys in save_to_disk.py.json are preserved verbatim when single_dir is kept.
         assert!(loaded.single_dir);
+        assert!(!loaded.opf);
         assert!(!loaded.asciiize);
         assert_eq!(
             crate::preferences::read_json("save_to_disk.py.json")["send_timefmt"],
             "%Y"
         );
+
+        // Clearing single_dir when saving a nested template updates save_to_disk.py.json cleanly.
+        let nested = Options {
+            template: "{author_sort}/{title}/{title} - {authors}".into(),
+            single_dir: false,
+            ..opts
+        };
+        nested.save_desktop().unwrap();
+        assert!(!Options::desktop().single_dir);
 
         let book = json!({"title": "The Lighthouse", "title_sort": "Lighthouse, The", "series": "The Coast"});
         assert_eq!(
