@@ -4,9 +4,7 @@
 use crate::{
     State, Update,
     theme::{self, Palette},
-    ui::{
-        card, filled_button, heading, muted, section, segmented_control, text_field, tonal_button,
-    },
+    ui::{card, filled_button, heading, muted, section, segmented_control, tonal_button},
 };
 use bindery_catalogue::{
     conversion_preferences::{Defaults as ConversionDefaults, PdfPageSize},
@@ -760,19 +758,25 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
         card_el = card_el.child(
             Field::new()
                 .label("Filename template")
-                .control(text_field(
-                    &st.export_template,
-                    "pref-export-template",
-                    "Filename template",
-                    "{author_sort}/{title}/{title} - {authors}",
-                    p,
-                    ready,
-                    |s: &mut State| {
+                .control(
+                    theme::text_input_control(
+                        &st.export_template,
+                        "Filename template",
+                        "{author_sort}/{title}/{title} - {authors}",
+                        p,
+                        ready,
+                        |s: &mut State| &mut s.tools.prefs.export_template,
+                    )
+                    .on_change(|s: &mut State, _| {
                         s.mark_export_prefs_dirty();
                         s.tools.prefs.export_layout_dirty = true;
-                        &mut s.tools.prefs.export_template
-                    },
-                ))
+                    })
+                    .on_focus_change(|s: &mut State, focused, _| {
+                        s.set_input_focus("pref-export-template", focused)
+                    })
+                    .build(kit)
+                    .key("pref-export-template"),
+                )
                 .build(kit)
                 .key("pref-export-template-box"),
         );

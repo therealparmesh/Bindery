@@ -31,7 +31,7 @@ pub struct BookMetadata {
 
 pub(crate) const DC: &str = "http://purl.org/dc/elements/1.1/";
 pub(crate) const OPF: &str = "http://www.idpf.org/2007/opf";
-pub(crate) const OPF12: &str = "http://openebook.org/namespaces/oeb-package/1.0/";
+const OPF12: &str = "http://openebook.org/namespaces/oeb-package/1.0/";
 const XML_LIMIT: u64 = 16 * 1024 * 1024;
 
 pub(crate) fn entry(z: &mut ZipArchive<File>, name: &str, limit: u64) -> Result<Vec<u8>, String> {
@@ -914,7 +914,7 @@ pub fn read_opf_text(file: File) -> io::Result<String> {
 }
 
 /// Read a standalone OPF, including metadata-only recovery files without a spine or manifest.
-pub fn read_opf_metadata(path: &Path) -> Result<BookMetadata, String> {
+fn read_opf_metadata(path: &Path) -> Result<BookMetadata, String> {
     let source = File::open(path)
         .and_then(read_opf_text)
         .map_err(|e| e.to_string())?;

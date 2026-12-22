@@ -397,25 +397,22 @@ pub(crate) fn fields<S: Sources>(
         .get("title")
         .cloned()
         .unwrap_or_else(|| previous(original, "title"));
+    let lang = out
+        .get("languages")
+        .map(String::as_str)
+        .unwrap_or_else(|| {
+            original["languages"]
+                .get(0)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        })
+        .split(',')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     out.insert(
         "title_sort".into(),
-        bindery_catalogue::title_sort_for_language(
-            &title,
-            Some(
-                out.get("languages")
-                    .map(String::as_str)
-                    .unwrap_or_else(|| {
-                        original["languages"]
-                            .get(0)
-                            .and_then(Value::as_str)
-                            .unwrap_or("eng")
-                    })
-                    .split(',')
-                    .next()
-                    .unwrap_or("eng")
-                    .trim(),
-            ),
-        ),
+        bindery_catalogue::title_sort_for_language(&title, lang),
     );
     out.retain(|k, v| previous(original, k) != *v);
     Ok((out, rows))

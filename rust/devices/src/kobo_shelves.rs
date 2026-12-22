@@ -12,7 +12,6 @@ use serde_json::Value;
 use std::{
     collections::BTreeSet,
     error::Error,
-    fs,
     path::{Component, Path},
 };
 
@@ -206,18 +205,9 @@ fn configured(
         .as_ref()
         .and_then(|db| bindery_catalogue::template::Stored::read(db).ok());
 
-    let mut cached_entry: Option<Value> = None;
-    let cache = root.join(&profile.cache);
-    if cache.symlink_metadata().is_ok() {
-        if !cache.canonicalize()?.starts_with(root) {
-            return Err("Device metadata cache points outside the reader".into());
-        }
-        if let Ok(raw) = fs::read(&cache)
-            && let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&raw)
-        {
-            cached_entry = rows.into_iter().find(|v| v["lpath"] == path);
-        }
-    }
+    let cached_entry: Option<Value> = crate::folder::metadata_cache_for(root, profile)?
+        .into_iter()
+        .find(|v| v["lpath"] == path);
 
     let (book_meta, strict_columns) = if let Some(mut b) = cached_entry {
         if let Some(rating) = b["rating"].as_f64().filter(|r| r.is_finite()) {
@@ -683,20 +673,10 @@ fn is_firmware_shelf(
 
 /// Reconcile Kobo bookshelves for all matched books on a connected Kobo reader.
 pub fn sync_all(root: &Path, library: &Path, books: &[DeviceBook]) -> Result<usize> {
-    sync_all_for_device(root, 0, library, books, "KOBOTOUCH")
+    sync_all_for_device(root, 0, library, books, "KOBOTOUCH", None)
 }
 
 pub fn sync_all_for_device(
-    root: &Path,
-    usb_product: u16,
-    library: &Path,
-    books: &[DeviceBook],
-    device: &str,
-) -> Result<usize> {
-    sync_all_for_device_storage(root, usb_product, library, books, device, None)
-}
-
-pub(crate) fn sync_all_for_device_storage(
     root: &Path,
     usb_product: u16,
     library: &Path,
@@ -960,6 +940,7 @@ fn sync(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::fs;
 
     #[test]
     fn adding_a_shelf_member_with_a_null_flag_makes_it_visible() {

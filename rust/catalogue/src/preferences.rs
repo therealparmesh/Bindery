@@ -326,7 +326,7 @@ pub fn remember(path: &Path) -> io::Result<()> {
 
 const REPLACE_FORMATS: &str = "duplicates_question_replace_formats";
 
-pub const DEFAULT_INPUT_FORMAT_ORDER: &[&str] = &[
+const DEFAULT_INPUT_FORMAT_ORDER: &[&str] = &[
     "EPUB", "KEPUB", "AZW3", "MOBI", "KFX", "LIT", "PRC", "FB2", "DOCX", "ODT", "RTF", "HTMLZ",
     "HTML", "HTM", "XHTML", "ZIP", "TXTZ", "MD", "TXT", "PDF",
 ];

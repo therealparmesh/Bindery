@@ -813,6 +813,7 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
     if !quote.is_empty() {
         item_card = item_card.child(
             col()
+                .key(format!("ann-quote-{id}"))
                 .w_full()
                 .px(10.)
                 .py(6.)
@@ -843,9 +844,16 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
             },
         );
         item_card
-            .child(Field::new().label("Note").control(note_area).build(kit))
+            .child(
+                Field::new()
+                    .label("Note")
+                    .control(note_area)
+                    .build(kit)
+                    .key(format!("ann-edit-field-{id}")),
+            )
             .child(
                 row()
+                    .key(format!("ann-edit-actions-{id}"))
                     .gap(8.)
                     .child(button(
                         &format!("ann-edit-cancel-{id}"),
@@ -868,11 +876,16 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
             )
     } else {
         if !ann.notes.is_empty() {
-            item_card = item_card.child(muted(&ann.notes, p).min_w(0.).wrap_anywhere());
+            item_card = item_card.child(
+                muted(&ann.notes, p)
+                    .min_w(0.)
+                    .wrap_anywhere()
+                    .key(format!("ann-notes-{id}")),
+            );
         }
         let existing_note = ann.notes.clone();
         let confirming = pane.confirm_delete == Some(id);
-        let mut actions = row().gap(8.).child(button(
+        let mut actions = row().key(format!("ann-actions-{id}")).gap(8.).child(button(
             &format!("ann-edit-{id}"),
             "Edit note",
             p,

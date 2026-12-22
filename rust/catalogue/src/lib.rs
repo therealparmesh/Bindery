@@ -200,11 +200,6 @@ pub(crate) fn read_metadata_fields(
         )?
         .into();
     let series_name = data["series"].as_str().unwrap_or_default().to_owned();
-    data["series_sort"] = if series_name.is_empty() {
-        serde_json::Value::String(String::new())
-    } else {
-        serde_json::Value::String(title_sort(&series_name))
-    };
     data["pages"] = serde_json::Value::Null;
     if let Ok(pages) = db.query_row(
         "SELECT pages FROM books_pages_link WHERE book=?",
@@ -245,6 +240,15 @@ pub(crate) fn read_metadata_fields(
                 .collect::<rusqlite::Result<Vec<_>>>()?,
         )?;
     }
+    let first_lang = data["languages"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(serde_json::Value::as_str);
+    data["series_sort"] = if series_name.is_empty() {
+        serde_json::Value::String(String::new())
+    } else {
+        serde_json::Value::String(title_sort_for_language(&series_name, first_lang))
+    };
     let mut stmt = db.prepare("SELECT type,val FROM identifiers WHERE book=?")?;
     data["identifiers"] = serde_json::to_value(
         stmt.query_map([id], |r| {

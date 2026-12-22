@@ -875,7 +875,8 @@ fn kobo_legacy_device_uses_kobo_config_extra_customization_and_170_db_cap() {
             }];
 
             // DB version 171 exceeds legacy KOBO's 170 cap -> no changes
-            let capped = kobo_shelves::sync_all_for_device(&dev, 0, &lib, &books, "KOBO").unwrap();
+            let capped =
+                kobo_shelves::sync_all_for_device(&dev, 0, &lib, &books, "KOBO", None).unwrap();
             assert_eq!(capped, 0, "legacy KOBO must refuse DB version > 170");
 
             // Drop DB version to 170 -> legacy KOBO loads device_drivers_KOBO.py.json and
@@ -886,7 +887,7 @@ fn kobo_legacy_device_uses_kobo_config_extra_customization_and_170_db_cap() {
             drop(conn);
 
             let legacy_changes =
-                kobo_shelves::sync_all_for_device(&dev, 0, &lib, &books, "KOBO").unwrap();
+                kobo_shelves::sync_all_for_device(&dev, 0, &lib, &books, "KOBO", None).unwrap();
             assert_eq!(legacy_changes, 1);
 
             let conn = Connection::open(&db_path).unwrap();
@@ -908,7 +909,8 @@ fn kobo_legacy_device_uses_kobo_config_extra_customization_and_170_db_cap() {
                 .unwrap();
             drop(conn);
             let touch_changes =
-                kobo_shelves::sync_all_for_device(&dev, 0, &lib, &books, "KOBOTOUCH").unwrap();
+                kobo_shelves::sync_all_for_device(&dev, 0, &lib, &books, "KOBOTOUCH", None)
+                    .unwrap();
             assert_eq!(touch_changes, 1);
             let conn = Connection::open(&db_path).unwrap();
             let mut stmt = conn
@@ -938,7 +940,8 @@ fn kobo_legacy_device_uses_kobo_config_extra_customization_and_170_db_cap() {
                 br#"{"manage_device_metadata":"on_connect"}"#,
             )
             .unwrap();
-            let sync = || kobo_shelves::sync_all_for_device(&dev, 0, &lib, &books, "KOBO").unwrap();
+            let sync =
+                || kobo_shelves::sync_all_for_device(&dev, 0, &lib, &books, "KOBO", None).unwrap();
             let state = |volume: &str| {
                 conn.query_row(
                 "SELECT ReadStatus,FirstTimeReading,FavouritesIndex,DateLastRead IS NOT NULL FROM content WHERE ContentID=?",

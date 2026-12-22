@@ -296,6 +296,7 @@ impl Wireless {
                             serde_json::json!({"otherDevice":p.gui_name()}),
                         ))
                         .unwrap_or_default();
+                        let _ = incoming.set_nonblocking(false);
                         let _ = incoming.set_write_timeout(Some(Duration::from_secs(1)));
                         let _ = write!(incoming, "{}", bytes.len())
                             .and_then(|()| incoming.write_all(&bytes));

@@ -2382,7 +2382,7 @@ fn language_normalization_bibliographic_codes_case_and_regions() {
 </package>"#,
     )
     .unwrap();
-    let opf_meta = bindery_formats::read_opf_metadata(&opf_path).unwrap();
+    let opf_meta = read_metadata(&opf_path).unwrap();
     assert_eq!(opf_meta.languages, vec!["fra", "deu", "eng"]);
 
     // 3. Kindle locale (offset 92) and EXTH 524 normalize uppercase & region-tagged ISO 639-3/2B.

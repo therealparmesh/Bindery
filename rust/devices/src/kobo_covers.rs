@@ -262,7 +262,7 @@ pub(super) fn image_id(content: &str, tolino: bool, db: i64) -> String {
     s.replace('.', "_")
 }
 
-pub(crate) fn image_hash(name: &str) -> u32 {
+fn image_hash(name: &str) -> u32 {
     name.bytes().fold(0u32, |acc, b| {
         let h = (acc << 4).wrapping_add(u32::from(b));
         (h ^ ((h & 0xf0000000) >> 23)) & 0x0fffffff

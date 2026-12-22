@@ -85,14 +85,8 @@ pub fn filename_with_ext(s: &str, ext: &str) -> String {
     value.truncate(end);
     let v = value.trim().trim_end_matches(['.', ' ']);
     let v = if v.is_empty() { "Untitled" } else { v };
-    let stem = v.split('.').next().unwrap_or(v).to_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ["COM", "LPT"].iter().any(|p| {
-            stem.strip_prefix(p).is_some_and(|s| {
-                let b = s.as_bytes();
-                b.len() == 1 && matches!(b[0], b'1'..=b'9')
-            })
-        });
+    let stem = v.split('.').next().unwrap_or(v);
+    let reserved = crate::folder::is_windows_reserved_stem(stem);
     format!("{}{v}.{ext}", if reserved { "_" } else { "" })
 }
 pub(super) fn join(dir: &str, name: &str) -> String {
@@ -144,7 +138,7 @@ pub struct Entry {
 
 #[derive(Debug, Clone)]
 pub struct Reader {
-    pub peer: SocketAddr,
+    peer: SocketAddr,
     pub identity: String,
     pub status: Value,
 }
@@ -299,7 +293,7 @@ impl Reader {
             })
             .collect())
     }
-    pub fn lookup(&self, directory: &str, name: &str) -> io::Result<Option<Entry>> {
+    pub(super) fn lookup(&self, directory: &str, name: &str) -> io::Result<Option<Entry>> {
         let entries = self.files(directory)?;
         Ok(entries
             .iter()
@@ -311,7 +305,7 @@ impl Reader {
             })
             .cloned())
     }
-    pub fn download(
+    pub(super) fn download(
         &self,
         path: &str,
         expected: Option<u64>,
@@ -577,7 +571,7 @@ impl Reader {
         ))
     }
 
-    pub fn delete(&self, directory: &str, entry: &Entry) -> io::Result<()> {
+    pub(super) fn delete(&self, directory: &str, entry: &Entry) -> io::Result<()> {
         // Post-order traversal also supports folders that exceed the call stack.
         let mut pending = vec![(directory.to_string(), entry.clone(), false)];
         while let Some((dir, e, visited)) = pending.pop() {

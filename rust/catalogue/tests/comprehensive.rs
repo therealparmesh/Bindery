@@ -863,7 +863,7 @@ fn recovery_and_edits_keep_utf16_opf_metadata_and_extensions() {
     edit(&lib, id, &fields(&[("author_sort", "Park, Elena")]), None).unwrap();
     let updated = fs::read_to_string(&path).unwrap();
     assert!(updated.contains(r#"name="vendor:shelf" content="旅""#));
-    let parsed = bindery_formats::read_opf_metadata(&path).unwrap();
+    let parsed = bindery_formats::read_metadata(&path).unwrap();
     assert_eq!(parsed.title, "Café 東京");
     assert_eq!(parsed.author_sort.as_deref(), Some("Park, Elena"));
 }

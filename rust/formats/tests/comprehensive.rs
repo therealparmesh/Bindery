@@ -1,8 +1,7 @@
 use bindery_formats::{
     ConvertOptions, INPUT_FORMATS, MetadataTarget, OUTPUT_FORMATS, WRITABLE_METADATA, convert,
     convert_with_options, cover, decode_xml_text, edit_epub, edit_library_metadata, edit_metadata,
-    languages, read_metadata, read_opf_metadata, searchable_text, split_authors,
-    split_identifier_pairs,
+    languages, read_metadata, searchable_text, split_authors, split_identifier_pairs,
 };
 use std::{
     collections::BTreeMap,
@@ -757,7 +756,7 @@ fn standalone_opf_and_pdf_xmp_and_fb2_lang_behave_cleanly() {
 </package>"#,
     )
     .unwrap();
-    let meta = read_opf_metadata(&opf).unwrap();
+    let meta = read_metadata(&opf).unwrap();
     assert_eq!(meta.title, "OPF Standalone");
     assert_eq!(meta.authors, vec!["H. G. Wells"]);
     assert_eq!(meta.publisher.as_deref(), Some("Solaris"));

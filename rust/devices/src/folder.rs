@@ -729,16 +729,9 @@ pub(crate) fn device_component(v: &str) -> String {
 
 const TEMPLATE: &str = "{author_sort}/{title} - {authors}";
 
-/// Guard Windows / FAT32 reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
-/// `COM1`..`COM9`, `LPT1`..`LPT9`) so transfers to FAT32/exFAT readers never fail.
-pub fn sanitize_windows_reserved(component: &str) -> String {
-    let (stem, rest) = match component.find('.') {
-        Some(idx) => (&component[..idx], &component[idx..]),
-        None => (component, ""),
-    };
-    let trimmed_stem = stem.trim_end_matches(' ');
-    let upper = trimmed_stem.to_ascii_uppercase();
-    let reserved = matches!(
+pub(crate) fn is_windows_reserved_stem(stem: &str) -> bool {
+    let upper = stem.trim_end_matches(' ').to_ascii_uppercase();
+    matches!(
         upper.as_str(),
         "CON"
             | "PRN"
@@ -762,8 +755,18 @@ pub fn sanitize_windows_reserved(component: &str) -> String {
             | "LPT7"
             | "LPT8"
             | "LPT9"
-    );
-    if reserved {
+    )
+}
+
+/// Guard Windows / FAT32 reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`..`COM9`, `LPT1`..`LPT9`) so transfers to FAT32/exFAT readers never fail.
+pub fn sanitize_windows_reserved(component: &str) -> String {
+    let (stem, rest) = match component.find('.') {
+        Some(idx) => (&component[..idx], &component[idx..]),
+        None => (component, ""),
+    };
+    let trimmed_stem = stem.trim_end_matches(' ');
+    if is_windows_reserved_stem(trimmed_stem) {
         format!("{trimmed_stem}_{rest}")
     } else {
         component.to_owned()
@@ -1291,7 +1294,7 @@ pub(crate) fn read_device_json<T: serde::de::DeserializeOwned + Default>(
     Ok(T::default())
 }
 
-fn metadata_cache_for(root: &Path, profile: &Profile) -> io::Result<Vec<Value>> {
+pub(crate) fn metadata_cache_for(root: &Path, profile: &Profile) -> io::Result<Vec<Value>> {
     let name = profile.mounted_cache();
     read_device_json(
         root,
@@ -1711,7 +1714,7 @@ pub fn open_mounted_for_library(
             profile.main_storage.as_deref()
         };
         if let Some(kobo_root) = kobo_root {
-            let meta_changed = crate::kobo_metadata::sync_for_device_storage(
+            let meta_changed = crate::kobo_metadata::sync_for_device(
                 kobo_root,
                 lib,
                 &books,
@@ -1720,7 +1723,7 @@ pub fn open_mounted_for_library(
             )?
             .updated
                 > 0;
-            let shelves_changed = crate::kobo_shelves::sync_all_for_device_storage(
+            let shelves_changed = crate::kobo_shelves::sync_all_for_device(
                 kobo_root,
                 profile.usb_product,
                 lib,

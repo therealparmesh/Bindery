@@ -803,6 +803,10 @@ fn xteink_supports_txt_and_replaces_modified_file_cleanly() {
         xteink::filename_with_ext("Title: With/Slash", "epub"),
         "Title_ With_Slash.epub"
     );
+    assert_eq!(
+        xteink::filename_with_ext("CON .part", "epub"),
+        "_CON .part.epub"
+    );
 
     // Mock XTEINK X4 HTTP server
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

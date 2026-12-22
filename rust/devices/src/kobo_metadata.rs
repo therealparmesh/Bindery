@@ -438,19 +438,10 @@ fn sql_values_equal(a: &Sql, b: &Sql) -> bool {
 
 /// Synchronize library metadata into `.kobo/KoboReader.sqlite` for matched `DeviceBook`s.
 pub fn sync(root: &Path, library: &Path, books: &[DeviceBook]) -> io::Result<SyncReport> {
-    sync_for_device(root, library, books, "KOBOTOUCH")
+    sync_for_device(root, library, books, "KOBOTOUCH", None)
 }
 
 pub fn sync_for_device(
-    root: &Path,
-    library: &Path,
-    books: &[DeviceBook],
-    device: &str,
-) -> io::Result<SyncReport> {
-    sync_for_device_storage(root, library, books, device, None)
-}
-
-pub(crate) fn sync_for_device_storage(
     root: &Path,
     library: &Path,
     books: &[DeviceBook],
@@ -848,7 +839,8 @@ mod tests {
             kobo: None,
             collections: vec![],
         };
-        let report = sync_for_device(&dev, &lib, std::slice::from_ref(&book), "KOBOTOUCH").unwrap();
+        let report =
+            sync_for_device(&dev, &lib, std::slice::from_ref(&book), "KOBOTOUCH", None).unwrap();
         assert_eq!(report.updated, 0);
 
         let conn = Connection::open(&db_path).unwrap();
@@ -868,11 +860,25 @@ mod tests {
             fs::create_dir_all(link_dev.join(".kobo")).unwrap();
             std::os::unix::fs::symlink(&db_path, link_dev.join(".kobo/KoboReader.sqlite")).unwrap();
             assert!(
-                sync_for_device(&link_dev, &lib, std::slice::from_ref(&book), "KOBOTOUCH").is_err()
+                sync_for_device(
+                    &link_dev,
+                    &lib,
+                    std::slice::from_ref(&book),
+                    "KOBOTOUCH",
+                    None,
+                )
+                .is_err()
             );
             assert!(
-                crate::kobo_shelves::sync_all_for_device(&link_dev, 0, &lib, &[book], "KOBOTOUCH")
-                    .is_err()
+                crate::kobo_shelves::sync_all_for_device(
+                    &link_dev,
+                    0,
+                    &lib,
+                    &[book],
+                    "KOBOTOUCH",
+                    None,
+                )
+                .is_err()
             );
         }
     }

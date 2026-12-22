@@ -114,6 +114,10 @@ pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<St
                 })
                 .unwrap_or_default())
         };
+    let first_lang = m["languages"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(Value::as_str);
     let value = match key {
         "title" => {
             if crate::preferences::read_tweaks()
@@ -127,7 +131,7 @@ pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<St
                     .as_str()
                     .filter(|v| !v.is_empty())
                     .map(str::to_owned)
-                    .unwrap_or_else(|| crate::title_sort(text))
+                    .unwrap_or_else(|| crate::title_sort_for_language(text, first_lang))
             }
         }
         "series" => {
@@ -138,7 +142,11 @@ pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<St
             {
                 text.to_owned()
             } else {
-                crate::title_sort(text)
+                m["series_sort"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| crate::title_sort_for_language(text, first_lang))
             }
         }
         "id" => id.to_string(),
@@ -419,31 +427,7 @@ fn sanitize(raw: &str, opts: &Options) -> String {
     }
     let dot = s.find('.').unwrap_or(s.len());
     let stem = s[..dot].trim_end();
-    if matches!(
-        stem.to_ascii_uppercase().as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    ) {
+    if crate::metadata::is_windows_reserved(stem) {
         let insert_at = stem.len();
         s.insert(insert_at, '_');
     }

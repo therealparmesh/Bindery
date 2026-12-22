@@ -4,17 +4,29 @@ use regex::Regex;
 use serde_json::Value;
 
 pub(crate) fn articles(tweaks: &Value, global: &Value, language: Option<&str>) -> Option<Regex> {
+    fn non_empty(s: &str) -> Option<&str> {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
     let override_lang = std::env::var("CALIBRE_OVERRIDE_LANG").ok();
-    let locale = std::env::var("LC_ALL")
-        .ok()
-        .filter(|x| !x.is_empty())
-        .or_else(|| std::env::var("LC_MESSAGES").ok())
-        .or_else(|| std::env::var("LANG").ok())
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
         .unwrap_or_default();
     let lang = language
-        .or(tweaks["default_language_for_title_sort"].as_str())
-        .or(override_lang.as_deref())
-        .or(global["language"].as_str())
+        .and_then(non_empty)
+        .or_else(|| {
+            tweaks["default_language_for_title_sort"]
+                .as_str()
+                .and_then(non_empty)
+        })
+        .or_else(|| override_lang.as_deref().and_then(non_empty))
+        .or_else(|| global["language"].as_str().and_then(non_empty))
         .unwrap_or(&locale)
         .split('.')
         .next()
@@ -104,5 +116,20 @@ impl TitleOrder {
             return format!("{rest}, {}", prefix.as_str().trim());
         }
         plain.trim().into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn empty_language_falls_back_to_configured_language() {
+        let tweaks = json!({"default_language_for_title_sort": "fra"});
+        let empty_global = json!({});
+        let re = articles(&tweaks, &empty_global, Some("   ")).unwrap();
+        assert!(re.is_match("Le Comte"));
+        assert!(!re.is_match("The Count"));
     }
 }

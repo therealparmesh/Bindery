@@ -1500,25 +1500,31 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
                 ),
         );
     if current_kind == "enumeration" {
-        create_card = create_card.child(tool_field(
-            "tools-col-extra",
-            "Allowed values (comma-separated)",
-            &s.tools.col_extra,
-            ready,
-            |s| &mut s.tools.col_extra,
-            p,
-        ));
+        create_card = create_card.child(
+            tool_field(
+                "tools-col-extra",
+                "Allowed values (comma-separated)",
+                &s.tools.col_extra,
+                ready,
+                |s| &mut s.tools.col_extra,
+                p,
+            )
+            .key("tools-col-extra-field"),
+        );
     } else if current_kind == "composite" {
-        create_card = create_card.child(tool_field(
-            "tools-col-extra",
-            "Template (e.g. {series} {series_index})",
-            &s.tools.col_extra,
-            ready,
-            |s| &mut s.tools.col_extra,
-            p,
-        ));
+        create_card = create_card.child(
+            tool_field(
+                "tools-col-extra",
+                "Template (e.g. {series} {series_index})",
+                &s.tools.col_extra,
+                ready,
+                |s| &mut s.tools.col_extra,
+                p,
+            )
+            .key("tools-col-extra-field"),
+        );
     }
-    let mut create_actions = row().gap(8.).center_y();
+    let mut create_actions = row().key("tools-col-actions").gap(8.).center_y();
     if current_kind == "text" {
         create_actions = create_actions.child(theme::switch_control(
             "multiple-values",

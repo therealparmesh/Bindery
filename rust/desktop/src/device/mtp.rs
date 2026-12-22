@@ -465,22 +465,28 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         return section_ui;
     };
     if let Some(warning) = &browser.catalogue_warning {
-        section_ui = section_ui.child(crate::theme::reader_warning(warning, p));
+        section_ui =
+            section_ui.child(crate::theme::reader_warning(warning, p).key("mtp-catalogue-warning"));
     }
     if let Some(warning) = &browser.device.cover_warning {
-        section_ui = section_ui.child(crate::theme::reader_warning(warning, p));
+        section_ui =
+            section_ui.child(crate::theme::reader_warning(warning, p).key("mtp-cover-warning"));
     }
-    let mut conn_actions = row().gap(8.).flex_wrap().child(button(
-        "mtp-disconnect",
-        "Disconnect reader",
-        p,
-        !s.busy,
-        |s, _| {
-            s.devices.mtp.live = None;
-            s.devices.mtp.rename = None;
-            s.sync_on_device_filter();
-        },
-    ));
+    let mut conn_actions = row()
+        .key("mtp-conn-actions")
+        .gap(8.)
+        .flex_wrap()
+        .child(button(
+            "mtp-disconnect",
+            "Disconnect reader",
+            p,
+            !s.busy,
+            |s, _| {
+                s.devices.mtp.live = None;
+                s.devices.mtp.rename = None;
+                s.sync_on_device_filter();
+            },
+        ));
     if let Some(serial) = browser.device.serial_number() {
         let serial = serial.to_owned();
         conn_actions = conn_actions.child(danger_button(
@@ -495,7 +501,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     section_ui = section_ui.child(conn_actions);
     let Some(volume) = &browser.volume else {
         if !browser.volumes.is_empty() {
-            let mut vol_row = row().w_full().gap(8.).flex_wrap();
+            let mut vol_row = row().key("mtp-volumes-row").w_full().gap(8.).flex_wrap();
             for volume in &browser.volumes {
                 let volume = volume.clone();
                 let mut next = browser.clone();
@@ -520,7 +526,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         .collect::<Vec<_>>()
         .join(" / ");
     section_ui = section_ui.child(
-        row().w_full().min_w(0.).child(
+        row().key("mtp-path-row").w_full().min_w(0.).child(
             muted(path.clone(), p)
                 .grow(1.)
                 .min_w(0.)
@@ -529,7 +535,8 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         ),
     );
     if let Some(name) = browser.device.storage_name(volume.id) {
-        section_ui = section_ui.child(muted(format!("Storage name: {name}"), p));
+        section_ui = section_ui
+            .child(muted(format!("Storage name: {name}"), p).key("mtp-storage-name-label"));
         if let Some(edit) = &panel.rename {
             let kit = crate::theme::kit_ref(p);
             section_ui = section_ui.child(
@@ -592,7 +599,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     ),
             );
         } else if volume.writable {
-            section_ui = section_ui.child(row().child(button(
+            section_ui = section_ui.child(row().key("mtp-rename-row").child(button(
                 "mtp-rename",
                 "Rename storage",
                 p,
@@ -603,6 +610,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     }
 
     let mut nav_bar = row()
+        .key("mtp-nav-bar")
         .gap(8.)
         .center_y()
         .flex_wrap()
@@ -667,13 +675,18 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         } else {
             "Send to reader"
         };
-        let mut send_row = row().w_full().gap(8.).flex_wrap().child(filled_button(
-            "mtp-send",
-            dest_label,
-            p,
-            !s.busy && !book.formats.is_empty(),
-            |s, _| s.send_mtp_default(),
-        ));
+        let mut send_row = row()
+            .key("mtp-send-row")
+            .w_full()
+            .gap(8.)
+            .flex_wrap()
+            .child(filled_button(
+                "mtp-send",
+                dest_label,
+                p,
+                !s.busy && !book.formats.is_empty(),
+                |s, _| s.send_mtp_default(),
+            ));
         if !browser.device.is_kindle() && !browser.path.is_empty() {
             send_row = send_row.child(tonal_button(
                 "mtp-send-folder",
@@ -716,7 +729,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             ));
         }
         section_ui = section_ui
-            .child(super::selected_book_row(&book.title, p))
+            .child(super::selected_book_row(&book.title, p).key("mtp-selected-book"))
             .child(send_row);
     }
 

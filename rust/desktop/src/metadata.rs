@@ -827,10 +827,10 @@ impl Editor {
             c.sync_typed_state();
         }
         self.cover_path = self.original_cover.clone();
-        self.preview = self.cover_path.as_deref().and_then(|p| {
-            let bytes = std::fs::read(p).ok()?;
-            images.map(|cache| cache.load_scaled(bytes, 160., 2.))
-        });
+        self.preview = self
+            .cover_path
+            .as_deref()
+            .and_then(|p| images.map(|cache| cache.file_scaled(p, 300., 2.)));
         self.cover_dims = self
             .cover_path
             .as_deref()

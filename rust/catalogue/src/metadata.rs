@@ -16,7 +16,7 @@ pub struct Import {
     pub fields: BTreeMap<String, String>,
     pub cover: Option<Vec<u8>>,
 }
-fn is_windows_reserved(stem: &str) -> bool {
+pub(crate) fn is_windows_reserved(stem: &str) -> bool {
     let upper = stem.trim_end().to_ascii_uppercase();
     matches!(
         upper.as_str(),

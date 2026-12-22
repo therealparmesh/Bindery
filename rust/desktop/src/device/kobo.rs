@@ -42,14 +42,16 @@ impl State {
             return;
         };
         let name = self.devices.kobo_shelf.text.clone();
+        let library = self.root();
         self.run("Updating selected Kobo shelf…", move || {
-            let n = kobo_shelves::edit(
+            let n = kobo_shelves::edit_for_library(
                 &root,
                 &model.profile,
                 model.storage,
                 &book.path,
                 &name,
                 action,
+                library.as_deref(),
             )
             .map_err(|e| e.to_string())?;
             let books = folder::mounted_books(&root, &model.profile, model.storage)
@@ -99,7 +101,7 @@ pub(super) fn view(s: &State, p: Palette) -> Option<El> {
     let model = d.model.as_ref().filter(|m| m.profile.kobo())?;
     if model.storage == Storage::CardA && model.profile.main_storage.is_none() {
         let model = model.clone();
-        return Some(row().child(tonal_button(
+        return Some(row().key("kobo-main-storage-row").child(tonal_button(
             "kobo-main-storage",
             "Connect main Kobo drive…",
             p,

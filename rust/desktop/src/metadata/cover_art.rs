@@ -164,21 +164,22 @@ pub(super) fn card_view(editor: &Editor, p: Palette, ready: bool) -> El {
         })
         .child(section("Cover art", p));
     if editor.drop_hover_cover {
-        art = art.border(2., p.primary).child(badge(
-            "Drop image to set as cover",
-            BadgeTone::Primary,
-            p,
-        ));
+        art = art.border(2., p.primary).child(
+            badge("Drop image to set as cover", BadgeTone::Primary, p).key("cover-drop-badge"),
+        );
     }
-    art = art.child(preview(editor, p)).child(pair(
-        tonal_button("replace-cover", "Choose image…", p, ready, choose_cover),
-        button("generate-cover", "Generate", p, ready, |s, _| {
-            s.change_cover(CoverEdit::Generate)
-        }),
-    ));
+    art = art.child(preview(editor, p)).child(
+        pair(
+            tonal_button("replace-cover", "Choose image…", p, ready, choose_cover),
+            button("generate-cover", "Generate", p, ready, |s, _| {
+                s.change_cover(CoverEdit::Generate)
+            }),
+        )
+        .key("cover-primary-actions"),
+    );
     if editor.cover_path.is_some() {
         art = art.child(
-            row().w_full().child(
+            row().key("cover-remove-row").w_full().child(
                 danger_button("remove-cover", "Remove cover", p, ready, false, |s, _| {
                     let _ = s.set_cover_draft(None);
                 })

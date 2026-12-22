@@ -1044,11 +1044,13 @@ impl State {
                 .map_err(|e| e.to_string())?;
             let kobo_updated = if profile.kobo() {
                 let kobo_root = profile.main_storage.as_deref().unwrap_or(&dir);
+                let storage = model.as_ref().map(|m| m.storage);
                 let report = bindery_devices::kobo_metadata::sync_for_device(
                     kobo_root,
                     &lib,
                     &current_books,
                     &profile.config,
+                    storage,
                 )
                 .map_err(|e| e.to_string())?;
                 let shelves = bindery_devices::kobo_shelves::sync_all_for_device(
@@ -1057,6 +1059,7 @@ impl State {
                     &lib,
                     &current_books,
                     &profile.config,
+                    storage,
                 )
                 .map_err(|e| e.to_string())?;
                 Some((report.updated, shelves))
@@ -1448,17 +1451,22 @@ fn wireless_card(s: &State, p: Palette) -> El {
             ),
         );
         if d.password.text.is_empty() {
-            active = active.child(muted(
-                "No password is set. Stop the wireless connection to set one before using a shared network.",
-                p,
-            ));
+            active = active.child(
+                muted(
+                    "No password is set. Stop the wireless connection to set one before using a shared network.",
+                    p,
+                )
+                .key("wireless-no-password"),
+            );
         }
         if let Some(warning) = &w.advertisement_warning {
-            active = active.child(crate::theme::reader_warning(warning, p));
+            active =
+                active.child(crate::theme::reader_warning(warning, p).key("wireless-adv-warning"));
         }
         if let Some(name) = &d.reader {
             active = active.child(
                 row()
+                    .key("wireless-reader-header")
                     .w_full()
                     .center_y()
                     .flex_wrap()
@@ -1471,13 +1479,17 @@ fn wireless_card(s: &State, p: Palette) -> El {
                     )),
             );
             let can_send_book = !s.busy && s.book().is_some_and(|b| !b.formats.is_empty());
-            let mut actions = row().gap(8.).flex_wrap().child(filled_button(
-                "send-wireless",
-                "Send selected book",
-                p,
-                can_send_book,
-                |s, _| s.send_wireless(false),
-            ));
+            let mut actions = row()
+                .key("wireless-reader-actions")
+                .gap(8.)
+                .flex_wrap()
+                .child(filled_button(
+                    "send-wireless",
+                    "Send selected book",
+                    p,
+                    can_send_book,
+                    |s, _| s.send_wireless(false),
+                ));
             if s.selected_books.len() >= 2 {
                 actions = actions.child(tonal_button(
                     "wireless-send-selected",
@@ -1545,23 +1557,27 @@ fn wireless_card(s: &State, p: Palette) -> El {
                     ));
             }
             active = active.child(actions);
-            let mut manage = row().gap(8.).flex_wrap().child(button(
-                "wireless-eject",
-                "Eject reader",
-                p,
-                !s.busy,
-                |s, _| {
-                    let Some(w) = &s.devices.wireless else { return };
-                    let connection = w.connection.clone();
-                    s.run("Ejecting reader…", move || {
-                        connection.eject().map_err(|e| e.to_string())?;
-                        Ok(Update::Notice(
-                            "Reader ejected.".into(),
-                            crate::theme::StatusLevel::Success,
-                        ))
-                    });
-                },
-            ));
+            let mut manage = row()
+                .key("wireless-reader-manage")
+                .gap(8.)
+                .flex_wrap()
+                .child(button(
+                    "wireless-eject",
+                    "Eject reader",
+                    p,
+                    !s.busy,
+                    |s, _| {
+                        let Some(w) = &s.devices.wireless else { return };
+                        let connection = w.connection.clone();
+                        s.run("Ejecting reader…", move || {
+                            connection.eject().map_err(|e| e.to_string())?;
+                            Ok(Update::Notice(
+                                "Reader ejected.".into(),
+                                crate::theme::StatusLevel::Success,
+                            ))
+                        });
+                    },
+                ));
             if d.selected.is_some_and(|i| i < d.remote.len()) && !d.confirm_delete {
                 manage = manage.child(danger_button(
                     "wireless-delete",
@@ -1666,7 +1682,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 .key("wireless-waiting"),
             );
         }
-        active = active.child(row().child(danger_button(
+        active = active.child(row().key("wireless-stop-row").child(danger_button(
             "stop-wireless",
             "Stop wireless connection",
             p,
@@ -1872,22 +1888,32 @@ fn folder_driver_settings(s: &State, p: Palette) -> El {
         box_el = box_el.child(
             Field::new()
                 .label("Save template")
-                .control(text_field(
-                    &ed.template,
-                    "driver-template",
-                    "Save template",
-                    "{author_sort}/{title} - {authors}",
-                    p,
-                    !s.busy,
-                    |s: &mut State| {
+                .control(
+                    crate::theme::text_input_control(
+                        &ed.template,
+                        "Save template",
+                        "{author_sort}/{title} - {authors}",
+                        p,
+                        !s.busy,
+                        |s: &mut State| {
+                            if let Some(ed) = s.devices.driver_editor.as_mut() {
+                                &mut ed.template
+                            } else {
+                                &mut s.scratch_edit
+                            }
+                        },
+                    )
+                    .on_change(|s: &mut State, _| {
                         if let Some(ed) = s.devices.driver_editor.as_mut() {
                             ed.layout_dirty = true;
-                            &mut ed.template
-                        } else {
-                            &mut s.scratch_edit
                         }
-                    },
-                ))
+                    })
+                    .on_focus_change(|s: &mut State, focused, _| {
+                        s.set_input_focus("driver-template", focused)
+                    })
+                    .build(kit)
+                    .key("driver-template"),
+                )
                 .build(kit)
                 .key("driver-template-box"),
         );
@@ -2021,18 +2047,25 @@ fn folder_card(s: &State, p: Palette) -> El {
                 .help(folder.display().to_string()),
         );
     if d.model.as_ref().is_some_and(|m| m.profile.kobo()) {
-        card_el = card_el.child(muted(
-            "Kobo readers index newly sent files after safely disconnecting. Reconnect to organize shelves.",
-            p,
-        ));
+        card_el = card_el.child(
+            muted(
+                "Kobo readers index newly sent files after safely disconnecting. Reconnect to organize shelves.",
+                p,
+            )
+            .key("mounted-kobo-note"),
+        );
     }
-    let mut device_actions = row().gap(8.).flex_wrap().child(tonal_button(
-        "mounted-update-metadata",
-        "Sync metadata to reader",
-        p,
-        !s.busy && s.library.is_some(),
-        |s, _| s.update_mounted_metadata(),
-    ));
+    let mut device_actions = row()
+        .key("mounted-device-actions")
+        .gap(8.)
+        .flex_wrap()
+        .child(tonal_button(
+            "mounted-update-metadata",
+            "Sync metadata to reader",
+            p,
+            !s.busy && s.library.is_some(),
+            |s, _| s.update_mounted_metadata(),
+        ));
     if d.model.is_some() {
         if d.storage_edit.is_none() {
             device_actions = device_actions.child(button(
@@ -2117,14 +2150,14 @@ fn folder_card(s: &State, p: Palette) -> El {
                 ),
         );
     }
-    let mut send_row = row().w_full().gap(8.).flex_wrap();
+    let mut send_row = row().key("mounted-send-row").w_full().gap(8.).flex_wrap();
     if let Some(b) = s.book() {
         let dest_label = if d.model.is_some() {
             "reader"
         } else {
             "folder"
         };
-        card_el = card_el.child(selected_book_row(&b.title, p));
+        card_el = card_el.child(selected_book_row(&b.title, p).key("mounted-selected-book"));
         send_row = send_row.child(filled_button(
             "send",
             &format!("Send to {dest_label}"),
@@ -2165,13 +2198,13 @@ fn folder_card(s: &State, p: Palette) -> El {
             }
         }
         if !rows.is_empty() {
-            card_el = card_el.child(crate::theme::metadata_list(rows, p));
+            card_el = card_el.child(crate::theme::metadata_list(rows, p).key("mounted-kobo-meta"));
         }
         if !info.available_file {
-            card_el = card_el.child(muted(
-                "This catalogue entry has no single book file to copy.",
-                p,
-            ));
+            card_el = card_el.child(
+                muted("This catalogue entry has no single book file to copy.", p)
+                    .key("mounted-kobo-no-file"),
+            );
         }
     }
     let can_copy = selected.is_some_and(|b| b.kobo.as_ref().is_none_or(|k| k.available_file));
@@ -2185,7 +2218,11 @@ fn folder_card(s: &State, p: Palette) -> El {
         .as_ref()
         .is_some_and(|(_, path)| d.confirm_mounted.as_ref() == Some(path));
     if can_copy || (confirm_path.is_some() && !confirming) {
-        let mut book_actions = row().w_full().gap(8.).flex_wrap();
+        let mut book_actions = row()
+            .key("mounted-book-actions")
+            .w_full()
+            .gap(8.)
+            .flex_wrap();
         if can_copy {
             book_actions = book_actions
                 .child(button(
@@ -2696,6 +2733,7 @@ mod reading_app_and_kobo_tests {
             },
         );
         click(&mut ui, "driver-settings-open");
+        click(&mut ui, "driver-template");
         click(&mut ui, "driver-kobo-kepubify");
         click(&mut ui, "driver-kobo-covers");
         click(&mut ui, "driver-save");
