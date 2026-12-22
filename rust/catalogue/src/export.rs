@@ -73,10 +73,10 @@ pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<St
             {
                 return Err(format!("Invalid date format: {timefmt}").into());
             }
-            if raw.is_empty() || raw == "None" || raw.starts_with("0101-01-01") {
+            if crate::metadata::is_undefined_datetime(raw) {
                 return Ok(String::new());
             }
-            let t = raw.replace(' ', "T");
+            let t = crate::metadata::normalize_iso_string(raw);
             use chrono::Timelike;
             let parsed: Option<(DateTime<Utc>, bool)> = DateTime::parse_from_rfc3339(&t)
                 .ok()
@@ -741,7 +741,7 @@ impl Options {
         let output =
             Destination::with_stored(out, &m, book.id, self, Some(&stored), Some(&library))?;
         let cover = if self.cover || self.update {
-            conversion::read_cover(&crate::journal::path_inside(root, &book.directory)?)?
+            conversion::library_cover(root, &m)?
         } else {
             None
         };

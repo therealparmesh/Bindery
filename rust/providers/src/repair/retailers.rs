@@ -199,13 +199,11 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
         }
     }
     if let Some(num) = number {
-        let suffix = format!(" ({series} Book {num})");
-        if title.to_lowercase().ends_with(&suffix.to_lowercase())
-            && let Some(pos) = title
-                .char_indices()
-                .rev()
-                .nth(suffix.chars().count() - 1)
-                .map(|p| p.0)
+        let suffix_lower = format!(" ({series} Book {num})").to_lowercase();
+        if let Some((pos, _)) = title
+            .char_indices()
+            .rev()
+            .find(|&(i, _)| title[i..].to_lowercase() == suffix_lower)
         {
             title.truncate(pos)
         }

@@ -11,7 +11,6 @@ use bindery_formats::annotations::{
     parse_koreader_lua, to_markdown, to_w3c_json,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -23,7 +22,7 @@ use uuid::Uuid;
 const DEFAULT_USER_TYPE: &str = "local";
 const DEFAULT_USER: &str = "viewer";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Annotation {
     pub id: i64,
     pub book_id: i64,
@@ -1327,10 +1326,9 @@ pub fn import_book_embedded(root: &Path, book_id: i64) -> Result<usize> {
         .ok_or("Book not found in library")?;
     let mut total = 0usize;
     for fmt in &book.formats {
-        if fmt.name.eq_ignore_ascii_case("pdf")
-            && let Ok(path) = book.file(root, fmt)
-            && let Ok(items) = extract_pdf_annotations(&path)
-        {
+        if fmt.name.eq_ignore_ascii_case("pdf") {
+            let path = book.file(root, fmt)?;
+            let items = extract_pdf_annotations(&path)?;
             total += import_extracted(root, book_id, "PDF", &items, "pdf")?;
         }
     }

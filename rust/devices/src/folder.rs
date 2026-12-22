@@ -1469,12 +1469,20 @@ fn scan_mounted(
         Vec::new()
     };
     for b in &mut books {
-        if let Some((c, _)) = cached.get(&b.path) {
-            if b.uuid.is_none() {
-                b.uuid.clone_from(&c.uuid);
-            }
-            if b.application_id.is_none() {
-                b.application_id = c.application_id;
+        if let Some((c, idx)) = cached.get(&b.path) {
+            let size_ok = records[*idx]["size"].as_u64().is_none_or(|expected| {
+                verify_no_symlinks_within(&root, &root.join(&b.path))
+                    .and_then(|p| p.metadata())
+                    .map(|m| m.len() == expected)
+                    .unwrap_or(true)
+            });
+            if size_ok {
+                if b.uuid.is_none() {
+                    b.uuid.clone_from(&c.uuid);
+                }
+                if b.application_id.is_none() {
+                    b.application_id = c.application_id;
+                }
             }
         }
     }
@@ -2561,7 +2569,7 @@ pub fn send_mounted(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DriverPreferences {
-    pub config: String,
+    config: String,
     pub format_map: Vec<String>,
     pub save_template: String,
     pub use_subdirs: bool,

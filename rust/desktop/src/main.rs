@@ -1686,7 +1686,16 @@ impl State {
             "series" => cats.series.iter().map(|(k, _)| k.clone()).collect(),
             "tags" => cats.tags.iter().map(|(k, _)| k.clone()).collect(),
             "publisher" => cats.publishers.iter().map(|(k, _)| k.clone()).collect(),
-            "languages" => cats.languages.iter().map(|(k, _)| k.clone()).collect(),
+            "languages" => {
+                let mut langs: Vec<String> =
+                    cats.languages.iter().map(|(k, _)| k.clone()).collect();
+                for code in crate::metadata::COMMON_LANGUAGES {
+                    if !langs.iter().any(|l| l.eq_ignore_ascii_case(code)) {
+                        langs.push(code.to_owned());
+                    }
+                }
+                langs
+            }
             k if k.starts_with('#') => cats
                 .custom
                 .get(k)
@@ -1891,7 +1900,8 @@ impl State {
             dialog("Add another format to this book"),
             move |state: &mut State, answer, _| {
                 if let Some(path) = state.picked(answer) {
-                    if state.root().as_deref() != Some(root.as_path()) {
+                    if state.root().as_deref() != Some(root.as_path()) || state.selected != Some(id)
+                    {
                         return;
                     }
                     let existing = path.extension().and_then(|s| s.to_str()).and_then(|ext| {

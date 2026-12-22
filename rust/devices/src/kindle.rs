@@ -23,12 +23,12 @@ pub(crate) fn subdir(root: &Path, rel: &Path, create: bool) -> io::Result<Option
     let mut path = root.to_owned();
     for comp in rel.components() {
         let std::path::Component::Normal(name) = comp else {
-            return Err(io::Error::other("Invalid Kindle directory"));
+            return Err(io::Error::other("Invalid reader directory"));
         };
         path.push(name);
         match path.symlink_metadata() {
             Ok(m) if m.file_type().is_dir() => (),
-            Ok(_) => return Err(io::Error::other("Unexpected Kindle storage entry")),
+            Ok(_) => return Err(io::Error::other("Unexpected reader storage entry")),
             Err(e) if e.kind() == io::ErrorKind::NotFound && create => fs::create_dir(&path)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
@@ -40,7 +40,7 @@ pub(crate) fn subdir(root: &Path, rel: &Path, create: bool) -> io::Result<Option
 pub(crate) fn write_at(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut out = NamedTempFile::new_in(
         path.parent()
-            .ok_or_else(|| io::Error::other("Missing Kindle destination"))?,
+            .ok_or_else(|| io::Error::other("Missing reader destination"))?,
     )?;
     out.write_all(data)?;
     out.as_file().sync_all()?;

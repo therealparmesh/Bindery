@@ -13,7 +13,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 pub(crate) struct Plan {
     pub files: Vec<PathBuf>,
     pub rewrites: Vec<(PathBuf, String)>,
-    pub(super) db: Option<Connection>,
+    db: Option<Connection>,
 }
 impl Plan {
     pub(crate) fn commit(&self) -> io::Result<()> {

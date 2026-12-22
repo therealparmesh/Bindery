@@ -273,8 +273,22 @@ fn write_epub3_authors(
     }
 }
 /// Split a comma-separated `scheme:value` identifier list while keeping commas inside values
-/// (e.g. `uri:https://example.com/a,b,isbn:9780140449136`).
+/// (e.g. `uri:https://example.com/a,b,isbn:9780140449136`). Also accepts a JSON object map
+/// (`{"scheme":"value"}`) for lossless structured roundtrips.
 pub fn split_identifier_pairs(value: &str) -> Result<Vec<(String, String)>, String> {
+    let trimmed = value.trim();
+    if trimmed.starts_with('{')
+        && let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(trimmed)
+    {
+        return Ok(map
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let k = k.trim().to_ascii_lowercase();
+                let v = v.trim().to_owned();
+                (!k.is_empty() && !v.is_empty()).then_some((k, v))
+            })
+            .collect());
+    }
     let mut pairs: Vec<(String, String)> = Vec::new();
     for raw in value.split(',') {
         let part = raw.trim();

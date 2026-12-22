@@ -1,6 +1,5 @@
 //! Stock X4 PC Transfer. Pin the address that identified the card and verify
 //! every completed upload by reading the entire file back from the reader.
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -129,7 +128,7 @@ fn checked(
         )))
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
     pub folder: bool,

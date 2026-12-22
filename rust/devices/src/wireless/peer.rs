@@ -112,7 +112,7 @@ pub(super) struct Peer {
     pub(super) cover_width: Option<u32>,
     pub(super) cover_height: u32,
     packet_size: usize,
-    pub(super) cover_quality: u8,
+    cover_quality: u8,
     pub(super) auto_disconnect_secs: Option<u64>,
     use_cache: bool,
     device_id: String,

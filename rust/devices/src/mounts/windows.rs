@@ -180,7 +180,7 @@ mod native {
             .filter_map(|i| {
                 let letter = b'A' + i;
                 let root = [u16::from(letter), b':' as u16, b'\\' as u16, 0];
-                // SAFETY: root is a NUL-terminated UTF-16 path; optional output buffers are omitted.
+                // SAFETY: root is a NUL-terminated UTF-16 drive root path.
                 let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
                 if !matches!(kind, DRIVE_REMOVABLE | DRIVE_FIXED) {
                     return None;

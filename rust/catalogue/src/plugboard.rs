@@ -60,8 +60,12 @@ pub fn apply_with_stored<'a>(
                     .get(field)
                     .and_then(Value::as_object)
                     .is_some_and(|meta| {
-                        let is_mult = meta.get("is_multiple").is_some_and(is_multiple_value)
-                            || meta.get("is_multiple2").is_some_and(is_multiple_value);
+                        let is_mult = meta
+                            .get("is_multiple")
+                            .is_some_and(crate::custom::is_multiple_value)
+                            || meta
+                                .get("is_multiple2")
+                                .is_some_and(crate::custom::is_multiple_value);
                         is_mult
                             && meta
                                 .get("display")
@@ -196,8 +200,12 @@ pub fn apply_with_stored<'a>(
                 .and_then(|m| m.get_mut(field))
                 .and_then(Value::as_object_mut)
             {
-                let is_mult = meta.get("is_multiple").is_some_and(is_multiple_value)
-                    || meta.get("is_multiple2").is_some_and(is_multiple_value);
+                let is_mult = meta
+                    .get("is_multiple")
+                    .is_some_and(crate::custom::is_multiple_value)
+                    || meta
+                        .get("is_multiple2")
+                        .is_some_and(crate::custom::is_multiple_value);
                 if is_mult {
                     let is_names = meta
                         .get("display")
@@ -258,15 +266,6 @@ fn format_datetime(v: &Value) -> String {
     {
         Some(s) if !crate::is_undefined_datetime(s) => s.to_owned(),
         _ => String::new(),
-    }
-}
-
-fn is_multiple_value(v: &Value) -> bool {
-    match v {
-        Value::Bool(b) => *b,
-        Value::String(s) => !s.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-        _ => false,
     }
 }
 

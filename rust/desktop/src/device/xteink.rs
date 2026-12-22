@@ -789,7 +789,7 @@ fn confirm_remove_box(dir: &str, e: &Entry, busy: bool, p: Palette) -> El {
     .key("xteink-confirm-box")
 }
 
-fn safe_remote_filename(path: &str) -> String {
+pub(super) fn safe_remote_filename(path: &str) -> String {
     let seg = path.rsplit(['/', '\\']).next().unwrap_or_default();
     let stripped =
         if seg.as_bytes().get(1) == Some(&b':') && seg.as_bytes()[0].is_ascii_alphabetic() {

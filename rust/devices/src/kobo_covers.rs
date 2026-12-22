@@ -90,7 +90,7 @@ fn version_info(main: &Path) -> String {
 
 #[derive(Debug, Default)]
 pub(crate) struct KoboVersion {
-    pub(crate) firmware_raw: String,
+    firmware_raw: String,
     pub(crate) firmware: Vec<u32>,
     pub(crate) model: String,
 }

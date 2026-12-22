@@ -385,6 +385,7 @@ async fn extras(
     let opts = &prefs["extra_customization"];
     let overwrite_apnx = opts[4].as_bool().unwrap_or(true);
     let apnx = if let Some(m) = &mobi
+        && matches!(book.format.as_str(), "mobi" | "azw3" | "azw" | "prc")
         && opts[0].as_bool().unwrap_or(true)
         && m.length > 0
     {

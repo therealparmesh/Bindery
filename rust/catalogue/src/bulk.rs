@@ -1420,12 +1420,7 @@ pub fn find_duplicates(lib: &crate::library::Library) -> Vec<DuplicateGroup> {
     for book in &lib.books {
         if let Some(isbns) = book.extra.get("isbn") {
             for raw in isbns {
-                let norm: String = raw
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .map(|c| c.to_ascii_uppercase())
-                    .collect();
-                if norm.len() >= 10 {
+                if let Some(norm) = crate::metadata::isbn_duplicate_key(raw) {
                     by_isbn.entry(norm).or_default().push(book.id);
                 }
             }

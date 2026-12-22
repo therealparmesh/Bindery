@@ -206,7 +206,7 @@ fn preview_stops_cleanly_when_cancelled() {
         covers: BTreeMap::new(),
     };
     let res = preview_with(&lib, &[id], Mode::Merge, &cancel, &mut sources);
-    assert!(res.is_err() || res.unwrap().is_empty());
+    assert!(res.unwrap().is_empty());
 }
 
 #[test]

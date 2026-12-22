@@ -19,6 +19,16 @@ pub fn eject_mounted(root: &Path) -> io::Result<()> {
     eject_volumes(root, &readers, eject_volume)
 }
 
+fn same_mount(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 fn eject_volumes(
     root: &Path,
     readers: &[crate::UsbReader],
@@ -26,7 +36,7 @@ fn eject_volumes(
 ) -> io::Result<()> {
     let mut matches = readers
         .iter()
-        .filter(|r| r.mounts.iter().any(|p| p == root));
+        .filter(|r| r.mounts.iter().any(|p| same_mount(p, root)));
     let Some(reader) = matches.next().filter(|_| matches.next().is_none()) else {
         return Err(io::Error::other(
             "Could not identify a unique USB reader for this folder. Use the system eject command.",
@@ -36,7 +46,7 @@ fn eject_volumes(
     for path in reader
         .mounts
         .iter()
-        .filter(|p| *p != root)
+        .filter(|p| !same_mount(p, root))
         .map(|p| p.as_path())
         .chain(std::iter::once(root))
     {

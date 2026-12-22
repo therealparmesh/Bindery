@@ -928,10 +928,11 @@ fn maintenance_card(s: &State, ready: bool, p: Palette) -> El {
 }
 
 fn book_label(lib: Option<&crate::Library>, id: i64) -> String {
-    lib.and_then(|l| l.books.iter().find(|b| b.id == id))
-        .map(|b| b.title.clone())
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| format!("Removed book {id}"))
+    match lib.and_then(|l| l.books.iter().find(|b| b.id == id)) {
+        Some(b) if !b.title.trim().is_empty() => b.title.clone(),
+        Some(_) => format!("Book {id}"),
+        None => format!("Removed book {id}"),
+    }
 }
 
 fn duplicate_groups(
@@ -1539,7 +1540,7 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
         "save-column",
         "Create column",
         p,
-        ready && !s.tools.name.text.is_empty() && !s.tools.label.text.is_empty(),
+        ready && !s.tools.name.text.trim().is_empty() && !s.tools.label.text.trim().is_empty(),
         |s, _| s.create_column(),
     ));
     cards.push(create_card.child(create_actions));

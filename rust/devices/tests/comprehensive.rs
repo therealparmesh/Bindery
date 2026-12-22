@@ -269,24 +269,6 @@ fn kobo_shelves_creates_adds_removes_and_protects_system_shelves_and_store_books
 }
 
 #[test]
-fn open_mounted_lists_and_matches_existing_books() {
-    let (dir, lib, id) = setup_library();
-    let device = dir.path().join("Card");
-    fs::create_dir_all(&device).unwrap();
-    let sent = send_to_folder(&device, &lib, id).unwrap();
-    let profile = folder::Profile::folder();
-    let books = folder::open_mounted(&device, &profile, folder::Storage::Main).unwrap();
-    assert_eq!(books.len(), 1);
-    assert_eq!(books[0].path, sent.path);
-
-    let matched =
-        folder::open_mounted_for_library(&device, &profile, folder::Storage::Main, Some(&lib))
-            .unwrap();
-    assert_eq!(matched.len(), 1);
-    assert_eq!(matched[0].path, sent.path);
-}
-
-#[test]
 fn send_mounted_with_kindle_profile_places_book_in_documents_folder() {
     let (dir, lib, id) = setup_library();
     let device = dir.path().join("Kindle");

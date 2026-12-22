@@ -983,7 +983,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         content = content.child(add_annotation_card(pane, book, ready, p));
     }
 
-    let mut list = col().w_full().gap(8.).shrink_by(0.);
+    let mut list = col().key("ann-list").w_full().gap(8.).shrink_by(0.);
     if pane.items.is_empty() {
         let filtered = !pane.query.text.trim().is_empty() || pane.type_filter != 0;
         let mut empty_card = card(p)

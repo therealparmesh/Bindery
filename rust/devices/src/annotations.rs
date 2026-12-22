@@ -1,6 +1,7 @@
 //! Extract annotations (highlights, notes, bookmarks) from mounted e-readers
-//! (Kobo `KoboReader.sqlite`, Kindle `My Clippings.txt`, and KOReader `.sdr` sidecars)
-//! and import them into Bindery's Calibre-compatible `annotations` table.
+//! (Kobo `KoboReader.sqlite`, Kindle `My Clippings.txt` and `.mbp`/`.pdr`/`.tan`
+//! sidecars, and KOReader `.sdr` sidecars) and import them into Bindery's
+//! Calibre-compatible `annotations` table.
 
 mod kindle;
 
@@ -14,7 +15,7 @@ use std::{
     path::Path,
 };
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 struct DeviceAnnotation {
     book_uuid: Option<String>,
     book_title: String,

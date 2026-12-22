@@ -122,7 +122,10 @@ fn save_cover(_: &mut State, tx: &mut Tx) {
 
 fn choose_cover(_: &mut State, tx: &mut Tx) {
     tx.open_file(
-        dialog("Choose a book cover").filter("Cover images", &["jpg", "jpeg", "png", "webp"]),
+        dialog("Choose a book cover").filter(
+            "Cover images",
+            &["jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff"],
+        ),
         |s: &mut State, answer, _| {
             if let Some(path) = s.picked(answer) {
                 let _ = s.set_cover_draft(Some(path));

@@ -361,7 +361,11 @@ pub(super) fn after_send(
             let suffixes = kobo_covers::touch_images(full, tolino, 0)
                 .into_iter()
                 .map(|(s, _)| s)
-                .chain((!tolino).then_some(" - AndroidBookLoadTablet_Aspect.parsed"));
+                .chain(if tolino {
+                    Some(".parsed")
+                } else {
+                    Some(" - AndroidBookLoadTablet_Aspect.parsed")
+                });
             for suffix in suffixes {
                 let file = dir.join(format!("{name}{suffix}"));
                 if file

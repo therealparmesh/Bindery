@@ -16,16 +16,10 @@ use rune::{El, TextEdit, col, row};
 use rune_kit::{Divider, Field};
 use std::{collections::BTreeSet, path::PathBuf};
 
-const EXPORT_LAYOUT_PRESETS: [(&str, &str); 3] = [
-    (
-        "Author / Title",
-        "{author_sort}/{title}/{title} - {authors}",
-    ),
-    (
-        "Author / Series / Title",
-        "{author_sort}/{series}/{title} - {authors}",
-    ),
-    ("Title - Author", "{title} - {authors}"),
+const EXPORT_LAYOUT_PRESETS: [&str; 3] = [
+    "{author_sort}/{title}/{title} - {authors}",
+    "{author_sort}/{series}/{title} - {authors}",
+    "{title} - {authors}",
 ];
 
 const COMMON_EXPORT_FORMATS: &[&str] = &["epub", "kepub", "azw3", "mobi", "pdf", "docx", "txt"];
@@ -44,16 +38,16 @@ impl ExportLayout {
         let trimmed = opts.template.trim();
         if opts.single_dir {
             let leaf = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
-            if leaf == EXPORT_LAYOUT_PRESETS[2].1 {
+            if leaf == EXPORT_LAYOUT_PRESETS[2] {
                 return (Self::TitleAuthor, leaf.to_owned());
             }
             return (Self::Custom, leaf.to_owned());
         }
-        let layout = if trimmed == EXPORT_LAYOUT_PRESETS[0].1 {
+        let layout = if trimmed == EXPORT_LAYOUT_PRESETS[0] {
             Self::AuthorTitle
-        } else if trimmed == EXPORT_LAYOUT_PRESETS[1].1 {
+        } else if trimmed == EXPORT_LAYOUT_PRESETS[1] {
             Self::AuthorSeriesTitle
-        } else if trimmed == EXPORT_LAYOUT_PRESETS[2].1 {
+        } else if trimmed == EXPORT_LAYOUT_PRESETS[2] {
             Self::TitleAuthor
         } else {
             Self::Custom
@@ -81,9 +75,9 @@ impl ExportLayout {
 
     fn preset_template(self) -> Option<&'static str> {
         match self {
-            Self::AuthorTitle => Some(EXPORT_LAYOUT_PRESETS[0].1),
-            Self::AuthorSeriesTitle => Some(EXPORT_LAYOUT_PRESETS[1].1),
-            Self::TitleAuthor => Some(EXPORT_LAYOUT_PRESETS[2].1),
+            Self::AuthorTitle => Some(EXPORT_LAYOUT_PRESETS[0]),
+            Self::AuthorSeriesTitle => Some(EXPORT_LAYOUT_PRESETS[1]),
+            Self::TitleAuthor => Some(EXPORT_LAYOUT_PRESETS[2]),
             Self::Custom => None,
         }
     }
@@ -299,8 +293,9 @@ impl State {
 
 pub(crate) fn adding_view(s: &State, p: Palette) -> El {
     let kit = theme::kit_ref(p);
-    let ready = !s.busy;
     let st = &s.tools.prefs;
+    let ready = !s.busy && st.loaded;
+    let migrate_ready = !s.busy;
     let automerge_values = ["ignore", "overwrite", "new record"];
     let automerge_selected = automerge_values
         .iter()
@@ -354,20 +349,25 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
     } else {
         card_el
     };
-    let adding_card = card_el.child(row().pt(4.).child(filled_button(
-        "pref-save-adding",
-        "Save preferences",
-        p,
-        ready,
-        |s, _| {
-            s.prefs_loader.cancel();
-            let adding = s.tools.prefs.adding.clone();
-            s.run("Saving preferences…", move || {
-                adding.save().map_err(|e| e.to_string())?;
-                Ok(Update::AddingPrefsSaved)
-            });
-        },
-    )));
+    let adding_card = card_el.child(
+        row()
+            .key("pref-save-adding-row")
+            .pt(4.)
+            .child(filled_button(
+                "pref-save-adding",
+                "Save preferences",
+                p,
+                ready,
+                |s, _| {
+                    s.prefs_loader.cancel();
+                    let adding = s.tools.prefs.adding.clone();
+                    s.run("Saving preferences…", move || {
+                        adding.save().map_err(|e| e.to_string())?;
+                        Ok(Update::AddingPrefsSaved)
+                    });
+                },
+            )),
+    );
 
     let mut migrate_actions = row().w_full().gap(8.).flex_wrap();
     if let (Some(src), Some(dst)) = (st.calibre_dir.clone(), st.bindery_dir.clone()) {
@@ -375,7 +375,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
             "pref-migrate-detected",
             "Import detected Calibre settings",
             p,
-            ready,
+            migrate_ready,
             move |s, _| s.import_calibre_settings(src.clone(), dst.clone()),
         ));
     }
@@ -383,7 +383,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         "pref-migrate-choose",
         "Choose Calibre settings folder…",
         p,
-        ready,
+        migrate_ready,
         |s, tx| {
             let Some(dst) = s
                 .tools
@@ -437,7 +437,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
                         &format!("pref-open-calibre-lib-{i}"),
                         "Open library",
                         p,
-                        ready,
+                        migrate_ready,
                         move |s, _| {
                             s.close_tools();
                             s.open_library_path(path.clone(), false);
@@ -460,8 +460,8 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
 }
 
 pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
-    let ready = !s.busy;
     let st = &s.tools.prefs;
+    let ready = !s.busy && st.loaded;
     let kit = theme::kit_ref(p);
 
     let output_options: Vec<rune_kit::ComboboxOption> = crate::ui::file_output_formats()
@@ -602,7 +602,7 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
 }
 
 pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
-    let ready = !s.busy;
+    let ready = !s.busy && s.tools.prefs.loaded;
     let m = &s.tools.prefs.metadata;
     let kit = theme::kit_ref(p);
 
@@ -681,8 +681,8 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
 }
 
 pub(crate) fn export_view(s: &State, p: Palette) -> El {
-    let ready = !s.busy;
     let st = &s.tools.prefs;
+    let ready = !s.busy && st.loaded;
     let kit = theme::kit_ref(p);
 
     let layout_control = segmented_control(
@@ -771,9 +771,6 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
                         s.mark_export_prefs_dirty();
                         s.tools.prefs.export_layout_dirty = true;
                     })
-                    .on_focus_change(|s: &mut State, focused, _| {
-                        s.set_input_focus("pref-export-template", focused)
-                    })
                     .build(kit)
                     .key("pref-export-template"),
                 )
@@ -813,10 +810,16 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
     }
 
     card_el
-        .child(Divider::horizontal().build(kit).opacity(0.5))
-        .child(section("Export options", p))
+        .child(
+            Divider::horizontal()
+                .build(kit)
+                .opacity(0.5)
+                .key("pref-export-options-divider"),
+        )
+        .child(section("Export options", p).key("pref-export-options-section"))
         .child(
             row()
+                .key("pref-export-options-row")
                 .w_full()
                 .gap(14.)
                 .flex_wrap()
@@ -844,60 +847,67 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
                     },
                 )),
         )
-        .child(row().pt(4.).child(filled_button(
-            "pref-save-export",
-            "Save preferences",
-            p,
-            ready,
-            |s, _| {
-                let (template, single_dir) = if s.tools.prefs.export_layout_dirty {
-                    let tpl = s
-                        .tools
-                        .prefs
-                        .export_layout
-                        .preset_template()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| s.tools.prefs.export_template.text.trim().to_owned());
-                    let single = !tpl.contains('/') && s.tools.prefs.export_single_dir;
-                    (tpl, single)
-                } else {
-                    (
-                        s.tools.prefs.export_original_template.clone(),
-                        s.tools.prefs.export_single_dir,
-                    )
-                };
-                if template.is_empty() {
-                    s.set_error("Filename template cannot be empty.");
-                    return;
-                }
-                let formats = if s.tools.prefs.export_all_formats {
-                    "all".to_owned()
-                } else {
-                    if s.tools.prefs.export_formats.is_empty() {
-                        s.set_error("Choose at least one format to export.");
-                        return;
-                    }
-                    s.tools
-                        .prefs
-                        .export_formats
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                s.prefs_loader.cancel();
-                let opts = ExportOptions {
-                    template: template.clone(),
-                    formats,
-                    single_dir,
-                    update: s.tools.prefs.export_update_metadata,
-                    cover: s.tools.prefs.export_save_cover,
-                    ..Default::default()
-                };
-                s.run("Saving export preferences…", move || {
-                    opts.save_desktop().map_err(|e| e.to_string())?;
-                    Ok(Update::ExportPrefsSaved(template, single_dir))
-                });
-            },
-        )))
+        .child(
+            row()
+                .key("pref-save-export-row")
+                .pt(4.)
+                .child(filled_button(
+                    "pref-save-export",
+                    "Save preferences",
+                    p,
+                    ready,
+                    |s, _| {
+                        let (template, single_dir) = if s.tools.prefs.export_layout_dirty {
+                            let tpl = s
+                                .tools
+                                .prefs
+                                .export_layout
+                                .preset_template()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    s.tools.prefs.export_template.text.trim().to_owned()
+                                });
+                            let single = !tpl.contains('/') && s.tools.prefs.export_single_dir;
+                            (tpl, single)
+                        } else {
+                            (
+                                s.tools.prefs.export_original_template.clone(),
+                                s.tools.prefs.export_single_dir,
+                            )
+                        };
+                        if template.is_empty() {
+                            s.set_error("Filename template cannot be empty.");
+                            return;
+                        }
+                        let formats = if s.tools.prefs.export_all_formats {
+                            "all".to_owned()
+                        } else {
+                            if s.tools.prefs.export_formats.is_empty() {
+                                s.set_error("Choose at least one format to export.");
+                                return;
+                            }
+                            s.tools
+                                .prefs
+                                .export_formats
+                                .iter()
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        s.prefs_loader.cancel();
+                        let opts = ExportOptions {
+                            template: template.clone(),
+                            formats,
+                            single_dir,
+                            update: s.tools.prefs.export_update_metadata,
+                            cover: s.tools.prefs.export_save_cover,
+                            ..Default::default()
+                        };
+                        s.run("Saving export preferences…", move || {
+                            opts.save_desktop().map_err(|e| e.to_string())?;
+                            Ok(Update::ExportPrefsSaved(template, single_dir))
+                        });
+                    },
+                )),
+        )
 }

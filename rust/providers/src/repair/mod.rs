@@ -4,7 +4,7 @@ mod retailers;
 mod settings;
 use crate::http::public_web_url;
 pub use crate::metadata::{normalize_isbn, usable_google_cover};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 pub use settings::{google_key_configured, set_google_key};
 use std::{
     collections::{HashMap, VecDeque},
@@ -12,7 +12,7 @@ use std::{
 };
 use url::Url;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct Edition {
     pub source: String,
     pub title: String,

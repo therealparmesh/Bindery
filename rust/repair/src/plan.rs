@@ -22,11 +22,7 @@ pub(crate) fn strings(v: &Value) -> Vec<String> {
 }
 pub(crate) fn previous(v: &Value, key: &str) -> String {
     match key {
-        "authors" => strings(&v[key])
-            .iter()
-            .map(|a| a.replace('&', "&&"))
-            .collect::<Vec<_>>()
-            .join(" & "),
+        "authors" => bindery_formats::join_authors(strings(&v[key])),
         "languages" | "tags" => strings(&v[key]).join(", "),
         "identifiers" => v[key]
             .as_object()
@@ -318,12 +314,7 @@ pub(crate) fn fields<S: Sources>(
             name,
             |r| match name {
                 "title" => r.title.clone(),
-                "authors" => r
-                    .authors
-                    .iter()
-                    .map(|a| a.replace('&', "&&"))
-                    .collect::<Vec<_>>()
-                    .join(" & "),
+                "authors" => bindery_formats::join_authors(&r.authors),
                 "publisher" => r.publisher.clone(),
                 "language" => r.language.clone(),
                 _ => r.series.clone(),
@@ -340,7 +331,10 @@ pub(crate) fn fields<S: Sources>(
         if series.is_empty() {
             out.insert("series_index".into(), "1".into());
         } else {
-            let skey = |s: &str| norm(s).trim_end_matches(" series").to_owned();
+            let skey = |s: &str| {
+                let n = norm(s);
+                n.strip_suffix(" series").unwrap_or(&n).to_owned()
+            };
             let same = rows
                 .iter()
                 .filter(|r| !r.series.is_empty() && skey(&r.series) == skey(&series))

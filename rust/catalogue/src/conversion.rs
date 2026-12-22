@@ -90,13 +90,18 @@ pub fn embed_export(m: &serde_json::Value, path: &Path, cover: Option<&[u8]>) ->
     } else {
         fields.insert("rating".into(), String::new());
     }
-    let ids = m["identifiers"]
+    let ids: BTreeMap<String, String> = m["identifiers"]
         .as_object()
         .into_iter()
         .flatten()
-        .map(|(k, v)| format!("{k}:{}", v.as_str().unwrap_or_default()))
-        .collect::<Vec<_>>();
-    fields.insert("identifiers".into(), ids.join(", "));
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+        .collect();
+    let ids_json = if ids.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&ids).unwrap_or_default()
+    };
+    fields.insert("identifiers".into(), ids_json);
     let user_meta_json = m["user_metadata"]
         .as_object()
         .and_then(|obj| serde_json::to_string(obj).ok())

@@ -121,14 +121,25 @@ fn shelves_for_book(
             } else {
                 continue;
             };
+            if let Some(b) = val.as_bool() {
+                add(if b { "Yes" } else { "No" });
+                continue;
+            }
             if let Some(number) = val.as_f64() {
-                if number == 0.0 {
-                    continue;
-                }
                 if field == "rating" {
-                    add(&format!("{number:.1}"));
+                    if number != 0.0 {
+                        add(&format!("{number:.1}"));
+                    }
                 } else if custom["datatype"] == "rating" {
-                    add(&format!("{:.1}", number / 2.0));
+                    if number != 0.0 {
+                        add(&format!("{:.1}", number / 2.0));
+                    }
+                } else if let Some(i) = val.as_i64() {
+                    add(&i.to_string());
+                } else if let Some(u) = val.as_u64() {
+                    add(&u.to_string());
+                } else if number.is_finite() {
+                    add(&number.to_string());
                 }
                 continue;
             }
@@ -342,7 +353,15 @@ pub fn delete_empty_bookshelves(
         }
         let is_synced = matches!(synced.as_str(), "true" | "1");
         if is_synced {
-            let deleted_val = if deleted_type.eq_ignore_ascii_case("integer") {
+            let is_int = deleted_type.eq_ignore_ascii_case("integer")
+                || (deleted_type.eq_ignore_ascii_case("null")
+                    && conn
+                        .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| {
+                            r.get::<_, i64>(0)
+                        })
+                        .ok()
+                        .is_some_and(|v| v >= 188));
+            let deleted_val = if is_int {
                 Sql::Integer(1)
             } else {
                 Sql::Text("true".into())
@@ -426,7 +445,7 @@ fn apply(
         }
         let synced: Option<bool> = tx
             .query_row(
-                "SELECT lower(CAST(coalesce(_IsSynced,'false') AS TEXT)) IN ('true','1') FROM ShelfContent WHERE ContentId=? AND ShelfName=?",
+                "SELECT lower(CAST(coalesce(_IsSynced,'false') AS TEXT)) IN ('true','1') FROM ShelfContent WHERE ContentId=? AND ShelfName=? AND lower(CAST(coalesce(_IsDeleted,'false') AS TEXT)) IN ('false','0')",
                 params![id, name],
                 |r| r.get(0),
             )
@@ -435,7 +454,7 @@ fn apply(
             None => false,
             Some(true) => {
                 tx.execute(
-                    "UPDATE ShelfContent SET _IsDeleted=?, DateModified=? WHERE ContentId=? AND ShelfName=?",
+                    "UPDATE ShelfContent SET _IsDeleted=?, DateModified=? WHERE ContentId=? AND ShelfName=? AND lower(CAST(coalesce(_IsDeleted,'false') AS TEXT)) IN ('false','0')",
                     params![t, time, id, name],
                 )? != 0
             }

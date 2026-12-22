@@ -3112,9 +3112,13 @@ fn details_files_section(s: &State, book: &crate::Book, p: Palette) -> Vec<El> {
     let book_id = book.id;
     let has_formats = !book.formats.is_empty();
     vec![
-        Divider::horizontal().build(kit).opacity(0.5),
-        section("Files & export", p),
+        Divider::horizontal()
+            .build(kit)
+            .opacity(0.5)
+            .key("detail-files-divider"),
+        section("Files & export", p).key("detail-files-section"),
         row()
+            .key("detail-files-row")
             .w_full()
             .gap(8.)
             .flex_wrap()
@@ -3138,7 +3142,7 @@ fn details_files_section(s: &State, book: &crate::Book, p: Palette) -> Vec<El> {
                 )
                 .grow(1.),
             ),
-        row().w_full().child(
+        row().key("detail-more-row").w_full().child(
             button(
                 "detail-more-actions",
                 "More actions…",
@@ -3212,6 +3216,7 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
     if has_formats {
         panel = panel.child(
             row()
+                .key("detail-primary-actions")
                 .w_full()
                 .gap(8.)
                 .child(
@@ -3224,7 +3229,7 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
         );
     } else {
         panel = panel
-            .child(row().w_full().child(
+            .child(row().key("detail-primary-actions").w_full().child(
                 tonal_button("metadata", "Edit metadata", p, !s.busy, |s, _| s.edit()).grow(1.),
             ))
             .child(muted("No ebook formats attached yet.", p).key("detail-no-formats-note"));
@@ -3250,7 +3255,7 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
         );
     }
     panel = panel.child(
-        row().w_full().child(
+        row().key("detail-annotations-row").w_full().child(
             button("detail-annotations", &ann_label, p, !s.busy, move |s, _| {
                 s.open_annotations(Some(book_id))
             })

@@ -15,6 +15,15 @@ pub struct Column {
     stored_editable: bool,
     pub(crate) display: Value,
 }
+pub(crate) fn is_multiple_value(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => false,
+    }
+}
+
 pub(crate) fn columns(db: &Connection) -> Result<Vec<Column>> {
     let mut q=db.prepare("SELECT id,label,name,datatype,is_multiple,normalized,editable,display FROM custom_columns WHERE mark_for_delete=0 ORDER BY id")?;
     Ok(q.query_map([], |r| {

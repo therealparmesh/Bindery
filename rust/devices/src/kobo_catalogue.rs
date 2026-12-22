@@ -2,7 +2,7 @@
 //! which can be listed even when there is no downloadable file on the volume.
 use crate::{DeviceBook, device_db, folder::Profile, kobo_covers};
 use rusqlite::{Connection, Row, types::ValueRef};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path};
 
@@ -64,7 +64,7 @@ pub(crate) fn migrate_options(settings: &mut Value) {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KoboBook {
     pub content_id: String,
     pub available_file: bool,
@@ -74,7 +74,7 @@ pub struct KoboBook {
     pub metadata: std::collections::BTreeMap<String, String>,
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default)]
 struct Visibility {
     #[serde(deserialize_with = "crate::folder::nullable_bool_false")]

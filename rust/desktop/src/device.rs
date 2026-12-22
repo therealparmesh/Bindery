@@ -28,10 +28,8 @@ pub(crate) struct Mounted {
     pub profile: Box<folder::Profile>,
     pub storage: folder::Storage,
 }
-const DRIVER_LAYOUT_PRESETS: [(&str, &str); 2] = [
-    ("Author / Title", "{author_sort}/{title} - {authors}"),
-    ("Title - Author", "{title} - {authors}"),
-];
+const DRIVER_LAYOUT_PRESETS: [&str; 2] =
+    ["{author_sort}/{title} - {authors}", "{title} - {authors}"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DriverLayout {
@@ -46,14 +44,14 @@ impl DriverLayout {
         let flat = !prefs.supports_subdirs || !prefs.use_subdirs;
         if flat {
             let leaf = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
-            if leaf == DRIVER_LAYOUT_PRESETS[1].1 {
+            if leaf == DRIVER_LAYOUT_PRESETS[1] {
                 return (Self::TitleAuthor, leaf.to_owned());
             }
             return (Self::Custom, leaf.to_owned());
         }
-        let layout = if trimmed == DRIVER_LAYOUT_PRESETS[0].1 {
+        let layout = if trimmed == DRIVER_LAYOUT_PRESETS[0] {
             Self::AuthorTitle
-        } else if trimmed == DRIVER_LAYOUT_PRESETS[1].1 {
+        } else if trimmed == DRIVER_LAYOUT_PRESETS[1] {
             Self::TitleAuthor
         } else {
             Self::Custom
@@ -155,8 +153,8 @@ impl DriverEditor {
 
     fn resolved_template(&self) -> String {
         match self.layout {
-            DriverLayout::AuthorTitle => DRIVER_LAYOUT_PRESETS[0].1.to_owned(),
-            DriverLayout::TitleAuthor => DRIVER_LAYOUT_PRESETS[1].1.to_owned(),
+            DriverLayout::AuthorTitle => DRIVER_LAYOUT_PRESETS[0].to_owned(),
+            DriverLayout::TitleAuthor => DRIVER_LAYOUT_PRESETS[1].to_owned(),
             DriverLayout::Custom => self.template.text.trim().to_owned(),
         }
     }
@@ -1344,11 +1342,7 @@ impl State {
             return;
         };
         let connection = w.connection.clone();
-        let name = Path::new(&book.path)
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
+        let name = xteink::safe_remote_filename(&book.path);
         if import {
             let Some(root) = self.root() else { return };
             self.run("Adding book from reader…", move || {
@@ -1908,9 +1902,6 @@ fn folder_driver_settings(s: &State, p: Palette) -> El {
                             ed.layout_dirty = true;
                         }
                     })
-                    .on_focus_change(|s: &mut State, focused, _| {
-                        s.set_input_focus("driver-template", focused)
-                    })
                     .build(kit)
                     .key("driver-template"),
                 )
@@ -1959,12 +1950,13 @@ fn folder_driver_settings(s: &State, p: Palette) -> El {
             },
         ));
         box_el = box_el
-            .child(crate::ui::section("Kobo options", p))
-            .child(kobo_row);
+            .child(crate::ui::section("Kobo options", p).key("driver-kobo-section"))
+            .child(kobo_row.key("driver-kobo-row"));
     }
 
     box_el.child(
         row()
+            .key("driver-actions-row")
             .gap(8.)
             .child(button("driver-cancel", "Cancel", p, !s.busy, |s, _| {
                 s.devices.driver_editor = None;

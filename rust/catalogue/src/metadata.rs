@@ -1248,15 +1248,10 @@ impl From<bindery_formats::BookMetadata> for Import {
         if !codes.is_empty() {
             mi.fields.insert("languages".into(), codes.join(", "));
         }
-        if !m.identifiers.is_empty() {
-            mi.fields.insert(
-                "identifiers".into(),
-                m.identifiers
-                    .into_iter()
-                    .map(|(k, v)| format!("{k}:{v}"))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
+        if !m.identifiers.is_empty()
+            && let Ok(json) = serde_json::to_string(&m.identifiers)
+        {
+            mi.fields.insert("identifiers".into(), json);
         }
         mi
     }
@@ -1306,6 +1301,47 @@ pub fn normalize_isbn(raw: &str) -> String {
         }
     }
     trimmed.to_owned()
+}
+
+/// Canonicalize an ISBN for duplicate matching, converting valid ISBN-10 values
+/// into their equivalent ISBN-13 so both editions group together.
+pub(crate) fn isbn_duplicate_key(raw: &str) -> Option<String> {
+    let norm: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if norm.len() < 10 {
+        return None;
+    }
+    let bytes = norm.as_bytes();
+    if bytes.len() == 10
+        && bytes[..9].iter().all(u8::is_ascii_digit)
+        && (bytes[9].is_ascii_digit() || bytes[9] == b'X')
+    {
+        let sum10: u32 = bytes
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| {
+                let d = if b == b'X' { 10 } else { u32::from(b - b'0') };
+                (10 - i as u32) * d
+            })
+            .sum();
+        if sum10.is_multiple_of(11) {
+            let prefix = format!("978{}", &norm[..9]);
+            let sum13: u32 = prefix
+                .bytes()
+                .enumerate()
+                .map(|(i, b)| {
+                    let w = if i.is_multiple_of(2) { 1 } else { 3 };
+                    w * u32::from(b - b'0')
+                })
+                .sum();
+            let check = (10 - (sum13 % 10)) % 10;
+            return Some(format!("{prefix}{check}"));
+        }
+    }
+    Some(norm)
 }
 
 /// Current calendar date in the user's local timezone (`YYYY-MM-DD`).

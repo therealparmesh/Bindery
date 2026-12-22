@@ -114,7 +114,7 @@ pub(super) struct Date {
     day: Option<u32>,
 }
 fn stored_date(s: &str) -> Option<NaiveDate> {
-    let iso = s.replace(' ', "T");
+    let iso = crate::metadata::normalize_iso_string(s);
     if let Ok(dt) = DateTime::parse_from_rfc3339(&iso) {
         let utc = dt.with_timezone(&Utc);
         if dt.offset().local_minus_utc() == 0

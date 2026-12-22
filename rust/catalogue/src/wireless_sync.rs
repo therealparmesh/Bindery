@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, path::Path};
 #[derive(Default)]
 pub struct Decision {
     pub id: Option<i64>,
-    pub force: bool,
+    force: bool,
     pub changed: bool,
     pub metadata_due: bool,
     pub format: Option<String>,
@@ -21,7 +21,7 @@ pub struct Decision {
 }
 
 fn timestamp(raw: &str) -> Option<DateTime<Utc>> {
-    let raw = raw.trim().replace(' ', "T");
+    let raw = crate::metadata::normalize_iso_string(raw.trim());
     DateTime::parse_from_rfc3339(&raw)
         .map(|d| d.to_utc())
         .ok()
@@ -302,7 +302,7 @@ mod tests {
                 title: "Sync Book".into(),
                 authors: vec!["Author".into()],
                 fields: BTreeMap::from([("#readdate".into(), "2026-03-10 08:15:00+00:00".into())]),
-                cover: None,
+                ..Default::default()
             },
             true,
         )

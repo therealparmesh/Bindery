@@ -28,11 +28,10 @@ struct Book {
 fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
     let path = journal::path_inside(root, &dir.join("metadata.opf"))?;
     let file = fs::File::open(&path)?;
-    let modified = file
-        .metadata()?
-        .modified()?
-        .duration_since(UNIX_EPOCH)?
-        .as_secs_f64();
+    let modified = match file.metadata()?.modified()?.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs_f64(),
+        Err(e) => -e.duration().as_secs_f64(),
+    };
     let xml = bindery_formats::read_opf_text(file)?;
     let doc = bindery_formats::parse_xml_dtd(&xml)?;
     let mi = doc
@@ -160,14 +159,6 @@ fn scan(root: &Path, problems: &mut Vec<String>) -> Result<Vec<Book>> {
     books.sort_by(|a, b| a.modified.total_cmp(&b.modified).then(a.dir.cmp(&b.dir)));
     Ok(books)
 }
-fn multiple(v: &Value) -> bool {
-    match v {
-        Value::Bool(b) => *b,
-        Value::String(s) => !s.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-        _ => false,
-    }
-}
 fn add_columns(stage: &Path, books: &[Book], prefs: &Value, report: &mut Recovery) -> Result<()> {
     let mut defs = BTreeMap::new();
     for book in books {
@@ -195,7 +186,7 @@ fn add_columns(stage: &Path, books: &[Book], prefs: &Value, report: &mut Recover
             label,
             v["name"].as_str().unwrap_or(label),
             kind,
-            multiple(&v["is_multiple"]),
+            crate::custom::is_multiple_value(&v["is_multiple"]),
             display,
         ) {
             Ok(col) if v["is_editable"] == false => {

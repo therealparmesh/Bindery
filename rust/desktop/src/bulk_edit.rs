@@ -972,6 +972,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     tab_body
         .child(
             row()
+                .key("bulk-tags-row")
                 .w_full()
                 .gap(12.)
                 .child(
@@ -1009,6 +1010,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         )
         .child(
             row()
+                .key("bulk-lang-pubdate-row")
                 .w_full()
                 .gap(12.)
                 .child(
@@ -1139,6 +1141,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         })
         .child(
             col()
+                .key("bulk-rating-col")
                 .w_full()
                 .gap(4.)
                 .child(field_label("Rating", p))
@@ -1146,6 +1149,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         )
         .child(
             row()
+                .key("bulk-case-cover-row")
                 .w_full()
                 .gap(12.)
                 .flex_wrap()

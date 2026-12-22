@@ -60,7 +60,7 @@ fn numeric_eq(a: &str, b: &str) -> bool {
         false
     }
 }
-const COMMON_LANGUAGES: [&str; 12] = [
+pub(crate) const COMMON_LANGUAGES: [&str; 12] = [
     "eng", "fra", "deu", "spa", "ita", "jpn", "zho", "por", "rus", "nld", "kor", "ara",
 ];
 type Values = BTreeMap<String, String>;
@@ -2036,6 +2036,7 @@ fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut
     fields = fields
         .child(
             row()
+                .key("meta-header-row")
                 .w_full()
                 .center_y()
                 .gap(8.)
@@ -2054,6 +2055,7 @@ fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut
         )
         .child(
             row()
+                .key("meta-title-row")
                 .w_full()
                 .gap(12.)
                 .flex_wrap()
@@ -2070,6 +2072,7 @@ fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut
         )
         .child(
             row()
+                .key("meta-authors-row")
                 .w_full()
                 .gap(12.)
                 .flex_wrap()
@@ -2086,6 +2089,7 @@ fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut
         )
         .child(
             row()
+                .key("meta-series-row")
                 .w_full()
                 .gap(12.)
                 .flex_wrap()
@@ -2098,6 +2102,7 @@ fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut
         )
         .child(
             row()
+                .key("meta-publisher-row")
                 .w_full()
                 .gap(12.)
                 .flex_wrap()
@@ -2114,6 +2119,7 @@ fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut
         )
         .child(
             row()
+                .key("meta-lang-id-row")
                 .w_full()
                 .gap(12.)
                 .flex_wrap()
@@ -2413,7 +2419,12 @@ fn custom_number(cf: &CustomField, i: usize, p: Palette, ready: bool) -> El {
                             v.to_string()
                         }
                     })
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| {
+                        row.number
+                            .as_ref()
+                            .map(|n| n.text().to_owned())
+                            .unwrap_or_default()
+                    });
                 row.draft = TextEdit::new(txt);
                 if let Some(num) = row.number.as_ref() {
                     row.number_synced = num.text().to_owned();

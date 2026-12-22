@@ -334,34 +334,6 @@ fn metadata_and_cover_survive_real_library_round_trip() {
 }
 
 #[test]
-fn saving_a_copy_embeds_current_metadata_and_leaves_the_attached_file_intact() {
-    let scratch = tempfile::tempdir().unwrap();
-    let root = scratch.path().join("library");
-    bindery_catalogue::create(&root).unwrap();
-    let source =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats/tests/fixtures/harbour.epub");
-    let original = std::fs::read(&source).unwrap();
-    let (id, _) = bindery_catalogue::import_file(&root, &source).unwrap();
-    bindery_catalogue::edit(
-        &root,
-        id,
-        &std::collections::BTreeMap::from([("title".into(), "Saved from Rune".into())]),
-        None,
-    )
-    .unwrap();
-    let library = Library::open(&root).unwrap();
-    let book = &library.books[0];
-    let attached = book.file(&root, &book.formats[0]).unwrap();
-    let export = scratch.path().join("book.epub");
-    actions::export_copy(&root, id, &attached, &export).unwrap();
-    assert_eq!(
-        bindery_formats::read_metadata(&export).unwrap().title,
-        "Saved from Rune"
-    );
-    assert_eq!(std::fs::read(attached).unwrap(), original);
-}
-
-#[test]
 fn kindle_edition_covers_are_individually_selectable_drafts() {
     let dir = tempfile::tempdir().unwrap();
     let a = include_bytes!("../../providers/tests/kindle/cover-1.png");

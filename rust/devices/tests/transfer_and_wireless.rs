@@ -1681,8 +1681,8 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
                 if decoded == "/Flush.txt" {
                     let n = server_flush_gets.fetch_add(1, Ordering::AcqRel);
                     // Call 0 is the pre-upload identical-check (returns old "AAAA").
-                    // Call 1 is verify_upload delay==0 (still unflushed -> returns stale "AAAA"!).
-                    // Call 2+ is verify_upload delay==300 (flushed -> returns new "BBBB").
+                    // Call 1 is write_and_verify delay==0 (still unflushed -> returns stale "AAAA"!).
+                    // Call 2+ is write_and_verify delay==300 (flushed -> returns new "BBBB").
                     if n <= 1 {
                         respond(&mut stream, "200 OK", b"AAAA");
                         continue;
@@ -1700,7 +1700,7 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
     let reader = xteink::Reader::find(&format!("http://{addr}")).unwrap();
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. Append-firmware when /list omits size: verify_upload must NOT propagate
+    // 1. Append-firmware when /list omits size: write_and_verify must NOT propagate
     //    Incomplete read error; it must return Ok(false) so delete-and-reupload runs.
     let append_src = dir.path().join("Append.txt");
     fs::write(&append_src, b"NEW!").unwrap();
@@ -1748,7 +1748,7 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
     fs::remove_file(backup).unwrap();
     assert_eq!(files.lock().unwrap()["/Occupied.txt"], b"OTHER");
 
-    // 2. Same-size overwrite not flushed at delay==0: verify_upload must retry at
+    // 2. Same-size overwrite not flushed at delay==0: write_and_verify must retry at
     //    300ms and succeed without deleting/re-uploading.
     let flush_src = dir.path().join("Flush.txt");
     fs::write(&flush_src, b"BBBB").unwrap();
@@ -1771,7 +1771,7 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
     );
     assert!(
         flush_get_count.load(Ordering::Acquire) >= 3,
-        "verify_upload must retry after stale hash on delay==0"
+        "write_and_verify must retry after stale hash on delay==0"
     );
 
     assert!(

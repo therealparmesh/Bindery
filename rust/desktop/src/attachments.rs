@@ -155,11 +155,17 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                     .key(format!("data-row-{i}")),
             );
         }
-        el = el.child(section("Files", p)).child(list);
+        el = el
+            .child(section("Files", p).key("data-files-section"))
+            .child(list.key("data-list"));
     }
 
     el = el
-        .child(Divider::horizontal().build(kit))
+        .child(
+            Divider::horizontal()
+                .build(kit)
+                .key("data-controls-divider"),
+        )
         .child(crate::theme::switch_control(
             "data-replace",
             "Replace existing files",
@@ -177,23 +183,35 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             "Add a file…",
             p,
             ready,
-            |_, tx| {
-                tx.open_file(dialog("Add attached file"), |s: &mut State, reply, _| {
-                    let Some(path) = s.picked(reply) else { return };
-                    let Some(a) = s.attachments.as_ref() else {
-                        return;
-                    };
-                    let name = path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    let replace = a.replace;
-                    let notice = format!("Added “{name}”.");
-                    s.change_attachment("Adding attached file…", Some(notice), move |book| {
-                        book.add(&name, std::fs::File::open(path)?, replace)
-                    });
-                });
+            |s, tx| {
+                let (Some(root), Some(id)) = (s.root(), s.selected) else {
+                    return;
+                };
+                tx.open_file(
+                    dialog("Add attached file"),
+                    move |s: &mut State, reply, _| {
+                        if s.root().as_deref() != Some(root.as_path())
+                            || s.selected != Some(id)
+                            || s.attachments.is_none()
+                        {
+                            return;
+                        }
+                        let Some(path) = s.picked(reply) else { return };
+                        let Some(a) = s.attachments.as_ref() else {
+                            return;
+                        };
+                        let name = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        let replace = a.replace;
+                        let notice = format!("Added “{name}”.");
+                        s.change_attachment("Adding attached file…", Some(notice), move |book| {
+                            book.add(&name, std::fs::File::open(path)?, replace)
+                        });
+                    },
+                );
             },
         ));
 
@@ -202,7 +220,11 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         let save = name.clone();
         let rename = name.clone();
         el = el
-            .child(Divider::horizontal().build(kit))
+            .child(
+                Divider::horizontal()
+                    .build(kit)
+                    .key("data-selected-divider"),
+            )
             .child(
                 Field::new()
                     .label("File name")
@@ -221,10 +243,12 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                             }
                         },
                     ))
-                    .build(kit),
+                    .build(kit)
+                    .key("data-name-field"),
             )
             .child(
                 row()
+                    .key("data-selected-actions")
                     .gap(8.)
                     .child(
                         tonal_button("data-save", "Save copy…", p, ready, move |s, tx| {
@@ -287,6 +311,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         if pane.confirm {
             el = el.child(
                 row()
+                    .key("data-confirm-row")
                     .w_full()
                     .gap(8.)
                     .child(

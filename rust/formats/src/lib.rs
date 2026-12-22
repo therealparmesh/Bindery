@@ -1181,7 +1181,6 @@ pub enum MetadataTarget {
 }
 
 /// Restrict a full catalogue snapshot to the metadata the target can represent.
-/// Explicit edits still report unsupported fields through `edit_metadata`.
 pub fn edit_library_metadata(
     path: &Path,
     mut fields: BTreeMap<String, String>,

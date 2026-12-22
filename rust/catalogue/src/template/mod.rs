@@ -426,8 +426,8 @@ impl State<'_, '_> {
                 let v = self.eval(expr)?;
                 match op.as_str() {
                     "!" => truth(v.is_empty()),
-                    "-" => (-v.parse::<f64>()?).to_string(),
-                    _ => v.parse::<f64>()?.to_string(),
+                    "-" => (-number(&v)?).to_string(),
+                    _ => number(&v)?.to_string(),
                 }
             }
             Expr::Binary(op, a, b) => {

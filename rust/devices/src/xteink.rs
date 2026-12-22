@@ -2,7 +2,7 @@
 //! The X4 Pro uses the separate SmartDevice listener.
 mod transport;
 use crate::{TransferBook, folder};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -42,7 +42,7 @@ fn config() -> io::Result<PathBuf> {
     bindery_catalogue::preferences::config_dir()
         .ok_or_else(|| io::Error::other("No Bindery settings directory"))
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub endpoint: String,
@@ -77,7 +77,7 @@ impl Settings {
         Ok(clean)
     }
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Book {
     pub path: String,
     pub title: String,
