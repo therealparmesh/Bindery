@@ -35,6 +35,14 @@ fn select<'a>(boards: &'a Value, format: &str, device: &str) -> Option<&'a Vec<V
     }
     None
 }
+fn is_multiple_custom(meta: &serde_json::Map<String, Value>) -> bool {
+    meta.get("is_multiple")
+        .is_some_and(crate::custom::is_multiple_value)
+        || meta
+            .get("is_multiple2")
+            .is_some_and(crate::custom::is_multiple_value)
+}
+
 /// Each expression sees the original edition, including when an earlier rule changed a field.
 pub fn apply_with_stored<'a>(
     book: &'a Value,
@@ -60,13 +68,7 @@ pub fn apply_with_stored<'a>(
                     .get(field)
                     .and_then(Value::as_object)
                     .is_some_and(|meta| {
-                        let is_mult = meta
-                            .get("is_multiple")
-                            .is_some_and(crate::custom::is_multiple_value)
-                            || meta
-                                .get("is_multiple2")
-                                .is_some_and(crate::custom::is_multiple_value);
-                        is_mult
+                        is_multiple_custom(meta)
                             && meta
                                 .get("display")
                                 .and_then(|d| d.get("is_names"))
@@ -182,7 +184,7 @@ pub fn apply_with_stored<'a>(
             field: &lookup,
         };
         let value = ctx.render(template)?;
-        if field == "language" {
+        if matches!(field, "language" | "languages") {
             let langs: Vec<_> = value
                 .split(',')
                 .map(str::trim)
@@ -200,13 +202,7 @@ pub fn apply_with_stored<'a>(
                 .and_then(|m| m.get_mut(field))
                 .and_then(Value::as_object_mut)
             {
-                let is_mult = meta
-                    .get("is_multiple")
-                    .is_some_and(crate::custom::is_multiple_value)
-                    || meta
-                        .get("is_multiple2")
-                        .is_some_and(crate::custom::is_multiple_value);
-                if is_mult {
+                if is_multiple_custom(meta) {
                     let is_names = meta
                         .get("display")
                         .and_then(|d| d.get("is_names"))
@@ -308,6 +304,12 @@ mod tests {
         let out2 = apply(&book_without_um, &boards, "epub", "save_to_disk").unwrap();
         assert_eq!(out2["languages"], json!(["eng", "fra"]));
         assert_eq!(out2["#shelf"], "Dune Shelf");
+
+        let plural_boards = json!({
+            "epub": { "any device": [["deu, spa, und", "languages"]] }
+        });
+        let out3 = apply(&book_without_um, &plural_boards, "epub", "save_to_disk").unwrap();
+        assert_eq!(out3["languages"], json!(["deu", "spa"]));
     }
 
     #[test]

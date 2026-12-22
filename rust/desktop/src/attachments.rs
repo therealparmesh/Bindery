@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 pub struct Pane {
     pub entries: Vec<Entry>,
-    name: TextEdit,
+    pub(crate) name: TextEdit,
     selected: Option<String>,
     replace: bool,
     pub(crate) confirm: bool,
@@ -135,7 +135,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         );
     } else {
         let mut list = rune::col().w_full().gap(4.);
-        for (i, file) in pane.entries.iter().enumerate() {
+        for file in &pane.entries {
             let name = file.name.clone();
             let active = pane.selected.as_deref() == Some(file.name.as_str());
             list = list.child(
@@ -152,7 +152,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                         }
                     })
                     .build(crate::theme::kit_ref(p))
-                    .key(format!("data-row-{i}")),
+                    .key(format!("data-row-{}", crate::theme::key_slug(&file.name))),
             );
         }
         el = el
@@ -190,7 +190,8 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                 tx.open_file(
                     dialog("Add attached file"),
                     move |s: &mut State, reply, _| {
-                        if s.root().as_deref() != Some(root.as_path())
+                        if s.busy
+                            || s.root().as_deref() != Some(root.as_path())
                             || s.selected != Some(id)
                             || s.attachments.is_none()
                         {
@@ -265,19 +266,32 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                                     ..dialog("Save attached file")
                                 },
                                 move |s: &mut State, reply, _| {
-                                    if s.root().as_deref() != Some(root.as_path())
+                                    if s.busy
+                                        || s.root().as_deref() != Some(root.as_path())
                                         || s.selected != Some(id)
                                         || s.attachments.is_none()
                                     {
                                         return;
                                     }
                                     if let Some(path) = s.picked(reply) {
+                                        let root = root.clone();
+                                        let source = source.clone();
                                         let notice = format!("Saved copy to {}.", path.display());
-                                        s.change_attachment(
-                                            "Saving attached file…",
-                                            Some(notice),
-                                            move |book| book.save(&source, &path, true),
-                                        );
+                                        s.run("Saving attached file…", move || {
+                                            let dest = crate::actions::export_destination(
+                                                Some(&root),
+                                                &path,
+                                            )?;
+                                            let store = BookData::open(&root, id)
+                                                .map_err(|e| e.to_string())?;
+                                            store
+                                                .save(&source, &dest, true)
+                                                .map_err(|e| e.to_string())?;
+                                            Ok(Update::Notice(
+                                                notice,
+                                                crate::theme::StatusLevel::Success,
+                                            ))
+                                        });
                                     }
                                 },
                             )
@@ -289,15 +303,20 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                             "data-rename",
                             "Rename",
                             p,
-                            ready && !pane.name.text.trim().is_empty(),
+                            ready
+                                && !pane.name.text.trim().is_empty()
+                                && pane.name.text.trim() != selected.as_str(),
                             move |s, _| {
                                 let name = rename.clone();
                                 let Some(a) = s.attachments.as_ref() else {
                                     return;
                                 };
-                                let new = a.name.text.to_string();
+                                let new = a.name.text.trim().to_owned();
+                                if new.is_empty() || new == name {
+                                    return;
+                                }
                                 let replace = a.replace;
-                                let notice = format!("Renamed to “{}”.", new.trim());
+                                let notice = format!("Renamed to “{new}”.");
                                 s.change_attachment(
                                     "Renaming attached file…",
                                     Some(notice),
@@ -310,51 +329,49 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             );
         if pane.confirm {
             el = el.child(
-                row()
-                    .key("data-confirm-row")
-                    .w_full()
-                    .gap(8.)
-                    .child(
-                        button("data-remove-cancel", "Cancel", p, ready, |s, _| {
-                            if let Some(a) = s.attachments.as_mut() {
-                                a.confirm = false;
-                            }
-                        })
-                        .grow(1.),
-                    )
-                    .child(
-                        danger_button(
-                            "data-remove",
-                            "Move to trash",
-                            p,
-                            ready,
-                            true,
-                            move |s, _| {
-                                let file = name.clone();
-                                let notice = format!("Moved “{file}” to library trash.");
-                                s.change_attachment(
-                                    "Moving file to library trash…",
-                                    Some(notice),
-                                    move |book| book.remove(&file, false),
-                                );
-                            },
-                        )
-                        .grow(1.),
+                crate::theme::confirmation(
+                    format!("Move “{name}” to Trash?"),
+                    button("data-remove-cancel", "Cancel", p, ready, |s, _| {
+                        if let Some(a) = s.attachments.as_mut() {
+                            a.confirm = false;
+                        }
+                    }),
+                    danger_button(
+                        "data-remove",
+                        "Move to Trash",
+                        p,
+                        ready,
+                        true,
+                        move |s, _| {
+                            let file = name.clone();
+                            let notice = format!("Moved “{file}” to Trash.");
+                            s.change_attachment(
+                                "Moving file to Trash…",
+                                Some(notice),
+                                move |book| book.remove(&file, false),
+                            );
+                        },
                     ),
+                    p,
+                )
+                .key("data-confirm-row"),
             );
         } else {
-            el = el.child(danger_button(
-                "data-remove",
-                "Move to trash…",
-                p,
-                ready,
-                false,
-                |s, _| {
-                    if let Some(a) = s.attachments.as_mut() {
-                        a.confirm = true;
-                    }
-                },
-            ));
+            el = el.child(
+                danger_button(
+                    "data-remove",
+                    "Move to Trash…",
+                    p,
+                    ready,
+                    false,
+                    |s, _| {
+                        if let Some(a) = s.attachments.as_mut() {
+                            a.confirm = true;
+                        }
+                    },
+                )
+                .key("data-remove"),
+            );
         }
     }
     outer.child(el).scroll_bar(kit)
@@ -383,6 +400,9 @@ impl FormatChange {
 }
 impl State {
     pub fn finish_format_change(&mut self) {
+        if self.busy {
+            return;
+        }
         let Some(change) = self.format_change.take() else {
             return;
         };

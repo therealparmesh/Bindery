@@ -116,7 +116,7 @@ impl Providers {
             .identifiers
             .iter()
             .filter(|(k, v)| {
-                (matches!(k.as_str(), "asin" | "mobi-asin") || k.starts_with("amazon"))
+                (matches!(k.as_str(), "asin" | "amazon" | "mobi-asin") || k.starts_with("amazon_"))
                     && asin(v.trim())
             })
             .map(|(_, v)| v.trim().to_owned())
@@ -168,8 +168,14 @@ impl Providers {
                 id.to_owned()
             };
             if let Some(url) = edition_url(&base, &link, "/book/show/") {
-                let (url, detail) = self.goodreads(url)?;
-                ids = self.editions_for_detail(&url, &detail)?;
+                match self.goodreads(url) {
+                    Ok((url, detail)) => ids = self.editions_for_detail(&url, &detail)?,
+                    Err(err @ FetchError::Refused(_)) => return Err(err),
+                    Err(err) if !err.to_string().contains("HTTP 404") || term.is_empty() => {
+                        return Err(err);
+                    }
+                    Err(_) => {}
+                }
             }
         }
         if ids.is_empty() && !term.is_empty() {

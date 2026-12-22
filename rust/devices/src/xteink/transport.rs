@@ -523,7 +523,7 @@ impl Reader {
             && !current.folder
         {
             let mut backup = tempfile::NamedTempFile::new()?;
-            if self.download(&path, current.size, &mut backup)?
+            if self.download(&join(&dir, &current.name), current.size, &mut backup)?
                 != <[u8; 32]>::from(appended.finalize())
             {
                 return Err(unverified());
@@ -571,8 +571,9 @@ impl Reader {
     }
 
     pub(super) fn delete(&self, directory: &str, entry: &Entry) -> io::Result<()> {
+        let directory = folder_path(directory)?;
         // Post-order traversal also supports folders that exceed the call stack.
-        let mut pending = vec![(directory.to_string(), entry.clone(), false)];
+        let mut pending = vec![(directory, entry.clone(), false)];
         while let Some((dir, e, visited)) = pending.pop() {
             let path = join(&dir, &e.name);
             if !visited {

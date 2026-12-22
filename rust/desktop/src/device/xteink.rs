@@ -25,8 +25,8 @@ impl Snapshot {
         })
     }
 }
-// Discovery runs independently of the library job queue, as the stock device
-// manager does. A slow multicast name resolver cannot stall GUI or USB work.
+// Discovery runs independently of the library job queue so a slow multicast name resolver
+// cannot stall GUI or USB work.
 enum Presence {
     Found(Box<Snapshot>),
     Away(String),
@@ -70,13 +70,16 @@ impl Monitor {
                         }
                         Ok(_) => None,
                         Err(e) => {
-                            ejected = None;
-                            let msg = e.to_string();
-                            if previous_error == msg {
+                            if ejected.is_some() {
                                 None
                             } else {
-                                previous_error = msg.clone();
-                                Some(Presence::Away(msg))
+                                let msg = e.to_string();
+                                if previous_error == msg {
+                                    None
+                                } else {
+                                    previous_error = msg.clone();
+                                    Some(Presence::Away(msg))
+                                }
                             }
                         }
                     }
@@ -112,6 +115,7 @@ pub(super) struct Panel {
     saved: Settings,
     monitor: Option<Monitor>,
     state: Option<Box<Snapshot>>,
+    ejected_identity: Option<String>,
     status: String,
     browse: bool,
     selection: Option<usize>,
@@ -162,6 +166,7 @@ impl Default for Panel {
             saved: Settings::default(),
             monitor: None,
             state: None,
+            ejected_identity: None,
             status: String::new(),
             browse: false,
             selection: None,
@@ -203,15 +208,25 @@ impl State {
         };
         let mut change = false;
         for e in m.events.try_iter() {
-            change = true;
-            x.selection = None;
-            x.confirm = None;
             match e {
                 Presence::Found(v) => {
+                    if x.ejected_identity.as_deref() == Some(v.session.reader.identity.as_str()) {
+                        continue;
+                    }
+                    change = true;
+                    x.selection = None;
+                    x.confirm = None;
+                    x.ejected_identity = None;
                     x.state = Some(v);
                     x.status.clear();
                 }
                 Presence::Away(msg) => {
+                    if x.ejected_identity.is_some() {
+                        continue;
+                    }
+                    change = true;
+                    x.selection = None;
+                    x.confirm = None;
                     x.state = None;
                     x.status = msg;
                 }
@@ -237,21 +252,32 @@ impl State {
         let x = &mut self.devices.xteink;
         let endpoint_changed = x.saved.endpoint != settings.endpoint;
         x.saved = settings;
+        x.address = TextEdit::new(&x.saved.endpoint);
         x.directory = TextEdit::new(&x.saved.directory);
+        x.ejected_identity = None;
         if endpoint_changed {
             x.state = None;
             x.selection = None;
             x.confirm = None;
             if let Some(wake) = self.devices.waker.clone() {
                 x.monitor = Some(Monitor::start(x.saved.endpoint.clone(), wake));
+                x.status = "Searching for the X4…".into();
+            } else {
+                x.status.clear();
             }
-        } else if let Some(m) = &x.monitor {
-            let _ = m.commands.send(Command::Probe);
-        }
-        x.status = "Searching for the X4…".into();
-        self.clear_message();
-        if endpoint_changed {
+            self.clear_message();
             self.sync_on_device_filter();
+        } else if x.state.is_none() {
+            if let Some(m) = &x.monitor {
+                let _ = m.commands.send(Command::Probe);
+                x.status = "Searching for the X4…".into();
+            } else {
+                x.status.clear();
+            }
+            self.clear_message();
+        } else {
+            x.status.clear();
+            self.set_success("Saved X4 settings.");
         }
     }
     fn xteink_work(
@@ -285,7 +311,15 @@ impl State {
             .as_ref()
             .is_none_or(|s| s.session.reader.identity != r.identity)
         {
-            self.set_error("Reader disconnected during transfer.");
+            let msg = if r.message.is_empty() {
+                "Reader disconnected before the action completed.".into()
+            } else {
+                format!(
+                    "{}. Reader disconnected before the view could refresh.",
+                    r.message.trim_end_matches('.')
+                )
+            };
+            self.set_error(msg);
             return;
         }
         x.selection = None;
@@ -293,6 +327,7 @@ impl State {
         match r.snapshot {
             Ok(s) => {
                 x.state = Some(Box::new(s));
+                x.status.clear();
                 self.set_status(r.message, r.level);
                 self.sync_on_device_filter();
             }
@@ -301,7 +336,7 @@ impl State {
                 let msg = if r.message.is_empty() {
                     e.to_string()
                 } else {
-                    format!("{}. Refresh failed: {e}", r.message)
+                    format!("{}. Refresh failed: {e}", r.message.trim_end_matches('.'))
                 };
                 self.set_error(msg);
             }
@@ -384,8 +419,9 @@ impl State {
             return;
         };
         let session = st.session.clone();
+        let expected_id = session.reader.identity.clone();
         let path = b.path.clone();
-        let name = safe_remote_filename(&path);
+        let name = super::safe_remote_filename(&path);
         if import {
             let Some(root) = self.root() else { return };
             self.run("Adding X4 book to library…", move || {
@@ -401,6 +437,12 @@ impl State {
                     ..dialog("Save X4 book")
                 },
                 move |s: &mut State, answer, _| {
+                    if s.busy
+                        || s.devices.xteink.connected_label().as_deref()
+                            != Some(expected_id.as_str())
+                    {
+                        return;
+                    }
                     if let Some(dest) = s.picked(answer) {
                         let remote = path;
                         let reader = session;
@@ -472,7 +514,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 .child(if x.state.is_some() {
                     tonal_button(
                         "xteink-connect",
-                        "Save and connect",
+                        "Save settings",
                         p,
                         !s.busy,
                         |s, _| s.save_xteink(),
@@ -504,24 +546,30 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 .as_u64()
                 .or_else(|| info[k].as_str().and_then(|v| v.parse().ok()))
         };
-        let mut details_row = row().w_full().center_y().gap(6.).flex_wrap().child(badge(
-            crate::theme::plural(st.books.len(), "book", "books"),
-            BadgeTone::Neutral,
-            p,
-        ));
+        let mut details_row = row().w_full().center_y().gap(6.).flex_wrap().child(
+            badge(
+                crate::theme::plural(st.books.len(), "book", "books"),
+                BadgeTone::Neutral,
+                p,
+            )
+            .key("xteink-book-count"),
+        );
         if let Some(v) = info["version"].as_str() {
-            details_row = details_row.child(badge(v, BadgeTone::Subtle, p));
+            details_row = details_row.child(badge(v, BadgeTone::Subtle, p).key("xteink-version"));
         }
         if let Some(total) = number("totalBytes") {
             let free = total.saturating_sub(number("usedBytes").unwrap_or(0));
-            details_row = details_row.child(muted(
-                format!(
-                    "{} of {} free",
-                    crate::ui::format_file_size(free),
-                    crate::ui::format_file_size(total)
-                ),
-                p,
-            ));
+            details_row = details_row.child(
+                muted(
+                    format!(
+                        "{} of {} free",
+                        crate::ui::format_file_size(free),
+                        crate::ui::format_file_size(total)
+                    ),
+                    p,
+                )
+                .key("xteink-storage-free"),
+            );
         }
         let mut send_row = row().gap(8.).center_y().flex_wrap().child(filled_button(
             "xteink-send",
@@ -574,10 +622,12 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     ))
                     .child(button("xteink-eject", "Eject X4", p, !s.busy, |s, _| {
                         let x = &mut s.devices.xteink;
-                        if let Some(st) = x.state.take()
-                            && let Some(m) = &x.monitor
-                        {
-                            let _ = m.commands.send(Command::Eject(st.session.reader.identity));
+                        if let Some(st) = x.state.take() {
+                            let id = st.session.reader.identity;
+                            x.ejected_identity = Some(id.clone());
+                            if let Some(m) = &x.monitor {
+                                let _ = m.commands.send(Command::Eject(id));
+                            }
                         }
                         x.selection = None;
                         x.confirm = None;
@@ -605,6 +655,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 .to_owned();
             browser = browser.child(
                 row()
+                    .key("xteink-dir-header")
                     .w_full()
                     .min_w(0.)
                     .gap(8.)
@@ -630,9 +681,13 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             );
             for (i, e) in st.entries.iter().enumerate() {
                 let path = format!("{}/{}", st.dir.trim_end_matches('/'), e.name);
-                let mut line = row().w_full().gap(8.).center_y();
+                let mut line = row()
+                    .key(format!("xteink-entry-row-{i}"))
+                    .w_full()
+                    .gap(8.)
+                    .center_y();
                 if e.folder {
-                    line = line.child(row().grow(1.).min_w(0.).child(button(
+                    line = line.child(row().key("folder").grow(1.).min_w(0.).child(button(
                         &format!("xteink-enter-{i}"),
                         &format!("{}/", e.name),
                         p,
@@ -644,7 +699,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         },
                     )))
                 } else {
-                    line = line.child(muted(&e.name, p).truncate().grow(1.).min_w(0.))
+                    line = line.child(muted(&e.name, p).key("file").truncate().grow(1.).min_w(0.))
                 }
                 let selection = (st.dir.clone(), e.clone());
                 browser = browser.child(line.child(danger_button(
@@ -657,7 +712,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 )));
             }
             if st.entries.is_empty() {
-                browser = browser.child(muted("This folder is empty.", p));
+                browser = browser.child(muted("This folder is empty.", p).key("xteink-dir-empty"));
             }
         } else {
             if let Some(b) = x.selection.and_then(|i| st.books.get(i)) {
@@ -723,7 +778,8 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 browser = browser.child(row_el.build(kit).key(format!("xteink-book-{i}")));
             }
             if st.books.is_empty() {
-                browser = browser.child(muted("No books on this X4 reader yet.", p));
+                browser = browser
+                    .child(muted("No books on this X4 reader yet.", p).key("xteink-books-empty"));
             }
         }
         section_body = section_body.child(connected.child(browser));
@@ -750,7 +806,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         .child(section_body)
         .build(kit)
         .key("xteink-panel");
-    card(p).child(panel)
+    card(p).key("device-card-xteink").child(panel)
 }
 
 fn confirm_remove_box(dir: &str, e: &Entry, busy: bool, p: Palette) -> El {
@@ -787,39 +843,4 @@ fn confirm_remove_box(dir: &str, e: &Entry, busy: bool, p: Palette) -> El {
         p,
     )
     .key("xteink-confirm-box")
-}
-
-pub(super) fn safe_remote_filename(path: &str) -> String {
-    let seg = path.rsplit(['/', '\\']).next().unwrap_or_default();
-    let stripped =
-        if seg.as_bytes().get(1) == Some(&b':') && seg.as_bytes()[0].is_ascii_alphabetic() {
-            &seg[2..]
-        } else {
-            seg
-        };
-    Path::new(stripped)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("book.epub")
-        .to_owned()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::safe_remote_filename;
-
-    #[test]
-    fn safe_remote_filename_blocks_traversal_and_falls_back() {
-        assert_eq!(safe_remote_filename("/books/Novel.epub"), "Novel.epub");
-        assert_eq!(safe_remote_filename(r"\..\..\evil.epub"), "evil.epub");
-        assert_eq!(
-            safe_remote_filename(r"C:\Users\victim\evil.epub"),
-            "evil.epub"
-        );
-        assert_eq!(safe_remote_filename("C:evil.epub"), "evil.epub");
-        for bad in ["", "/", "/books/", "/..", "..", ".", "C:", r"C:\"] {
-            assert_eq!(safe_remote_filename(bad), "book.epub", "input={bad:?}");
-        }
-    }
 }

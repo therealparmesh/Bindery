@@ -419,7 +419,11 @@ fn try_open_huff_mobi(path: &Path) -> Result<Option<Book>, String> {
 
     let mut unpacked_records = Vec::with_capacity(text_records);
     let mut total_unpacked = 0usize;
-    let mut budget = text_length.saturating_mul(4).saturating_add(4096);
+    let mut budget = text_length
+        .max(raw.len())
+        .min(TEXT_LIMIT)
+        .saturating_mul(4)
+        .saturating_add(4096);
     for i in 1..=text_records {
         let data = huff::strip_mobi_trailers(&raw[offsets[i]..offsets[i + 1]], flags)
             .ok_or("Invalid MOBI trailer.")?;
@@ -838,14 +842,24 @@ fn find_omitted_head_end(s: &str) -> usize {
                 } else {
                     let close_pat = format!("</{tag}");
                     let rest_lower = s[j + 1..].to_ascii_lowercase();
-                    let Some(rel_start) = rest_lower.find(&close_pat) else {
+                    let mut search_from = 0;
+                    let mut found_end = None;
+                    while let Some(rel_start) = rest_lower[search_from..].find(&close_pat) {
+                        let abs_after = j + 1 + search_from + rel_start + close_pat.len();
+                        let boundary_ok = s
+                            .as_bytes()
+                            .get(abs_after)
+                            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>');
+                        if boundary_ok && let Some(rel_gt) = s[abs_after..].find('>') {
+                            found_end = Some(abs_after + rel_gt + 1);
+                            break;
+                        }
+                        search_from += rel_start + close_pat.len();
+                    }
+                    let Some(next_i) = found_end else {
                         break;
                     };
-                    let after_tag = j + 1 + rel_start + close_pat.len();
-                    let Some(rel_gt) = s[after_tag..].find('>') else {
-                        break;
-                    };
-                    i = after_tag + rel_gt + 1;
+                    i = next_i;
                 }
             }
             _ => break,
@@ -1243,7 +1257,10 @@ pub fn edit_library_metadata(
     } else if ext == "pdb" {
         fields.retain(|k, _| pdb_metadata::FIELDS.contains(&k.as_str()));
     } else if ext == "kfx" {
-        fields.retain(|k, _| kfx_metadata::FIELDS.contains(&k.as_str()));
+        fields.retain(|k, v| {
+            kfx_metadata::FIELDS.contains(&k.as_str())
+                && (!for_device || (!v.trim().is_empty() && k != "identifiers"))
+        });
     } else if matches!(ext.as_str(), "docx" | "docm") {
         fields.retain(|key, _| {
             matches!(

@@ -3475,3 +3475,266 @@ fn kindle_import_preserves_inverted_names_as_sort_keys() {
         assert_eq!(m.authors[1], "Noël");
     }
 }
+
+#[test]
+fn kfx_device_send_preserves_asin_and_embedded_fields_when_library_values_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.txt");
+    fs::write(&src, "KFX device send test.").unwrap();
+    let kfx = dir.path().join("book.kfx");
+    convert(&src, &kfx).unwrap();
+
+    edit_metadata(
+        &kfx,
+        &BTreeMap::from([
+            ("title".into(), "Original KFX".into()),
+            ("publisher".into(), "Embedded Press".into()),
+            ("comments".into(), "Embedded blurb".into()),
+            ("identifiers".into(), "mobi-asin:B0DEVKEEP1".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+
+    edit_library_metadata(
+        &kfx,
+        BTreeMap::from([
+            ("title".into(), "Updated On Send".into()),
+            ("publisher".into(), String::new()),
+            ("comments".into(), "   ".into()),
+            ("identifiers".into(), String::new()),
+        ]),
+        None,
+        MetadataTarget::Device,
+    )
+    .unwrap();
+
+    let after = read_metadata(&kfx).unwrap();
+    assert_eq!(after.title, "Updated On Send");
+    assert_eq!(after.publisher.as_deref(), Some("Embedded Press"));
+    assert_eq!(after.comments.as_deref(), Some("Embedded blurb"));
+    assert_eq!(
+        after.identifiers.get("mobi-asin").map(String::as_str),
+        Some("B0DEVKEEP1")
+    );
+    assert_eq!(
+        bindery_formats::kfx_metadata::cover_key(&kfx)
+            .map(|(id, _)| id)
+            .as_deref(),
+        Some("B0DEVKEEP1")
+    );
+}
+
+#[test]
+fn epub_xml_id_comment_nodes_and_tab_prefix_and_docx_odt_pdf_rtf_fb2_edge_cases() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. EPUB 3: xml:id on <dc:title> is not overwritten by title_sort id allocation;
+    //    comment-split <dc:identifier> and <dc:creator> are read/updated cleanly;
+    //    tab-separated prefix="marc:\t..." is stripped on author edit.
+    let epub = dir.path().join("edge3.epub");
+    let opf = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid" prefix="marc:	http://id.loc.gov/vocabulary/">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title xml:id="x1">The Lantern</dc:title>
+    <dc:creator><!-- lead -->Ada Lovelace</dc:creator>
+    <dc:identifier id="uid">urn:uuid:1234</dc:identifier>
+    <dc:identifier><!-- isbn -->urn:isbn:1111111111</dc:identifier>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>"#;
+    write_zip(
+        &epub,
+        &[
+            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
+            ("content.opf", opf.as_bytes()),
+        ],
+    );
+    assert_eq!(read_metadata(&epub).unwrap().authors, vec!["Ada Lovelace"]);
+    edit_epub(
+        &epub,
+        &BTreeMap::from([
+            ("title_sort".into(), "Lantern, The".into()),
+            ("authors".into(), "Grace Hopper".into()),
+            ("identifiers".into(), "isbn:9780140449136".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+    let opf_after = read_zip_string(&epub, "content.opf");
+    assert!(opf_after.contains(r#"xml:id="x1""#), "{opf_after}");
+    assert!(!opf_after.contains("marc:\t"), "{opf_after}");
+    let epub_meta = read_metadata(&epub).unwrap();
+    assert_eq!(epub_meta.title_sort.as_deref(), Some("Lantern, The"));
+    assert_eq!(epub_meta.authors, vec!["Grace Hopper"]);
+    assert_eq!(
+        epub_meta.identifiers.get("isbn").map(String::as_str),
+        Some("9780140449136")
+    );
+
+    // 2. DOCX: <!DOCTYPE>, whitespace-only <Company>, comment-split <dc:title>, leading-comma languages.
+    let docx = dir.path().join("edge.docx");
+    let rels = r#"<?xml version="1.0"?><!DOCTYPE Relationships><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/><Relationship Id="r2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/></Relationships>"#;
+    let types = r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#;
+    let core = r#"<?xml version="1.0"?><!DOCTYPE coreProperties><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Split<!-- c --> Title</dc:title></cp:coreProperties>"#;
+    let app = r#"<?xml version="1.0"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Company>   </Company></Properties>"#;
+    write_zip(
+        &docx,
+        &[
+            ("_rels/.rels", rels.as_bytes()),
+            ("[Content_Types].xml", types.as_bytes()),
+            ("docProps/core.xml", core.as_bytes()),
+            ("docProps/app.xml", app.as_bytes()),
+        ],
+    );
+    let docx_meta = read_metadata(&docx).unwrap();
+    assert_eq!(docx_meta.title, "Split Title");
+    assert_eq!(docx_meta.publisher, None);
+    edit_metadata(
+        &docx,
+        &BTreeMap::from([("languages".into(), ", fra".into())]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(read_metadata(&docx).unwrap().languages, vec!["fra"]);
+
+    // 3. ODT: preserves newlines in comments, ignores out-of-range rating > 10, reads comment-split title.
+    let odt = dir.path().join("edge.odt");
+    let odt_meta_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/" office:version="1.3">
+  <office:meta><dc:title>ODT<!-- c --> Book</dc:title></office:meta>
+</office:document-meta>"#;
+    write_zip(&odt, &[("meta.xml", odt_meta_xml.as_bytes())]);
+    assert_eq!(read_metadata(&odt).unwrap().title, "ODT Book");
+    edit_metadata(
+        &odt,
+        &BTreeMap::from([
+            ("comments".into(), "Line 1\nLine 2".into()),
+            ("rating".into(), "15".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+    let odt_after = read_metadata(&odt).unwrap();
+    assert_eq!(odt_after.comments.as_deref(), Some("Line 1\nLine 2"));
+    assert_eq!(odt_after.rating, None);
+    assert!(!read_zip_string(&odt, "meta.xml").contains("opf.rating"));
+
+    // 4. PDF: separator-only tags/authors clear Info keys; non-finite/out-of-range rating ignored;
+    //    nested <rdf:Description> inside unrelated XMP is not pruned.
+    let pdf = dir.path().join("edge.pdf");
+    let mut doc = lopdf::Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+    });
+    doc.objects.insert(
+        pages_id,
+        lopdf::Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let xmp_nested = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ext="urn:example:ext"><rdf:Description rdf:about=""><ext:wrap><rdf:Description rdf:about=""/></ext:wrap></rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="w"?>"#;
+    let meta_id = doc.add_object(lopdf::Stream::new(
+        dictionary! { "Type" => "Metadata", "Subtype" => "XML" },
+        xmp_nested.to_vec(),
+    ));
+    let info_id = doc.add_object(dictionary! {
+        "Author" => lopdf::Object::string_literal("Old Author"),
+        "Keywords" => lopdf::Object::string_literal("OldTag"),
+    });
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "Metadata" => meta_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    doc.trailer.set("Info", info_id);
+    doc.save(&pdf).unwrap();
+    edit_metadata(
+        &pdf,
+        &BTreeMap::from([
+            ("authors".into(), " & ".into()),
+            ("tags".into(), ", , ".into()),
+            ("rating".into(), "NaN".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+    let pdf_doc = lopdf::Document::load(&pdf).unwrap();
+    let info_ref = pdf_doc.trailer.get(b"Info").unwrap();
+    let info_dict = pdf_doc.dereference(info_ref).unwrap().1.as_dict().unwrap();
+    assert!(!info_dict.has(b"Author"));
+    assert!(!info_dict.has(b"Keywords"));
+    let xmp_ref = pdf_doc.catalog().unwrap().get(b"Metadata").unwrap();
+    let xmp_plain = pdf_doc
+        .dereference(xmp_ref)
+        .unwrap()
+        .1
+        .as_stream()
+        .unwrap()
+        .get_plain_content()
+        .unwrap();
+    let xmp_text = String::from_utf8_lossy(&xmp_plain);
+    assert!(!xmp_text.contains("calibre:rating"), "{xmp_text}");
+    assert!(
+        xmp_text.contains("<ext:wrap><rdf:Description"),
+        "{xmp_text}"
+    );
+
+    // 5. RTF: 7-digit Unicode scalar value (\u1048576? = U+100000).
+    let rtf = dir.path().join("scalar7.rtf");
+    fs::write(&rtf, br"{\rtf1\ansi{\info{\title A\u1048576?B}}Body}").unwrap();
+    assert_eq!(read_metadata(&rtf).unwrap().title, "A\u{100000}B");
+
+    // 6. FB2: empty <sequence name=""/> reads as None.
+    let fb2 = dir.path().join("empty_seq.fb2");
+    fs::write(
+        &fb2,
+        r#"<?xml version="1.0" encoding="utf-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><book-title>Seq</book-title><sequence name="   "/></title-info></description><body><section><p>x</p></section></body></FictionBook>"#,
+    )
+    .unwrap();
+    assert_eq!(read_metadata(&fb2).unwrap().series, None);
+
+    // 7. Kindle: unknown language preserves offset 92 locale; empty edit is no-op;
+    //    PDB empty edit is no-op.
+    let txt = dir.path().join("src.txt");
+    fs::write(&txt, "Body text.").unwrap();
+    let mobi = dir.path().join("locale_keep.mobi");
+    convert(&txt, &mobi).unwrap();
+    edit_metadata(
+        &mobi,
+        &BTreeMap::from([("languages".into(), "fra".into())]),
+        None,
+    )
+    .unwrap();
+    edit_metadata(
+        &mobi,
+        &BTreeMap::from([("languages".into(), "not_a_real_lang".into())]),
+        None,
+    )
+    .unwrap();
+    let mobi_raw = fs::read(&mobi).unwrap();
+    let rec0_off = u32::from_be_bytes(mobi_raw[78..82].try_into().unwrap()) as usize;
+    let loc = u32::from_be_bytes(mobi_raw[rec0_off + 92..rec0_off + 96].try_into().unwrap());
+    assert_eq!(loc, 12, "French locale 12 must not be clobbered to 0");
+    edit_metadata(&mobi, &BTreeMap::new(), None).unwrap();
+    assert_eq!(fs::read(&mobi).unwrap(), mobi_raw);
+
+    let pdb = dir.path().join("noop.pdb");
+    convert(&txt, &pdb).unwrap();
+    let pdb_raw = fs::read(&pdb).unwrap();
+    edit_metadata(&pdb, &BTreeMap::new(), None).unwrap();
+    assert_eq!(fs::read(&pdb).unwrap(), pdb_raw);
+
+    // 8. languages::for_opf handles @ modifier (e.g. en_US@euro).
+    assert_eq!(
+        bindery_formats::languages::for_opf(std::iter::empty(), "en_US@euro"),
+        vec!["en-US"]
+    );
+}

@@ -168,27 +168,29 @@ pub struct Mounts {
     devices: HashMap<u64, Vec<(u32, PathBuf)>>,
 }
 impl Mounts {
-    fn from_entries(mut media: Vec<(u64, String)>, mounts: &BTreeMap<PathBuf, PathBuf>) -> Self {
+    fn from_entries(media: Vec<(u64, String)>, mounts: &BTreeMap<PathBuf, PathBuf>) -> Self {
         // Ventura can report FAT volumes as fat://diskNsM/volume-name.
         // Keep the direct /dev node authoritative if the kernel reports both.
         let mut aliases = BTreeMap::new();
         for (source, dest) in mounts {
             let raw = source.as_os_str().as_bytes();
-            if raw.windows(3).any(|part| part == b"://")
-                && let Some(name) = raw
-                    .rsplit(|b| *b == b'/')
-                    .nth(1)
-                    .and_then(|v| std::str::from_utf8(v).ok())
+            if let Some(pos) = raw.windows(3).position(|part| part == b"://")
+                && let Some(rest) = raw.get(pos + 3..)
+                && let Some(segment) = rest.split(|b| *b == b'/').next()
+                && let Some(name) = std::str::from_utf8(segment)
+                    .ok()
                     .filter(|name| disk_order(name).is_some())
             {
                 aliases.entry(Path::new("/dev").join(name)).or_insert(dest);
             }
         }
-        media.retain(|(_, name)| disk_order(name).is_some());
-        media.sort_by_key(|(_, name)| disk_order(name));
+        let mut ordered: Vec<_> = media
+            .into_iter()
+            .filter_map(|(owner, name)| Some((owner, disk_order(&name)?, name)))
+            .collect();
+        ordered.sort_by_key(|(_, order, _)| *order);
         let mut devices = HashMap::<u64, Vec<(u32, PathBuf)>>::new();
-        for (owner, name) in media {
-            let (_, disk, _) = disk_order(&name).unwrap();
+        for (owner, (_, disk, _), name) in ordered {
             let device = Path::new("/dev").join(name);
             if let Some(point) = mounts
                 .get(&device)
@@ -257,6 +259,35 @@ mod tests {
         assert!(result.for_device(13).is_empty());
         assert_eq!(result.second_disk_is_higher(11), Some(false));
         assert_eq!(result.second_disk_is_higher(12), None);
+    }
+    #[test]
+    fn resolves_ventura_url_aliases_without_matching_network_paths() {
+        let rows = [
+            (1, "disk4s1"),
+            (2, "disk5s1"),
+            (3, "disk6s1"),
+            (4, "disk7s1"),
+        ]
+        .into_iter()
+        .map(|(id, v)| (id, v.into()))
+        .collect();
+        let mounts = [
+            ("fat://disk4s1/KOBOeReader", "/Volumes/KOBOeReader"),
+            ("fat://disk5s1", "/Volumes/BareFat"),
+            ("fat://disk6s1/Nested/Name", "/Volumes/Nested"),
+            ("smb://fileserver/disk7s1/share", "/Volumes/NetworkShare"),
+        ]
+        .into_iter()
+        .map(|(n, p)| (PathBuf::from(n), PathBuf::from(p)))
+        .collect();
+        let result = Mounts::from_entries(rows, &mounts);
+        assert_eq!(
+            result.for_device(1),
+            [PathBuf::from("/Volumes/KOBOeReader")]
+        );
+        assert_eq!(result.for_device(2), [PathBuf::from("/Volumes/BareFat")]);
+        assert_eq!(result.for_device(3), [PathBuf::from("/Volumes/Nested")]);
+        assert!(result.for_device(4).is_empty());
     }
     #[test]
     fn queries_the_running_kernel() {

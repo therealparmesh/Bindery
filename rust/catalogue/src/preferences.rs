@@ -246,7 +246,12 @@ pub fn last_library() -> Option<PathBuf> {
         if let Some(path) = fs::read(config.join(name))
             .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.get("library_path")?.as_str().map(PathBuf::from))
+            .and_then(|v| {
+                v.get("library_path")?
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })
             .filter(|path| path.join("metadata.db").is_file())
         {
             return Some(path);
@@ -870,7 +875,13 @@ mod tests {
         .unwrap();
         fs::write(dir.join("global.py.json"), r#"{"keep_me": true}"#).unwrap();
 
-        // Fallback to bindery.json when global.py.json has no library_path yet.
+        // Fallback to bindery.json when global.py.json has no library_path or an empty one.
+        assert_eq!(last_library().as_deref(), Some(lib_a.path()));
+        fs::write(
+            dir.join("global.py.json"),
+            r#"{"library_path": "", "keep_me": true}"#,
+        )
+        .unwrap();
         assert_eq!(last_library().as_deref(), Some(lib_a.path()));
 
         remember(lib_b.path()).unwrap();

@@ -1,14 +1,15 @@
 //! Edit FictionBook's description and referenced artwork without serializing its prose.
 use crate::escape_xml_text as xml_escape;
 use crate::metadata::{
-    BookMetadata, decode_xml, element_inner_range, expand_self_closing, parse_xml_dtd, save_edited,
+    BookMetadata, decode_xml, element_inner_range, expand_self_closing, node_text as value,
+    parse_xml_dtd, save_edited,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use roxmltree::{Document, Node};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
-    io::{Read, Write},
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
 };
 use zip::{ZipArchive, ZipWriter};
@@ -52,12 +53,18 @@ pub(crate) fn find_fbz_entry(
 fn input(path: &Path) -> Result<Fb2Source> {
     let mut f = File::open(path).map_err(err)?;
     let mut header = [0; 4];
-    let zipped = f.read(&mut header).map_err(err)? == 4 && &header == b"PK\x03\x04";
+    let zipped = f.read_exact(&mut header).is_ok() && &header == b"PK\x03\x04";
+    f.seek(SeekFrom::Start(0)).map_err(err)?;
     if !zipped {
         if f.metadata().map_err(err)?.len() > LIMIT {
             return Err("FictionBook exceeds the edit size limit".into());
         }
-        return Ok((fs::read(path).map_err(err)?, None));
+        let mut bytes = Vec::new();
+        f.take(LIMIT + 1).read_to_end(&mut bytes).map_err(err)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("FictionBook exceeds the edit size limit".into());
+        }
+        return Ok((bytes, None));
     }
     let mut z = ZipArchive::new(f).map_err(err)?;
     let name = find_fbz_entry(&mut z, false)?.ok_or("Empty FictionBook archive")?;
@@ -76,14 +83,6 @@ fn named<'a>(n: Node<'a, 'a>, name: &'a str) -> impl Iterator<Item = Node<'a, 'a
     n.children().filter(move |v| {
         v.tag_name().name() == name && v.tag_name().namespace() == n.tag_name().namespace()
     })
-}
-fn value(n: Node<'_, '_>) -> String {
-    n.descendants()
-        .filter(Node::is_text)
-        .filter_map(|a| a.text())
-        .collect::<String>()
-        .trim()
-        .to_string()
 }
 fn root<'a>(d: &'a Document<'a>) -> Result<Node<'a, 'a>> {
     let r = d.root_element();
@@ -190,7 +189,11 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
         .flatten()
         .find_map(|s| child(s, "sequence"))
     {
-        m.series = seq.attribute("name").map(str::to_owned);
+        m.series = seq
+            .attribute("name")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         m.series_index = seq.attribute("number").and_then(|s| {
             s.split_whitespace()
                 .take(2)
@@ -575,7 +578,7 @@ pub(crate) fn edit(
     }
     changes.add(r, &extra)?;
     let mut updated = changes.finish()?;
-    if !updated.trim_start().starts_with("<?xml ") {
+    if !updated.trim_start().starts_with("<?xml") {
         updated.insert_str(
             0,
             &format!("<?xml version=\"1.0\" encoding=\"{}\"?>\n", encoding.name()),

@@ -1,6 +1,8 @@
 //! Selective edits to OPC properties and the package thumbnail. Document parts stay intact.
 use crate::escape_xml_text as xml_escape;
-use crate::metadata::{self, BookMetadata, DC, save_edited_with_meta, xml_source};
+use crate::metadata::{
+    self, BookMetadata, DC, node_text, parse_xml_dtd, save_edited_with_meta, xml_source,
+};
 use roxmltree::Document;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -22,7 +24,7 @@ type Changes = BTreeMap<String, Vec<u8>>;
 type Result<T> = std::result::Result<T, String>;
 
 fn part(rels: &str, kind: &str) -> Result<Option<String>> {
-    let d = Document::parse(rels).map_err(|e| e.to_string())?;
+    let d = parse_xml_dtd(rels).map_err(|e| e.to_string())?;
     for r in d.root_element().children().filter(|r| r.is_element()) {
         if r.attribute("Type")
             .is_some_and(|s| s.ends_with(&format!("/{kind}")))
@@ -66,7 +68,7 @@ fn children_in_doc(
             out.replace_range(range, "");
         }
     }
-    Document::parse(&out).map_err(|e| e.to_string())?;
+    parse_xml_dtd(&out).map_err(|e| e.to_string())?;
     Ok(out)
 }
 fn children(
@@ -74,11 +76,11 @@ fn children(
     drop: impl Fn(roxmltree::Node<'_, '_>) -> bool,
     add: &str,
 ) -> Result<String> {
-    let d = Document::parse(src).map_err(|e| e.to_string())?;
+    let d = parse_xml_dtd(src).map_err(|e| e.to_string())?;
     children_in_doc(src, &d, drop, add)
 }
 fn relationship(rels: &mut String, kind: &str, target: Option<&str>) -> Result<()> {
-    let old = Document::parse(rels).map_err(|e| e.to_string())?;
+    let old = parse_xml_dtd(rels).map_err(|e| e.to_string())?;
     let suffix = format!("/{kind}");
     let current = old
         .root_element()
@@ -152,7 +154,7 @@ fn remove_content_type(types: &mut String, target: &str) -> Result<()> {
     Ok(())
 }
 fn rel_references(rels: &str, target: &str) -> Result<bool> {
-    let d = Document::parse(rels).map_err(|e| e.to_string())?;
+    let d = parse_xml_dtd(rels).map_err(|e| e.to_string())?;
     for r in d.root_element().children().filter(|r| r.is_element()) {
         if r.attribute("TargetMode") == Some("External") {
             continue;
@@ -191,7 +193,7 @@ fn props(
     let source = original
         .as_ref()
         .map_or(default.as_str(), |(s, _)| s.as_str());
-    let doc = Document::parse(source).map_err(|e| e.to_string())?;
+    let doc = parse_xml_dtd(source).map_err(|e| e.to_string())?;
     if doc.root_element().tag_name().name() != root {
         return Err("Unexpected document properties part".into());
     }
@@ -215,11 +217,11 @@ fn props(
     );
     Ok(())
 }
-fn properties<'a>(doc: &'a Document<'a>, ns: &str, key: &str) -> Option<&'a str> {
+fn properties(doc: &Document<'_>, ns: &str, key: &str) -> Option<String> {
     doc.root_element()
         .children()
         .find(|n| n.has_tag_name((ns, key)))
-        .and_then(|n| n.text())
+        .map(node_text)
         .filter(|v| !v.is_empty())
 }
 
@@ -230,13 +232,13 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
     let mut m = BookMetadata::default();
     if let Some(core) = part(&rels, CORE)? {
         let xml = metadata::xml(&mut z, &core)?;
-        let d = Document::parse(&xml).map_err(|e| e.to_string())?;
-        m.title = properties(&d, DC, "title").unwrap_or_default().into();
-        m.authors = crate::split_authors(properties(&d, DC, "creator").unwrap_or_default());
+        let d = parse_xml_dtd(&xml).map_err(|e| e.to_string())?;
+        m.title = properties(&d, DC, "title").unwrap_or_default();
+        m.authors = crate::split_authors(properties(&d, DC, "creator").as_deref().unwrap_or(""));
         if let Some(id) = properties(&d, DC, "identifier") {
             metadata::identifier(&mut m.identifiers, None, id.trim());
         }
-        m.comments = properties(&d, DC, "description").map(str::to_owned);
+        m.comments = properties(&d, DC, "description");
         m.tags = properties(&d, CP, "keywords")
             .unwrap_or_default()
             .split([',', ';', ':'])
@@ -246,18 +248,18 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
             .collect();
         m.languages = properties(&d, DC, "language")
             .into_iter()
-            .map(metadata::language)
+            .map(|l| metadata::language(&l))
             .collect();
     }
     if let Some(app) = part(&rels, APP)? {
         let xml = metadata::xml(&mut z, &app)?;
-        let d = Document::parse(&xml).map_err(|e| e.to_string())?;
+        let d = parse_xml_dtd(&xml).map_err(|e| e.to_string())?;
         m.publisher = d
             .root_element()
             .children()
             .find(|n| n.tag_name().name() == "Company")
-            .and_then(|n| n.text())
-            .map(str::to_owned);
+            .map(node_text)
+            .filter(|s| !s.is_empty());
     }
     if let Some(t) = part(&rels, THUMB)?
         && let Ok(file) = z.by_name(&t)
@@ -335,7 +337,11 @@ pub(crate) fn edit(
             "comments" => core.push((DC, "description", v)),
             "tags" => core.push((CP, "keywords", v)),
             "languages" => {
-                let v = value.split(',').next().unwrap_or("").trim();
+                let v = value
+                    .split(',')
+                    .map(str::trim)
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("");
                 core.push((DC, "language", metadata::bcp47_or_short(v)));
             }
             "publisher" => app.push((EP, "Company", v)),

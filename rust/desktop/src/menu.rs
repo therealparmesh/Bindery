@@ -103,18 +103,6 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
             s.add_empty_book();
         }
     }),
-    menu_entry(
-        "File",
-        "menu-import-purchased",
-        "Import Purchased Books…",
-        None,
-        |s, _| {
-            if s.library.is_some() && !s.busy && s.can_leave_editor() {
-                s.leave_transient_screens();
-                s.open_protected();
-            }
-        },
-    ),
     NativeMenuEntry::Separator("File"),
     menu_entry(
         "File",

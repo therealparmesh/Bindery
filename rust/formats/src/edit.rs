@@ -3,7 +3,7 @@
 use crate::escape_xml_text as xml_escape;
 use crate::metadata::{
     DC, OPF, archive_package, attr as opf_attr, element_inner_range, expand_self_closing,
-    parse_xml_dtd, resolve, save_edited_with_meta, xml_source,
+    metadata_root, node_text, parse_xml_dtd, resolve, save_edited_with_meta, xml_source,
 };
 use roxmltree::{Document, Node};
 use std::{
@@ -108,7 +108,10 @@ fn insert_before_close(
     Ok(())
 }
 fn attribute(edits: &mut Edits, source: &str, n: Node<'_, '_>, key: &str, value: &str) {
-    if let Some(a) = n.attributes().find(|a| a.name() == key) {
+    if let Some(a) = n
+        .attributes()
+        .find(|a| a.namespace().is_none() && a.name() == key)
+    {
         edits.push((a.range_value(), xml_escape(value)));
     } else {
         let name_end = n.range().start
@@ -378,7 +381,7 @@ fn write_epub2_authors(
                 && n.tag_name().name() == "creator"
                 && element_inner_range(src, *n).is_some()
             {
-                let old_text = n.text().map(str::trim);
+                let old_text = node_text(*n);
                 replace_element_text(edits, src, *n, val);
                 if i == 0 {
                     if let Some(sv) = author_sort {
@@ -388,7 +391,7 @@ fn write_epub2_authors(
                             apply_file_as(edits, src, metadata, *n, sv);
                         }
                         sort_applied = true;
-                    } else if old_text != Some(val.as_str()) {
+                    } else if old_text != *val {
                         clear_file_as(edits, src, metadata, *n);
                     }
                 } else {
@@ -409,7 +412,6 @@ fn write_epub2_authors(
         }
         for (offset, val) in values.iter().skip(nodes.len()).enumerate() {
             let extra = if !sort_applied && nodes.is_empty() && offset == 0 {
-                sort_applied = author_sort.is_some_and(|s| !s.is_empty());
                 file_as_attrs(author_sort)
             } else {
                 String::new()
@@ -532,7 +534,7 @@ fn update_package_prefix(
     let mut updated = orig.to_owned();
     if strip_marc {
         static MARC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"(^|\s)marc: \s*\S+").expect("MARC prefix declaration")
+            regex::Regex::new(r"(^|\s)marc:\s+\S+").expect("MARC prefix declaration")
         });
         if MARC.is_match(&updated) {
             updated = MARC.replace_all(&updated, "").trim().to_owned();
@@ -885,15 +887,7 @@ fn extz_cover(
 ) -> Result<Option<CoverUpdate>, String> {
     let opf_el_prefix = opf_element_prefix(doc);
     let root = doc.root_element();
-    let meta = root
-        .children()
-        .find(|n| n.tag_name().name() == "metadata")
-        .or_else(|| {
-            root.children()
-                .find(|n| n.tag_name().name() == "dc-metadata")
-        })
-        .or_else(|| (root.tag_name().name() == "metadata").then_some(root))
-        .ok_or("Missing book metadata")?;
+    let meta = metadata_root(doc).ok_or("Missing book metadata")?;
     let previous = crate::metadata::extz_art(doc, package);
     for n in root.descendants().filter(|n| n.is_element()) {
         match n.tag_name().name() {
@@ -992,19 +986,7 @@ pub fn edit_epub(
             Err(e) => return Err(e),
         };
     let doc = parse_xml_dtd(&src).map_err(|e| e.to_string())?;
-    let metadata = doc
-        .root_element()
-        .children()
-        .find(|n| n.tag_name().name() == "metadata")
-        .or_else(|| {
-            doc.root_element()
-                .children()
-                .find(|n| n.tag_name().name() == "dc-metadata")
-        })
-        .or_else(|| {
-            (doc.root_element().tag_name().name() == "metadata").then(|| doc.root_element())
-        })
-        .ok_or("Missing EPUB metadata")?;
+    let metadata = metadata_root(&doc).ok_or("Missing EPUB metadata")?;
     let mut edits = fields::modify_fields(metadata, fields)?;
     let has_epub_structure = doc
         .root_element()

@@ -51,11 +51,12 @@ pub struct Evidence {
 impl Evidence {
     pub(crate) fn add_ids(&mut self, ids: &BTreeMap<String, String>) {
         for (k, v) in ids {
+            let lower = k.to_ascii_lowercase();
             // The generic reader preserves untyped dc:identifier values as URI.
-            let is_isbn = matches!(k.as_str(), "isbn" | "uri");
+            let is_isbn = matches!(lower.as_str(), "isbn" | "uri");
             let val = if is_isbn {
                 isbn(v)
-            } else if kindle_key(k) {
+            } else if kindle_key(&lower) {
                 asin(v)
             } else {
                 continue;
@@ -199,13 +200,15 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
             continue;
         };
         let id = n.attribute("id").unwrap_or("");
-        if (cover.contains(id)
-            || n.attribute("properties")
-                .unwrap_or("")
-                .split_whitespace()
-                .any(|p| p == "cover-image"))
+        if e.cover.is_empty()
+            && (cover.contains(id)
+                || n.attribute("properties")
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .any(|p| p == "cover-image"))
             && n.attribute("media-type")
                 .unwrap_or("")
+                .to_ascii_lowercase()
                 .starts_with("image/")
             && z.index_for_name(&path).is_some()
         {
@@ -233,18 +236,23 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
     static NESTED: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse(":scope > div, :scope > p").unwrap());
     let mut seen = BTreeSet::new();
-    for p in pages.iter().filter(|p| seen.insert(*p)).take(16) {
-        if !p.rsplit_once('.').is_some_and(|(_, e)| {
-            matches!(
-                e.to_ascii_lowercase().as_str(),
-                "htm" | "html" | "xhtml" | "xml"
-            )
-        }) || z.index_for_name(p).is_none()
-        {
-            continue;
-        }
-        let bytes = entry(&mut z, p, 512_000)?;
-        let text = bindery_formats::decode_xml_text(&bytes, p)
+    let html_pages = pages
+        .iter()
+        .filter(|p| seen.insert(*p))
+        .filter(|p| {
+            p.rsplit_once('.').is_some_and(|(_, ext)| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "htm" | "html" | "xhtml" | "xml"
+                )
+            }) && z.index_for_name(p).is_some()
+        })
+        .take(16)
+        .cloned()
+        .collect::<Vec<_>>();
+    for p in html_pages {
+        let bytes = entry(&mut z, &p, 512_000)?;
+        let text = bindery_formats::decode_xml_text(&bytes, &p)
             .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned());
         let html = Html::parse_document(&text);
         for block in html.select(&BLOCKS) {

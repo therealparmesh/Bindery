@@ -23,7 +23,11 @@ pub fn trim(img: &image::DynamicImage) -> Option<image::DynamicImage> {
     let bg = img.get_pixel(0, 0).0;
     let similar = |x, y| {
         let px = img.get_pixel(x, y).0;
-        px[0].abs_diff(bg[0]) <= 18 && px[1].abs_diff(bg[1]) <= 18 && px[2].abs_diff(bg[2]) <= 18
+        (bg[3] <= 18 && px[3] <= 18)
+            || (px[0].abs_diff(bg[0]) <= 18
+                && px[1].abs_diff(bg[1]) <= 18
+                && px[2].abs_diff(bg[2]) <= 18
+                && px[3].abs_diff(bg[3]) <= 18)
     };
     let mut top = 0u32;
     while top < h && (0..w).all(|x| similar(x, top)) {
@@ -140,4 +144,23 @@ pub fn generate(title: &str, authors: &str) -> Result<RgbImage, String> {
         Color::rgb(223, 203, 167),
     );
     Ok(image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trim;
+    use image::{DynamicImage, Rgba, RgbaImage};
+
+    #[test]
+    fn trim_respects_alpha_on_rgba_margins_with_opaque_black_artwork() {
+        let mut img = RgbaImage::from_pixel(20, 20, Rgba([0, 0, 0, 0]));
+        for y in 5..15 {
+            for x in 4..16 {
+                img.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+        }
+        let cropped = trim(&DynamicImage::ImageRgba8(img)).expect("must crop transparent margin");
+        assert_eq!(cropped.width(), 12);
+        assert_eq!(cropped.height(), 10);
+    }
 }

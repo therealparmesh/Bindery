@@ -223,6 +223,7 @@ impl Wireless {
             .to_string_lossy()
             .split('.')
             .next()
+            .filter(|s| !s.is_empty())
             .unwrap_or("calibre")
             .to_owned();
         let advertise = mdns(&host, &options, port);

@@ -225,7 +225,9 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
         title,
         authors,
         publisher: fields.remove("publisher").unwrap_or_default(),
-        pubdate: chrono::NaiveDate::parse_from_str(&date, "%B %d, %Y")
+        pubdate: ["%B %d, %Y", "%b %d, %Y"]
+            .iter()
+            .find_map(|fmt| chrono::NaiveDate::parse_from_str(&date, fmt).ok())
             .map(|d| d.to_string())
             .unwrap_or(date),
         language: language(fields.get("language").map(String::as_str).unwrap_or("")),
@@ -267,7 +269,7 @@ impl Batch {
                     .attr("data-asin")
                     .and_then(asin)
                     .filter(|s| s.starts_with('B'))
-                    && !ids.contains(&id.to_string())
+                    && !ids.iter().any(|existing| existing == id)
                 {
                     ids.push(id.to_owned());
                     if ids.len() == 3 {

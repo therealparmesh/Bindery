@@ -300,7 +300,12 @@ fn restore_book(
     if !book.identifiers.is_empty() {
         metadata::replace_identifiers(db, book.id, &book.identifiers)?;
     }
-    let added = book.added.as_deref().map(|s| s.replace('T', " "));
+    let added = book
+        .added
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('T', " "));
     db.execute("UPDATE books SET uuid=coalesce(?,uuid),timestamp=coalesce(?,timestamp),last_modified=strftime('%Y-%m-%d %H:%M:%f+00:00',?,'unixepoch') WHERE id=?",params![book.uuid,added,book.modified,book.id])?;
     for col in columns {
         if let Some(v) = book.custom.get(&col.key) {
@@ -503,11 +508,9 @@ pub fn restore(root: &Path) -> Result<Recovery> {
     }
     // calibre resolves conflicting category links by the book's added date.
     recovered_links.sort_by_cached_key(|book| {
-        std::cmp::Reverse(
-            book.added
-                .as_deref()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()),
-        )
+        std::cmp::Reverse(book.added.as_deref().and_then(|s| {
+            chrono::DateTime::parse_from_rfc3339(&metadata::normalize_iso_string(s.trim())).ok()
+        }))
     });
     let tx = db.transaction()?;
     for book in recovered_links {
@@ -545,27 +548,7 @@ fn rebuild_field_metadata(db: &Connection, existing: Option<&Value>) -> Result<V
     for col in custom::columns(db)? {
         if col.kind == "series" {
             let idx_key = format!("{}_index", col.key);
-            fields.insert(
-                idx_key.clone(),
-                serde_json::json!({
-                    "table": null,
-                    "column": null,
-                    "datatype": "float",
-                    "is_multiple": {},
-                    "kind": "field",
-                    "name": "",
-                    "search_terms": [idx_key],
-                    "label": idx_key.trim_start_matches('#'),
-                    "colnum": null,
-                    "display": {},
-                    "is_custom": false,
-                    "is_category": false,
-                    "link_column": null,
-                    "category_sort": null,
-                    "is_editable": false,
-                    "is_csp": false,
-                }),
-            );
+            fields.insert(idx_key.clone(), custom::series_index_metadata(&idx_key));
         }
         fields.insert(col.key.clone(), col.field_metadata());
     }

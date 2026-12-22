@@ -35,6 +35,7 @@ pub(super) struct RepairTools {
     previews: Vec<Preview>,
     page: usize,
     artwork: Option<(Option<Image>, Image)>,
+    cover_loading: bool,
     cancel: Option<Arc<AtomicBool>>,
 }
 impl Default for RepairTools {
@@ -46,6 +47,7 @@ impl Default for RepairTools {
             previews: vec![],
             page: 0,
             artwork: None,
+            cover_loading: false,
             cancel: None,
         }
     }
@@ -60,18 +62,26 @@ impl RepairTools {
             self.scope = RepairScope::Checked;
         }
     }
+    fn effective_scope(&self, has_checked: bool) -> RepairScope {
+        if self.scope == RepairScope::Checked && !has_checked {
+            RepairScope::Selected
+        } else {
+            self.scope
+        }
+    }
     pub(crate) fn set_current_cover(&mut self, book_id: i64, image: Option<Image>) -> bool {
         if self.previews.get(self.page).map(|p| p.id) == Some(book_id)
             && let Some((current, _)) = self.artwork.as_mut()
         {
             *current = image;
+            self.cover_loading = false;
             return true;
         }
         false
     }
 }
 impl State {
-    pub(super) fn reset_repair(&mut self) {
+    pub(crate) fn reset_repair(&mut self) {
         let has_checked = !self.selected_books.is_empty();
         self.repair_cover_loader.cancel();
         self.tools.repair.reset(has_checked);
@@ -125,12 +135,7 @@ impl State {
         };
         let pane = &mut self.tools.repair;
         let mode = pane.mode;
-        let effective_scope =
-            if pane.scope == RepairScope::Checked && self.selected_books.is_empty() {
-                RepairScope::Selected
-            } else {
-                pane.scope
-            };
+        let effective_scope = pane.effective_scope(!self.selected_books.is_empty());
         let ids: Vec<i64> = match effective_scope {
             RepairScope::Matching => self.matches.iter().map(|&i| library.books[i].id).collect(),
             RepairScope::Checked => library
@@ -187,6 +192,7 @@ impl State {
     }
     fn repair_page(&mut self, page: usize) {
         self.tools.repair.page = page;
+        self.tools.repair.cover_loading = false;
         self.repair_cover_loader.cancel();
         let Some(preview) = self.tools.repair.previews.get(page) else {
             self.tools.repair.artwork = None;
@@ -210,6 +216,7 @@ impl State {
                 .find(|b| b.id == book_id)
                 .and_then(|b| crate::book_cover_candidate(&library.root, b))
         }) {
+            self.tools.repair.cover_loading = true;
             self.repair_cover_loader
                 .request((book_id, path), |(book_id, path)| {
                     let bytes = path
@@ -235,6 +242,9 @@ impl State {
         self.commit_repair();
     }
     fn commit_repair(&mut self) {
+        if self.busy {
+            return;
+        }
         let Some(root) = self.root() else { return };
         let rows = std::mem::take(&mut self.tools.repair.previews);
         self.tools.repair.page = 0;
@@ -279,6 +289,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             "Optional. Google Books works without a key, though an API key helps avoid rate limits."
         };
         return card(p)
+            .key("repair-settings-card")
             .padding(20.)
             .gap(12.)
             .child(heading("Repair settings", 18., p))
@@ -321,7 +332,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     )),
             );
     }
-    let outer = card(p).key("repair-scroll").padding(20.).gap(12.);
+    let outer = card(p).key("repair-card").padding(20.).gap(12.);
     let mut panel = col().w_full().gap(10.).shrink_by(0.).child(
         row()
             .w_full()
@@ -341,11 +352,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     );
     if pane.previews.is_empty() {
         let checked_count = s.selected_books.len();
-        let effective_scope = if pane.scope == RepairScope::Checked && checked_count == 0 {
-            RepairScope::Selected
-        } else {
-            pane.scope
-        };
+        let effective_scope = pane.effective_scope(checked_count > 0);
         let scope_has_books = match effective_scope {
             RepairScope::Matching => s.library.is_some() && !s.matches.is_empty(),
             RepairScope::Checked => s
@@ -355,6 +362,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             RepairScope::Selected => s.book().is_some(),
         };
         let scope = match effective_scope {
+            RepairScope::Matching if s.matches.is_empty() => {
+                "No matching books in the current library view.".into()
+            }
             RepairScope::Matching => format!(
                 "Checking all {} in this library.",
                 crate::theme::plural(s.matches.len(), "matching book", "matching books")
@@ -561,22 +571,32 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             );
         }
         if let Some((old, new)) = &pane.artwork {
-            let picture = |i: &Image| {
-                el().w(110.)
+            let picture = |i: &Image, key: &'static str| {
+                el().key(key)
+                    .w(110.)
                     .h(128.)
                     .radius(6.)
                     .fill(p.surface_container_highest)
                     .pixels_fit(i.pixels(), SurfaceFit::Fit)
             };
-            let library = old.as_ref().map(picture).unwrap_or_else(|| {
-                col()
-                    .w(110.)
-                    .h(128.)
-                    .radius(6.)
-                    .fill(p.surface_container_high)
-                    .center()
-                    .child(muted("No cover", p))
-            });
+            let placeholder_label = if pane.cover_loading {
+                "Loading…"
+            } else {
+                "No cover"
+            };
+            let library = old
+                .as_ref()
+                .map(|img| picture(img, "repair-cover-img"))
+                .unwrap_or_else(|| {
+                    col()
+                        .key("repair-cover-empty")
+                        .w(110.)
+                        .h(128.)
+                        .radius(6.)
+                        .fill(p.surface_container_high)
+                        .center()
+                        .child(muted(placeholder_label, p))
+                });
             results = results.child(
                 row()
                     .key("repair-artwork")
@@ -595,7 +615,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                             .padding(10.)
                             .gap(6.)
                             .child(section("Proposed cover", p))
-                            .child(picture(new)),
+                            .child(picture(new, "repair-cover-proposed")),
                     ),
             );
         }
@@ -655,15 +675,7 @@ mod tests {
         )
         .unwrap()
     }
-    fn click(rt: &mut Runtime<State>, key: &str) {
-        rt.frame(0.);
-        let (x, y) = rt
-            .find(key)
-            .unwrap_or_else(|| panic!("missing rendered control {key}"));
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1. / 60.);
-    }
+    use crate::tests::click;
     #[test]
     fn review_discard_page_and_apply_from_rune() {
         let work = tempfile::tempdir().unwrap();
@@ -743,8 +755,10 @@ mod tests {
         }
         assert!(img.is_ready() && !img.is_not_found());
         click(&mut rt, "repair-next");
+        assert_eq!(rt.state.tools.repair.page, 1);
         assert!(rt.state.tools.repair.previews[1].skipped.is_some());
         click(&mut rt, "repair-previous");
+        assert_eq!(rt.state.tools.repair.page, 0);
         click(&mut rt, "repair-discard");
         assert!(rt.state.tools.repair.previews.is_empty());
         assert_ne!(
@@ -789,8 +803,9 @@ mod tests {
                 .unwrap();
             assert!(
                 child.status.success(),
-                "{}",
-                String::from_utf8_lossy(&child.stdout)
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr),
             );
             return;
         }

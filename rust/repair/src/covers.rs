@@ -40,6 +40,9 @@ impl Picture {
         } else {
             (raw_w, raw_h)
         };
+        if w == 0 || h == 0 {
+            return Err(Rejected::Invalid);
+        }
         let aspect = w as f64 / h as f64;
         if u64::from(w) * u64::from(h) > 24_000_000
             || w.min(h) >= 600 && !(0.38..=1.05).contains(&aspect)

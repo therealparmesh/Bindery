@@ -345,6 +345,8 @@ pub(super) fn after_send(
         if tolino && ver >= 191 {
             names.push(image_id(&id, true, 191));
             names.push(image_id(&id, false, ver));
+            names.sort();
+            names.dedup();
         }
         for name in names {
             let (base, dir) = kobo_covers::cover_cache_dir(

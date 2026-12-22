@@ -1,6 +1,5 @@
 //! USB Kindle cover restoration, read-only collections and MOBI page maps.
 pub(crate) mod assets;
-mod kfx;
 mod pages;
 use crate::{DeviceBook, TransferBook, covers};
 pub(crate) use pages::read_page_columns;
@@ -157,7 +156,9 @@ pub(crate) fn cover_for(
     mobi: Option<&Mobi>,
 ) -> io::Result<Option<String>> {
     if format.eq_ignore_ascii_case("kfx") {
-        return kfx::cover(file);
+        File::open(file)?;
+        return Ok(bindery_formats::kfx_metadata::cover_key(file)
+            .and_then(|(id, cde)| cover_filename(&id, &cde)));
     }
     Ok(mobi.and_then(|m| cover_filename(&m.asin, &m.cde)))
 }

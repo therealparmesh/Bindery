@@ -6,13 +6,13 @@ use crate::{
     theme::{self, Palette},
     ui::{
         button, card, danger_button, field_label, filled_button, headline, muted, section,
-        segmented_control, text_field, title_sm, top_bar,
+        segmented_control, text_field, title_sm,
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, el, row};
 use rune_kit::{
-    Card, Collapsible, DateField, DateFieldState, Divider, NumberField, NumberFieldState,
-    ScrollBar, Select, SelectAppearance,
+    Callout, Collapsible, DateFieldState, Divider, Field, NumberField, NumberFieldState, ScrollBar,
+    Select, SelectAppearance, Toolbar,
 };
 use std::{
     collections::BTreeMap,
@@ -841,6 +841,10 @@ impl Editor {
         self.lookup_prev_cover = None;
         self.lookup_downloaded_cover = None;
         self.confirm_discard = false;
+        self.focused_field = None;
+        for combo in self.pick_combos.values_mut() {
+            combo.close();
+        }
         let crop_box = self
             .cover_dims
             .map(|(w, h)| format!("0, 0, {w}, {h}"))
@@ -1140,8 +1144,15 @@ impl State {
         });
     }
 
-    pub(crate) fn paste_cover_from_clipboard(tx: &mut rune::Tx) {
-        tx.read_clipboard(|s: &mut State, content, _| {
+    pub(crate) fn paste_cover_from_clipboard(expected_book_id: i64, tx: &mut rune::Tx) {
+        tx.read_clipboard(move |s: &mut State, content, _| {
+            if s.busy
+                || s.editor
+                    .as_ref()
+                    .is_none_or(|e| e.book_id != expected_book_id)
+            {
+                return;
+            }
             let Some(img) = content.image() else {
                 s.set_error("Clipboard does not contain an image.");
                 return;
@@ -1719,29 +1730,24 @@ fn metadata_input(
             })
             .build(kit)
             .key(field_key),
-        "pubdate" => {
-            let mut date_el = DateField::new(&editor.pubdate_field)
-                .key(field_key)
-                .label(label)
-                .width(None)
-                .disabled(!ready)
-                .on_edit(|s: &mut State| {
-                    s.editor
-                        .as_mut()
-                        .map(|ed| &mut ed.pubdate_field)
-                        .unwrap_or(&mut s.scratch_date)
-                })
-                .on_change(move |s: &mut State, date: Option<rune_kit::DateValue>| {
-                    if let Some(ed) = s.editor.as_mut() {
-                        ed.fields[i] =
-                            TextEdit::new(date.map(|d| d.to_string()).unwrap_or_default());
-                    }
-                });
-            if let Some(today) = theme::local_today_date() {
-                date_el = date_el.today(today);
+        "pubdate" => theme::date_field(
+            &editor.pubdate_field,
+            field_key,
+            label,
+            ready,
+            |s: &mut State| {
+                s.editor
+                    .as_mut()
+                    .map(|ed| &mut ed.pubdate_field)
+                    .unwrap_or(&mut s.scratch_date)
+            },
+        )
+        .on_change(move |s: &mut State, date: Option<rune_kit::DateValue>| {
+            if let Some(ed) = s.editor.as_mut() {
+                ed.fields[i] = TextEdit::new(date.map(|d| d.to_string()).unwrap_or_default());
             }
-            date_el.build(kit, overlays)
-        }
+        })
+        .build(kit, overlays),
         _ => text_field(
             &editor.fields[i],
             field_key,
@@ -1916,13 +1922,12 @@ fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
             .w(74.),
         );
     }
-    col()
+    Field::new()
+        .label("Rating")
+        .control(controls)
+        .build(theme::kit_ref(p))
         .key("field-wrap-rating")
-        .w_full()
         .min_w(0.)
-        .gap(4.)
-        .child(field_label("Rating", p))
-        .child(controls)
 }
 
 fn lookup_diff_card(editor: &Editor, p: Palette, ready: bool) -> Option<El> {
@@ -2136,7 +2141,12 @@ fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut
         )
         .child(labeled_field(editor, 4, p, ready, overlays))
         .child(rating_picker(editor, p, ready))
-        .child(Divider::horizontal().build(kit).opacity(0.5))
+        .child(
+            Divider::horizontal()
+                .build(kit)
+                .opacity(0.5)
+                .key("meta-desc-divider"),
+        )
         .child(labeled_field(editor, 9, p, ready, overlays));
 
     if !editor.custom.is_empty() {
@@ -2313,31 +2323,28 @@ fn custom_field_row(
 }
 
 fn custom_date(cf: &CustomField, i: usize, p: Palette, ready: bool, overlays: &mut Vec<El>) -> El {
-    let kit = theme::kit_ref(p);
     let field_key = format!("custom-{}", cf.key);
     let empty_date = DateFieldState::empty();
     let date_state = cf.date.as_ref().unwrap_or(&empty_date);
-    let mut date_el = DateField::new(date_state)
-        .key(field_key)
-        .label(cf.name.clone())
-        .width(None)
-        .disabled(!ready)
-        .on_edit(move |s: &mut State| {
+    theme::date_field(
+        date_state,
+        field_key,
+        cf.name.clone(),
+        ready,
+        move |s: &mut State| {
             s.editor
                 .as_mut()
                 .and_then(|ed| ed.custom.get_mut(i))
                 .and_then(|row| row.date.as_mut())
                 .unwrap_or(&mut s.scratch_date)
-        })
-        .on_change(move |s: &mut State, date: Option<rune_kit::DateValue>| {
-            if let Some(row) = s.custom_field_mut(i) {
-                row.draft = TextEdit::new(date.map(|d| d.to_string()).unwrap_or_default());
-            }
-        });
-    if let Some(today) = theme::local_today_date() {
-        date_el = date_el.today(today);
-    }
-    date_el.build(kit, overlays)
+        },
+    )
+    .on_change(move |s: &mut State, date: Option<rune_kit::DateValue>| {
+        if let Some(row) = s.custom_field_mut(i) {
+            row.draft = TextEdit::new(date.map(|d| d.to_string()).unwrap_or_default());
+        }
+    })
+    .build(theme::kit_ref(p), overlays)
 }
 
 fn custom_choice(
@@ -2439,24 +2446,26 @@ fn custom_number(cf: &CustomField, i: usize, p: Palette, ready: bool) -> El {
     nf.build(kit).key(field_key)
 }
 
-fn metadata_top_bar(s: &State, editor: &Editor, p: Palette, ready: bool) -> El {
+fn metadata_top_bar(s: &State, editor: &Editor, p: Palette, ready: bool) -> Toolbar {
     let title_preview = editor.fields[0].text.trim();
     let has_prev = s.adjacent_book_id(editor.book_id, -1).is_some();
     let has_next = s.adjacent_book_id(editor.book_id, 1).is_some();
-    let mut bar = row()
-        .w_full()
-        .center_y()
-        .gap(8.)
-        .child(headline("Edit metadata", p));
-    bar = bar.child(
-        theme::title_sm(title_preview, p)
-            .key("metadata-title")
+    let mut bar = Toolbar::new().leading(
+        row()
+            .center_y()
+            .gap(8.)
             .min_w(0.)
-            .grow(1.)
-            .truncate(),
+            .child(headline("Edit metadata", p))
+            .child(
+                theme::title_sm(title_preview, p)
+                    .key("metadata-title")
+                    .min_w(0.)
+                    .shrink()
+                    .truncate(),
+            ),
     );
     if has_prev || has_next {
-        bar = bar.child(
+        bar = bar.trailing(
             row()
                 .key("metadata-prev-next")
                 .gap(8.)
@@ -2478,17 +2487,17 @@ fn metadata_top_bar(s: &State, editor: &Editor, p: Palette, ready: bool) -> El {
         );
     }
     if editor.is_dirty() {
-        bar = bar.child(button("revert-metadata", "Revert", p, ready, |s, _| {
+        bar = bar.trailing(button("revert-metadata", "Revert", p, ready, |s, _| {
             if let Some(ed) = s.editor.as_mut() {
                 ed.revert_draft(s.images.as_ref());
             }
             s.set_info("Reverted unsaved changes.");
         }));
     }
-    bar.child(button("cancel", "Cancel", p, ready, |s, _| {
+    bar.trailing(button("cancel", "Cancel", p, ready, |s, _| {
         s.cancel_metadata()
     }))
-    .child(filled_button("save", "Save changes", p, ready, |s, _| {
+    .trailing(filled_button("save", "Save changes", p, ready, |s, _| {
         s.save_metadata()
     }))
 }
@@ -2529,7 +2538,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                 false
             }
         })
-        .child(top_bar(bar, p));
+        .child(theme::top_bar_toolbar(bar, p));
     if editor.confirm_discard {
         root = root.child(
             row()
@@ -2538,10 +2547,11 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                 .px(16.)
                 .pt(12.)
                 .child(
-                    Card::new()
-                        .accent(p.error)
-                        .title("Discard unsaved changes?", Some(&rune_kit::glyphs::WARNING))
+                    Callout::danger()
+                        .title("Discard unsaved changes?")
                         .description("Your changes to this book’s metadata and cover will be lost.")
+                        .description_color(p.on_error_container)
+                        .wrap_anywhere()
                         .action(button(
                             "metadata-discard-no",
                             "Keep editing",
@@ -2561,14 +2571,13 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                             true,
                             |s, _| s.discard_metadata(),
                         ))
-                        .build(kit)
-                        .fill(p.surface_container)
-                        .border(1., p.error.alpha(0.45)),
+                        .build(kit),
                 ),
         );
     }
     root = root.child(
         row()
+            .key("metadata-body")
             .w_full()
             .grow(1.)
             .min_h(0.)

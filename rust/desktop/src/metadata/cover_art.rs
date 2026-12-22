@@ -99,12 +99,22 @@ impl State {
     }
 }
 
-fn save_cover(_: &mut State, tx: &mut Tx) {
+fn save_cover(s: &mut State, tx: &mut Tx) {
+    let Some(expected_book_id) = s.editor.as_ref().map(|e| e.book_id) else {
+        return;
+    };
     let opts = rune::FileDialogOptions {
         file_name: Some("cover.jpg".to_owned()),
         ..dialog("Save cover image")
     };
-    tx.save_file(opts, |s: &mut State, answer, _| {
+    tx.save_file(opts, move |s: &mut State, answer, _| {
+        if s.busy
+            || s.editor
+                .as_ref()
+                .is_none_or(|e| e.book_id != expected_book_id)
+        {
+            return;
+        }
         if let Some(dest) = s.picked(answer)
             && let Some(src) = s.editor.as_ref().and_then(|e| e.cover_path.clone())
         {
@@ -120,13 +130,23 @@ fn save_cover(_: &mut State, tx: &mut Tx) {
     });
 }
 
-fn choose_cover(_: &mut State, tx: &mut Tx) {
+fn choose_cover(s: &mut State, tx: &mut Tx) {
+    let Some(expected_book_id) = s.editor.as_ref().map(|e| e.book_id) else {
+        return;
+    };
     tx.open_file(
         dialog("Choose a book cover").filter(
             "Cover images",
             &["jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff"],
         ),
-        |s: &mut State, answer, _| {
+        move |s: &mut State, answer, _| {
+            if s.busy
+                || s.editor
+                    .as_ref()
+                    .is_none_or(|e| e.book_id != expected_book_id)
+            {
+                return;
+            }
             if let Some(path) = s.picked(answer) {
                 let _ = s.set_cover_draft(Some(path));
             }
@@ -268,9 +288,7 @@ fn editions(mut art: El, editor: &Editor, p: Palette, ready: bool) -> El {
                         s.select_edition(index);
                     }
                 })
-                .build(kit)
-                .role("button")
-                .fill(p.surface_container);
+                .build(kit);
             list = list.child(row_el);
         }
         art = art.child(list);
@@ -299,14 +317,8 @@ fn editions(mut art: El, editor: &Editor, p: Palette, ready: bool) -> El {
                     }
                 })
                 .build(kit)
-                .role("button")
                 .label(format!("{title}, {w} by {h} pixels"))
-                .help(format!("ASIN: {}", edition.asin))
-                .fill(if active {
-                    p.primary_container
-                } else {
-                    p.surface_container
-                });
+                .help(format!("ASIN: {}", edition.asin));
             list = list.child(row_el);
         }
         art = art.child(list);
@@ -317,6 +329,7 @@ fn editions(mut art: El, editor: &Editor, p: Palette, ready: bool) -> El {
 fn cover_tools(editor: &Editor, p: Palette, ready: bool) -> El {
     let kit = theme::kit_ref(p);
     let has_cover = editor.cover_path.is_some();
+    let book_id = editor.book_id;
     let mut drawer = theme::inset_panel(p)
         .key("metadata-cover-tools")
         .gap(8.)
@@ -332,12 +345,12 @@ fn cover_tools(editor: &Editor, p: Palette, ready: bool) -> El {
                 .copied_label("Copied")
                 .variant(rune_kit::ButtonVariant::Outline)
                 .control_size(rune_kit::ControlSize::Large)
-                .disabled(!(ready && editor.preview.is_some()))
+                .disabled(!(ready && has_cover))
                 .build(kit)
                 .max_w_full()
                 .key("copy-cover"),
-            button("paste-cover", "Paste", p, ready, |_, tx| {
-                State::paste_cover_from_clipboard(tx)
+            button("paste-cover", "Paste", p, ready, move |_, tx| {
+                State::paste_cover_from_clipboard(book_id, tx)
             }),
         ));
     if has_cover {

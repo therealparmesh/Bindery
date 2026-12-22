@@ -96,7 +96,11 @@ impl Book {
                 .map_err(io::Error::other)?;
         if let Some(uuid) = self.uuid.as_ref()
             && let Some(id) = db
-                .query_row("SELECT id FROM books WHERE uuid=?", [uuid], |r| r.get(0))
+                .query_row(
+                    "SELECT id FROM books WHERE uuid=? COLLATE NOCASE",
+                    [uuid],
+                    |r| r.get(0),
+                )
                 .optional()
                 .map_err(io::Error::other)?
         {
@@ -292,9 +296,10 @@ impl Session {
         Ok(())
     }
     pub fn remove(&self, dir: &str, entry: &Entry) -> io::Result<()> {
+        let dir = folder_path(dir)?;
         self.reader.check(3)?;
         let mut cache: BTreeMap<String, Value> = json_read(&self.catalog)?;
-        let path = transport::join(dir, &entry.name);
+        let path = transport::join(&dir, &entry.name);
         let old = cache.len();
         cache.retain(|p, _| {
             !Path::new(p).ancestors().any(|a| {
@@ -302,7 +307,7 @@ impl Session {
                     .is_some_and(|s| UniCase::new(s) == UniCase::new(path.as_str()))
             })
         });
-        self.reader.delete(dir, entry)?;
+        self.reader.delete(&dir, entry)?;
         if cache.len() != old {
             folder::save_json(&self.catalog, &cache).map_err(|e| {
                 io::Error::other(format!(

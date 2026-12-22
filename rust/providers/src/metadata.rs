@@ -1,4 +1,4 @@
-use crate::http::{FetchError, Providers, public_web_url};
+use crate::http::{FetchError, Providers, host_matches, public_web_url};
 use crate::listings::{amazon_suffix, asin, attr, dp_asin, first, parse_page, sel, text};
 use roxmltree::{Document, Node};
 use rusqlite::{OptionalExtension, params};
@@ -161,7 +161,7 @@ pub(crate) fn isbn(s: &str) -> Option<String> {
 
 pub fn normalize_isbn(raw: &str) -> Option<String> {
     let trimmed = raw.trim().to_ascii_uppercase();
-    let stripped = trimmed.trim_start_matches("URN:ISBN:");
+    let stripped = trimmed.strip_prefix("URN:ISBN:").unwrap_or(&trimmed);
     let id = isbn(stripped)?;
     if id.len() == 13 {
         return Some(id);
@@ -327,10 +327,13 @@ impl Providers {
                 return Ok(vec![]);
             };
             for (m, detail, _) in google_entries(&self.get(url)?)?.into_iter().take(20) {
-                if let Ok(u) = Url::parse(&detail)
-                    && u.domain()
-                        .is_some_and(|h| h == "google.com" || h.ends_with(".google.com"))
+                if let Ok(mut u) = Url::parse(&detail)
+                    && matches!(u.scheme(), "http" | "https")
+                    && u.domain().is_some_and(|h| host_matches(h, "google.com"))
                 {
+                    if u.scheme() == "http" {
+                        let _ = u.set_scheme("https");
+                    }
                     details.push(u);
                 } else if let Some(id) = m.identifiers.get("google") {
                     details.push(google_detail(id));
@@ -499,7 +502,12 @@ impl Providers {
             {
                 m.identifiers.insert("isbn".into(), id);
             }
-            if lower.starts_with("publisher") && let Some((_,v))=s.split_once(':'){m.insert("publisher",v.trim().to_owned());}
+            if lower.starts_with("publisher")
+                && !m.values.contains_key("publisher")
+                && let Some((_, v)) = s.split_once(':')
+            {
+                m.insert("publisher", v.trim().to_owned());
+            }
         }
         let source = if region == "com" {
             "amazon".into()
@@ -729,16 +737,8 @@ impl Providers {
     fn enabled_sources<'a>(&self, q: &'a Lookup) -> impl Fn(&str) -> bool + 'a {
         let config = self.prefs(Path::new("customize.py.json"));
         move |name: &str| {
-            let contains = |key: &str, name: &str| {
-                config
-                    .get(key)
-                    .and_then(|v| v.as_array().or_else(|| v["__value__"].as_array()))
-                    .is_some_and(|list| list.iter().any(|entry| entry == name))
-            };
             (q.sources.is_empty() || q.sources.iter().any(|s| s == name))
-                && (contains("enabled_plugins", name)
-                    || (!contains("disabled_plugins", name)
-                        && !matches!(name, "Google Images" | "Edelweiss")))
+                && crate::preferences::is_plugin_enabled(&config, name)
         }
     }
 
@@ -873,6 +873,16 @@ impl Providers {
             }
             if enabled(crate::KINDLE_COVERS) {
                 let mut lookup = q.clone();
+                if lookup.title.trim().is_empty()
+                    && let Some(title) = out.values.get("title")
+                {
+                    lookup.title = title.clone();
+                }
+                if lookup.authors.trim().is_empty()
+                    && let Some(authors) = out.values.get("authors")
+                {
+                    lookup.authors = authors.clone();
+                }
                 lookup.identifiers = ids;
                 match self.kindle_covers(&lookup) {
                     Ok(found) => {
@@ -962,10 +972,7 @@ impl Providers {
                     "fbcdn.net",
                 ]
                 .iter()
-                .any(|h| {
-                    url.domain()
-                        .is_some_and(|d| d == *h || d.ends_with(&format!(".{h}")))
-                })
+                .any(|h| url.domain().is_some_and(|d| host_matches(d, h)))
                 && !urls.contains(&url)
             {
                 urls.push(url);

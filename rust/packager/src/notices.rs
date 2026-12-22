@@ -48,13 +48,13 @@ fn collect_license_files(dir: &Path, pkg: &Value) -> io::Result<BTreeSet<PathBuf
                     name.starts_with(m)
                 }
             }) && (kind.is_file()
-                || (kind.is_symlink() && fs::metadata(entry.path())?.is_file()))
+                || (kind.is_symlink() && fs::metadata(entry.path()).is_ok_and(|m| m.is_file())))
             {
                 files.insert(entry.path());
             }
         }
     }
-    if let Some(license_file) = pkg["license_file"].as_str() {
+    if let Some(license_file) = pkg["license_file"].as_str().filter(|s| !s.is_empty()) {
         files.insert(dir.join(license_file));
     }
     if pkg["source"]
@@ -166,10 +166,12 @@ pub(crate) fn write_notices(
         (
             a["name"].as_str().unwrap_or(""),
             a["version"].as_str().unwrap_or(""),
+            a["id"].as_str().unwrap_or(""),
         )
             .cmp(&(
                 b["name"].as_str().unwrap_or(""),
                 b["version"].as_str().unwrap_or(""),
+                b["id"].as_str().unwrap_or(""),
             ))
     });
 
@@ -191,11 +193,6 @@ pub(crate) fn write_notices(
     writeln!(
         out,
         "Kindle hi-res covers 0.5.1 — Leonardo Brondani Schenkel, GPL-3.0, https://github.com/lbschenkel/calibre-amazon-hires-covers"
-    )
-    .map_err(|e| e.to_string())?;
-    writeln!(
-        out,
-        "DeDRM and Obok — i♥cabbages, The Dark Reverser, Physisticated, Apprentice Harper, noDRM and contributors, GPL-3.0, https://github.com/noDRM/DeDRM_tools"
     )
     .map_err(|e| e.to_string())?;
 
@@ -260,11 +257,25 @@ mod tests {
             fs::write(file, "Terms").unwrap();
         }
         #[cfg(unix)]
-        std::os::unix::fs::symlink(dir, dir.join("assets/parent")).unwrap();
+        {
+            std::os::unix::fs::symlink(dir, dir.join("assets/parent")).unwrap();
+            std::os::unix::fs::symlink(dir.join("missing-target"), dir.join("LICENSE-broken"))
+                .unwrap();
+        }
         let pkg = serde_json::json!({"license_file": "terms.txt"});
         assert_eq!(
             collect_license_files(dir, &pkg).unwrap(),
-            BTreeSet::from(expected)
+            BTreeSet::from(expected.clone())
+        );
+        // Empty license_file does not insert the directory itself.
+        let empty_pkg = serde_json::json!({"license_file": ""});
+        let without_terms: BTreeSet<_> = expected
+            .into_iter()
+            .filter(|p| p != &dir.join("terms.txt"))
+            .collect();
+        assert_eq!(
+            collect_license_files(dir, &empty_pkg).unwrap(),
+            without_terms
         );
         assert!(collect_license_files(&dir.join("missing"), &pkg).is_err());
     }

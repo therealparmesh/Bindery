@@ -159,11 +159,7 @@ pub fn parse_timestamp_str(raw: &str) -> Option<f64> {
     if s.is_empty() {
         return None;
     }
-    let iso = if s.len() > 10 && s.as_bytes()[10] == b' ' {
-        format!("{}T{}", &s[..10], &s[11..])
-    } else {
-        s.to_owned()
-    };
+    let iso = crate::metadata::normalize_iso_string(s);
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&iso) {
         return valid_epoch(dt.timestamp() as f64 + f64::from(dt.timestamp_subsec_nanos()) / 1e9);
     }
@@ -659,6 +655,9 @@ pub fn update_note(root: &Path, id: i64, notes: &str, color: Option<&str>) -> Re
         .ok_or("Annotation not found")?;
     let now = now_epoch();
     let mut data: Value = serde_json::from_str(&raw_str).unwrap_or_else(|_| json!({}));
+    if is_removed(&data) {
+        return Err("Annotation not found".into());
+    }
     if let Some(obj) = data.as_object_mut() {
         obj.insert("notes".into(), Value::String(notes.trim().to_owned()));
         if let Some(c) = color.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1448,9 +1447,11 @@ mod tests {
         assert_eq!(list(&lib, Some(id1), None, None).unwrap().len(), 3);
         assert_eq!(list(&lib, Some(id1), Some("FB2"), None).unwrap().len(), 1);
 
-        // Delete works cleanly
+        // Delete works cleanly and updating a deleted tombstone is rejected without re-indexing.
         delete(&lib, a1.id).unwrap();
         assert_eq!(list(&lib, Some(id1), None, None).unwrap().len(), 2);
+        assert!(update_note(&lib, a1.id, "zombie note", None).is_err());
+        assert!(search(&lib, "zombie", false, None).unwrap().is_empty());
 
         // Re-import Calibre JSON restores deleted annotation
         let reimported = import_calibre_json(&lib, id1, "EPUB", &cal_json).unwrap();
@@ -1616,9 +1617,17 @@ mod tests {
 
     #[test]
     fn timestamps_handle_weekday_datetime_subseconds_and_invalid_epochs_and_skip_empty_bookmarks() {
-        // Weekday + datetime parses cleanly.
+        // Weekday + datetime and compact ISO offsets (+0000 / -0500) parse cleanly.
         let epoch = parse_timestamp_str("Monday, April 1, 2026 10:01:00 AM").unwrap();
         assert_eq!(iso_from_epoch(epoch), "2026-04-01T10:01:00+00:00");
+        assert_eq!(
+            iso_from_epoch(parse_timestamp_str("2026-04-01 10:01:00+0000").unwrap()),
+            "2026-04-01T10:01:00+00:00"
+        );
+        assert_eq!(
+            iso_from_epoch(parse_timestamp_str("2026-04-01T05:01:00-0500").unwrap()),
+            "2026-04-01T10:01:00+00:00"
+        );
 
         // Subsecond nanos are preserved in ISO serialization.
         let with_subsec = epoch + 0.25;

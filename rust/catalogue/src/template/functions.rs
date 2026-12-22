@@ -885,9 +885,19 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
         ("round", [x]) => fmt_num(number(x)?.round()),
         ("round", [x, digits]) => {
             let n = number(x)?;
+            if !n.is_finite() {
+                return Ok(fmt_num(n));
+            }
             let d: i32 = digits.trim().parse()?;
             let factor = 10_f64.powi(d);
-            fmt_num((n * factor).round() / factor)
+            let rounded = (n * factor).round() / factor;
+            fmt_num(if rounded.is_finite() {
+                rounded
+            } else if d > 0 {
+                n
+            } else {
+                0.0
+            })
         }
         ("mod", [a, b]) => modulo(a, b)?,
         _ => return Err(format!("Unsupported template function or argument count: {name}").into()),
@@ -900,9 +910,10 @@ fn format_number_template(s: &str, fmt: &str) -> String {
     if trimmed.is_empty() || trimmed.parse::<f64>().is_err() {
         return String::new();
     }
-    if let (Some(open), Some(close)) = (fmt.find('{'), fmt.find('}'))
-        && close > open
+    if let Some(open) = fmt.find('{')
+        && let Some(rel_close) = fmt[open + 1..].find('}')
     {
+        let close = open + 1 + rel_close;
         let inside = &fmt[open + 1..close];
         let spec = inside.split_once(':').map_or("", |(_, sp)| sp);
         match crate::export::display(spec, trimmed) {

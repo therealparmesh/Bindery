@@ -234,9 +234,11 @@ pub(crate) fn resolve_library_book(
         .filter(|s| !s.is_empty());
     if let Some(uuid) = book_uuid {
         id = lib_db
-            .query_row("SELECT id FROM books WHERE uuid = ?", [uuid], |r| {
-                r.get::<_, i64>(0)
-            })
+            .query_row(
+                "SELECT id FROM books WHERE uuid = ? COLLATE NOCASE",
+                [uuid],
+                |r| r.get::<_, i64>(0),
+            )
             .optional()
             .map_err(io::Error::other)?;
         // A book carrying a UUID that is absent from this library must not collide

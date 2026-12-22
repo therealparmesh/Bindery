@@ -1,5 +1,5 @@
 use crate::escape_xml_text as xml_escape;
-use crate::metadata::BookMetadata;
+use crate::metadata::{BookMetadata, node_text as value};
 use roxmltree::{Document, Node};
 use std::collections::BTreeMap;
 const DC: &str = crate::metadata::DC;
@@ -12,14 +12,6 @@ const CC: &str = "http://calibre-ebook.com/xmp-namespace-custom-columns";
 const BLANK: &str = "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
 fn children<'a>(n: Node<'a, 'a>, ns: &'a str, name: &'a str) -> impl Iterator<Item = Node<'a, 'a>> {
     n.descendants().filter(move |v| v.has_tag_name((ns, name)))
-}
-fn value(n: Node<'_, '_>) -> String {
-    n.descendants()
-        .filter(Node::is_text)
-        .filter_map(|s| s.text())
-        .collect::<String>()
-        .trim()
-        .to_owned()
 }
 fn prop(key: &str) -> (&'static str, &'static str) {
     match key {
@@ -248,17 +240,27 @@ pub(super) fn update(
                 );
             }
             if key == "identifiers" {
-                for n in desc.children().filter(|n| {
+                let is_prism_or_pdfx_id = |ns: Option<&str>, name: &str| {
                     matches!(
-                        n.tag_name().namespace(),
+                        ns,
                         Some(
                             "http://prismstandard.org/namespaces/basic/2.0/"
                                 | "http://ns.adobe.com/pdfx/1.3/"
                         )
-                    ) && matches!(n.tag_name().name(), "isbn" | "doi")
-                }) {
-                    removed.push(n.range())
-                }
+                    ) && matches!(name, "isbn" | "doi")
+                };
+                removed.extend(
+                    desc.children()
+                        .filter(|n| {
+                            is_prism_or_pdfx_id(n.tag_name().namespace(), n.tag_name().name())
+                        })
+                        .map(|n| n.range()),
+                );
+                removed.extend(
+                    desc.attributes()
+                        .filter(|a| is_prism_or_pdfx_id(a.namespace(), a.name()))
+                        .map(|a| a.range()),
+                );
             }
         }
         let list = |x: &str| {
@@ -341,6 +343,12 @@ pub(super) fn update(
                     }
                 }
             }
+            "rating" => match v.trim().parse::<f64>() {
+                Ok(r) if r.is_finite() && (0.0..=10.0).contains(&r) => {
+                    format!("<calibre:{tag}>{}</calibre:{tag}>", xml_escape(v.trim()))
+                }
+                _ => String::new(),
+            },
             "metadata_date" => format!(
                 "<xmp:MetadataDate>{}</xmp:MetadataDate>",
                 chrono::Utc::now().to_rfc3339()
@@ -358,36 +366,31 @@ pub(super) fn update(
     for r in removed.into_iter().rev() {
         out.replace_range(r, "");
     }
-    // Drop now-empty <rdf:Description> blocks so readers (including stock Calibre's
-    // XMP parser) never stop on an empty earlier block declaring the same namespace.
-    let cleaned_doc = Document::parse(&out).map_err(|e| e.to_string())?;
-    let mut empty_descs: Vec<_> = cleaned_doc
-        .descendants()
-        .filter(|n| {
-            n.has_tag_name((RDF, "Description"))
-                && !n.children().any(|c| c.is_element())
-                && n.attributes()
-                    .all(|a| a.name() == "about" && a.namespace() == Some(RDF))
-        })
-        .map(|n| n.range())
-        .collect();
-    let insert_edit = if empty_descs.is_empty() {
+    // Drop now-empty top-level <rdf:Description> blocks so readers (including stock
+    // Calibre's XMP parser) never stop on an empty earlier block declaring the same namespace.
+    let mut empty_descs: Vec<_> = {
+        let cleaned_doc = Document::parse(&out).map_err(|e| e.to_string())?;
         let rdf = children(cleaned_doc.root(), RDF, "RDF")
             .next()
             .ok_or("Missing RDF in PDF metadata")?;
-        if let Some(edit) = crate::metadata::expand_self_closing(&out, rdf, &appended) {
-            edit
-        } else {
-            let p = crate::metadata::opening_tag_end(&out, rdf).ok_or("Invalid RDF start tag")?;
-            (p..p, appended)
-        }
-    } else {
+        rdf.children()
+            .filter(|n| {
+                n.has_tag_name((RDF, "Description"))
+                    && !n.children().any(|c| c.is_element())
+                    && n.attributes()
+                        .all(|a| a.name() == "about" && a.namespace() == Some(RDF))
+            })
+            .map(|n| n.range())
+            .collect()
+    };
+    if !empty_descs.is_empty() {
         empty_descs.sort_by_key(|r| r.start);
         empty_descs.dedup();
-        drop(cleaned_doc);
         for r in empty_descs.into_iter().rev() {
             out.replace_range(r, "");
         }
+    }
+    let insert_edit = {
         let reparsed = Document::parse(&out).map_err(|e| e.to_string())?;
         let rdf = children(reparsed.root(), RDF, "RDF")
             .next()

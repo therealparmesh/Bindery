@@ -448,7 +448,11 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
                 .get("languages")
                 .cloned()
                 .unwrap_or_else(|| read_field_text(&meta, "languages"));
-            let lang = lang_text.split(',').map(str::trim).find(|s| !s.is_empty());
+            let lang = lang_text
+                .split(',')
+                .map(str::trim)
+                .filter_map(crate::languages::canonical)
+                .find(|c| !matches!(*c, "und" | "zxx" | "mis" | "mul"));
             fields.insert(
                 "title_sort".into(),
                 crate::title_order::TitleOrder::for_language(lang).sort(&title),
@@ -1074,7 +1078,9 @@ fn copy_metadata(dir: &Path, title: &str, meta: &serde_json::Value) -> Result<cr
         "pubdate",
     ] {
         let v = read_field_text(meta, key);
-        if !v.trim().is_empty() && !(key == "pubdate" && crate::is_undefined_datetime(&v)) {
+        if key == "pubdate" && crate::is_undefined_datetime(&v) {
+            fields.insert(key.into(), crate::UNDEFINED_DATE.into());
+        } else if !v.trim().is_empty() {
             fields.insert(key.into(), v);
         }
     }

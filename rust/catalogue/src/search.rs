@@ -776,12 +776,20 @@ fn parse(query: &str) -> Result<Node, String> {
                   colon_pos: &mut Option<usize>,
                   tokens: &mut Vec<Token>| {
         if !word.is_empty() {
-            let lower = word.to_lowercase();
             if !literal {
-                match lower.as_str() {
-                    "and" => tokens.push(Token::And),
-                    "or" => tokens.push(Token::Or),
-                    "not" => tokens.push(Token::Not),
+                match word.to_lowercase().as_str() {
+                    "and" => {
+                        tokens.push(Token::And);
+                        word.clear();
+                    }
+                    "or" => {
+                        tokens.push(Token::Or);
+                        word.clear();
+                    }
+                    "not" => {
+                        tokens.push(Token::Not);
+                        word.clear();
+                    }
                     _ => tokens.push(Token::Word {
                         text: std::mem::take(word),
                         colon_pos: colon_pos.take(),
@@ -793,7 +801,6 @@ fn parse(query: &str) -> Result<Node, String> {
                     colon_pos: colon_pos.take(),
                 });
             }
-            word.clear();
         }
         *colon_pos = None;
     };

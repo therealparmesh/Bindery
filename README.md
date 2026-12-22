@@ -35,7 +35,6 @@ cargo run --locked --manifest-path rust/desktop/Cargo.toml
 - [Readers and device transfers](rust/devices/README.md)
 - [Metadata and cover sources](rust/providers/README.md)
 - [Ebook metadata repair](rust/repair/README.md)
-- [Purchased-book import](rust/protected/README.md)
 - [Calibre compatibility tests](rust/parity/README.md)
 - [Security policy](SECURITY.md)
 
@@ -44,7 +43,7 @@ cargo run --locked --manifest-path rust/desktop/Cargo.toml
 Run the native test suites from the repository root (see [Calibre compatibility tests](rust/parity/README.md) for the additional checks against stock Calibre):
 
 ```sh
-for crate in catalogue desktop devices formats packager protected providers repair; do
+for crate in catalogue desktop devices formats packager providers repair; do
   cargo test --locked --manifest-path "rust/$crate/Cargo.toml" || exit 1
 done
 ```

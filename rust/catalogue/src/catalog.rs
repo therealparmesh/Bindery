@@ -162,8 +162,9 @@ impl Entry {
 
 fn csv_text(value: &str) -> String {
     let value = value.trim_end_matches('\r');
-    let plain = if value.starts_with('<') && value.ends_with('>') {
-        html_to_text(value)
+    let trimmed = value.trim();
+    let plain = if trimmed.starts_with('<') && trimmed.ends_with('>') {
+        html_to_text(trimmed)
     } else {
         value.to_owned()
     };
@@ -451,12 +452,12 @@ fn bibtex_record(out: &mut String, b: &Entry, fields: &[String], library: &str) 
                 let v = b.field("comments", library);
                 if !v.is_empty() {
                     let v = v.replace("\r\n", " ").replace('\n', " ");
-                    let v = bibtex_strip_unmatched(&v, '{', '}');
                     let v = if v.contains('<') && v.contains('>') {
-                        html_to_text(&v)
+                        html_to_text(&v).trim().to_owned()
                     } else {
                         v
                     };
+                    let v = bibtex_strip_unmatched(&v, '{', '}');
                     parts.push(format!("note = \"{}\"", bibtex_escape(&v)));
                 }
             }
@@ -559,6 +560,7 @@ pub fn generate(
     if parent.starts_with(&root) {
         return Err("Save the catalogue outside the managed library".into());
     }
+    crate::journal::recover(&root)?;
     let ext = if path
         .file_name()
         .and_then(|s| s.to_str())

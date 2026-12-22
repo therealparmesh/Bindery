@@ -358,3 +358,41 @@ fn verified_cover_selection_prefers_resolution_and_rejects_conflicting_art() {
     assert!(second.replacement.is_none());
     assert!(second.notes.iter().any(|s| s.contains("artwork differs")));
 }
+
+#[test]
+fn non_html_imprint_manifest_items_do_not_crowd_out_copyright_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("many-assets.epub");
+    let f = fs::File::create(&path).unwrap();
+    let mut z = ZipWriter::new(f);
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let defl = SimpleFileOptions::default();
+    z.start_file("mimetype", stored).unwrap();
+    z.write_all(b"application/epub+zip").unwrap();
+    z.start_file("META-INF/container.xml", defl).unwrap();
+    z.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+
+    let mut manifest = String::new();
+    for i in 0..20 {
+        manifest.push_str(&format!(
+            r#"<item id="img{i}" href="images/imprint-{i}.png" media-type="image/png"/>"#
+        ));
+        z.start_file(format!("images/imprint-{i}.png"), defl)
+            .unwrap();
+        z.write_all(&[0u8; 8]).unwrap();
+    }
+    manifest
+        .push_str(r#"<item id="c" href="copyright.xhtml" media-type="application/xhtml+xml"/>"#);
+    let opf = format!(
+        r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="u">id1</dc:identifier><dc:title>Draft Title</dc:title><dc:creator>Draft Author</dc:creator></metadata><manifest>{manifest}</manifest><spine><itemref idref="c"/></spine></package>"#
+    );
+    z.start_file("book.opf", defl).unwrap();
+    z.write_all(opf.as_bytes()).unwrap();
+    z.start_file("copyright.xhtml", defl).unwrap();
+    z.write_all(b"<html><body><p>eBook ISBN: 978-0-15-603030-4</p></body></html>")
+        .unwrap();
+    z.finish().unwrap();
+
+    let ev = edition::read(&path).unwrap();
+    assert!(ev.labelled.contains("9780156030304"), "{ev:?}");
+}

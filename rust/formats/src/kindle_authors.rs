@@ -20,8 +20,9 @@ pub(crate) fn copy_authors() -> bool {
     };
     if let Ok(data) = fs::read(dir.join("tweaks.json"))
         && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&data)
+        && let Some(method) = v.get("author_sort_copy_method")
     {
-        return v["author_sort_copy_method"] == "copy";
+        return method == "copy";
     }
     if let Ok(text) = fs::read_to_string(dir.join("tweaks.py")) {
         for line in text.lines() {

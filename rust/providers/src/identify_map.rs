@@ -4,10 +4,11 @@ use ego_tree::NodeRef;
 use fancy_regex::Regex;
 use scraper::{Html, Node};
 use serde_json::Value;
-use std::sync::LazyLock;
-static BACKREFERENCE: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"\\(?:g<([^>]+)>|([0-9]+))").unwrap());
 use std::collections::{HashSet, VecDeque};
+use std::sync::LazyLock;
+
+static BACKREFERENCE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\\(?:\\|g<([^>]+)>|([0-9]+))").unwrap());
 
 fn markdown(node: NodeRef<'_, Node>) -> String {
     if let Some(t) = node.value().as_text() {
@@ -172,10 +173,11 @@ fn map(input: Vec<String>, rules: &Value, separator: Option<char>, authors: bool
                             let escaped = raw.replace('$', "$$");
                             let replacement =
                                 BACKREFERENCE.replace_all(&escaped, |cap: &regex::Captures| {
-                                    format!(
-                                        "${{{}}}",
-                                        cap.get(1).or(cap.get(2)).map(|m| m.as_str()).unwrap_or("")
-                                    )
+                                    if let Some(group) = cap.get(1).or(cap.get(2)) {
+                                        format!("${{{}}}", group.as_str())
+                                    } else {
+                                        "\\".to_owned()
+                                    }
                                 });
                             regex.replace_all(&value, replacement.as_ref()).into_owned()
                         } else {
@@ -252,9 +254,11 @@ pub(crate) fn finish(book: &mut BookMetadata, prefs: &Value) {
         );
         let n = prefs["max_tags"].as_i64().unwrap_or(20);
         values.truncate(if n >= 0 {
-            n as usize
+            usize::try_from(n).unwrap_or(usize::MAX)
         } else {
-            values.len().saturating_sub(n.unsigned_abs() as usize)
+            values
+                .len()
+                .saturating_sub(usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX))
         });
         *tags = values.join(", ");
     }
@@ -327,12 +331,12 @@ mod tests {
                 "match_type": "matches",
                 "query": "^(?P<kind>[a-z]+)-([0-9]+)$",
                 "action": "replace",
-                "replace": "$100 \\g<kind> $tag #\\2 $$"
+                "replace": "$100 \\g<kind> $tag #\\2 $$ \\\\2"
             }
         ]);
         assert_eq!(
             map(vec!["book-42".into()], &rules, None, false),
-            vec!["$100 book $tag #42 $$"]
+            vec!["$100 book $tag #42 $$ \\2"]
         );
     }
 }

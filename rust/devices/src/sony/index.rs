@@ -266,14 +266,13 @@ impl Xml<'_> {
             }
             let id = reserve(self.next)?.to_string();
             let guessed = mime_guess::from_path(path).first_or_octet_stream();
-            let mime = match path
-                .rsplit('.')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str()
+            let mime = match std::path::Path::new(path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref()
             {
-                "lrf" | "lrx" => "application/x-sony-bbeb",
+                Some("lrf" | "lrx") => "application/x-sony-bbeb",
                 _ => guessed.essence_str(),
             };
             let date = chrono::DateTime::from_timestamp_millis(book.modified)

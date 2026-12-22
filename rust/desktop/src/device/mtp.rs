@@ -1,9 +1,9 @@
 use crate::{
     State, Update, dialog,
-    theme::Palette,
+    theme::{Palette, StatusLevel},
     ui::{
         BadgeTone, badge, button, card, danger_button, filled_button, heading, muted,
-        segmented_control, text_field, title_sm, tonal_button,
+        segmented_control, title_sm, tonal_button,
     },
 };
 use bindery_devices::mtp::{self, CatalogueBook, Entry, Reader, ReaderInfo, Volume};
@@ -17,10 +17,17 @@ pub(super) struct Panel {
     live: Option<Browser>,
     rename: Option<TextEdit>,
     scanned: bool,
+    generation: u64,
 }
 impl Panel {
     pub(super) fn is_connected(&self) -> bool {
         self.live.is_some()
+    }
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
     }
     pub(super) fn connected_label(&self) -> Option<String> {
         let browser = self.live.as_ref()?;
@@ -65,8 +72,20 @@ pub(crate) enum Response {
         Vec<bindery_devices::UsbReader>,
         Option<(std::path::PathBuf, super::Mounted)>,
     ),
-    Page(Browser, Option<String>),
+    Page(Browser, Option<(String, StatusLevel)>),
     Ignored(Vec<(String, String)>, bool),
+}
+
+impl Response {
+    pub(super) fn prepend_warning(&mut self, warning: &str) {
+        if let Self::Page(_, notice) = self {
+            let next = match notice.take() {
+                Some((msg, _)) => super::convert::prepend_warning(warning, &msg),
+                None => warning.to_owned(),
+            };
+            *notice = Some((next, StatusLevel::Error));
+        }
+    }
 }
 
 fn detect_automatic_mount(
@@ -152,7 +171,10 @@ impl Browser {
                 .map_err(|e| e.to_string())?,
             None => vec![],
         };
-        Ok(Update::Mtp(Response::Page(self, notice)))
+        Ok(Update::Mtp(Response::Page(
+            self,
+            notice.map(|m| (m, StatusLevel::Success)),
+        )))
     }
 }
 
@@ -160,32 +182,46 @@ impl State {
     pub(crate) fn apply_mtp(&mut self, r: Response) {
         match r {
             Response::Scan(devices, ignored, usb, automatic) => {
+                let existing_live = self.devices.mtp.live.take();
+                let existing_rename = existing_live
+                    .is_some()
+                    .then(|| self.devices.mtp.rename.take())
+                    .flatten();
+                let generation = self.devices.mtp.generation;
                 self.devices.mtp = Panel {
                     devices,
                     ignored,
                     usb,
-                    live: None,
-                    rename: None,
+                    live: existing_live,
+                    rename: existing_rename,
                     scanned: true,
+                    generation,
                 };
                 self.sync_on_device_filter();
-                if self.devices.mtp.devices.is_empty() && self.devices.mtp.usb.is_empty() {
+                if self.devices.mtp.devices.is_empty()
+                    && self.devices.mtp.usb.is_empty()
+                    && self.devices.mtp.live.is_none()
+                {
                     self.set_info(
                         "No USB e-readers found. Make sure your reader is plugged in and unlocked, then scan again.",
                     );
                 } else {
                     self.clear_message();
                 }
-                if let Some((path, model)) = automatic {
+                if self.devices.folder.is_none()
+                    && let Some((path, model)) = automatic
+                {
                     self.read_mounted(path, Some(model));
                 }
             }
             Response::Ignored(ignored, disconnected) => {
                 self.devices.mtp.ignored = ignored;
                 if disconnected {
+                    self.devices.mtp.bump_generation();
                     self.devices.mtp.devices.clear();
                     self.devices.mtp.live = None;
                     self.devices.mtp.rename = None;
+                    self.devices.mtp.scanned = false;
                     self.sync_on_device_filter();
                     self.set_info("Reader disconnected and ignored.");
                 } else {
@@ -193,11 +229,12 @@ impl State {
                 }
             }
             Response::Page(browser, notice) => {
+                self.devices.mtp.bump_generation();
                 self.devices.mtp.rename = None;
                 self.devices.mtp.live = Some(browser);
                 self.sync_on_device_filter();
-                if let Some(msg) = notice {
-                    self.set_success(msg);
+                if let Some((msg, level)) = notice {
+                    self.set_status(msg, level);
                 } else {
                     self.clear_message();
                 }
@@ -205,39 +242,69 @@ impl State {
         }
     }
     pub(super) fn send_mtp_default(&mut self) {
-        let (Some(browser), Some(root), Some(id)) =
+        self.send_mtp(false);
+    }
+    fn send_mtp(&mut self, to_current_folder: bool) {
+        let (Some(mut browser), Some(root), Some(id)) =
             (self.devices.mtp.live.clone(), self.root(), self.selected)
         else {
             return;
         };
-        let Some(volume_id) = browser
-            .volume
-            .as_ref()
-            .filter(|v| v.writable)
-            .or_else(|| browser.volumes.iter().find(|v| v.writable))
-            .map(|v| v.id)
-        else {
+        let target_volume = if to_current_folder {
+            browser.volume.clone().filter(|v| v.writable)
+        } else {
+            browser
+                .volume
+                .as_ref()
+                .filter(|v| v.writable)
+                .or_else(|| browser.volumes.iter().find(|v| v.writable))
+                .cloned()
+        };
+        let Some(target_volume) = target_volume else {
+            self.set_error("No writable storage volume is available on this reader.");
             return;
         };
+        let volume_id = target_volume.id;
         let formats_device = browser.device.clone();
         let title = self.book().map(|b| b.title.clone()).unwrap_or_default();
+        let label = if to_current_folder {
+            "Sending book to selected folder…"
+        } else {
+            "Sending book to reader…"
+        };
         self.device_send(
             move || formats_device.formats(),
             super::convert::SendTarget::Mtp,
-            "Sending book to reader…",
+            label,
             move || {
                 let book = browser
                     .device
                     .library_book(&root, id)
                     .map_err(|e| e.to_string())?;
-                browser
-                    .device
-                    .send_default(volume_id, &book)
-                    .map_err(|e| e.to_string())?;
-                let notice = if title.trim().is_empty() {
-                    "Sent book to reader.".into()
+                if to_current_folder {
+                    browser
+                        .device
+                        .send(volume_id, browser.parent(), &book)
+                        .map_err(|e| e.to_string())?;
                 } else {
-                    format!("Sent “{title}” to reader.")
+                    browser
+                        .device
+                        .send_default(volume_id, &book)
+                        .map_err(|e| e.to_string())?;
+                    if browser.volume.as_ref().map(|v| v.id) != Some(volume_id) {
+                        browser.volume = Some(target_volume);
+                        browser.path.clear();
+                    }
+                }
+                let dest = if to_current_folder {
+                    "folder"
+                } else {
+                    "reader"
+                };
+                let notice = if title.trim().is_empty() {
+                    format!("Sent book to {dest}.")
+                } else {
+                    format!("Sent “{title}” to {dest}.")
                 };
                 browser.reload_with_notice(Some(notice))
             },
@@ -296,16 +363,14 @@ impl State {
             .get(index)
             .map(|b| b.filename.as_str())
             .unwrap_or(&entry.name);
-        let name = std::path::Path::new(filename)
-            .file_name()
-            .map(|n| n.to_string_lossy().into());
+        let name = super::safe_remote_filename(filename);
         let reader = browser.device.clone();
+        let expected_gen = self.devices.mtp.generation();
         if import {
             let Some(root) = self.root() else { return };
-            let Some(filename) = name else { return };
             self.run("Adding book to library…", move || {
                 let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
-                let local = temp.path().join(filename);
+                let local = temp.path().join(&name);
                 let local = reader
                     .stage_import(volume, &entry, &local)
                     .map_err(|e| e.to_string())?;
@@ -315,10 +380,16 @@ impl State {
         }
         tx.save_file(
             FileDialogOptions {
-                file_name: name,
+                file_name: Some(name),
                 ..dialog("Save book from reader")
             },
             move |s: &mut State, answer, _| {
+                if s.busy
+                    || !s.devices.mtp.is_connected()
+                    || s.devices.mtp.generation() != expected_gen
+                {
+                    return;
+                }
                 if let Some(to) = s.picked(answer) {
                     let reader = reader.clone();
                     let entry = entry.clone();
@@ -342,6 +413,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     let kit = crate::theme::kit_ref(p);
     let panel = &s.devices.mtp;
     let mut section_ui = card(p)
+        .key("device-card-mtp")
         .child(heading("USB e-readers", 17., p))
         .child(muted(
             "Scan for connected Kindle, Kobo, Sony, NOOK, and Android e-readers.",
@@ -365,14 +437,17 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             },
         )));
     if panel.scanned && panel.devices.is_empty() && panel.usb.is_empty() && panel.live.is_none() {
-        section_ui = section_ui.child(muted(
-            "No USB e-readers found. Make sure your reader is plugged in and unlocked, then scan again.",
-            p,
-        ));
+        section_ui = section_ui.child(
+            muted(
+                "No USB e-readers found. Make sure your reader is plugged in and unlocked, then scan again.",
+                p,
+            )
+            .key("mtp-empty-scan"),
+        );
     }
     for (i, (serial, name)) in panel.ignored.iter().enumerate() {
         let serial = serial.clone();
-        section_ui = section_ui.child(row().child(button(
+        section_ui = section_ui.child(row().key(format!("mtp-ignored-row-{i}")).child(button(
             &format!("mtp-restore-{i}"),
             &format!("Stop ignoring {name}"),
             p,
@@ -381,7 +456,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         )));
     }
     for (i, device) in panel.usb.iter().enumerate() {
-        section_ui = section_ui.child(muted(&device.label, p));
+        section_ui = section_ui.child(muted(&device.label, p).key(format!("mtp-usb-label-{i}")));
         for (j, driver) in device.candidates.iter().enumerate() {
             let Some(profile) = &driver.profile else {
                 continue;
@@ -417,17 +492,24 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         .unwrap_or_else(|| full_path.clone());
                     let path = path.clone();
                     let model = model.clone();
-                    let mut drive_row = row().w_full().center_y().gap(8.).child(
-                        col()
-                            .grow(1.)
-                            .min_w(0.)
-                            .gap(2.)
-                            .help(full_path.clone())
-                            .child(title_sm(&profile.gui_name, p).truncate())
-                            .child(muted(&volume_name, p).truncate()),
-                    );
+                    let mut drive_row = row()
+                        .key(format!("found-mount-row-{i}-{j}-{slot}-{n}"))
+                        .w_full()
+                        .center_y()
+                        .gap(8.)
+                        .child(
+                            col()
+                                .key("info")
+                                .grow(1.)
+                                .min_w(0.)
+                                .gap(2.)
+                                .help(full_path.clone())
+                                .child(title_sm(&profile.gui_name, p).truncate())
+                                .child(muted(&volume_name, p).truncate()),
+                        );
                     if slot != 0 {
-                        drive_row = drive_row.child(badge(label, BadgeTone::Subtle, p));
+                        drive_row =
+                            drive_row.child(badge(label, BadgeTone::Subtle, p).key("slot-badge"));
                     }
                     drive_row = drive_row.child(
                         tonal_button(
@@ -441,25 +523,28 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     );
                     section_ui = section_ui.child(drive_row);
                 }
-                section_ui = section_ui.child(row().child(button(
-                    &format!("mount-{i}-{j}-{slot}"),
-                    &format!("Choose {label} for {}", profile.gui_name),
-                    p,
-                    !s.busy,
-                    move |_, tx| State::open_mounted(Some(model.clone()), tx),
-                )));
+                section_ui =
+                    section_ui.child(row().key(format!("mount-row-{i}-{j}-{slot}")).child(button(
+                        &format!("mount-{i}-{j}-{slot}"),
+                        &format!("Choose {label} for {}", profile.gui_name),
+                        p,
+                        !s.busy,
+                        move |_, tx| State::open_mounted(Some(model.clone()), tx),
+                    )));
             }
         }
     }
     for device in &panel.devices {
         let id = device.location;
-        section_ui = section_ui.child(row().child(filled_button(
-            &format!("mtp-reader-{id}"),
-            &format!("Connect to {}", device.label),
-            p,
-            !s.busy,
-            move |s, _| s.open_mtp(id),
-        )));
+        section_ui = section_ui.child(row().key(format!("mtp-reader-row-{id}")).child(
+            filled_button(
+                &format!("mtp-reader-{id}"),
+                &format!("Connect to {}", device.label),
+                p,
+                !s.busy,
+                move |s, _| s.open_mtp(id),
+            ),
+        ));
     }
     let Some(browser) = &panel.live else {
         return section_ui;
@@ -482,6 +567,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             p,
             !s.busy,
             |s, _| {
+                s.devices.mtp.bump_generation();
                 s.devices.mtp.live = None;
                 s.devices.mtp.rename = None;
                 s.sync_on_device_filter();
@@ -500,7 +586,15 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     }
     section_ui = section_ui.child(conn_actions);
     let Some(volume) = &browser.volume else {
-        if !browser.volumes.is_empty() {
+        if browser.volumes.is_empty() {
+            section_ui = section_ui.child(
+                muted(
+                    "No storage volumes detected. Unlock your reader and allow file transfer (MTP).",
+                    p,
+                )
+                .key("mtp-no-volumes"),
+            );
+        } else {
             let mut vol_row = row().key("mtp-volumes-row").w_full().gap(8.).flex_wrap();
             for volume in &browser.volumes {
                 let volume = volume.clone();
@@ -538,66 +632,39 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         section_ui = section_ui
             .child(muted(format!("Storage name: {name}"), p).key("mtp-storage-name-label"));
         if let Some(edit) = &panel.rename {
-            let kit = crate::theme::kit_ref(p);
-            section_ui = section_ui.child(
-                row()
-                    .key("mtp-storage-edit-row")
-                    .w_full()
-                    .flex_wrap()
-                    .gap(8.)
-                    .items_end()
-                    .child(
-                        rune_kit::Field::new()
-                            .label("Storage name")
-                            .control(text_field(
-                                edit,
-                                "mtp-storage-name",
-                                "Storage name",
-                                "Storage name…",
-                                p,
-                                !s.busy,
-                                |s: &mut State| {
-                                    s.devices.mtp.rename.as_mut().unwrap_or(&mut s.scratch_edit)
-                                },
-                            ))
-                            .build(kit)
-                            .grow(1.)
-                            .min_w(160.),
-                    )
-                    .child(
-                        row()
-                            .gap(8.)
-                            .child(button("mtp-cancel-name", "Cancel", p, !s.busy, |s, _| {
-                                s.devices.mtp.rename = None
-                            }))
-                            .child(filled_button(
-                                "mtp-save-name",
-                                "Save name",
-                                p,
-                                !s.busy && !edit.text.trim().is_empty(),
-                                |s, _| {
-                                    let (Some(next), Some(edit)) =
-                                        (s.devices.mtp.live.clone(), s.devices.mtp.rename.as_ref())
-                                    else {
-                                        return;
-                                    };
-                                    let Some(id) = next.volume.as_ref().map(|v| v.id) else {
-                                        return;
-                                    };
-                                    let name = edit.text.clone();
-                                    s.run("Saving reader storage name…", move || {
-                                        next.device
-                                            .rename_storage(id, &name)
-                                            .map_err(|e| e.to_string())?;
-                                        next.reload_with_notice(Some(format!(
-                                            "Renamed storage to “{}”.",
-                                            name.trim()
-                                        )))
-                                    })
-                                },
-                            )),
-                    ),
-            );
+            section_ui = section_ui.child(super::storage_rename_row(
+                super::StorageRenameSpec {
+                    row_key: "mtp-storage-edit-row",
+                    input_key: "mtp-storage-name",
+                    cancel_key: "mtp-cancel-name",
+                    save_key: "mtp-save-name",
+                    edit,
+                    busy: s.busy,
+                    p,
+                },
+                |s: &mut State| s.devices.mtp.rename.as_mut().unwrap_or(&mut s.scratch_edit),
+                |s, _| s.devices.mtp.rename = None,
+                |s, _| {
+                    let (Some(next), Some(edit)) =
+                        (s.devices.mtp.live.clone(), s.devices.mtp.rename.as_ref())
+                    else {
+                        return;
+                    };
+                    let Some(id) = next.volume.as_ref().map(|v| v.id) else {
+                        return;
+                    };
+                    let name = edit.text.trim().to_owned();
+                    if name.is_empty() {
+                        return;
+                    }
+                    s.run("Saving reader storage name…", move || {
+                        next.device
+                            .rename_storage(id, &name)
+                            .map_err(|e| e.to_string())?;
+                        next.reload_with_notice(Some(format!("Renamed storage to “{name}”.")))
+                    })
+                },
+            ));
         } else if volume.writable {
             section_ui = section_ui.child(row().key("mtp-rename-row").child(button(
                 "mtp-rename",
@@ -693,39 +760,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 "Send to this folder",
                 p,
                 !s.busy && !book.formats.is_empty(),
-                |s, _| {
-                    let (Some(browser), Some(root), Some(id)) =
-                        (s.devices.mtp.live.clone(), s.root(), s.selected)
-                    else {
-                        return;
-                    };
-                    let Some(volume_id) = browser.volume.as_ref().map(|v| v.id) else {
-                        return;
-                    };
-                    let formats_device = browser.device.clone();
-                    let title = s.book().map(|b| b.title.clone()).unwrap_or_default();
-                    s.device_send(
-                        move || formats_device.formats(),
-                        super::convert::SendTarget::Mtp,
-                        "Sending book to selected folder…",
-                        move || {
-                            let book = browser
-                                .device
-                                .library_book(&root, id)
-                                .map_err(|e| e.to_string())?;
-                            browser
-                                .device
-                                .send(volume_id, browser.parent(), &book)
-                                .map_err(|e| e.to_string())?;
-                            let notice = if title.trim().is_empty() {
-                                "Sent book to folder.".into()
-                            } else {
-                                format!("Sent “{title}” to folder.")
-                            };
-                            browser.reload_with_notice(Some(notice))
-                        },
-                    );
-                },
+                |s, _| s.send_mtp(true),
             ));
         }
         section_ui = section_ui
@@ -825,7 +860,8 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         }
     }
     if browser.entries.is_empty() {
-        section_ui = section_ui.child(muted("No books or files found in this location.", p));
+        section_ui = section_ui
+            .child(muted("No books or files found in this location.", p).key("mtp-entries-empty"));
     }
     section_ui
 }

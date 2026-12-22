@@ -184,6 +184,7 @@ fn amazon_regions_and_mobi_id() {
         ("nl", "nl"),
         ("cn", "cn"),
         ("ca", "ca"),
+        ("mx", "com.mx"),
         ("se", "se"),
     ] {
         let r = run(vec![response(429, b"", None)]);
@@ -1158,7 +1159,7 @@ fn cached_cover_normalizes_hyphenated_isbn_and_amazon_prefers_isbn13() {
 }
 
 #[test]
-fn pass3_image_covers_empty_query_nook_cover_validation_and_empty_ids() {
+fn image_covers_empty_query_nook_cover_validation_and_empty_ids() {
     // 1. Empty title+authors skips Google Images without pacing or network calls.
     let isbn_only = Lookup {
         identifiers: [("isbn".into(), "9780743273565".into())].into(),
@@ -1246,4 +1247,80 @@ fn pass3_image_covers_empty_query_nook_cover_validation_and_empty_ids() {
             .as_deref(),
         Some(cover.as_slice())
     );
+}
+
+#[test]
+fn nook_reads_organization_publisher_and_google_upgrades_http_self_link() {
+    // 1. NOOK JSON-LD publisher as Schema.org Organization object.
+    let link = "https://www.barnesandnoble.com/w/night-harbor/10001?ean=9780743273565";
+    let doc = format!(
+        r#"<div class='product__contributor'><a href='/authors/iris'>Iris Park</a></div><script type='application/ld+json'>{{"@graph":[{{"publisher":{{"@type":"Organization","name":"Harbor House"}},"datePublished":"2020-01-02","hasVariant":[{{"url":"{link}","sku":"9780743273565","bookFormat":"https://schema.org/EBook","name":"Night Harbor"}}]}}]}}</script>"#
+    );
+    let nook_q = Lookup {
+        identifiers: [("nook".into(), link.into())].into(),
+        ..Default::default()
+    };
+    let r = run(vec![ok(doc.as_bytes())]);
+    let m = r.api.lookup_with_cover(&nook_q, false).unwrap();
+    assert_eq!(m.values["publisher"], "Harbor House");
+
+    // 2. Google Atom feed http:// self link is upgraded to https://.
+    let http_feed = String::from_utf8(fixture("google.xml")).unwrap().replace(
+        "https://www.google.com/books/feeds/volumes/harbor123",
+        "http://www.google.com/books/feeds/volumes/harbor123",
+    );
+    let r = run(vec![ok(http_feed.as_bytes()), ok(&fixture("google.xml"))]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Google", &[("isbn", "9780743273565")]), false)
+        .unwrap();
+    assert_eq!(m.values["title"], "Night Harbor");
+    assert_eq!(r.calls.lock().unwrap()[1].scheme(), "https");
+
+    // 3. Amazon clean RPI publisher is preserved instead of overwritten by noisy detail bullet.
+    let amz_html = br#"<html><body>
+        <span id="productTitle">Night Harbor</span>
+        <div id="rpi-attribute-book_details-publisher"><span class="rpi-attribute-value">Clean Press</span></div>
+        <div id="detailBullets_feature_div"><ul><li>Publisher : Clean Press; Reprint edition (May 14, 2024)</li></ul></div>
+    </body></html>"#;
+    let r = run(vec![ok(amz_html)]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[("asin", "B012345678")]), false)
+        .unwrap();
+    assert_eq!(m.values["publisher"], "Clean Press");
+
+    // 4. Bare google.com/sorry/ and amazon.com/ap/ verification URLs are refused immediately.
+    let r = run(vec![]);
+    assert!(
+        r.api
+            .get(Url::parse("https://google.com/sorry/index").unwrap())
+            .unwrap_err()
+            .to_string()
+            .contains("verification")
+    );
+    assert!(
+        r.api
+            .get(Url::parse("https://amazon.com/ap/signin").unwrap())
+            .unwrap_err()
+            .to_string()
+            .contains("verification")
+    );
+    assert!(r.calls.lock().unwrap().is_empty());
+
+    // 5. Kindle covers Goodreads 404 falls back to ISBN search.
+    let r = run(vec![
+        response(404, b"", None),
+        ok(br#"<div itemtype="http://schema.org/Book"><a itemprop="url" href="/book/show/200">Night Harbor</a></div>"#),
+        ok(br#"<div class="otherEditionsLink"><a href="/work/editions/999">Editions</a></div>"#),
+        ok(br#"<div class="dataValue">B000000001</div>"#),
+        ok(&kindle_png(1)),
+    ]);
+    let q = query(
+        crate::KINDLE_COVERS,
+        &[("goodreads", "99999"), ("isbn", "9780743273565")],
+    );
+    let found = r.api.kindle_covers(&q).unwrap();
+    assert_eq!(found.editions.len(), 1);
+    assert_eq!(found.editions[0].asin, "B000000001");
 }

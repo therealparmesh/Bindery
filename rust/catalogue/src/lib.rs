@@ -344,5 +344,3 @@ pub fn backup_opf(root: &Path, id: i64) -> Result<Vec<u8>> {
     let dir: String = db.query_row("SELECT path FROM books WHERE id=?", [id], |r| r.get(0))?;
     opf::bytes(&db, id, &journal::path_inside(root, Path::new(&dir))?)
 }
-
-pub mod protected;

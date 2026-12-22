@@ -1,14 +1,15 @@
 //! Review same-title imports before changing an existing edition.
 use crate::{
     Library, State, Update,
-    theme::Palette,
+    theme::{self, Palette},
     ui::{
         BadgeTone, badge, button, card, elevated_card, filled_button, heading, headline, muted,
-        title_sm, tonal_button, top_bar,
+        tonal_button,
     },
 };
 use bindery_catalogue::{add, add_unless_same_title, read_import, update_duplicate_with_status};
 use rune::{El, col, row};
+use rune_kit::Toolbar;
 use std::{
     collections::VecDeque,
     fs,
@@ -144,10 +145,21 @@ impl Batch {
         }
     }
     pub fn summary(&self) -> String {
-        let mut msg = format!(
-            "Added {}.",
-            crate::theme::plural(self.added, "book", "books")
-        );
+        let mut msg = if self.added == 0
+            && self.updated == 0
+            && self.skipped == 0
+            && !self.pending.is_empty()
+        {
+            format!(
+                "Review {} before importing.",
+                crate::theme::plural(self.pending.len(), "duplicate book", "duplicate books")
+            )
+        } else {
+            format!(
+                "Added {}.",
+                crate::theme::plural(self.added, "book", "books")
+            )
+        };
         if self.updated != 0 {
             msg.push_str(&format!(
                 " Updated {}.",
@@ -172,15 +184,15 @@ impl Batch {
             self.skipped += 1;
         } else {
             let path = external_file(&input.file, &root.canonicalize()?)?;
-            let stat = fs::metadata(path)?;
+            let stat = fs::metadata(&path)?;
             if !stat.is_file() || stat.len() != input.size || stat.modified().ok() != input.modified
             {
                 return Err("The incoming file changed during review. Add it again to review the new version.".into());
             }
-            let (mi, _) = read_import(&input.file);
+            let (mi, _) = read_import(&path);
             match choice {
                 Choice::New => {
-                    add(root, &input.file, &mi)?;
+                    add(root, &path, &mi)?;
                     self.added += 1;
                 }
                 Choice::Update(id, uuid) => {
@@ -191,7 +203,7 @@ impl Batch {
                         root,
                         id,
                         &uuid,
-                        &input.file,
+                        &path,
                         self.replace,
                         mi.cover.as_deref(),
                     )? {
@@ -277,21 +289,15 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
         crate::theme::plural(remaining, "book", "books")
     );
 
-    let bar = row()
-        .w_full()
-        .center_y()
-        .gap(8.)
-        .child(headline("Book already in your library", p).grow(1.))
-        .child(badge(count_badge, BadgeTone::Tertiary, p));
+    let bar = Toolbar::new()
+        .leading(headline("Book already in your library", p))
+        .trailing(badge(count_badge, BadgeTone::Tertiary, p));
 
-    let author_line = if input.authors.is_empty() {
-        "Unknown author".to_string()
-    } else {
-        input.authors.join(" & ")
-    };
+    let author_line = theme::display_authors(&input.authors);
     let full_path = input.file.display().to_string();
     let mut content = col().gap(16.).child(
         elevated_card(p)
+            .key("duplicate-incoming-card")
             .w_full()
             .padding(20.)
             .gap(6.)
@@ -330,8 +336,20 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
             ),
     );
 
-    if !input.candidates.is_empty() {
+    let resolved_candidates: Vec<(&crate::Book, String)> = input
+        .candidates
+        .iter()
+        .filter_map(|(id, uuid)| {
+            s.library
+                .as_ref()
+                .and_then(|lib| lib.books.iter().find(|b| b.id == *id))
+                .map(|book| (book, uuid.clone()))
+        })
+        .collect();
+    if !resolved_candidates.is_empty() {
+        let kit = theme::kit_ref(p);
         let mut existing = card(p)
+            .key("duplicate-existing-card")
             .padding(18.)
             .gap(10.)
             .child(heading("Update an existing edition", 17., p))
@@ -356,56 +374,39 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
                     }
                 },
             )));
-        for (id, uuid) in &input.candidates {
-            let Some(book) = s
-                .library
-                .as_ref()
-                .and_then(|lib| lib.books.iter().find(|b| b.id == *id))
-            else {
-                continue;
-            };
-            let id = *id;
-            let uuid = uuid.clone();
-            let cand_authors = if book.authors.is_empty() {
-                "Unknown author".to_owned()
-            } else {
-                book.authors.join(" & ")
-            };
-            let mut info = col()
-                .grow(1.)
-                .min_w(0.)
-                .gap(4.)
-                .child(title_sm(&book.title, p).truncate())
-                .child(muted(cand_authors, p).truncate());
+        for (book, uuid) in resolved_candidates {
+            let id = book.id;
+            let cand_authors = theme::display_authors(&book.authors);
+            let mut row_item = rune_kit::ListRow::new(&book.title)
+                .key(format!("duplicate-candidate-{id}"))
+                .description(cand_authors)
+                .trailing(tonal_button(
+                    &format!("duplicate-update-{id}"),
+                    "Update",
+                    p,
+                    ready,
+                    move |s, _| s.resolve_duplicate(Choice::Update(id, uuid.clone())),
+                ));
             if !book.formats.is_empty() {
                 let mut fmt_badges = row().gap(4.).flex_wrap();
                 for fmt in &book.formats {
                     fmt_badges = fmt_badges.child(badge(&fmt.name, BadgeTone::Subtle, p));
                 }
-                info = info.child(fmt_badges);
+                row_item = row_item.trailing_accessory(fmt_badges);
             }
             existing = existing.child(
-                crate::theme::inset_panel(p).child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(12.)
-                        .child(info)
-                        .child(tonal_button(
-                            &format!("duplicate-update-{id}"),
-                            "Update",
-                            p,
-                            ready,
-                            move |s, _| s.resolve_duplicate(Choice::Update(id, uuid.clone())),
-                        )),
-                ),
+                row_item
+                    .build(kit)
+                    .padding(12.)
+                    .radius(10.)
+                    .fill(p.surface_container),
             );
         }
         content = content.child(existing);
     }
 
     if batch.pending.len() > 1 {
-        content = content.child(row().child(button(
+        content = content.child(row().key("duplicate-stop-row").child(button(
             "duplicate-stop",
             "Skip remaining duplicates",
             p,
@@ -418,17 +419,12 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
         .fill(p.surface)
         .w_full()
         .h_full()
-        .key_layer(|s: &mut State, k, _| {
-            if s.busy || s.shortcuts_open || s.popup_menu.is_some() {
-                return false;
-            }
-            if crate::ui::is_plain_escape(k) {
+        .on_escape(|s: &mut State, _| {
+            if !s.busy {
                 s.finish_duplicate_review();
-                return true;
             }
-            false
         })
-        .child(top_bar(bar, p))
+        .child(theme::top_bar_toolbar(bar, p))
         .child(crate::theme::scroll_page(
             "duplicates-scroll",
             content,

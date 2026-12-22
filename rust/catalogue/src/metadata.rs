@@ -97,7 +97,8 @@ pub fn sort_authors(root: &Path, authors: &[String]) -> Result<String> {
     }
     Ok(result.join(" & "))
 }
-pub use bindery_formats::{join_authors, split_authors};
+use bindery_formats::join_authors;
+pub use bindery_formats::split_authors;
 fn csv(s: &str) -> impl Iterator<Item = &str> {
     s.split(',').map(str::trim).filter(|s| !s.is_empty())
 }

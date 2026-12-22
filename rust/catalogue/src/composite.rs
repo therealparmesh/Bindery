@@ -312,33 +312,15 @@ pub(crate) fn parse_calibre_datetime(
     if s.is_empty() || s.eq_ignore_ascii_case("none") {
         return None;
     }
-    let iso = if s.len() > 10 && s.as_bytes()[10] == b' ' {
-        format!("{}T{}", &s[..10], &s[11..])
-    } else {
-        s.to_owned()
-    };
+    let iso = crate::metadata::normalize_iso_string(s);
     if let Ok(dt) = DateTime::parse_from_rfc3339(&iso) {
         let naive = dt.naive_local();
         return (naive.year() > 101).then_some((naive, Some(*dt.offset())));
     }
     for fmt in [
-        "%Y-%m-%dT%H:%M:%S%.f%z",
-        "%Y-%m-%dT%H:%M:%S%z",
-        "%Y-%m-%d %H:%M:%S%.f%z",
-        "%Y-%m-%d %H:%M:%S%z",
-    ] {
-        if let Ok(dt) = DateTime::parse_from_str(&iso, fmt) {
-            let naive = dt.naive_local();
-            return (naive.year() > 101).then_some((naive, Some(*dt.offset())));
-        }
-    }
-    for fmt in [
         "%Y-%m-%dT%H:%M:%S%.f",
         "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d %H:%M",
     ] {
         if let Ok(dt) = NaiveDateTime::parse_from_str(&iso, fmt) {
             return (dt.year() > 101).then_some((dt, None));

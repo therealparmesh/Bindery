@@ -210,8 +210,10 @@ impl Providers {
                 return Err(format!("Invalid retailer URL: {url}").into());
             }
             let host = url.host_str().unwrap_or_default();
-            if (host.ends_with(".google.com") && url.path().starts_with("/sorry/"))
-                || (host.contains(".amazon.") && url.path().starts_with("/ap/"))
+            if ((host == "google.com" || host.ends_with(".google.com"))
+                && url.path().starts_with("/sorry/"))
+                || ((host.starts_with("amazon.") || host.contains(".amazon."))
+                    && url.path().starts_with("/ap/"))
                 || host == "consent.google.com"
             {
                 return Err(FetchError::Refused(format!(
@@ -228,16 +230,17 @@ impl Providers {
                 Some(conn) => conn,
                 None => db_conn.insert(self.db()?),
             };
+            let now = self.seconds();
             let blocked = db
                 .query_row(
                     "SELECT status, until FROM cooldown WHERE origin=?1 AND until>?2",
-                    params![origin, self.seconds()],
+                    params![origin, now],
                     |r| Ok((r.get::<_, u16>(0)?, r.get::<_, f64>(1)?)),
                 )
                 .optional()
                 .map_err(|e| e.to_string())?;
             if let Some((status, deadline)) = blocked {
-                let wait = (deadline - self.seconds()).ceil().max(1.0);
+                let wait = (deadline - now).ceil().max(1.0);
                 return Err(FetchError::Refused(format!(
                     "{host} requested a cooldown (HTTP {status}, {wait} seconds remaining)."
                 )));
@@ -306,11 +309,17 @@ impl Providers {
     }
 }
 
+pub(crate) fn host_matches(host: &str, domain: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host == domain || host.strip_suffix(domain).is_some_and(|s| s.ends_with('.'))
+}
+
 pub(crate) fn public_web_url(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
         && url.username().is_empty()
         && url.password().is_none()
-        && url.domain().is_some_and(|host| {
+        && url.domain().is_some_and(|raw| {
+            let host = raw.trim_end_matches('.');
             host.contains('.') && !host.ends_with(".local") && !host.ends_with(".localhost")
         })
 }
@@ -451,5 +460,24 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         tx.commit().unwrap();
         handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn public_web_url_rejects_trailing_dot_local_and_single_label_hosts() {
+        assert!(public_web_url(
+            &Url::parse("https://example.com/book").unwrap()
+        ));
+        assert!(!public_web_url(
+            &Url::parse("https://localhost./book").unwrap()
+        ));
+        assert!(!public_web_url(
+            &Url::parse("https://foo.local./book").unwrap()
+        ));
+        assert!(!public_web_url(
+            &Url::parse("https://foo.localhost./book").unwrap()
+        ));
+        assert!(!public_web_url(
+            &Url::parse("https://127.0.0.1/book").unwrap()
+        ));
     }
 }

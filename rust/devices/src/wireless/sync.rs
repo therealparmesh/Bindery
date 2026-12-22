@@ -133,9 +133,14 @@ impl Peer {
                 accepted.extend(self.formats.iter().cloned());
             }
             let candidate = TransferBook::from_wireless_library(&root, id, &accepted);
+            let same_uuid = |a: &Value, b: &Value| {
+                a.as_str()
+                    .zip(b.as_str())
+                    .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y))
+            };
             if candidate
                 .as_ref()
-                .is_ok_and(|b| b.metadata["uuid"] != item["uuid"])
+                .is_ok_and(|b| !same_uuid(&b.metadata["uuid"], &item["uuid"]))
             {
                 continue;
             }
@@ -159,7 +164,7 @@ impl Peer {
                         // A reader can retain a book after its format was removed locally.
                         let library =
                             bindery_catalogue::metadata(&root, id).map_err(io::Error::other)?;
-                        if library["uuid"] != item["uuid"] {
+                        if !same_uuid(&library["uuid"], &item["uuid"]) {
                             continue;
                         }
                         let mut m = json!({ "thumbnail": Value::Null });

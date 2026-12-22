@@ -1006,6 +1006,9 @@ mod tests {
             ("divide('-0',2)", "-0.0"),
             ("add('0.1','0.2')", "0.30000000000000004"),
             ("add(2,4) + 1", "7"),
+            ("round(1.5, 400)", "1.5"),
+            ("round(1.5, -400)", "0"),
+            ("format_number(12.5, 'prefix } {:.1f}')", "prefix } 12.5"),
         ] {
             assert_eq!(
                 render(&format!("program: {expr}")).unwrap(),

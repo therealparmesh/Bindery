@@ -295,7 +295,12 @@ fn macos_arch_for_target(target: &str) -> Result<&'static str, String> {
 // A standalone bundle ships no dylibs. Refuse unresolved @rpath references
 // as well as dependencies on software installed only on the build machine.
 fn check_macos_libraries(listing: &str) -> Result<(), String> {
-    let mut libraries = listing.lines().skip(1).map(str::trim).peekable();
+    let mut libraries = listing
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .peekable();
     if libraries.peek().is_none() {
         return Err("otool reported no linked libraries for the macOS executable".into());
     }

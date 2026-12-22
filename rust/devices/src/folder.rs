@@ -1801,7 +1801,7 @@ pub fn update_mounted_metadata(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            by_uuid.entry(u.to_owned()).or_default().push(idx);
+            by_uuid.entry(u.to_ascii_lowercase()).or_default().push(idx);
         }
         if let Some(app_id) = rec["application_id"].as_i64() {
             by_app_id.entry(app_id).or_default().push(idx);
@@ -1821,7 +1821,6 @@ pub fn update_mounted_metadata(
     let stored = bindery_catalogue::template::Stored::read(&db).map_err(io::Error::other)?;
     let mut updated = 0usize;
     for &id in book_ids {
-        use rusqlite::OptionalExtension;
         let Some((raw_uuid, raw_title)) = db
             .query_row("SELECT uuid, title FROM books WHERE id = ?", [id], |r| {
                 Ok((
@@ -1839,7 +1838,7 @@ pub fn update_mounted_metadata(
 
         let mut candidate_indices = std::collections::BTreeSet::new();
         if let Some(u) = target_uuid
-            && let Some(idxs) = by_uuid.get(u)
+            && let Some(idxs) = by_uuid.get(&u.to_ascii_lowercase())
         {
             candidate_indices.extend(idxs.iter().copied());
         }
@@ -1867,7 +1866,7 @@ pub fn update_mounted_metadata(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let matched = match (target_uuid, rec_uuid) {
-                (Some(tu), Some(ru)) => tu == ru,
+                (Some(tu), Some(ru)) => tu.eq_ignore_ascii_case(ru),
                 _ => {
                     rec["application_id"].as_i64() == Some(id)
                         || (!target_title.is_empty()
@@ -2371,8 +2370,21 @@ pub fn send_mounted(
             return Err(io::Error::other("Unsafe device path"));
         };
         dest.push(c);
-        if !dest.exists() {
-            fs::create_dir(&dest)?;
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Refusing to follow symlink on reader",
+                ));
+            }
+            Ok(meta) if !meta.file_type().is_dir() => {
+                return Err(io::Error::other(
+                    "Reader destination path is not a directory",
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&dest)?,
+            Err(e) => return Err(e),
         }
         dest = dest.canonicalize()?;
         if !dest.starts_with(&root) {
@@ -2656,11 +2668,7 @@ pub(crate) fn edit_config_json(
 }
 
 pub(crate) fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
-    let dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        Some(_) => Path::new("."),
-        None => return Err(io::Error::other("Missing settings directory")),
-    };
+    let dir = dest_parent(path)?;
     fs::create_dir_all(dir)?;
     let mut tmp = NamedTempFile::new_in(dir)?;
     serde_json::to_writer_pretty(&mut tmp, data)?;
@@ -3209,5 +3217,55 @@ mod driver_prefs_tests {
         assert!(target["comments"].is_null());
         assert_eq!(target["series"], "Dune");
         assert_eq!(target["series_index"], 1.0);
+    }
+
+    #[test]
+    fn send_mounted_rejects_internal_symlink_parent_and_update_matches_uuid_case_insensitively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Library");
+        bindery_catalogue::create(&lib).unwrap();
+        let src = tmp.path().join("dune.txt");
+        fs::write(&src, "Desert planet").unwrap();
+        let id = bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            let dev = tmp.path().join("SymlinkParentDev");
+            fs::create_dir_all(dev.join("real_dir")).unwrap();
+            std::os::unix::fs::symlink(dev.join("real_dir"), dev.join("Herbert, Frank")).unwrap();
+            let err = send_to_folder(&dev, &lib, id).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        }
+
+        let dev = tmp.path().join("CaseUuidDev");
+        fs::create_dir_all(&dev).unwrap();
+        let sent = send_to_folder(&dev, &lib, id).unwrap();
+        let cache_path = dev.join(Profile::folder().mounted_cache());
+        let mut records: Vec<Value> =
+            serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        records[0]["uuid"] = json!(sent.uuid.as_deref().unwrap().to_ascii_uppercase());
+        records[0]["application_id"] = Value::Null;
+        fs::write(&cache_path, serde_json::to_vec(&records).unwrap()).unwrap();
+
+        bindery_catalogue::edit(
+            &lib,
+            id,
+            &[("title".into(), "Dune Revised".into())].into(),
+            None,
+        )
+        .unwrap();
+        let updated = update_mounted_metadata(&dev, &lib, &Profile::folder(), &[id]).unwrap();
+        assert_eq!(updated, 1);
+        let books = folder_books(&dev).unwrap();
+        assert_eq!(books[0].title, "Dune Revised");
     }
 }

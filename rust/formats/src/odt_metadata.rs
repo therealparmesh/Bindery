@@ -1,6 +1,6 @@
 //! Read and edit OpenDocument Text (`meta.xml`) metadata, matching calibre 9.20's ODT writer.
 use crate::escape_xml_text as esc;
-use crate::metadata::{BookMetadata, save_edited};
+use crate::metadata::{BookMetadata, node_text, save_edited};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -122,8 +122,7 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
     let find = |ns: &str, name: &str| -> Option<String> {
         doc.descendants()
             .find(|n| n.tag_name().namespace() == Some(ns) && n.tag_name().name() == name)
-            .and_then(|n| n.text())
-            .map(normalize_ws)
+            .map(|n| normalize_ws(&node_text(n)))
             .filter(|s| !s.is_empty())
     };
     let mut user_defined: BTreeMap<String, String> = BTreeMap::new();
@@ -131,7 +130,7 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
         n.tag_name().namespace() == Some(METANS) && n.tag_name().name() == "user-defined"
     }) {
         if let Some(name) = node.attribute((METANS, "name")) {
-            let val = node.text().unwrap_or_default().trim().to_owned();
+            let val = node_text(node);
             if !val.is_empty() {
                 user_defined.insert(name.to_ascii_lowercase(), val);
             }
@@ -163,7 +162,12 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
     if let Some(id) = find(DCNS, "identifier") {
         crate::metadata::identifier(&mut meta.identifiers, None, &id);
     }
-    if let Some(d) = find(DCNS, "description") {
+    if let Some(d) = doc
+        .descendants()
+        .find(|n| n.tag_name().namespace() == Some(DCNS) && n.tag_name().name() == "description")
+        .map(node_text)
+        .filter(|s| !s.is_empty())
+    {
         meta.comments = Some(d);
     }
     let mut tags = Vec::new();
@@ -171,12 +175,11 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
         (n.tag_name().namespace() == Some(METANS) && n.tag_name().name() == "keyword")
             || (n.tag_name().namespace() == Some(DCNS) && n.tag_name().name() == "subject")
     }) {
-        if let Some(text) = node.text() {
-            for part in text.split([',', ';']) {
-                let t = normalize_ws(part);
-                if !t.is_empty() && !tags.contains(&t) {
-                    tags.push(t);
-                }
+        let text = node_text(node);
+        for part in text.split([',', ';']) {
+            let t = normalize_ws(part);
+            if !t.is_empty() && !tags.contains(&t) {
+                tags.push(t);
             }
         }
     }
@@ -539,6 +542,7 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
         if let Ok(r) = v.trim().parse::<f64>()
             && r.is_finite()
             && r > 0.0
+            && r <= 10.0
         {
             let formatted = if (r.fract()).abs() < 1e-9 {
                 format!("{}", r as i64)

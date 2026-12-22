@@ -47,7 +47,7 @@ fn eject_volumes(
         .mounts
         .iter()
         .filter(|p| !same_mount(p, root))
-        .map(|p| p.as_path())
+        .map(std::path::PathBuf::as_path)
         .chain(std::iter::once(root))
     {
         if path.try_exists()? {
@@ -195,7 +195,7 @@ fn eject_volume(root: &Path) -> io::Result<()> {
 #[cfg(any(target_os = "windows", test))]
 fn windows_drive_letter(root: &Path) -> io::Result<String> {
     let raw = root.to_string_lossy();
-    let trimmed = raw.trim_start_matches(r"\\?\");
+    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
     trimmed
         .chars()
         .next()
@@ -321,10 +321,10 @@ pub(super) fn has_storage(usb: &Path, blocks: &Path) -> io::Result<bool> {
             continue;
         };
         if owns_block(&usb, &node)
-            && std::fs::read_to_string(node.join("size"))?
-                .trim()
-                .parse::<u64>()
-                .is_ok_and(|sectors| sectors > 0)
+            && std::fs::read_to_string(node.join("size"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .is_some_and(|sectors| sectors > 0)
         {
             return Ok(true);
         }
@@ -490,6 +490,13 @@ mod tests {
         assert!(!has_storage(&usb, &blocks).unwrap());
         fs::write(disk.join("size"), "8192\n").unwrap();
         assert!(has_storage(&usb, &blocks).unwrap());
+        // A sibling block node missing its `size` file must not abort the scan.
+        let missing_size = usb.join("block/sda");
+        fs::create_dir_all(&missing_size).unwrap();
+        std::os::unix::fs::symlink(&missing_size, blocks.join("8:0")).unwrap();
+        assert!(has_storage(&usb, &blocks).unwrap());
+        fs::write(disk.join("size"), "0\n").unwrap();
+        assert!(!has_storage(&usb, &blocks).unwrap());
         let other = temp.path().join("1-20");
         fs::create_dir(&other).unwrap();
         assert!(!has_storage(&other, &blocks).unwrap());

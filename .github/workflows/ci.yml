@@ -59,7 +59,7 @@ jobs:
       - name: Check formatting and strict Clippy
         run: |
           set -euo pipefail
-          for crate in formats catalogue providers repair devices packager protected desktop; do
+          for crate in formats catalogue providers repair devices packager desktop; do
             echo "=== Lint $crate ==="
             (cd "rust/$crate" \
               && cargo fmt --check \
@@ -126,7 +126,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for crate in formats catalogue providers repair devices packager protected; do
+          for crate in formats catalogue providers repair devices packager; do
             echo "=== Test $crate ==="
             (cd "rust/$crate" && cargo test --locked)
           done

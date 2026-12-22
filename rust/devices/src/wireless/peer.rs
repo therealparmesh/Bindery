@@ -163,22 +163,6 @@ fn parse_compression_quality(settings: &Value) -> u8 {
         .unwrap_or(70) as u8
 }
 
-#[test]
-fn wireless_cover_quality_uses_the_stock_fallback_for_invalid_values() {
-    assert_eq!(parse_compression_quality(&Value::Null), 75);
-    let mut settings = json!({"extra_customization": vec![Value::Null; 14]});
-    for (input, expected) in [
-        (json!(49), 70),
-        (json!("50"), 50),
-        (json!(99), 99),
-        (json!("bad"), 70),
-        (json!(100), 70),
-    ] {
-        settings["extra_customization"][13] = input;
-        assert_eq!(parse_compression_quality(&settings), expected);
-    }
-}
-
 fn valid_extensions_with_extras(settings: &Value) -> Vec<String> {
     let mut exts = EXTENSIONS.clone();
     if let Some(extra) = settings["extra_customization"][16].as_str() {
@@ -402,10 +386,13 @@ impl Peer {
         if !drive.is_object() {
             drive = json!({});
         }
-        if !drive["device_store_uuid"].is_string() {
+        if drive["device_store_uuid"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        {
             drive["device_store_uuid"] = json!(Uuid::new_v4().to_string());
         }
-        if !drive["device_name"].is_string() {
+        if drive["device_name"].as_str().is_none_or(str::is_empty) {
             drive["device_name"] = json!(peer.gui_name());
         }
         drive["location_code"] = json!("main");
@@ -782,11 +769,11 @@ impl Peer {
         let fresh = self.metadata(book);
         let mut paths = Vec::new();
         let mut updates = Vec::new();
-        for (path, old) in cache
-            .books
-            .iter()
-            .filter(|(_, v)| v["uuid"].as_str() == Some(uuid))
-        {
+        for (path, old) in cache.books.iter().filter(|(_, v)| {
+            v["uuid"]
+                .as_str()
+                .is_some_and(|u| u.eq_ignore_ascii_case(uuid))
+        }) {
             let mut merged = old.clone();
             for (key, value) in fresh.as_object().into_iter().flatten() {
                 if !matches!(
@@ -805,7 +792,11 @@ impl Peer {
         let all_books = cache
             .books
             .values()
-            .filter(|v| v["uuid"].as_str() != Some(uuid))
+            .filter(|v| {
+                !v["uuid"]
+                    .as_str()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(uuid))
+            })
             .chain(updates.iter());
         let collections = self.send_metadata(&updates, all_books, true)?;
         for (path, merged) in paths.into_iter().zip(&updates) {
@@ -848,8 +839,8 @@ impl Peer {
             .as_str()
             .filter(|s| !s.trim().is_empty());
         let mut existing = cache.books.iter().filter(|(path, m)| {
-            uuid.is_some()
-                && m["uuid"].as_str() == uuid
+            uuid.zip(m["uuid"].as_str())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
                 && Path::new(path)
                     .extension()
                     .and_then(|s| s.to_str())
@@ -1228,6 +1219,22 @@ impl Peer {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, TcpListener};
+
+    #[test]
+    fn wireless_cover_quality_uses_the_stock_fallback_for_invalid_values() {
+        assert_eq!(parse_compression_quality(&Value::Null), 75);
+        let mut settings = json!({"extra_customization": vec![Value::Null; 14]});
+        for (input, expected) in [
+            (json!(49), 70),
+            (json!("50"), 50),
+            (json!(99), 99),
+            (json!("bad"), 70),
+            (json!(100), 70),
+        ] {
+            settings["extra_customization"][13] = input;
+            assert_eq!(parse_compression_quality(&settings), expected);
+        }
+    }
 
     #[test]
     fn wireless_fallback_cover_does_not_double_escape_ampersands() {

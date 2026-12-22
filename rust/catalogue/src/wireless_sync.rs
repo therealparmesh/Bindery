@@ -158,9 +158,9 @@ pub fn synchronize_inventory(
     let writing = ["isReadSyncCol", "isReadDateSyncCol"]
         .iter()
         .any(|key| device[key].as_str().is_some_and(|s| !s.is_empty()));
+    journal::recover(root)?;
     let _lock;
     let mut db = if writing {
-        journal::recover(root)?;
         _lock = journal::LibraryLock::take(root)?;
         connect(root)?
     } else {

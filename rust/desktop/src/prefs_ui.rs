@@ -234,6 +234,12 @@ impl LoadedPrefs {
             metadata,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_recent_libraries(mut self, recent: Vec<PathBuf>) -> Self {
+        self.recent_libraries = recent;
+        self
+    }
 }
 
 impl State {
@@ -247,7 +253,17 @@ impl State {
 
     pub(crate) fn apply_loaded_prefs(&mut self, loaded: LoadedPrefs) {
         if !loaded.recent_libraries.is_empty() {
-            self.recent_libraries = loaded.recent_libraries;
+            let current = self.root();
+            let mut merged = Vec::with_capacity(loaded.recent_libraries.len() + 1);
+            if let Some(root) = current {
+                merged.push(root);
+            }
+            for path in loaded.recent_libraries {
+                if !merged.contains(&path) {
+                    merged.push(path);
+                }
+            }
+            self.recent_libraries = merged;
         }
         let prefs = &mut self.tools.prefs;
         if !prefs.adding_dirty {
@@ -301,20 +317,6 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         .iter()
         .position(|&v| v == st.adding.automerge)
         .unwrap_or(0);
-    let mode_row = row().child(segmented_control(
-        "pref-automerge-mode",
-        "When auto-merging an existing format",
-        &["Keep existing", "Overwrite", "Add as new book"],
-        automerge_selected,
-        p,
-        ready && st.adding.add_formats_to_existing,
-        move |s, idx, _| {
-            if let Some(&val) = automerge_values.get(idx) {
-                s.mark_adding_prefs_dirty();
-                s.tools.prefs.adding.automerge = val.to_owned();
-            }
-        },
-    ));
 
     let card_el = card(p)
         .key("prefs-adding-card")
@@ -339,6 +341,22 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
             },
         )));
     let card_el = if st.adding.add_formats_to_existing {
+        let mode_row = row().child(segmented_control(
+            "pref-automerge-mode",
+            "When auto-merging an existing format",
+            &["Keep existing", "Overwrite", "Add as new book"],
+            automerge_selected,
+            p,
+            ready,
+            move |s, idx, _| {
+                if let Some(&val) = automerge_values.get(idx)
+                    && s.tools.prefs.adding.automerge != val
+                {
+                    s.mark_adding_prefs_dirty();
+                    s.tools.prefs.adding.automerge = val.to_owned();
+                }
+            },
+        ));
         card_el.child(
             Field::new()
                 .label("When auto-merging an existing format")
@@ -398,6 +416,9 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
             tx.open_folder(
                 crate::dialog("Choose Calibre settings folder to import"),
                 move |s: &mut State, answer, _| {
+                    if s.busy {
+                        return;
+                    }
                     if let Some(src) = s.picked(answer) {
                         s.import_calibre_settings(src, dst);
                     }
@@ -425,15 +446,17 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         let mut libs_col = col().key("pref-calibre-libs").w_full().gap(6.);
         for (i, lib_path) in st.migrated_libraries.iter().enumerate() {
             let label = lib_path.display().to_string();
+            let name = lib_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| label.clone());
             let path = lib_path.clone();
             libs_col = libs_col.child(
-                row()
+                rune_kit::ListRow::new(name)
                     .key(format!("pref-calibre-lib-{i}"))
-                    .w_full()
-                    .center_y()
-                    .gap(8.)
-                    .child(muted(&label, p).grow(1.).min_w(0.).truncate().help(&label))
-                    .child(tonal_button(
+                    .description(&label)
+                    .trailing(tonal_button(
                         &format!("pref-open-calibre-lib-{i}"),
                         "Open library",
                         p,
@@ -442,12 +465,19 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
                             s.close_tools();
                             s.open_library_path(path.clone(), false);
                         },
-                    )),
+                    ))
+                    .build(kit)
+                    .help(label),
             );
         }
         migrate_card = migrate_card
-            .child(Divider::horizontal().build(kit).opacity(0.5))
-            .child(section("Calibre libraries found", p))
+            .child(
+                Divider::horizontal()
+                    .build(kit)
+                    .opacity(0.5)
+                    .key("pref-calibre-libs-divider"),
+            )
+            .child(section("Calibre libraries found", p).key("pref-calibre-libs-section"))
             .child(libs_col);
     }
 
@@ -491,8 +521,11 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
     }))
     .disabled(!ready)
     .on_choose(|s: &mut State, picked: &str, _| {
-        s.mark_conversion_prefs_dirty();
-        s.tools.prefs.output_format = picked.to_ascii_uppercase();
+        let next = picked.to_ascii_uppercase();
+        if s.tools.prefs.output_format != next {
+            s.mark_conversion_prefs_dirty();
+            s.tools.prefs.output_format = next;
+        }
     })
     .build(kit, overlays);
 
@@ -510,12 +543,15 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
         p,
         ready,
         |s: &mut State, idx, _| {
-            s.mark_conversion_prefs_dirty();
-            s.tools.prefs.pdf_page_size = match idx {
+            let next = match idx {
                 1 => PdfPageSize::A4,
                 2 => PdfPageSize::Trade6x9,
                 _ => PdfPageSize::Letter,
             };
+            if s.tools.prefs.pdf_page_size != next {
+                s.mark_conversion_prefs_dirty();
+                s.tools.prefs.pdf_page_size = next;
+            }
         },
     );
 
@@ -644,8 +680,10 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
         })
         .disabled(!ready)
         .on_choose(|s: &mut State, dom: &str, _| {
-            s.mark_metadata_prefs_dirty();
-            s.tools.prefs.metadata.amazon_domain = dom.to_owned();
+            if s.tools.prefs.metadata.amazon_domain != dom {
+                s.mark_metadata_prefs_dirty();
+                s.tools.prefs.metadata.amazon_domain = dom.to_owned();
+            }
         })
         .build(kit, overlays);
 
@@ -698,8 +736,11 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
         p,
         ready,
         |s, idx, _| {
-            s.mark_export_prefs_dirty();
             let layout = ExportLayout::from_index(idx);
+            if s.tools.prefs.export_layout == layout {
+                return;
+            }
+            s.mark_export_prefs_dirty();
             s.tools.prefs.export_layout = layout;
             s.tools.prefs.export_layout_dirty = true;
             if let Some(tpl) = layout.preset_template() {
@@ -716,8 +757,11 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
         p,
         ready,
         |s, idx, _| {
-            s.mark_export_prefs_dirty();
             let all = idx == 0;
+            if s.tools.prefs.export_all_formats == all {
+                return;
+            }
+            s.mark_export_prefs_dirty();
             s.tools.prefs.export_all_formats = all;
             if !all && s.tools.prefs.export_formats.is_empty() {
                 let default_ext = s.tools.prefs.output_format.to_ascii_lowercase();

@@ -180,6 +180,11 @@ impl<S: Sources> Verification<'_, S> {
         Ok((k, v, rows, complete))
     }
 }
+fn series_key(s: &str) -> String {
+    let n = norm(s);
+    n.strip_suffix(" series").unwrap_or(&n).to_owned()
+}
+
 fn preferred(
     rows: &[Edition],
     field: &str,
@@ -194,11 +199,10 @@ fn preferred(
                 .collect::<Vec<_>>()
                 .join("\u{1f}");
         }
-        let s = norm(v);
         if field == "series" {
-            s.strip_suffix(" series").unwrap_or(&s).to_owned()
+            series_key(v)
         } else {
-            s
+            norm(v)
         }
     };
     let all = rows
@@ -331,13 +335,10 @@ pub(crate) fn fields<S: Sources>(
         if series.is_empty() {
             out.insert("series_index".into(), "1".into());
         } else {
-            let skey = |s: &str| {
-                let n = norm(s);
-                n.strip_suffix(" series").unwrap_or(&n).to_owned()
-            };
+            let target = series_key(&series);
             let same = rows
                 .iter()
-                .filter(|r| !r.series.is_empty() && skey(&r.series) == skey(&series))
+                .filter(|r| !r.series.is_empty() && series_key(&r.series) == target)
                 .cloned()
                 .collect::<Vec<_>>();
             let (num, _) = preferred(
@@ -370,7 +371,10 @@ pub(crate) fn fields<S: Sources>(
             .as_object()
             .into_iter()
             .flatten()
-            .filter(|(k, _)| k.as_str() != "isbn" && !kindle_key(k))
+            .filter(|(k, _)| {
+                let lower = k.to_ascii_lowercase();
+                lower != "isbn" && !kindle_key(&lower)
+            })
             .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
             .collect()
     };

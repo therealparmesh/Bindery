@@ -466,6 +466,9 @@ impl Reader {
                     folder: false,
                 };
                 let mut row = previous.remove(&key).unwrap_or_else(record);
+                if !row.is_object() {
+                    row = record();
+                }
                 if let Value::Object(fields) = &mut row {
                     for (key, default) in record().as_object().unwrap() {
                         fields.entry(key).or_insert_with(|| default.clone());

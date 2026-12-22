@@ -27,17 +27,27 @@ pub struct MetadataSourcePrefs {
     pub amazon_domain: String,
 }
 
+pub(crate) fn is_default_enabled(name: &str) -> bool {
+    !matches!(name, "Google Images" | "Edelweiss")
+}
+
+pub(crate) fn is_plugin_enabled(config: &Value, name: &str) -> bool {
+    let contains = |key: &str| {
+        config
+            .get(key)
+            .and_then(|v| v.as_array().or_else(|| v["__value__"].as_array()))
+            .is_some_and(|list| list.iter().any(|entry| entry == name))
+    };
+    contains("enabled_plugins") || (!contains("disabled_plugins") && is_default_enabled(name))
+}
+
 impl MetadataSourcePrefs {
     pub fn load(providers: &Providers) -> Self {
         let customize = providers.prefs(Path::new("customize.py.json"));
-        let enabled_set = read_string_set(customize.get("enabled_plugins"));
-        let disabled_set = read_string_set(customize.get("disabled_plugins"));
 
         let mut sources = BTreeMap::new();
         for &name in SOURCES {
-            let default_on = !matches!(name, "Google Images" | "Edelweiss");
-            let active = enabled_set.contains(name) || (!disabled_set.contains(name) && default_on);
-            sources.insert(name.to_owned(), active);
+            sources.insert(name.to_owned(), is_plugin_enabled(&customize, name));
         }
 
         let amazon = providers.prefs(Path::new("metadata_sources/Amazon.com.json"));
@@ -64,7 +74,7 @@ impl MetadataSourcePrefs {
             let mut disabled = read_string_set(obj.get("disabled_plugins"));
             for &name in SOURCES {
                 let on = self.sources.get(name).copied().unwrap_or(false);
-                let default_on = !matches!(name, "Google Images" | "Edelweiss");
+                let default_on = is_default_enabled(name);
                 if on {
                     disabled.remove(name);
                     if !default_on {

@@ -87,12 +87,9 @@ pub(crate) fn t1(
     plan: &Plan,
 ) -> io::Result<()> {
     let store = if storage == Storage::Main { 0i64 } else { 1 };
-    let file = root.join("Sony_Reader/database/books.db").canonicalize()?;
-    if !file.starts_with(root) {
-        return Err(io::Error::other(
-            "Sony database points outside the selected reader",
-        ));
-    }
+    let file =
+        crate::folder::verify_no_symlinks_within(root, &root.join("Sony_Reader/database/books.db"))
+            .map_err(|_| io::Error::other("Sony database points outside the selected reader"))?;
     let mut db = crate::folder::open_sqlite(&file, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(io::Error::other)?;
     let tx = db
@@ -255,17 +252,20 @@ fn xml_inventory(root: &Path, storage: Storage) -> io::Result<(Vec<DeviceBook>, 
             }
         }
     }
+    let canon_root = root.canonicalize()?;
     let mut books = Vec::new();
     for text in records.children().filter(|n| firmware_named(n, "text")) {
         let Some(path) = text.attribute("path") else {
             continue;
         };
-        let Ok(file) = root.join(path).canonicalize() else {
-            continue;
-        };
-        if Path::new(path).is_absolute() || !file.starts_with(root) {
+        if Path::new(path).is_absolute() {
             continue;
         }
+        let Ok(file) =
+            crate::folder::verify_no_symlinks_within(&canon_root, &canon_root.join(path))
+        else {
+            continue;
+        };
         let Ok(meta) = file.metadata() else { continue };
         if !meta.is_file() {
             continue;
@@ -786,10 +786,11 @@ pub(crate) fn reconnect(
         crate::folder::config_file(&format!("device_drivers_{}.py.json", profile.config))?;
     let plan = plan(root, profile, storage, &settings, library, &mut rows, None)?;
     if profile.config == "PRST1" {
-        let path = root.join("Sony_Reader/database/books.db").canonicalize()?;
-        if !path.starts_with(root) {
-            return Err(io::Error::other("Sony database points outside the reader"));
-        }
+        let path = crate::folder::verify_no_symlinks_within(
+            root,
+            &root.join("Sony_Reader/database/books.db"),
+        )
+        .map_err(|_| io::Error::other("Sony database points outside the reader"))?;
         let mut db = crate::folder::open_sqlite(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(io::Error::other)?;
         let tx = db
@@ -1097,6 +1098,16 @@ mod tests {
             let outside = tmp.path().join("outside.calibre");
             fs::write(&outside, b"[]").unwrap();
             std::os::unix::fs::symlink(&outside, &cache).unwrap();
+            assert!(reconnect(&root, profile, Storage::Main, None).is_err());
+
+            // Internal symlink to books.db must also be rejected.
+            fs::remove_file(&cache).unwrap();
+            fs::write(&cache, br#"[{"lpath":"book.epub","title":"Book"}]"#).unwrap();
+            fs::create_dir_all(root.join("Sony_Reader/database")).unwrap();
+            let real_db = root.join("real.db");
+            rusqlite::Connection::open(&real_db).unwrap();
+            std::os::unix::fs::symlink(&real_db, root.join("Sony_Reader/database/books.db"))
+                .unwrap();
             assert!(reconnect(&root, profile, Storage::Main, None).is_err());
         }
     }

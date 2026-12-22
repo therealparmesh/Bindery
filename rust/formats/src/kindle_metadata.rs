@@ -355,7 +355,9 @@ impl Header {
             && let Some(primary) = langs.split(',').map(str::trim).find(|s| !s.is_empty())
         {
             let value = locale(primary);
-            put32(&mut self.raw, 92, value as usize)?;
+            if value != 0 {
+                put32(&mut self.raw, 92, value as usize)?;
+            }
         }
         let mut title = self.raw[self.title.clone()].to_vec();
         for (name, value) in fields {
@@ -601,6 +603,9 @@ fn read_header_metadata(db: &mut Database, header: &Header) -> Result<BookMetada
     let mut sorts = Vec::new();
     for raw in header.strings(100) {
         let author = raw.trim();
+        if author.is_empty() {
+            continue;
+        }
         if let Some(display) = crate::kindle_authors::inverted_name(author, copy) {
             sorts.push(author.to_owned());
             authors.push(display);
@@ -679,6 +684,9 @@ pub(crate) fn edit(
     mut cover: Option<Option<&[u8]>>,
     device_send: bool,
 ) -> Result<(), String> {
+    if fields.is_empty() && cover.is_none() {
+        return Ok(());
+    }
     let mut db = Database::open(path)?;
     let primary = Header::parse(db.record(0, 16 << 20)?)?;
     let mut image_base = read32(&primary.raw, 108)? as usize;
@@ -725,12 +733,13 @@ pub(crate) fn edit(
                 }
                 slot
             };
-            let image = image::ImageReader::new(Cursor::new(bytes))
+            let reader = image::ImageReader::new(Cursor::new(bytes))
                 .with_guessed_format()
-                .map_err(|e| e.to_string())?
-                .decode()
                 .map_err(|e| e.to_string())?;
-            let format = image::guess_format(bytes).map_err(|e| e.to_string())?;
+            let format = reader
+                .format()
+                .ok_or_else(|| "Unrecognized Kindle cover image format".to_owned())?;
+            let image = reader.decode().map_err(|e| e.to_string())?;
             let mut full = Cursor::new(vec![]);
             let art = if matches!(
                 format,

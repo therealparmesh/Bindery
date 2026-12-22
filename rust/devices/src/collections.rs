@@ -177,18 +177,21 @@ impl Rules {
                 } else {
                     val.clone()
                 };
-                let series = key == "series"
-                    || custom["datatype"] == "series"
-                    || self.fields.iter().any(|s| s == "series") && m["series"] == val.as_str();
+                let series_index_key = if key == "series" || custom["datatype"] == "series" {
+                    Some(format!("{key}_index"))
+                } else if self.fields.iter().any(|s| s.eq_ignore_ascii_case("series"))
+                    && m["series"] == val.as_str()
+                {
+                    Some("series_index".to_owned())
+                } else {
+                    None
+                };
                 if self.auto
                     && let Some(sort) = self.sort_field(&key)
                 {
                     out.insert(name, (value(m, sort).clone(), title.into()));
-                } else if series {
-                    out.insert(
-                        name,
-                        (value(m, &format!("{key}_index")).clone(), title.into()),
-                    );
+                } else if let Some(index_key) = series_index_key {
+                    out.insert(name, (value(m, &index_key).clone(), title.into()));
                 } else {
                     out.entry(name)
                         .or_insert_with(|| (json!(title), title.into()));
@@ -225,5 +228,33 @@ impl Rules {
                 _ => Ordering::Equal,
             });
         order.then_with(|| a.1.cmp(&b.1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_tag_preserves_series_index_instead_of_clobbering_with_null() {
+        let rules = Rules::new("Series, tags", &json!({})).unwrap();
+        let book1 = json!({
+            "title": "Dune Messiah",
+            "series": "Dune",
+            "series_index": 2.0,
+            "tags": ["Dune", "Sci-Fi"]
+        });
+        let book2 = json!({
+            "title": "Dune",
+            "series": "Dune",
+            "series_index": 1.0,
+            "tags": ["Dune", "Sci-Fi"]
+        });
+        let g1 = rules.groups(&book1, &[], true);
+        let g2 = rules.groups(&book2, &[], true);
+        assert_eq!(g1["Dune"].0, json!(2.0));
+        assert_eq!(g2["Dune"].0, json!(1.0));
+        assert_eq!(rules.compare(&g2["Dune"], &g1["Dune"]), Ordering::Less);
+        assert_eq!(g1["Sci-Fi"].0, json!("Dune Messiah"));
     }
 }

@@ -238,7 +238,7 @@ fn decode(raw: &str, codec: Option<&'static Encoding>, initial_uc: usize) -> Str
                         k += 1;
                     }
                     let digit_start = k;
-                    while k < bytes.len() && bytes[k].is_ascii_digit() && k - digit_start < 6 {
+                    while k < bytes.len() && bytes[k].is_ascii_digit() && k - digit_start < 7 {
                         k += 1;
                     }
                     if k > digit_start

@@ -18,7 +18,6 @@ enum Mode {
 pub struct AutoMerge {
     mode: Mode,
     articles: Option<Regex>,
-    space: Regex,
 }
 
 impl AutoMerge {
@@ -34,11 +33,7 @@ impl AutoMerge {
         };
         let tweaks = Value::Object(read_tweaks());
         let articles = crate::title_order::articles(&tweaks, &global, None);
-        Some(Self {
-            mode,
-            articles,
-            space: Regex::new(r"\s+").unwrap(),
-        })
+        Some(Self { mode, articles })
     }
     fn fuzzy_title(&self, title: &str) -> String {
         let mut title = title.trim().to_lowercase();
@@ -48,9 +43,11 @@ impl AutoMerge {
             .as_ref()
             .map(|r| r.replace(&title, ""))
             .unwrap_or_else(|| std::borrow::Cow::Borrowed(&title));
-        self.space
-            .replace_all(&title.replace(['-', '.', '_'], " "), " ")
-            .into_owned()
+        title
+            .replace(['-', '.', '_'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Returns the number of new records and the number of existing editions changed.
@@ -63,14 +60,22 @@ impl AutoMerge {
         } else {
             mi.authors.iter().map(|a| a.to_lowercase()).collect()
         };
-        let langs: Vec<_> = mi
+        let mut langs = Vec::new();
+        for raw in mi
             .fields
             .get("languages")
             .into_iter()
             .flat_map(|l| l.split(','))
             .map(str::trim)
-            .filter(|l| !l.is_empty() && *l != "und")
-            .collect();
+            .filter(|l| !l.is_empty())
+        {
+            if let Some(code) = crate::languages::canonical(raw)
+                && !matches!(code, "und" | "zxx" | "mis" | "mul")
+                && !langs.contains(&code)
+            {
+                langs.push(code);
+            }
+        }
         let db = connect(root)?;
         let mut candidates = db.prepare("SELECT DISTINCT b.id,b.title,b.uuid FROM books b JOIN books_authors_link l ON l.book=b.id JOIN authors a ON a.id=l.author WHERE rune_lower(replace(a.name,'|',','))=? AND b.uuid IS NOT NULL ORDER BY b.id")?;
         let mut editions = Vec::new();
@@ -156,7 +161,6 @@ mod tests {
         let merger = AutoMerge {
             mode: Mode::Keep,
             articles: None,
-            space: Regex::new(r"\s+").unwrap(),
         };
         assert_eq!(merger.import(&root, &file, &mi).unwrap(), (0, 0));
         let second = dir.path().join("Guide.md");
@@ -191,7 +195,6 @@ mod tests {
         let merger = AutoMerge {
             mode: Mode::NewRecord,
             articles: None,
-            space: Regex::new(r"\s+").unwrap(),
         };
 
         // Importing a format that already exists on edition 1 must create a new record
@@ -225,5 +228,54 @@ mod tests {
         let (created2, merged2) = merger.import(&lib, &epub1, &mi_base).unwrap();
         assert_eq!((created2, merged2), (0, 3));
         assert_eq!(crate::library::Library::open(&lib).unwrap().books.len(), 3);
+    }
+
+    #[test]
+    fn fuzzy_title_trims_punctuation_spaces_and_canonicalizes_languages() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+
+        let txt = dir.path().join("book.txt");
+        let epub = dir.path().join("book.epub");
+        std::fs::write(&txt, b"txt").unwrap();
+        std::fs::write(&epub, b"epub").unwrap();
+
+        let id = add(
+            &lib,
+            &txt,
+            &Import {
+                title: "The Book".into(),
+                authors: vec!["Author".into()],
+                fields: std::collections::BTreeMap::from([("languages".into(), "eng".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let merger = AutoMerge {
+            mode: Mode::Keep,
+            articles: Some(Regex::new(r"(?i)^(the\s+)").unwrap()),
+        };
+        let (created, merged) = merger
+            .import(
+                &lib,
+                &epub,
+                &Import {
+                    title: "The - Book.".into(),
+                    authors: vec!["Author".into()],
+                    fields: std::collections::BTreeMap::from([(
+                        "languages".into(),
+                        "English".into(),
+                    )]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!((created, merged), (0, 1));
+        assert_eq!(
+            crate::metadata(&lib, id).unwrap()["formats"],
+            serde_json::json!(["EPUB", "TXT"])
+        );
     }
 }

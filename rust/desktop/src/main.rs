@@ -15,7 +15,6 @@ mod full_text;
 mod menu;
 mod metadata;
 mod prefs_ui;
-mod protected;
 #[cfg(test)]
 mod tests;
 mod theme;
@@ -47,6 +46,7 @@ enum Update {
         theme::StatusLevel,
     ),
     Annotations(
+        PathBuf,
         Vec<bindery_catalogue::annotations::Annotation>,
         Option<(String, theme::StatusLevel)>,
         bool,
@@ -58,7 +58,6 @@ enum Update {
         Option<String>,
     ),
     Duplicates(Library, duplicates::Batch),
-    Kobo(PathBuf, Vec<bindery_catalogue::protected::kobo::Book>),
     Repair(PathBuf, Result<Vec<bindery_repair::Preview>>),
     RepairSettingsLoaded(bool),
     RepairKeySaved(bool),
@@ -187,91 +186,57 @@ impl Default for UiState {
 }
 
 impl UiState {
-    fn load(path: &Path) -> Option<Self> {
-        let bytes = std::fs::read(path).ok()?;
-        let obj = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
-        let map = obj.as_object()?;
+    fn from_prefs(prefs: &rune::prefs::Prefs) -> Self {
         let mut st = Self::default();
-        if let Some(v) = map.get("theme_override") {
-            st.theme_override = v.as_bool();
+        if let Some(v) = prefs.get::<Option<bool>>("theme_override") {
+            st.theme_override = v;
         }
-        if let Some(v) = map.get("cover_grid").and_then(serde_json::Value::as_bool) {
+        if let Some(v) = prefs.get::<bool>("cover_grid") {
             st.cover_grid = v;
         }
-        if let Some(v) = map
-            .get("details_visible")
-            .and_then(serde_json::Value::as_bool)
-        {
+        if let Some(v) = prefs.get::<bool>("details_visible") {
             st.details_visible = v;
         }
-        if let Some(v) = map
-            .get("tag_browser_open")
-            .and_then(serde_json::Value::as_bool)
-        {
+        if let Some(v) = prefs.get::<bool>("tag_browser_open") {
             st.tag_browser_open = v;
         }
-        if let Some(v) = map
-            .get("tag_browser_sort_count")
-            .and_then(serde_json::Value::as_bool)
-        {
+        if let Some(v) = prefs.get::<bool>("tag_browser_sort_count") {
             st.tag_browser_sort_count = v;
         }
-        if let Some(v) = map
-            .get("tag_browser_match_any")
-            .and_then(serde_json::Value::as_bool)
-        {
+        if let Some(v) = prefs.get::<bool>("tag_browser_match_any") {
             st.tag_browser_match_any = v;
         }
-        if let Some(v) = map.get("sort_order").and_then(serde_json::Value::as_str) {
-            st.sort_order = v.to_owned();
+        if let Some(v) = prefs.get::<String>("sort_order") {
+            st.sort_order = v;
         }
-        if let Some(v) = map.get("sort_desc").and_then(serde_json::Value::as_bool) {
+        if let Some(v) = prefs.get::<bool>("sort_desc") {
             st.sort_desc = v;
         }
-        if let Some(arr) = map
-            .get("list_columns")
-            .and_then(serde_json::Value::as_array)
-        {
-            st.list_columns = arr
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .collect();
+        if let Some(v) = prefs.get::<Vec<String>>("list_columns") {
+            st.list_columns = v.into_iter().collect();
         }
-        if let Some(v) = map.get("tag_split").and_then(serde_json::Value::as_f64) {
-            st.tag_split = v as f32;
+        if let Some(v) = prefs.get::<f32>("tag_split") {
+            st.tag_split = v;
         }
-        if let Some(v) = map.get("details_split").and_then(serde_json::Value::as_f64) {
-            st.details_split = v as f32;
+        if let Some(v) = prefs.get::<f32>("details_split") {
+            st.details_split = v;
         }
-        Some(st)
+        st
     }
 
-    fn save(&self, path: &Path) {
-        let Some(parent) = path.parent() else { return };
-        if std::fs::create_dir_all(parent).is_err() {
-            return;
-        }
-        let val = serde_json::json!({
-            "theme_override": self.theme_override,
-            "cover_grid": self.cover_grid,
-            "details_visible": self.details_visible,
-            "tag_browser_open": self.tag_browser_open,
-            "tag_browser_sort_count": self.tag_browser_sort_count,
-            "tag_browser_match_any": self.tag_browser_match_any,
-            "sort_order": self.sort_order,
-            "sort_desc": self.sort_desc,
-            "list_columns": self.list_columns,
-            "tag_split": self.tag_split,
-            "details_split": self.details_split,
-        });
-        let Ok(bytes) = serde_json::to_vec_pretty(&val) else {
-            return;
-        };
-        let tmp = parent.join(format!(".ui_state.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+    fn save_to_prefs(&self, prefs: &mut rune::prefs::Prefs) {
+        let _ = prefs.set("theme_override", &self.theme_override);
+        let _ = prefs.set("cover_grid", &self.cover_grid);
+        let _ = prefs.set("details_visible", &self.details_visible);
+        let _ = prefs.set("tag_browser_open", &self.tag_browser_open);
+        let _ = prefs.set("tag_browser_sort_count", &self.tag_browser_sort_count);
+        let _ = prefs.set("tag_browser_match_any", &self.tag_browser_match_any);
+        let _ = prefs.set("sort_order", &self.sort_order);
+        let _ = prefs.set("sort_desc", &self.sort_desc);
+        let cols: Vec<String> = self.list_columns.iter().cloned().collect();
+        let _ = prefs.set("list_columns", &cols);
+        let _ = prefs.set("tag_split", &self.tag_split);
+        let _ = prefs.set("details_split", &self.details_split);
     }
 }
 
@@ -281,7 +246,6 @@ struct State {
     attachments: Option<attachments::Pane>,
     format_change: Option<attachments::FormatChange>,
     duplicate_review: Option<duplicates::Batch>,
-    protected: protected::Pane,
     tools_visible: bool,
     tools: tools::Tools,
     devices: device::Devices,
@@ -306,7 +270,7 @@ struct State {
     last_document_edited: bool,
     last_color_scheme: rune::ColorScheme,
     last_announced_message: String,
-    ui_state_path: Option<PathBuf>,
+    ui_prefs: Option<rune::prefs::Prefs>,
     last_saved_ui_state: Option<UiState>,
     popup_menu: Option<rune::PopupMenuRequest>,
     format: usize,
@@ -371,7 +335,6 @@ impl Default for State {
             attachments: None,
             format_change: None,
             duplicate_review: None,
-            protected: Default::default(),
             tools_visible: false,
             tools: Default::default(),
             devices: Default::default(),
@@ -396,7 +359,7 @@ impl Default for State {
             last_document_edited: false,
             last_color_scheme: rune::ColorScheme::System,
             last_announced_message: String::new(),
-            ui_state_path: None,
+            ui_prefs: None,
             last_saved_ui_state: None,
             popup_menu: None,
             format: 0,
@@ -510,11 +473,10 @@ impl State {
     }
 
     pub(crate) fn attach_ui_state(&mut self, path: PathBuf) {
-        if let Some(saved) = UiState::load(&path) {
-            self.apply_ui_state(saved);
-        }
+        let prefs = rune::prefs::Prefs::at(path);
+        self.apply_ui_state(UiState::from_prefs(&prefs));
         self.last_saved_ui_state = Some(self.ui_state_snapshot());
-        self.ui_state_path = Some(path);
+        self.ui_prefs = Some(prefs);
     }
 
     fn apply_ui_state(&mut self, saved: UiState) {
@@ -562,12 +524,11 @@ impl State {
     }
 
     pub(crate) fn save_ui_state_if_changed(&mut self) {
-        let Some(path) = self.ui_state_path.as_ref() else {
-            return;
-        };
         let current = self.ui_state_snapshot();
-        if self.last_saved_ui_state.as_ref() != Some(&current) {
-            current.save(path);
+        if self.last_saved_ui_state.as_ref() != Some(&current)
+            && let Some(prefs) = self.ui_prefs.as_mut()
+        {
+            current.save_to_prefs(prefs);
             self.last_saved_ui_state = Some(current);
         }
     }
@@ -660,6 +621,9 @@ impl State {
         } else {
             let valid: BTreeSet<i64> = lib.books.iter().map(|b| b.id).collect();
             self.selected_books.retain(|id| valid.contains(id));
+            if self.last_checked.is_some_and(|id| !valid.contains(&id)) {
+                self.last_checked = None;
+            }
             if self.selected_books.is_empty() {
                 self.bulk_panel = None;
                 self.last_checked = None;
@@ -738,6 +702,8 @@ impl State {
         self.tools.check_report = None;
         self.tools.duplicate_groups = None;
         self.tools.bulk.sr_preview.clear();
+        self.tools.bulk.confirm = None;
+        self.reset_repair();
         if self.tools_visible {
             self.refresh_trash();
         }
@@ -1065,13 +1031,17 @@ impl State {
                 });
             }
             Update::BulkSrPreview(rows) => {
+                let empty = rows.is_empty();
                 self.tools.bulk.sr_preview = rows;
-                self.clear_message();
+                if empty {
+                    self.set_info("No books matched the preview.");
+                } else {
+                    self.clear_message();
+                }
             }
             Update::XteinkMatch(matched) => self.apply_xteink_match(matched),
             Update::Xteink(response) => self.apply_xteink(response),
             Update::XteinkSaved(settings) => self.apply_xteink_saved(settings),
-            Update::Kobo(path, books) => self.set_kobo_source(path, books),
             Update::Mtp(response) => self.apply_mtp(response),
             Update::Folder(dir, books, model, msg, level) => {
                 self.devices.set_mounted_folder(dir, books, model);
@@ -1095,12 +1065,13 @@ impl State {
             Update::FullText(results) => self.text_results(results),
             Update::ReaderAnnotations(library, items, notice, level) => {
                 if self.root().as_deref() == Some(library.root.as_path()) {
+                    let root = library.root.clone();
                     self.set_library(library);
-                    self.annotations_loaded(items, Some((notice, level)), false);
+                    self.annotations_loaded(&root, items, Some((notice, level)), false);
                 }
             }
-            Update::Annotations(items, notice, clear_draft) => {
-                self.annotations_loaded(items, notice, clear_draft)
+            Update::Annotations(root, items, notice, clear_draft) => {
+                self.annotations_loaded(&root, items, notice, clear_draft)
             }
             Update::Lookup(book_id, query, result) => self.received_lookup(book_id, query, result),
             Update::ExtractedMetadata(book_id, fmt_name, meta) => {
@@ -1189,7 +1160,6 @@ impl State {
         self.annotations = None;
         self.attachments = None;
         self.duplicate_review = None;
-        self.protected = Default::default();
         self.editor = None;
         self.cover_lightbox = false;
         self.popup_menu = None;
@@ -1364,6 +1334,9 @@ impl State {
     }
 
     pub(crate) fn merge_selected_books(&mut self, delete_others: bool) {
+        if self.busy {
+            return;
+        }
         let (Some(root), Some(target_id)) = (self.root(), self.merge_target_id()) else {
             return;
         };
@@ -1376,9 +1349,7 @@ impl State {
         if sources.is_empty() {
             return;
         }
-        self.bulk_panel = None;
-        self.bulk_convert_combo.close();
-        self.selected_books.clear();
+        self.clear_selection();
         self.run("Merging books…", move || {
             let rep =
                 bindery_catalogue::bulk::merge_books(&root, target_id, &sources, delete_others)
@@ -1606,6 +1577,9 @@ impl State {
             "Choose destination library (copy books)"
         };
         tx.open_folder(dialog(title), move |s: &mut State, answer, _| {
+            if s.busy || s.root().as_deref() != Some(src_root.as_path()) {
+                return;
+            }
             if let Some(dst_root) = s.picked(answer) {
                 let src = src_root.clone();
                 let ids = ids.clone();
@@ -1814,6 +1788,9 @@ impl State {
         tx.open_files(
             dialog("Add books to the library"),
             |s: &mut State, result, _| {
+                if s.busy {
+                    return;
+                }
                 if let Some(files) = s.picked(result) {
                     s.import(files);
                 }
@@ -1825,6 +1802,9 @@ impl State {
         tx.open_folder(
             dialog("Choose a folder of books to import"),
             |s: &mut State, result, _| {
+                if s.busy {
+                    return;
+                }
                 if let Some(dir) = s.picked(result) {
                     s.import(vec![dir]);
                 }
@@ -1839,6 +1819,9 @@ impl State {
             "Open a library"
         };
         tx.open_folder(dialog(title), move |s: &mut State, answer, _| {
+            if s.busy {
+                return;
+            }
             if let Some(path) = s.picked(answer) {
                 s.open_library_path(path, create);
             }
@@ -1899,11 +1882,13 @@ impl State {
         tx.open_file(
             dialog("Add another format to this book"),
             move |state: &mut State, answer, _| {
+                if state.busy
+                    || state.root().as_deref() != Some(root.as_path())
+                    || state.selected != Some(id)
+                {
+                    return;
+                }
                 if let Some(path) = state.picked(answer) {
-                    if state.root().as_deref() != Some(root.as_path()) || state.selected != Some(id)
-                    {
-                        return;
-                    }
                     let existing = path.extension().and_then(|s| s.to_str()).and_then(|ext| {
                         state
                             .library
@@ -1944,6 +1929,9 @@ impl State {
         tx.open_folder(
             dialog("Choose a folder for this book and its companion files"),
             move |s: &mut State, answer, _| {
+                if s.busy || s.root().as_deref() != Some(root.as_path()) {
+                    return;
+                }
                 if let Some(out) = s.picked(answer) {
                     s.run("Exporting book…", move || {
                         let options = bindery_catalogue::export::Options::desktop();
@@ -1971,6 +1959,9 @@ impl State {
             ..dialog("Save a copy of the selected format")
         };
         tx.save_file(options, move |s: &mut State, answer, _| {
+            if s.busy || s.root().as_deref() != Some(root.as_path()) {
+                return;
+            }
             if let Some(out) = s.picked(answer) {
                 s.run("Saving a copy…", move || {
                     actions::export_copy(&root, id, &src, &out)?;
@@ -2002,7 +1993,7 @@ impl State {
     }
 
     pub(crate) fn bulk_remove_selected(&mut self) {
-        if self.bulk_panel != Some(BulkPanel::Remove) {
+        if self.busy || self.bulk_panel != Some(BulkPanel::Remove) {
             return;
         }
         let Some(lib) = &self.library else { return };
@@ -2016,8 +2007,7 @@ impl State {
         if targets.is_empty() {
             return;
         }
-        self.bulk_panel = None;
-        self.selected_books.clear();
+        self.clear_selection();
         self.run("Removing selected books…", move || {
             let mut removed = 0usize;
             let mut errors = Vec::new();
@@ -2065,6 +2055,9 @@ impl State {
         tx.open_folder(
             dialog("Choose a folder for the selected books"),
             move |s: &mut State, answer, _| {
+                if s.busy || s.root().as_deref() != Some(root.as_path()) {
+                    return;
+                }
                 if let Some(out) = s.picked(answer) {
                     s.run("Exporting selected books…", move || {
                         let options = bindery_catalogue::export::Options::desktop();
@@ -2160,12 +2153,16 @@ impl State {
     }
 
     fn attach_conversion(&mut self, ext: &'static str, replace: bool) {
+        if self.busy {
+            return;
+        }
         let (Some(root), Some(id), Some(source)) =
             (self.root(), self.selected, self.selected_path())
         else {
             return;
         };
         self.conversion_visible = false;
+        self.convert_target_combo.close();
         self.run("Converting for the library…", move || {
             let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
             let out = temp.path().join(format!("book.{ext}"));
@@ -2199,6 +2196,9 @@ impl State {
             ..dialog("Save converted book (choose format by file extension)")
         };
         tx.save_file(options, move |s: &mut State, answer, _| {
+            if s.busy || s.root().as_deref() != Some(root.as_path()) {
+                return;
+            }
             if let Some(out) = s.picked(answer) {
                 s.run("Converting book…", move || {
                     actions::convert(&root, id, &src, &out)?;

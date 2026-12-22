@@ -1,4 +1,4 @@
-//! Full case-fold exceptions for normalized text, generated from the reference runtime's Unicode 16.0.0 data.
+//! Full Unicode 16.0.0 case-fold exceptions for normalized text.
 pub(super) fn push_folded(out: &mut String, c: char) {
     match c {
         '\u{13a0}'..='\u{13f5}' => out.push(c),

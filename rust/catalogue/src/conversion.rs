@@ -26,7 +26,7 @@ pub fn library_cover(root: &Path, m: &serde_json::Value) -> Result<Option<Vec<u8
     }
 }
 
-pub(crate) fn read_cover(dir: &Path) -> Result<Option<Vec<u8>>> {
+fn read_cover(dir: &Path) -> Result<Option<Vec<u8>>> {
     let path = crate::journal::path_inside(dir, Path::new("cover.jpg"))?;
     match fs::metadata(&path) {
         Ok(info) if info.is_file() => Ok(Some(fs::read(path)?)),

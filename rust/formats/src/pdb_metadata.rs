@@ -1,16 +1,22 @@
 //! Read and edit PalmDB (`pdb`) header titles, matching calibre 9.20's `calibre.ebooks.metadata.pdb`.
 use crate::metadata::{BookMetadata, save_edited};
-use std::{collections::BTreeMap, fs, io::Write, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{Read, Write},
+    path::Path,
+};
 
 pub(crate) const FIELDS: &[&str] = &["title"];
 
 pub(crate) fn read_header_title(path: &Path) -> Result<BookMetadata, String> {
-    let raw = fs::read(path).map_err(|e| e.to_string())?;
-    if raw.len() < 78 {
-        return Err("Not a valid PDB file".into());
-    }
-    let end = raw[..32].iter().position(|&b| b == 0).unwrap_or(32);
-    let title = String::from_utf8_lossy(&raw[..end]).into_owned();
+    let mut header = [0u8; 78];
+    File::open(path)
+        .map_err(|e| e.to_string())?
+        .read_exact(&mut header)
+        .map_err(|_| "Not a valid PDB file".to_owned())?;
+    let end = header[..32].iter().position(|&b| b == 0).unwrap_or(32);
+    let title = String::from_utf8_lossy(&header[..end]).into_owned();
     Ok(BookMetadata {
         title,
         ..Default::default()
@@ -40,6 +46,9 @@ fn sanitize_pdb_title(title: &str) -> [u8; 32] {
 pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(), String> {
     if let Some(k) = fields.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         return Err(format!("PDB cannot write {k}"));
+    }
+    if fields.is_empty() {
+        return Ok(());
     }
     let mut raw = fs::read(path).map_err(|e| e.to_string())?;
     if raw.len() < 78 {

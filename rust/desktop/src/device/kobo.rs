@@ -17,6 +17,9 @@ impl State {
         tx.open_folder(
             dialog("Select your Kobo’s main drive (not the SD card)"),
             move |s: &mut State, answer, _| {
+                if s.busy || s.devices.folder.as_ref() != Some(&card) {
+                    return;
+                }
                 if let Some(main) = s.picked(answer) {
                     if !main.join(".kobo/KoboReader.sqlite").is_file() {
                         s.set_error("Select your Kobo’s main drive (not the SD card).");
@@ -41,7 +44,7 @@ impl State {
         ) else {
             return;
         };
-        let name = self.devices.kobo_shelf.text.clone();
+        let name = self.devices.kobo_shelf.text.trim().to_owned();
         let library = self.root();
         self.run("Updating selected Kobo shelf…", move || {
             let n = kobo_shelves::edit_for_library(
@@ -96,7 +99,11 @@ pub(crate) fn shelf_edit_feedback(
     }
 }
 
-pub(super) fn view(s: &State, p: Palette) -> Option<El> {
+pub(super) fn view(
+    s: &State,
+    selected: Option<&bindery_devices::DeviceBook>,
+    p: Palette,
+) -> Option<El> {
     let d = &s.devices;
     let model = d.model.as_ref().filter(|m| m.profile.kobo())?;
     if model.storage == Storage::CardA && model.profile.main_storage.is_none() {
@@ -109,7 +116,7 @@ pub(super) fn view(s: &State, p: Palette) -> Option<El> {
             move |s, tx| s.kobo_main_volume(tx, model.clone()),
         )));
     }
-    let book = d.mounted_selected.and_then(|i| d.books.get(i))?;
+    let book = selected?;
     if book
         .kobo
         .as_ref()
@@ -158,7 +165,7 @@ pub(super) fn view(s: &State, p: Palette) -> Option<El> {
                             ))
                             .child(button(
                                 "kobo-create-shelf",
-                                "Create & add",
+                                "Create and add",
                                 p,
                                 ready,
                                 |s, _| s.edit_kobo_shelf(Action::CreateAndAdd),

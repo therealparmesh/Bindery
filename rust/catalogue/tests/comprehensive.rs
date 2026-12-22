@@ -226,11 +226,13 @@ fn book_remove_and_restore_preserves_metadata_and_payload() {
 }
 
 #[test]
-fn title_sort_handles_english_articles_and_punctuation() {
+fn title_sort_handles_english_articles_quotes_and_unicode() {
     assert_eq!(title_sort("The Great Gatsby"), "Great Gatsby, The");
     assert_eq!(title_sort("A Tale of Two Cities"), "Tale of Two Cities, A");
     assert_eq!(title_sort("An Introduction"), "Introduction, An");
     assert_eq!(title_sort("Dune"), "Dune");
+    assert_eq!(title_sort("\"The Odyssey\""), "Odyssey, The");
+    assert_eq!(title_sort("Étoile"), "Étoile");
 }
 
 #[test]
@@ -458,6 +460,12 @@ fn full_text_search_indexes_books_and_supports_phrases_diacritics_stemming_and_u
     let boolean = full_text::search(&lib, "amber OR lighthouse", false).unwrap();
     let ids: BTreeSet<_> = boolean.hits.iter().map(|h| h.book_id).collect();
     assert_eq!(ids, BTreeSet::from([id1, id2]));
+    assert!(
+        full_text::search(&lib, "nonexistentwordxyz", false)
+            .unwrap()
+            .hits
+            .is_empty()
+    );
 }
 
 fn minimal_pdf_bytes(text: &str) -> Vec<u8> {
@@ -635,7 +643,7 @@ fn gpm_templates_evaluate_expressions_loops_functions_and_reject_python_template
 }
 
 #[test]
-fn catalog_generates_all_six_formats_and_refuses_writing_inside_library() {
+fn catalog_generates_all_eight_formats_and_refuses_writing_inside_library() {
     let (dir, lib) = new_library();
     let id1 = add_txt(
         &lib,
@@ -757,6 +765,9 @@ fn export_save_book_and_plugboard_roundtrip() {
     let transformed =
         plugboard::apply_with_stored(&book_meta, &updated, "epub", "save_to_disk", None).unwrap();
     assert_eq!(transformed["title"], "Arc - Ledger");
+    let untouched =
+        plugboard::apply_with_stored(&book_meta, &updated, "mobi", "save_to_disk", None).unwrap();
+    assert_eq!(untouched["title"], "Ledger");
 
     let opened = Library::open(&lib).unwrap();
     let out = dir.path().join("saved");
@@ -1001,6 +1012,8 @@ fn search_supports_grouped_or_expressions_and_negated_groups() {
         .into_iter()
         .collect();
     assert_eq!(ids, BTreeSet::from([id1, id3]));
+    assert!(opened.search_checked("(title:foo").is_err());
+    assert!(opened.search_checked("title:foo)").is_err());
 }
 
 #[test]
@@ -1033,14 +1046,6 @@ fn search_handles_rating_and_series_index_comparisons() {
     assert_eq!(matching_ids(&opened, "rating:<3"), vec![id2]);
     assert_eq!(matching_ids(&opened, "series_index:>2"), vec![id2]);
     assert_eq!(matching_ids(&opened, "series_index:<=1"), vec![id1]);
-}
-
-#[test]
-fn search_rejects_unclosed_quotes_and_unbalanced_parentheses() {
-    let (_dir, lib) = new_library();
-    let opened = Library::open(&lib).unwrap();
-    assert!(opened.search_checked("(title:foo").is_err());
-    assert!(opened.search_checked("title:foo)").is_err());
 }
 
 #[test]
@@ -1131,7 +1136,14 @@ fn bibtex_catalog_disambiguates_duplicate_keys_and_strips_unmatched_braces() {
         dir.path(),
         "1.txt",
         "a",
-        import("Broken \" Quote", &["Same Author"], &[("publisher", "P")]),
+        import(
+            "Broken \" Quote",
+            &["Same Author"],
+            &[
+                ("publisher", "P"),
+                ("comments", "<p>Note with unmatched &#123; brace</p>\n"),
+            ],
+        ),
     );
     let id2 = add_txt(
         &lib,
@@ -1143,9 +1155,29 @@ fn bibtex_catalog_disambiguates_duplicate_keys_and_strips_unmatched_braces() {
     let out = dir.path().join("refs.bib");
     catalog::generate(&lib, &[id1, id2], &out, "Refs", "all", "id").unwrap();
     let text = fs::read_to_string(&out).unwrap();
-    assert!(text.contains("@book{"), "{text}");
+    assert!(
+        text.contains(&format!("@book{{ SameAuthor{id1},")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("@book{{ SameAuthor{id2},")),
+        "{text}"
+    );
     assert!(!text.contains("Broken \" Quote"));
+    assert!(
+        text.contains("note = \"Note with unmatched  brace\""),
+        "{text}"
+    );
     assert_eq!(text.matches("@book{").count(), 2);
+
+    let csv_out = dir.path().join("refs.csv");
+    catalog::generate(&lib, &[id1], &csv_out, "Refs", "title,comments", "id").unwrap();
+    let csv = fs::read_to_string(&csv_out).unwrap();
+    assert!(
+        !csv.contains("<p>"),
+        "HTML comment with trailing newline should be stripped: {csv}"
+    );
+    assert!(csv.contains("Note with unmatched { brace"), "{csv}");
 }
 
 #[test]
@@ -1185,20 +1217,6 @@ fn conversion_decode_recommendations_parses_python_dict_payload() {
 }
 
 #[test]
-fn full_text_search_returns_empty_hits_for_unmatched_query() {
-    let (dir, lib) = new_library();
-    let _id = add_txt(
-        &lib,
-        dir.path(),
-        "a.txt",
-        "Just plain prose.",
-        import("A", &["B"], &[]),
-    );
-    let res = full_text::search(&lib, "nonexistentwordxyz", false).unwrap();
-    assert!(res.hits.is_empty());
-}
-
-#[test]
 fn check_library_reports_missing_format_file() {
     let (dir, lib) = new_library();
     let _id = add_txt(
@@ -1220,12 +1238,6 @@ fn check_library_reports_missing_format_file() {
     fs::remove_file(p).unwrap();
     let report = check::library(&lib).unwrap();
     assert!(report.values().any(|v| !v.is_empty()));
-}
-
-#[test]
-fn title_sort_handles_quoted_leading_articles_and_unicode() {
-    assert_eq!(title_sort("\"The Odyssey\""), "Odyssey, The");
-    assert_eq!(title_sort("Étoile"), "Étoile");
 }
 
 #[test]
@@ -1257,22 +1269,6 @@ fn edit_checked_aborts_when_precondition_callback_fails() {
     );
     assert!(res.is_err());
     assert_eq!(metadata(&lib, id).unwrap()["title"], "Original");
-}
-
-#[test]
-fn plugboard_apply_ignores_non_matching_format_or_device() {
-    let boards = json!({
-        "epub": {
-            "save_to_disk": [["{series} - {title}", "title"]]
-        }
-    });
-    let book = json!({"title": "Base", "series": "S"});
-    let untouched =
-        plugboard::apply_with_stored(&book, &boards, "mobi", "save_to_disk", None).unwrap();
-    assert_eq!(untouched["title"], "Base");
-    let matched =
-        plugboard::apply_with_stored(&book, &boards, "epub", "save_to_disk", None).unwrap();
-    assert_eq!(matched["title"], "S - Base");
 }
 
 #[test]
@@ -3407,7 +3403,7 @@ fn conversion_embed_clears_stale_user_metadata_when_library_has_no_custom_column
 fn rename_merge_composites_plugboard_restore_title_sort_and_pdb_convert() {
     use bindery_catalogue::{bulk, conversion};
 
-    // 1. Bug 2: rename_category non-ASCII case-only merge on single-valued series & publisher
+    // 1. rename_category non-ASCII case-only merge on single-valued series & publisher
     // must NOT lose any book's series or publisher.
     {
         let (dir, lib) = new_library();
@@ -3443,7 +3439,7 @@ fn rename_merge_composites_plugboard_restore_title_sort_and_pdb_convert() {
         assert_eq!(m2["publisher"], "Élan Press");
     }
 
-    // 2. Bugs 3 & 4: `{pages}` on unscanned books, unrated `{rating}`, standalone `{series_index}`,
+    // 2. `{pages}` on unscanned books, unrated `{rating}`, standalone `{series_index}`,
     // and plugboard unrated `{rating}`.
     {
         let (dir, lib) = new_library();
@@ -3535,7 +3531,7 @@ fn rename_merge_composites_plugboard_restore_title_sort_and_pdb_convert() {
         assert_eq!(applied_rated["title"], "Plain Book (4.5★)");
     }
 
-    // 3. Bug 6: `Column::restore` preserves literal `"None"` on non-datetime custom columns
+    // 3. `Column::restore` preserves literal `"None"` on non-datetime custom columns
     // while still treating `"None"` as unset on datetime columns.
     {
         let (dir, lib) = new_library();
@@ -3581,7 +3577,7 @@ fn rename_merge_composites_plugboard_restore_title_sort_and_pdb_convert() {
         assert!(restored["#readdate"].is_null());
     }
 
-    // 4. Bug 10: `metadata::add` skips `"und"` when picking language for `title_sort`
+    // 4. `metadata::add` skips `"und"` when picking language for `title_sort`
     // and respects explicit `title_sort`.
     {
         let (dir, lib) = new_library();
@@ -3631,7 +3627,7 @@ fn rename_merge_composites_plugboard_restore_title_sort_and_pdb_convert() {
         assert_eq!(metadata(&lib, id_empty).unwrap()["title_sort"], "");
     }
 
-    // 5. Bug 11: Converting `.pdb` -> non-writable format (`.html`) must preserve `authors`.
+    // 5. Converting `.pdb` -> non-writable format (`.html`) must preserve `authors`.
     {
         let (dir, lib) = new_library();
         let seed_txt = dir.path().join("seed.txt");
@@ -4123,7 +4119,7 @@ fn calibre_789_compat_lock_pages_custom_trash_annotations_opf_search_and_gpm() {
         assert!(!opf_xml2.contains("https://example.com/herbert"));
     }
 
-    // 10. Search `template:"program:..."` & `has_note:false`, plus new GPM functions.
+    // 7. Search `template:"program:..."` & `has_note:false`, plus GPM functions.
     {
         let (dir, lib) = new_library();
         let id1 = add_txt(
@@ -4363,156 +4359,6 @@ fn calibre_789_compat_lock_pages_custom_trash_annotations_opf_search_and_gpm() {
             .collect();
         assert!(loop_hits.is_empty());
     }
-}
-
-#[test]
-fn purchased_epub_import_is_atomic_on_key_failure_and_skips_repeat_imports() {
-    use bindery_catalogue::protected::import_file;
-    let (dir, root) = new_library();
-    let original = include_bytes!("../../protected/tests/fixtures/passhash.epub");
-    let source = dir.path().join("purchased.epub");
-    fs::write(&source, original).unwrap();
-    let key = dir.path().join("fixture-key.txt");
-    fs::write(&key, "MDEyMzQ1Njc4OWFiY2RlZg==").unwrap();
-    assert!(import_file(&root, &source, &key).is_err());
-    assert!(Library::open(&root).unwrap().books.is_empty());
-    fs::write(&key, "Zml4dHVyZS11c2VyLWtleQ==").unwrap();
-    let id = import_file(&root, &source, &key).unwrap().unwrap();
-    assert_eq!(import_file(&root, &source, &key).unwrap(), None);
-    let lib = Library::open(&root).unwrap();
-    assert_eq!(lib.books.len(), 1);
-    let book = &lib.books[0];
-    assert_eq!(book.id, id);
-    assert_eq!(book.title, "Bindery EPUB fixture");
-    assert_eq!(book.authors, ["Fixture Author"]);
-    assert_eq!(book.formats.len(), 1);
-    let file = bindery_catalogue::library::format_file(
-        &root,
-        &book.directory,
-        &book.title,
-        &book.formats[0],
-    )
-    .unwrap();
-    let expected = bindery_catalogue::protected::open_book(&source, &key).unwrap();
-    assert_eq!(fs::read(file).unwrap(), fs::read(expected).unwrap());
-    assert_eq!(fs::read(source).unwrap(), original);
-}
-
-#[test]
-fn purchased_kfx_zip_survives_import_export_trash_and_recovery() {
-    let (dir, root) = new_library();
-    let source = dir.path().join("Purchased title.KFX-ZIP");
-    fs::write(
-        &source,
-        include_bytes!("../../protected/tests/fixtures/voucher-v1.kfx-zip"),
-    )
-    .unwrap();
-    let key = dir.path().join("device.txt");
-    fs::write(&key, "FixtureDevice123").unwrap();
-    let id = bindery_catalogue::protected::import_file(&root, &source, &key)
-        .unwrap()
-        .unwrap();
-    let expected = bindery_catalogue::protected::open_book(&source, &key).unwrap();
-    let expected = fs::read(expected).unwrap();
-    let lib = Library::open(&root).unwrap();
-    let book = &lib.books[0];
-    assert_eq!(book.formats[0].name, "KFX-ZIP");
-    let options = export::Options {
-        template: "{title}".into(),
-        ..Default::default()
-    };
-    let out = dir.path().join("export");
-    options.save_book(&root, book, &out).unwrap();
-    assert_eq!(
-        fs::read(out.join("Purchased title.kfx-zip")).unwrap(),
-        expected
-    );
-    remove_format(&root, id, "KFX-ZIP").unwrap();
-    assert!(
-        removed_formats(&root)
-            .unwrap()
-            .iter()
-            .any(|(book, ext)| *book == id && ext.eq_ignore_ascii_case("kfx-zip"))
-    );
-    restore_format(&root, id, "KFX-ZIP").unwrap();
-    recovery::restore(&root).unwrap();
-    let recovered = Library::open(&root).unwrap();
-    let book = &recovered.books[0];
-    assert_eq!(book.formats[0].name, "KFX-ZIP");
-    assert_eq!(
-        fs::read(book.file(&root, &book.formats[0]).unwrap()).unwrap(),
-        expected
-    );
-
-    let extra = book.directory.join("unregistered.KFX-ZIP");
-    fs::write(root.join(&extra), &expected).unwrap();
-    let report = check::library(&root).unwrap();
-    assert!(
-        report
-            .get("extra_formats")
-            .is_some_and(|entries| entries.iter().any(|(_, file)| Path::new(file) == extra)),
-        "{report:?}"
-    );
-}
-
-#[test]
-fn kobo_import_uses_stable_metadata_when_the_epub_has_no_title() {
-    use bindery_catalogue::protected::{Duplicates, import_kobo, kobo};
-
-    let (dir, root) = new_library();
-    let source = dir.path().join("Kobo");
-    let downloads = source.join("kepub");
-    fs::create_dir_all(&downloads).unwrap();
-    let db = rusqlite::Connection::open(source.join("Kobo.sqlite")).unwrap();
-    db.execute_batch(
-        "CREATE TABLE content(ContentID, Title, Attribution, Series);
-        INSERT INTO content VALUES ('volume-1', NULL, ' Ada ', '');
-        INSERT INTO content VALUES ('volume-2', '  Second Book  ', 'Ada', '');",
-    )
-    .unwrap();
-    let epub = dir.path().join("original.epub");
-    build_stored_epub(&epub);
-    bindery_formats::edit_metadata(&epub, &fields(&[("title", ""), ("authors", "")]), None)
-        .unwrap();
-    for id in ["volume-1", "volume-2"] {
-        fs::copy(&epub, downloads.join(id)).unwrap();
-    }
-
-    let source = kobo::Library::open(&source).unwrap();
-    let books = source.books().unwrap();
-    let first = &books[0];
-    let id = import_kobo(&root, &source, first, None, Duplicates::Skip)
-        .unwrap()
-        .unwrap();
-    let mi = metadata(&root, id).unwrap();
-    assert_eq!(mi["title"], "volume-1");
-    assert_eq!(mi["authors"], json!(["Ada"]));
-    assert_eq!(
-        import_kobo(&root, &source, first, None, Duplicates::Skip).unwrap(),
-        None
-    );
-
-    let existing = add_txt(
-        &root,
-        dir.path(),
-        "second.txt",
-        "text",
-        import("Second Book", &["Ada"], &[]),
-    );
-    assert_eq!(
-        import_kobo(
-            &root,
-            &source,
-            &books[1],
-            None,
-            Duplicates::AddMissingFormat
-        )
-        .unwrap(),
-        Some(existing)
-    );
-    let library = Library::open(&root).unwrap();
-    let book = library.books.iter().find(|b| b.id == existing).unwrap();
-    assert!(book.formats.iter().any(|f| f.name == "EPUB"));
 }
 
 #[test]
@@ -5039,13 +4885,109 @@ fn save_to_disk_checks_data_paths_before_publishing_any_files() {
 
     #[cfg(unix)]
     {
-        let protected = dir.path().join("elsewhere");
-        fs::create_dir(&protected).unwrap();
-        std::os::unix::fs::symlink(&lib, protected.join("data")).unwrap();
-        assert!(options.save_book(&lib, &books[0], &protected).is_err());
-        assert!(!protected.join("First.txt").exists());
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&lib, elsewhere.join("data")).unwrap();
+        assert!(options.save_book(&lib, &books[0], &elsewhere).is_err());
+        assert!(!elsewhere.join("First.txt").exists());
         assert!(!lib.join("notes/map.txt").exists());
     }
+}
+
+#[test]
+fn kfx_zip_format_survives_add_export_trash_recovery_and_check() {
+    let (dir, root) = new_library();
+    let payload = b"PK\x03\x04dummy-kfx-zip-bytes";
+    let source = dir.path().join("Bundle.KFX-ZIP");
+    fs::write(&source, payload).unwrap();
+    let id = add(&root, &source, &import("Bundle Title", &["Writer"], &[])).unwrap();
+    let lib = Library::open(&root).unwrap();
+    let book = &lib.books[0];
+    assert_eq!(book.formats[0].name, "KFX-ZIP");
+
+    let options = export::Options {
+        template: "{title}".into(),
+        ..Default::default()
+    };
+    let out = dir.path().join("export");
+    options.save_book(&root, book, &out).unwrap();
+    assert_eq!(fs::read(out.join("Bundle Title.kfx-zip")).unwrap(), payload);
+
+    remove_format(&root, id, "KFX-ZIP").unwrap();
+    assert!(
+        removed_formats(&root)
+            .unwrap()
+            .iter()
+            .any(|(book, ext)| *book == id && ext.eq_ignore_ascii_case("kfx-zip"))
+    );
+    restore_format(&root, id, "KFX-ZIP").unwrap();
+    recovery::restore(&root).unwrap();
+    let recovered = Library::open(&root).unwrap();
+    let book = &recovered.books[0];
+    assert_eq!(book.formats[0].name, "KFX-ZIP");
+    assert_eq!(
+        fs::read(book.file(&root, &book.formats[0]).unwrap()).unwrap(),
+        payload
+    );
+
+    let extra = book.directory.join("unregistered.KFX-ZIP");
+    fs::write(root.join(&extra), payload).unwrap();
+    let report = check::library(&root).unwrap();
+    assert!(
+        report
+            .get("extra_formats")
+            .is_some_and(|entries| entries.iter().any(|(_, file)| Path::new(file) == extra)),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn copy_to_library_preserves_undefined_pubdate_and_bulk_title_sort_skips_und() {
+    let (dir, src) = new_library();
+    let (_dst_dir, dst) = new_library();
+    let id = add_txt(
+        &src,
+        dir.path(),
+        "book.txt",
+        "body",
+        import(
+            "Le Petit Prince",
+            &["Antoine"],
+            &[("pubdate", ""), ("languages", "und, fra")],
+        ),
+    );
+    assert_eq!(
+        metadata(&src, id).unwrap()["pubdate"],
+        bindery_catalogue::UNDEFINED_DATE
+    );
+
+    // Copying a book with an undefined pubdate must preserve UNDEFINED_DATE (not CURRENT_TIMESTAMP).
+    let report = bindery_catalogue::bulk::copy_to_library(&src, &dst, &[id], false).unwrap();
+    assert_eq!(report.copied_books, 1);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let copied_id = Library::open(&dst).unwrap().books[0].id;
+    assert_eq!(
+        metadata(&dst, copied_id).unwrap()["pubdate"],
+        bindery_catalogue::UNDEFINED_DATE
+    );
+
+    // Bulk auto_title_sort skips "und" and uses the first real language ("fra").
+    edit(&src, id, &fields(&[("title_sort", "Wrong")]), None).unwrap();
+    let bulk_rep = bindery_catalogue::bulk::apply(
+        &src,
+        &[id],
+        &bindery_catalogue::bulk::BulkEdit {
+            languages: Some("und, French".into()),
+            auto_title_sort: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(bulk_rep.updated, 1);
+    assert_eq!(
+        metadata(&src, id).unwrap()["title_sort"],
+        "Petit Prince, Le"
+    );
 }
 
 #[test]

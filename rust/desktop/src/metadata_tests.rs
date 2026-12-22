@@ -81,17 +81,8 @@ fn metadata_and_cover_survive_real_library_round_trip() {
         images: Some(rune::ImageCache::new(Arc::new(|| {}))),
         ..State::default()
     };
-    let wait_cover = |state: &mut State| {
-        for _ in 0..400 {
-            if state.poll_cover_loaders() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        panic!("Background cover loader timed out");
-    };
     state.set_library(Library::open(&root).unwrap());
-    wait_cover(&mut state);
+    crate::tests::wait_cover(&mut state);
     let seeded = state.book().unwrap();
     let files: BTreeMap<_, _> = seeded
         .formats
@@ -117,17 +108,6 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     let previous_dir = original_cover.parent().unwrap().to_path_buf();
     check_preview(original.preview.as_ref().unwrap());
 
-    let wait_job = |state: &mut State| {
-        let mut tx = crate::Tx::default();
-        for _ in 0..400 {
-            if state.poll_job(&mut tx) {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        panic!("Background metadata job timed out");
-    };
-
     // Cancel via the rendered control after rotating the original cover and editing a field.
     let previous = state.editor.as_ref().unwrap().cover_path.clone();
     state.editor.as_mut().unwrap().crop_box = TextEdit::new("10, 20, 30");
@@ -136,7 +116,7 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     assert!(state.message.contains("width"));
     assert_eq!(state.editor.as_ref().unwrap().cover_path, previous);
     state.change_cover(CoverEdit::RotateRight);
-    wait_job(&mut state);
+    crate::tests::drain_job(&mut state);
     edit_field(&mut state, "title", "Canceled title");
     let draft = state.editor.as_ref().unwrap().cover_path.clone().unwrap();
     assert_eq!(cover::dimensions(&draft).unwrap(), (42, 30));
@@ -262,14 +242,14 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     assert_eq!(e.crop_box.text, "0, 0, 80, 110");
     e.crop_box = TextEdit::new("10, 20, 35, 50");
     state.change_cover(CoverEdit::Crop);
-    wait_job(state);
+    crate::tests::drain_job(state);
     let changes = state.editor.as_ref().unwrap().changes().unwrap();
     assert!(!changes.fields.is_empty());
     assert!(changes.cover.as_ref().is_some_and(Option::is_some));
     assert_eq!(fs::read(&original_cover).unwrap(), original_bytes);
     actions::set_fields(&root, 1, &changes).unwrap();
     state.set_library(Library::open(&root).unwrap());
-    wait_cover(state);
+    crate::tests::wait_cover(state);
     let updated = state.book().unwrap();
     assert_eq!(updated.authors, ["Second, B.", "First, A."]);
     assert_eq!(updated.formats.len(), 2);
@@ -303,11 +283,11 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     let old_preview = state.cover.clone().unwrap();
     check_preview(&old_preview);
     state.change_cover(CoverEdit::RotateRight);
-    wait_job(state);
+    crate::tests::drain_job(state);
     let changes = state.editor.as_ref().unwrap().changes().unwrap();
     actions::set_fields(&root, 1, &changes).unwrap();
     state.set_library(Library::open(&root).unwrap());
-    wait_cover(state);
+    crate::tests::wait_cover(state);
     let refreshed = state.cover.as_ref().unwrap();
     check_preview(refreshed);
     assert_eq!(refreshed.intrinsic_size(), Some([50.0, 35.0]));
@@ -325,7 +305,7 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     assert!(new_cover.exists());
     actions::set_fields(&root, 1, &changes).unwrap();
     state.set_library(Library::open(&root).unwrap());
-    wait_cover(state);
+    crate::tests::wait_cover(state);
     assert!(state.book().unwrap().cover(&root).is_none());
     assert!(!new_cover.exists());
     assert_eq!(state.book().unwrap().authors, ["Second, B.", "First, A."]);
@@ -433,6 +413,7 @@ fn selecting_a_ranked_edition_and_applying_saved_preferences() {
         }
         rt.frame(1. / 60.);
     }
+    assert!(!rt.state.busy, "edition lookup timed out");
     let state = &mut rt.state;
     assert_eq!(
         state.editor.as_ref().unwrap().value("title"),

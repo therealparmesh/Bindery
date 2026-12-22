@@ -71,6 +71,7 @@ jobs:
           KEYCHAIN="$RUNNER_TEMP/bindery-signing.keychain-db"
           KEYCHAIN_PASS=$(openssl rand -base64 32)
           CERT_FILE="$RUNNER_TEMP/cert.p12"
+          trap 'rm -f "$CERT_FILE"' EXIT
           printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$CERT_FILE"
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
@@ -78,7 +79,6 @@ jobs:
           security import "$CERT_FILE" -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
           security list-keychains -d user -s "$KEYCHAIN"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN"
-          rm -f "$CERT_FILE"
 
       - name: Package macOS Bindery.app
         if: matrix.platform == 'macos'

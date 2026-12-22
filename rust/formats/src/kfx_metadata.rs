@@ -703,7 +703,7 @@ pub(crate) fn check_kfx_content(path: &Path) -> Result<(), String> {
         file.seek(SeekFrom::Start(begin))
             .map_err(|e| e.to_string())?;
         let mut en = [0u8; 10];
-        let to_read = (size as usize).min(10);
+        let to_read = size.min(10) as usize;
         if file.read_exact(&mut en[..to_read]).is_err() {
             continue;
         }

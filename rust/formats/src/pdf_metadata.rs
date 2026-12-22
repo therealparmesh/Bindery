@@ -162,14 +162,19 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<()>
         ("tags", "Keywords"),
     ] {
         if let Some(value) = fields.get(key) {
-            if value.trim().is_empty() {
+            let stored = match key {
+                "authors" => crate::edit::join_authors(crate::edit::split_authors(value)),
+                "tags" => value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                _ => value.trim().to_owned(),
+            };
+            if stored.is_empty() {
                 properties.remove(pdf_key.as_bytes());
             } else {
-                let stored = if key == "authors" {
-                    crate::edit::join_authors(crate::edit::split_authors(value))
-                } else {
-                    value.clone()
-                };
                 properties.set(pdf_key, lopdf::text_string(&stored));
             }
             if key == "tags" {

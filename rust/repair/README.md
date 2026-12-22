@@ -5,12 +5,12 @@
 ## Workflow
 
 1. Open **Library tools**, go to **Maintenance & integrity**, and choose **Repair ebook metadata**.
-2. Select a scope: **Current book**, **Selected books**, or **Matching books**.
+2. Select a scope: **Selected book** (or **Current book** / **Checked (N)** when books are checked) or **Matching books**.
 3. Choose a mode:
    - **Merge (default):** Updates verified bibliographic fields while keeping personal tags, comments, ratings, and unrelated identifiers.
-   - **Wipe and rebuild:** Replaces verified bibliographic fields and clears personal tags and comments on verified books. When all stores respond completely, unresolved publisher, date, language, and series fields can also be cleared.
+   - **Wipe and rebuild:** Replaces verified bibliographic fields and clears personal tags, comments, ratings, and unrelated identifiers on verified books. When all stores respond completely, unresolved publisher, date, language, and series fields can also be cleared.
 4. Click **Preview repairs** to review proposed field changes, current vs. suggested covers, and store notes (**Previous book** / **Next book**).
-5. Click **Save** to apply the reviewed changes.
+5. Click **Save N repair(s)** to apply the reviewed changes.
 
 ## Evidence, Covers, and Safety
 
@@ -18,7 +18,7 @@
 - **Multi-store verification:** Cross-checks editions across Google Books, Amazon Kindle, and Barnes & Noble (falling back to a Kindle ASIN when ISBN evidence allows). Ambiguous or conflicting editions are skipped rather than guessed.
 - **Cover selection:** Keeps high-quality matching covers. Among verified candidates with matching artwork, Bindery compares quality, pixel count, and edge detail before using store preference to break ties. Different artwork requires corroboration before suggesting a replacement.
 - **Non-destructive and concurrency-safe:** Original ebook files on disk are never altered. Before saving, Bindery checks that the book has not been modified since the preview was generated and asks for a fresh preview if it changed.
-- **Google Books API key:** Optional. Use **Repair settings** to save, replace, or clear a key (masked during entry and shared with the original plugin's settings file).
+- **Google Books API key:** Optional. Use **Repair settings…** to save, replace, or clear a key (masked during entry and shared with the original plugin's settings file).
 
 ## Testing
 

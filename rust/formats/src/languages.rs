@@ -94,7 +94,7 @@ pub(crate) fn locale(
         }
         m
     });
-    let mut parts = raw.trim().split(['-', '_']);
+    let mut parts = raw.trim().split(['-', '_', '@']);
     let language = canonical(parts.next()?)?;
     let mut script = None;
     let mut country = None;

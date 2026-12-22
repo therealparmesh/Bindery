@@ -395,8 +395,13 @@ fn epub_metadata_roundtrip_updates_fields_and_cover() {
     assert_eq!(meta.authors, vec!["Jane Doe", "John Smith"]);
     assert_eq!(meta.publisher.as_deref(), Some("North Press"));
     assert_eq!(meta.tags, vec!["Fiction", "Sea"]);
+    assert_eq!(meta.languages, vec!["fra"]);
     assert_eq!(meta.series.as_deref(), Some("Harbour Chronicles"));
     assert_eq!(meta.series_index, Some(2.5));
+    assert_eq!(
+        meta.identifiers.get("isbn").map(String::as_str),
+        Some("9780156030304")
+    );
     assert_eq!(meta.cover.as_deref(), Some(art.as_slice()));
 }
 
@@ -422,6 +427,9 @@ fn docx_convert_and_embedded_metadata_roundtrip() {
     let meta = read_metadata(&docx).unwrap();
     assert_eq!(meta.title, "Word Title");
     assert_eq!(meta.authors, vec!["Word Author"]);
+    assert_eq!(meta.publisher.as_deref(), Some("Doc Press"));
+    assert_eq!(meta.tags, vec!["TagA", "TagB"]);
+    assert_eq!(meta.cover.as_deref(), Some(art.as_slice()));
 }
 
 #[test]
@@ -446,6 +454,7 @@ fn kindle_azw3_and_mobi_embedded_metadata_roundtrip() {
         let meta = read_metadata(&book).unwrap();
         assert_eq!(meta.title, "Kindle Edited", "{ext}");
         assert_eq!(meta.authors, vec!["First Author", "Second Author"], "{ext}");
+        assert_eq!(meta.publisher.as_deref(), Some("Kindle Press"), "{ext}");
     }
 }
 
@@ -493,6 +502,7 @@ fn pdf_fb2_rtf_pdb_embedded_metadata_roundtrips() {
     .unwrap();
     let fb2_meta = read_metadata(&fb2).unwrap();
     assert_eq!(fb2_meta.title, "FB2 Title");
+    assert_eq!(fb2_meta.authors, vec!["Ada Lovelace"]);
 
     let rtf = dir.path().join("book.rtf");
     convert(&src, &rtf).unwrap();
@@ -505,6 +515,7 @@ fn pdf_fb2_rtf_pdb_embedded_metadata_roundtrips() {
     .unwrap();
     let rtf_meta = read_metadata(&rtf).unwrap();
     assert_eq!(rtf_meta.title, "RTF Title");
+    assert_eq!(rtf_meta.authors, vec!["RTF Author"]);
 
     let pdb = dir.path().join("book.pdb");
     convert(&src, &pdb).unwrap();
@@ -542,6 +553,8 @@ fn odt_embedded_metadata_roundtrip() {
     let meta = read_metadata(&odt).unwrap();
     assert_eq!(meta.title, "ODT Edited");
     assert_eq!(meta.authors, vec!["Clara Oswald"]);
+    assert_eq!(meta.tags, vec!["One", "Two"]);
+    assert_eq!(meta.languages, vec!["eng"]);
 }
 
 #[test]

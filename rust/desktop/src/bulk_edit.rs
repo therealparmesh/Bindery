@@ -11,7 +11,7 @@ use crate::{
 use bindery_catalogue::bulk::{self, BulkEdit, CoverAction, ReplaceMode, SearchReplace, TitleCase};
 use rune::{El, TextEdit, col, row};
 use rune_kit::{
-    Collapsible, DateField, DateFieldState, Dialog, Divider, Field, NumberField, NumberFieldState,
+    Collapsible, DateFieldState, Dialog, Divider, Field, NumberField, NumberFieldState,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -159,6 +159,7 @@ impl BulkState {
     }
 
     pub(crate) fn close_popovers(&mut self) {
+        self.focused_field = None;
         self.case_select.close();
         self.cover_select.close();
         self.pubdate_field.close_picker();
@@ -450,7 +451,6 @@ impl State {
 
     pub(crate) fn open_bulk_editor(&mut self) {
         self.open_tools();
-        self.protected = Default::default();
         if let Some(lib) = &self.library {
             self.tools.bulk.sync_custom_columns(&lib.custom_columns);
         }
@@ -500,6 +500,9 @@ impl State {
     }
 
     pub(crate) fn apply_bulk_edit(&mut self) {
+        if self.busy {
+            return;
+        }
         let (Some(root), Some((ids, spec, _))) = (self.root(), self.tools.bulk.confirm.take())
         else {
             return;
@@ -773,15 +776,14 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             .build(kit, overlays),
     );
 
-    let mut pubdate_picker = DateField::new(&bulk.pubdate_field)
-        .key("bulk-input-pubdate")
-        .label("Publication date")
-        .width(None)
-        .disabled(!ready || bulk.clear_pubdate)
-        .on_edit(|s: &mut State| &mut s.tools.bulk.pubdate_field);
-    if let Some(today) = theme::local_today_date() {
-        pubdate_picker = pubdate_picker.today(today);
-    }
+    let pubdate_picker = theme::date_field(
+        &bulk.pubdate_field,
+        "bulk-input-pubdate",
+        "Publication date",
+        ready && !bulk.clear_pubdate,
+        |s: &mut State| &mut s.tools.bulk.pubdate_field,
+    )
+    .build(kit, overlays);
     let paired_field = |label: &str, control: El| {
         col()
             .w_full()
@@ -797,7 +799,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             .child(control)
             .grow(1.)
     };
-    let pubdate_col = paired_field("Publication date", pubdate_picker.build(kit, overlays));
+    let pubdate_col = paired_field("Publication date", pubdate_picker);
 
     let mut tab_body = col()
         .key("bulk-tab-basic")
@@ -922,12 +924,9 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 .w_full()
                 .gap(12.)
                 .child(
-                    col()
-                        .w_full()
-                        .min_w(0.)
-                        .gap(4.)
-                        .child(field_label("Start numbering at", p))
-                        .child(
+                    Field::new()
+                        .label("Start numbering at")
+                        .control(
                             NumberField::new(&bulk.series_start)
                                 .label("Start numbering at")
                                 .placeholder("1")
@@ -942,15 +941,14 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                                 .build(kit)
                                 .key("bulk-series-start"),
                         )
-                        .grow(1.),
+                        .build(kit)
+                        .grow(1.)
+                        .min_w(0.),
                 )
                 .child(
-                    col()
-                        .w_full()
-                        .min_w(0.)
-                        .gap(4.)
-                        .child(field_label("Increment by", p))
-                        .child(
+                    Field::new()
+                        .label("Increment by")
+                        .control(
                             NumberField::new(&bulk.series_step)
                                 .label("Increment by")
                                 .placeholder("1")
@@ -965,7 +963,9 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                                 .build(kit)
                                 .key("bulk-series-step"),
                         )
-                        .grow(1.),
+                        .build(kit)
+                        .grow(1.)
+                        .min_w(0.),
                 ),
         );
     }
@@ -1140,12 +1140,11 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 .key("toggle-bulk-clear-fields")
         })
         .child(
-            col()
-                .key("bulk-rating-col")
-                .w_full()
-                .gap(4.)
-                .child(field_label("Rating", p))
-                .child(rating_row),
+            Field::new()
+                .label("Rating")
+                .control(rating_row)
+                .build(kit)
+                .key("bulk-rating-col"),
         )
         .child(
             row()
@@ -1154,17 +1153,12 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 .gap(12.)
                 .flex_wrap()
                 .child(
-                    col()
-                        .gap(4.)
-                        .child(field_label("Change title case", p))
-                        .child(case_row),
+                    Field::new()
+                        .label("Change title case")
+                        .control(case_row)
+                        .build(kit),
                 )
-                .child(
-                    col()
-                        .gap(4.)
-                        .child(field_label("Covers", p))
-                        .child(cover_row),
-                ),
+                .child(Field::new().label("Covers").control(cover_row).build(kit)),
         )
 }
 
@@ -1289,28 +1283,28 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 let date_state = bulk.custom_dates.get(&key).unwrap_or(&s.scratch_date);
                 let k_edit = key.clone();
                 let k_change = key.clone();
-                let mut picker = DateField::new(date_state)
-                    .key(format!("bulk-custom-input-{key}"))
-                    .label(&col_info.name)
-                    .width(None)
-                    .disabled(!ready)
-                    .on_edit(move |s: &mut State| {
-                        s.tools
-                            .bulk
-                            .custom_dates
-                            .entry(k_edit.clone())
-                            .or_insert_with(DateFieldState::empty)
-                    })
+                col_box = col_box.child(
+                    theme::date_field(
+                        date_state,
+                        format!("bulk-custom-input-{key}"),
+                        &col_info.name,
+                        ready,
+                        move |s: &mut State| {
+                            s.tools
+                                .bulk
+                                .custom_dates
+                                .entry(k_edit.clone())
+                                .or_insert_with(DateFieldState::empty)
+                        },
+                    )
                     .on_change(move |s: &mut State, date: Option<rune_kit::DateValue>| {
                         s.tools.bulk.custom_values.insert(
                             k_change.clone(),
                             TextEdit::new(date.map(|d| d.to_string()).unwrap_or_default()),
                         );
-                    });
-                if let Some(today) = theme::local_today_date() {
-                    picker = picker.today(today);
-                }
-                col_box = col_box.child(picker.build(kit, overlays));
+                    })
+                    .build(kit, overlays),
+                );
             } else {
                 let k_acc = key.clone();
                 col_box = col_box.child(text_field(

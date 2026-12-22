@@ -4,7 +4,7 @@ use super::{
     split_identifier_pairs, unique_id, unique_id_avoiding, update_package_prefix, write_dc,
     write_epub2_authors, write_epub3_authors, xml_escape,
 };
-use crate::metadata::{is_series_collection, parse_bare_identifier};
+use crate::metadata::{is_series_collection, node_text, parse_bare_identifier};
 use roxmltree::Node;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -270,8 +270,9 @@ impl<'a> FieldEditor<'a> {
                 if value.is_empty() {
                     return;
                 }
+                let orig_langs: Vec<String> = nodes.iter().map(|n| node_text(*n)).collect();
                 language_codes =
-                    crate::languages::for_opf(nodes.iter().filter_map(|n| n.text()), value);
+                    crate::languages::for_opf(orig_langs.iter().map(String::as_str), value);
                 if language_codes.is_empty() {
                     if !nodes.is_empty() {
                         return;
@@ -424,7 +425,8 @@ impl<'a> FieldEditor<'a> {
             n.tag_name().namespace() == Some(DC)
                 && n.tag_name().name().eq_ignore_ascii_case("identifier")
         }) {
-            let text = node.text().unwrap_or("").trim();
+            let text = node_text(node);
+            let text = text.as_str();
             let urn = text
                 .get(..4)
                 .filter(|s| s.eq_ignore_ascii_case("urn:"))

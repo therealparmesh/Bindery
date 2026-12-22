@@ -14,7 +14,7 @@ type SendJob = Box<dyn FnOnce() -> Result<Update> + Send>;
 pub(crate) struct AfterConversion {
     generation: Option<u64>,
     mounted_folder: Option<PathBuf>,
-    mtp: bool,
+    mtp_generation: Option<u64>,
     xteink: Option<String>,
     persisted_auto_convert: bool,
     send: SendJob,
@@ -44,7 +44,10 @@ fn run_conversion(mut prompt: Prompt, persist_always: bool) -> Result<Update> {
     } else {
         for item in prompt.offers {
             if let Err(e) = item.offer.attach(&prompt.root, item.id) {
-                failures.push(format!("{}: {e}", item.title));
+                failures.push(format!(
+                    "{}: {e}",
+                    crate::book_error_label(item.id, &item.title)
+                ));
             }
         }
         if failures.len() == total {
@@ -54,11 +57,7 @@ fn run_conversion(mut prompt: Prompt, persist_always: bool) -> Result<Update> {
             ));
         }
     }
-    if persist_always {
-        bindery_devices::conversion::set_auto_confirm(true).map_err(|e| e.to_string())?;
-        prompt.after.persisted_auto_convert = true;
-    }
-    let warning = (!failures.is_empty()).then(|| {
+    let mut warning = (!failures.is_empty()).then(|| {
         format!(
             "Converted {} of {}; {} failed ({}).",
             total - failures.len(),
@@ -67,6 +66,18 @@ fn run_conversion(mut prompt: Prompt, persist_always: bool) -> Result<Update> {
             failures.join("; ")
         )
     });
+    if persist_always {
+        match bindery_devices::conversion::set_auto_confirm(true) {
+            Ok(()) => prompt.after.persisted_auto_convert = true,
+            Err(e) => {
+                let note = format!("Could not save auto-convert preference: {e}.");
+                warning = Some(match warning {
+                    Some(prev) => format!("{prev} {note}"),
+                    None => note,
+                });
+            }
+        }
+    }
     Ok(Update::DeviceConverted(
         Library::open(&prompt.root)?,
         prompt.after,
@@ -81,7 +92,8 @@ impl State {
             mounted_folder: matches!(target, SendTarget::Mounted)
                 .then(|| self.devices.folder.clone())
                 .flatten(),
-            mtp: matches!(target, SendTarget::Mtp),
+            mtp_generation: matches!(target, SendTarget::Mtp)
+                .then_some(self.devices.mtp.generation()),
             xteink: matches!(target, SendTarget::Xteink)
                 .then(|| self.devices.xteink.connected_label())
                 .flatten(),
@@ -188,8 +200,8 @@ impl State {
         self.load_device_settings();
         if !self.devices.visible {
             self.close_tools();
-            self.protected = Default::default();
             self.devices.visible = true;
+            self.focused_inputs.clear();
             self.set_info("Format conversion is required before sending to this reader.");
         } else {
             self.clear_message();
@@ -214,7 +226,9 @@ impl State {
             .mounted_folder
             .as_ref()
             .is_none_or(|dir| self.devices.folder.as_ref() == Some(dir));
-        let mtp_ok = !job.mtp || self.devices.mtp.is_connected();
+        let mtp_ok = job
+            .mtp_generation
+            .is_none_or(|g| self.devices.mtp.is_connected() && self.devices.mtp.generation() == g);
         let xteink_ok = job
             .xteink
             .as_ref()
@@ -240,7 +254,11 @@ impl State {
             }
             return;
         }
+        let prev_startup = self.devices.startup_library.replace(library.root.clone());
         self.set_library(library);
+        if prev_startup.is_none() {
+            self.devices.startup_library = None;
+        }
         if self.current_reader(&job) {
             let label = warning.as_deref().unwrap_or("Sending converted book…");
             let send: SendJob = if let Some(w) = warning.clone() {
@@ -260,6 +278,10 @@ impl State {
                     Ok(Update::Xteink(mut resp)) => {
                         resp.prepend_warning(&w);
                         Ok(Update::Xteink(resp))
+                    }
+                    Ok(Update::Mtp(mut resp)) => {
+                        resp.prepend_warning(&w);
+                        Ok(Update::Mtp(resp))
                     }
                     Ok(other) => Ok(other),
                     Err(e) => Err(prepend_warning(&w, &e)),
@@ -451,7 +473,7 @@ mod tests {
         let job = AfterConversion {
             generation: None,
             mounted_folder: Some(volume),
-            mtp: false,
+            mtp_generation: None,
             xteink: None,
             persisted_auto_convert: false,
             send: Box::new(|| panic!("send closure must not run after folder disconnect")),
@@ -478,7 +500,7 @@ mod tests {
         let job = AfterConversion {
             generation: None,
             mounted_folder: Some(volume),
-            mtp: false,
+            mtp_generation: None,
             xteink: None,
             persisted_auto_convert: false,
             send: Box::new(move || {

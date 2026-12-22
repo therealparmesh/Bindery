@@ -59,6 +59,8 @@ fn pdf_date_to_iso(raw: &str) -> Option<String> {
                 &digits[12..14],
                 &digits[14..],
             )
+        } else if digits.len() >= 12 && digits.as_bytes()[8..12].iter().all(u8::is_ascii_digit) {
+            (&digits[8..10], &digits[10..12], "00", &digits[12..])
         } else {
             ("00", "00", "00", &digits[8..])
         };
@@ -760,7 +762,10 @@ impl<'a> LuaParser<'a> {
                 }
             }
             _ => {
-                self.pos += 1;
+                self.pos += self.src[self.pos..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
                 Some(LuaValue::Nil)
             }
         }
@@ -1361,6 +1366,18 @@ return {
             parsed[1]["target"]["selector"][0]
                 .get("conformsTo")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn lua_parser_handles_stray_multibyte_utf8_and_pdf_date_without_seconds() {
+        // Unexpected multi-byte UTF-8 outside strings/comments must never panic.
+        let malformed = "return { — «bad» [\"annotations\"] = { [1] = { [\"datetime\"] = \"2026-04-02 10:00:00\", [\"text\"] = \"Ok\" } } }";
+        let _ = parse_koreader_lua(malformed);
+        assert!(parse_koreader_lua("—").is_empty());
+        assert_eq!(
+            pdf_date_to_iso("D:202604011230+02'00'").as_deref(),
+            Some("2026-04-01T12:30:00+02:00")
         );
     }
 }

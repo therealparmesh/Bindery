@@ -2,7 +2,7 @@
 mod google;
 mod retailers;
 mod settings;
-use crate::http::public_web_url;
+use crate::http::{host_matches, public_web_url};
 pub use crate::metadata::{normalize_isbn, usable_google_cover};
 use serde::Serialize;
 pub use settings::{google_key_configured, set_google_key};
@@ -62,11 +62,9 @@ fn trusted(url: &Url) -> bool {
     ];
     url.scheme() == "https"
         && public_web_url(url)
-        && url.domain().is_some_and(|h| {
-            DOMAINS
-                .iter()
-                .any(|d| h == *d || h.strip_suffix(d).is_some_and(|s| s.ends_with('.')))
-        })
+        && url
+            .domain()
+            .is_some_and(|h| DOMAINS.iter().any(|d| host_matches(h, d)))
 }
 fn language(s: &str) -> String {
     crate::canonical_language(s, &['-', '_'])

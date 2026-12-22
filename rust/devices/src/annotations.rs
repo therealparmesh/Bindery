@@ -476,9 +476,11 @@ pub fn import_from_mounted(
             !any_candidate
         };
         let matched = if let Some(uuid) = &ann.book_uuid {
-            lib.books
-                .iter()
-                .find(|b| b.extra.get("uuid").is_some_and(|ids| ids.contains(uuid)))
+            lib.books.iter().find(|b| {
+                b.extra
+                    .get("uuid")
+                    .is_some_and(|ids| ids.iter().any(|id| id.eq_ignore_ascii_case(uuid)))
+            })
         } else {
             lib.books
                 .iter()

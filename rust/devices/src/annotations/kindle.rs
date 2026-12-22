@@ -289,7 +289,10 @@ impl Report {
     pub(super) fn save(self, root: &Path, lib: &Library) -> catalogue::Result<()> {
         // Fuzzy annotation matches aren't sufficient to replace a library file.
         let mut matches = lib.books.iter().filter(|b| match &self.book.uuid {
-            Some(uuid) => b.extra.get("uuid").is_some_and(|ids| ids.contains(uuid)),
+            Some(uuid) => b
+                .extra
+                .get("uuid")
+                .is_some_and(|ids| ids.iter().any(|id| id.eq_ignore_ascii_case(uuid))),
             None => b.title == self.book.title && b.authors == self.book.authors,
         });
         let Some(book) = matches.next() else {

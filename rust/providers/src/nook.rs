@@ -1,5 +1,5 @@
 //! Read metadata and cover from a selected Barnes & Noble NOOK ebook product URL.
-use crate::http::{FetchError, Providers, public_web_url};
+use crate::http::{FetchError, Providers, host_matches, public_web_url};
 use crate::listings::{parse_page, sel, text};
 use serde_json::Value;
 use url::Url;
@@ -72,9 +72,9 @@ pub(crate) fn image(base: &Url, value: &Value) -> Option<Url> {
             && public_web_url(&url)
             && url.domain().is_some_and(|d| {
                 d == "cdn.shopify.com"
-                    || ["barnesandnoble.com", "bn.com"].iter().any(|host| {
-                        d == *host || d.strip_suffix(host).is_some_and(|s| s.ends_with('.'))
-                    })
+                    || ["barnesandnoble.com", "bn.com"]
+                        .iter()
+                        .any(|host| host_matches(d, host))
             }))
         .then_some(url)
     })
@@ -108,12 +108,21 @@ fn edition(
             let mut metadata = crate::BookMetadata::default();
             metadata.insert("title", title.into());
             metadata.insert("authors", author);
+            fn extract<'a>(v: &'a Value, source: &str) -> Option<&'a str> {
+                v.as_str().or_else(|| {
+                    (source == "publisher")
+                        .then(|| v["name"].as_str())
+                        .flatten()
+                })
+            }
             for (key, source) in [
                 ("publisher", "publisher"),
                 ("pubdate", "datePublished"),
                 ("comments", "description"),
             ] {
-                if let Some(value) = edition[source].as_str().or_else(|| group[source].as_str()) {
+                if let Some(value) =
+                    extract(&edition[source], source).or_else(|| extract(&group[source], source))
+                {
                     metadata.insert(key, value.into())
                 }
             }

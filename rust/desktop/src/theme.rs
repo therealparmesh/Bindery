@@ -7,9 +7,10 @@ use rune::{
     tok::{TextStyle, type_},
 };
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonMetrics, ButtonVariant, BySize, CheckboxColors, ControlSize,
-    DateValue, Divider, FieldMetrics, Kit, Loader, PaletteFocus, PaletteSeed, ScrollBar,
-    SegmentedControl, SegmentedMetrics, StateColors, Switch, TextArea, TextAreaMetrics, TextInput,
+    Badge, BadgeVariant, Button, ButtonMetrics, ButtonVariant, BySize, Callout, CalloutMetrics,
+    CheckboxColors, ControlSize, DateField, DateFieldState, DateValue, Divider, FieldMetrics, Kit,
+    Loader, PaletteFocus, PaletteSeed, ScrollBar, SegmentedControl, SegmentedLook,
+    SegmentedMetrics, StateColors, Switch, TextArea, TextAreaMetrics, TextInput, Toolbar,
 };
 use std::sync::OnceLock;
 
@@ -256,7 +257,20 @@ fn build_kit(dark: bool, high_contrast: bool) -> Kit {
         inset: 3.0,
         gap: 2.0,
     });
+    base.metrics.segmented_look = Some(SegmentedLook {
+        track_border_width: 1.0,
+        track_border_color: p.outline_variant,
+        flat: true,
+        ..SegmentedLook::kit(&base)
+    });
+    base.metrics.callout = Some(CalloutMetrics {
+        padding_x: 14.0,
+        padding_y: 9.0,
+        radius: 10.0,
+        ..CalloutMetrics::kit(&base)
+    });
     base.metrics.disclosure_header_height = Some(30.0);
+    base = base.with_fill_fields(true);
 
     if high_contrast {
         base.increased_contrast()
@@ -322,6 +336,15 @@ pub fn muted(value: impl Into<String>, p: Palette) -> El {
         .wrap()
 }
 
+/// Format a book's author list with the standard `"Unknown author"` fallback.
+pub(crate) fn display_authors(authors: &[String]) -> String {
+    if authors.is_empty() {
+        "Unknown author".to_owned()
+    } else {
+        authors.join(" & ")
+    }
+}
+
 /// Format a count with proper singular/plural noun.
 pub(crate) fn plural(n: usize, singular: &str, plural_word: &str) -> String {
     format!("{n} {}", if n == 1 { singular } else { plural_word })
@@ -340,13 +363,22 @@ pub fn key_slug(raw: &str) -> String {
     if out.is_empty() { "item".into() } else { out }
 }
 
-/// Edge-to-edge native desktop top bar with subtle hairline bottom divider.
+/// Edge-to-edge native desktop top bar backed by [`rune_kit::Toolbar`] with a hairline divider.
+pub fn top_bar_toolbar(toolbar: Toolbar, p: Palette) -> El {
+    let k = kit_ref(p);
+    col()
+        .w_full()
+        .fill(p.surface_container_low)
+        .child(toolbar.label("Page actions").build(k))
+        .child(Divider::horizontal().build(k))
+}
+
+/// Edge-to-edge native desktop top bar for custom multi-item rows with a hairline bottom divider.
 pub fn top_bar(content: El, p: Palette) -> El {
     col()
         .w_full()
         .fill(p.surface_container_low)
         .child(
-            // Kit Toolbar centers its middle slot at intrinsic width. Page actions span both edges.
             content
                 .key("toolbar")
                 .role("toolbar")
@@ -409,9 +441,9 @@ pub fn badge(label: impl Into<String>, tone: BadgeTone, p: Palette) -> El {
         BadgeTone::Subtle => badge.variant(BadgeVariant::Subtle),
         BadgeTone::Accent => badge.variant(BadgeVariant::Accent),
         BadgeTone::Primary => badge.colors(p.primary_container, p.on_primary_container, None),
-        BadgeTone::Success => badge.colors(p.success_container, p.on_success_container, None),
-        BadgeTone::Error => badge.colors(p.error_container, p.on_error_container, None),
-        BadgeTone::Tertiary => badge.colors(p.tertiary_container, p.on_tertiary_container, None),
+        BadgeTone::Success => badge.variant(BadgeVariant::Success),
+        BadgeTone::Error => badge.variant(BadgeVariant::Danger),
+        BadgeTone::Tertiary => badge.variant(BadgeVariant::Warning),
     };
     styled.build(kit_ref(p))
 }
@@ -438,16 +470,10 @@ pub(crate) fn metadata_list(rows: Vec<(String, String)>, p: Palette) -> El {
 }
 
 pub(crate) fn confirmation(message: String, cancel: El, confirm: El, p: Palette) -> El {
-    rune_kit::Callout::danger()
-        .child(
-            text(message)
-                .font(type_::BODY)
-                .color(p.on_error_container)
-                .wrap()
-                .w_full()
-                .min_w(0.)
-                .wrap_anywhere(),
-        )
+    Callout::danger()
+        .description(message)
+        .description_color(p.on_error_container)
+        .wrap_anywhere()
         .action(cancel)
         .action(confirm)
         .build(kit_ref(p))
@@ -455,16 +481,10 @@ pub(crate) fn confirmation(message: String, cancel: El, confirm: El, p: Palette)
 }
 
 pub(crate) fn reader_warning(message: &str, p: Palette) -> El {
-    rune_kit::Callout::warning()
-        .child(
-            text(message)
-                .font(type_::BODY)
-                .color(p.on_tertiary_container)
-                .wrap()
-                .w_full()
-                .min_w(0.)
-                .wrap_anywhere(),
-        )
+    Callout::warning()
+        .description(message)
+        .description_color(p.on_tertiary_container)
+        .wrap_anywhere()
         .build(kit_ref(p))
 }
 
@@ -479,13 +499,16 @@ pub fn card(p: Palette) -> El {
 }
 
 pub fn elevated_card(p: Palette) -> El {
-    col()
-        .padding(18.)
-        .gap(10.)
-        .radius(16.)
-        .fill(p.surface_container)
-        .border(1., p.outline_variant)
-        .shadow(2., 8., p.shadow)
+    let k = kit_ref(p);
+    k.elevate(
+        col()
+            .padding(18.)
+            .gap(10.)
+            .radius(16.)
+            .fill(p.surface_container)
+            .border(1., p.outline_variant),
+        &k.elevation.raised,
+    )
 }
 
 /// Borderless tonal inset panel for nested sub-blocks inside a card or sidebar.
@@ -684,6 +707,25 @@ pub fn local_today_date() -> Option<DateValue> {
     parse_date_value(&bindery_catalogue::local_today())
 }
 
+/// Pre-configured [`rune_kit::DateField`] builder with local today highlight.
+pub fn date_field(
+    state: &DateFieldState,
+    key: impl Into<String>,
+    label: impl Into<String>,
+    enabled: bool,
+    on_edit: impl Fn(&mut State) -> &mut DateFieldState + 'static,
+) -> DateField {
+    let mut field = DateField::new(state)
+        .key(key)
+        .label(label)
+        .disabled(!enabled)
+        .on_edit(on_edit);
+    if let Some(today) = local_today_date() {
+        field = field.today(today);
+    }
+    field
+}
+
 struct SegmentedSpec<'a> {
     key: String,
     label: String,
@@ -714,11 +756,7 @@ fn segmented_choice(
             ctrl = ctrl.segment_state(i, rune_kit::State::Disabled);
         }
     }
-    ctrl.build(kit_ref(spec.p))
-        .clip_rounded(10.)
-        .border(1., spec.p.outline_variant)
-        .max_w_full()
-        .key(spec.key)
+    ctrl.build(kit_ref(spec.p)).max_w_full().key(spec.key)
 }
 
 /// Exclusive segmented choice control backed directly by [`rune_kit::SegmentedControl`].
@@ -820,7 +858,6 @@ pub fn text_input_control(
     on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
 ) -> TextInput {
     let mut input = TextInput::new(edit)
-        .width(None)
         .text_style(type_::BODY)
         .caret_color(p.primary)
         .label(label)
@@ -831,6 +868,26 @@ pub fn text_input_control(
     }
     if edit.is_secure() {
         input = input.secure();
+    }
+    input
+}
+
+/// Search/filter input backed by [`rune_kit::TextInput`] with `InputMode::Search`, search glyph,
+/// and a clear button whenever non-empty and enabled.
+pub fn search_input_control(
+    edit: &TextEdit,
+    label: impl Into<String>,
+    placeholder: &str,
+    p: Palette,
+    enabled: bool,
+    on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
+    on_clear: impl Fn(&mut State, &mut Tx) + 'static,
+) -> TextInput {
+    let mut input = text_input_control(edit, label, placeholder, p, enabled, on_edit)
+        .input_mode(rune::InputMode::Search)
+        .leading_icon(kit_ref(p).glyph.search);
+    if !edit.text.is_empty() && enabled {
+        input = input.clear_button().on_action(on_clear);
     }
     input
 }
@@ -853,7 +910,8 @@ pub fn text_field(
         .key(key)
 }
 
-/// Multi-line Outlined Text Area with OS spellcheck enabled for prose (descriptions, notes).
+/// Multi-line Outlined Text Area with OS spellcheck, Return-as-newline, and internal scroll bar
+/// for prose fields (descriptions, notes).
 pub fn prose_field(
     edit: &TextEdit,
     key: impl Into<String>,
@@ -865,8 +923,9 @@ pub fn prose_field(
     let key = key.into();
     let focus_key = key.clone();
     let area = TextArea::new(edit)
-        .width(None)
-        .rows(3)
+        .auto_grow(3, 8)
+        .scroll_bar(true)
+        .return_inserts_newline(true)
         .caret_color(p.primary)
         .label(label)
         .spellcheck(true)
@@ -890,30 +949,28 @@ pub enum StatusLevel {
 pub fn status_banner(message: &str, level: StatusLevel, busy: bool, p: Palette) -> El {
     let k = kit_ref(p);
     let (mut banner, fg) = if busy {
-        (rune_kit::Callout::info(), p.on_primary_container)
+        (Callout::info(), p.on_primary_container)
     } else {
         match level {
-            StatusLevel::Error => (rune_kit::Callout::danger(), p.on_error_container),
-            StatusLevel::Success => (rune_kit::Callout::success(), p.on_success_container),
-            StatusLevel::Info => (rune_kit::Callout::neutral(), p.on_surface),
+            StatusLevel::Error => (Callout::danger(), p.on_error_container),
+            StatusLevel::Success => (Callout::success(), p.on_success_container),
+            StatusLevel::Info => (Callout::neutral(), p.on_surface),
         }
     };
     if busy {
         banner = banner.leading(Loader::new().size(15.).color(fg).build(k));
     } else {
-        banner = banner.hide_icon().trailing(
-            rune_kit::IconButton::new(k.glyph.close)
-                .variant(rune_kit::IconButtonVariant::Ghost)
-                .side(28.)
-                .label("Dismiss message")
-                .skin_with(move |skin| skin.icon(fg).hover(fg.alpha(0.14)))
-                .on_press(|s: &mut State| s.clear_message())
-                .build(k)
-                .key("status-dismiss"),
-        );
+        banner = banner
+            .hide_icon()
+            .on_close(|s: &mut State| s.clear_message());
     }
+    let role = if !busy && level == StatusLevel::Error {
+        "alert"
+    } else {
+        "status"
+    };
     banner
-        .role("status")
+        .role(role)
         .child(
             col()
                 .key("status-message")
@@ -937,9 +994,6 @@ pub fn status_banner(message: &str, level: StatusLevel, busy: bool, p: Palette) 
         .key("status")
         .center_y()
         .max_h(88.)
-        .px(14.)
-        .py(9.)
-        .radius(10.)
 }
 
 /// WCAG 2.1 relative contrast ratio between two Rune linear-sRGB colors.

@@ -162,13 +162,24 @@ pub(crate) fn attr<'a>(n: Node<'a, 'a>, name: &str) -> Option<&'a str> {
         .or_else(|| n.attribute(name))
 }
 
-fn value(node: Node<'_, '_>) -> String {
+pub(crate) fn node_text(node: Node<'_, '_>) -> String {
     node.descendants()
         .filter(Node::is_text)
         .filter_map(|n| n.text())
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+pub(crate) fn metadata_root<'a>(doc: &'a Document<'a>) -> Option<Node<'a, 'a>> {
+    let root = doc.root_element();
+    root.children()
+        .find(|n| n.tag_name().name() == "metadata")
+        .or_else(|| {
+            root.children()
+                .find(|n| n.tag_name().name() == "dc-metadata")
+        })
+        .or_else(|| (root.tag_name().name() == "metadata").then_some(root))
 }
 
 pub(crate) fn refined<'a>(
@@ -183,7 +194,7 @@ pub(crate) fn refined<'a>(
             n.attribute("property") == Some(property)
                 && n.attribute("refines").and_then(|v| v.strip_prefix('#')) == Some(id)
         })
-        .map(value)
+        .map(node_text)
 }
 
 fn refinement_target<'a>(node: Node<'a, '_>) -> Option<&'a str> {
@@ -217,7 +228,7 @@ fn marc_role(refinement: Node<'_, '_>, role: &str, writing: bool) -> bool {
     // schemes must identify MARC relators, including explicitly declared aliases.
     const MARC: &str = "http://id.loc.gov/vocabulary/";
     static PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(\S+): \s*(\S+)").expect("EPUB prefix declaration")
+        regex::Regex::new(r"(\S+):\s+(\S+)").expect("EPUB prefix declaration")
     });
     // set_authors restores the reserved MARC prefix before testing existing creators.
     if writing && prefix == "marc" {
@@ -339,9 +350,11 @@ fn collect_epub3_authors(metadata: Node<'_, '_>) -> Vec<Epub3AuthorRow> {
         .children()
         .filter(|n| n.has_tag_name((DC, "creator")))
     {
-        let Some(name) = n.text().map(str::trim).filter(|s| !s.is_empty()) else {
+        let raw_name = node_text(n);
+        if raw_name.is_empty() {
             continue;
-        };
+        }
+        let name = raw_name.as_str();
         let props = n
             .attribute("id")
             .and_then(|id| by_id.get(id))
@@ -508,7 +521,7 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                 || n.parent()
                     .is_some_and(|p| matches!(p.tag_name().name(), "dc-metadata" | "x-metadata")))
     }) {
-        let val = value(n);
+        let val = node_text(n);
         if n.tag_name().namespace() == Some(DC) && !val.is_empty() {
             match n.tag_name().name().to_ascii_lowercase().as_str() {
                 "title" => {
@@ -822,19 +835,7 @@ fn epub(path: &Path) -> Result<BookMetadata, String> {
     let path = archive_package(&mut archive, extz, fmt == "oebzip")?;
     let package = xml(&mut archive, &path)?;
     let doc = parse_xml_dtd(&package).map_err(|e| e.to_string())?;
-    let node = doc
-        .root_element()
-        .children()
-        .find(|n| n.tag_name().name() == "metadata")
-        .or_else(|| {
-            doc.root_element()
-                .children()
-                .find(|n| n.tag_name().name() == "dc-metadata")
-        })
-        .or_else(|| {
-            (doc.root_element().tag_name().name() == "metadata").then(|| doc.root_element())
-        })
-        .ok_or("Missing EPUB metadata")?;
+    let node = metadata_root(&doc).ok_or("Missing EPUB metadata")?;
     let mut data = opf_metadata(node);
     data.cover = cover_resource(&mut archive, &doc, &path)
         .or_else(|| extz.then(|| extz_art(&doc, &path)).flatten())
@@ -919,9 +920,11 @@ fn read_opf_metadata(path: &Path) -> Result<BookMetadata, String> {
         .and_then(read_opf_text)
         .map_err(|e| e.to_string())?;
     let doc = parse_xml_dtd(&source).map_err(|e| e.to_string())?;
-    let node = doc
-        .descendants()
-        .find(|n| n.tag_name().name() == "metadata")
+    let node = metadata_root(&doc)
+        .or_else(|| {
+            doc.descendants()
+                .find(|n| n.tag_name().name() == "metadata")
+        })
         .ok_or("Missing OPF metadata")?;
     let mut data = opf_metadata(node);
     let directory = crate::destination_parent(path)

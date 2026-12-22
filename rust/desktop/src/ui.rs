@@ -4,13 +4,14 @@ use crate::{
 };
 use rune::{Cx, El, ScrollSpec, col, el, row, text, tok::TextStyle};
 use rune_kit::{
-    Card, Checkbox, ControlSize, Divider, IconButton, IconButtonVariant, Keybind, ScrollBar, glyphs,
+    Callout, Checkbox, ControlSize, Divider, IconButton, IconButtonVariant, Keybind, Link,
+    LinkVariant, ScrollBar, glyphs,
 };
 
 pub(crate) use crate::theme::{
     BadgeTone, badge, button, card, danger_button, elevated_card, field_label, filled_button,
-    heading, headline, muted, section, segmented_control, segmented_tabs, text_field,
-    text_input_control, title_sm, tonal_button, top_bar,
+    heading, headline, muted, section, segmented_control, segmented_tabs, text_field, title_sm,
+    tonal_button, top_bar,
 };
 use crate::theme::{display, status_banner, surface_card};
 
@@ -62,10 +63,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else if in_library && let Some(editor) = &s.editor {
         (crate::metadata::view(s, editor, p, &mut overlays), false)
     } else {
-        (
-            window(s, p, cx.window_size(), &mut overlays),
-            in_library && !s.protected.visible,
-        )
+        (window(s, p, cx.window_size(), &mut overlays), in_library)
     };
     mount_overlays(s, cx, p, allow_preview, base, overlays)
 }
@@ -113,11 +111,7 @@ fn navigation_bar(s: &State, p: Palette, width: f32) -> El {
         .child(navigation_tabs(s, p));
 
     // Keep the library identity and its actions together when the toolbar runs out of room.
-    let second_row = width < 1120.
-        && s.library.is_some()
-        && !s.tools_visible
-        && !s.devices.visible
-        && !s.protected.visible;
+    let second_row = width < 1120. && s.library.is_some() && !s.tools_visible && !s.devices.visible;
     let bar = if second_row {
         bar.child(el().grow(1.))
     } else {
@@ -216,7 +210,6 @@ fn navigation_tabs(s: &State, p: Palette) -> El {
         ready,
         |s, idx, _| {
             s.focused_inputs.clear();
-            s.protected = Default::default();
             match idx {
                 0 => {
                     s.close_tools();
@@ -267,7 +260,7 @@ fn library_controls(mut bar: El, s: &State, p: Palette, compact: bool, stacked: 
             identity = identity.pl(4.);
         }
         bar = bar.child(identity.key("header-library-identity"));
-        if !s.tools_visible && !s.devices.visible && !s.protected.visible {
+        if !s.tools_visible && !s.devices.visible {
             bar = bar
                 .child(filled_button(
                     "add",
@@ -298,9 +291,7 @@ fn library_controls(mut bar: El, s: &State, p: Palette, compact: bool, stacked: 
 fn open_import_menu(_: &mut State, tx: &mut rune::Tx) {
     let menu = rune::PopupMenu::new()
         .item(rune::PopupItem::new("add-folder", "Add books from folder…"))
-        .item(rune::PopupItem::new("add-empty", "Add empty book"))
-        .separator()
-        .item(rune::PopupItem::new("purchased", "Import purchased books…"));
+        .item(rune::PopupItem::new("add-empty", "Add empty book"));
     tx.popup_menu(
         menu,
         "import-more",
@@ -311,7 +302,6 @@ fn open_import_menu(_: &mut State, tx: &mut rune::Tx) {
             match picked {
                 Some("add-folder") => State::choose_book_folder(tx),
                 Some("add-empty") => s.add_empty_book(),
-                Some("purchased") => s.open_protected(),
                 _ => {}
             }
         },
@@ -342,6 +332,9 @@ fn switch_library(s: &mut State, tx: &mut rune::Tx) {
         menu,
         "open",
         move |s: &mut State, picked, tx: &mut rune::Tx| {
+            if s.busy {
+                return;
+            }
             let Some(id) = picked else { return };
             if id == "browse" {
                 State::open(tx, false);
@@ -372,8 +365,6 @@ fn workspace(s: &State, p: Palette, width: f32, height: f32, overlays: &mut Vec<
         pane("pane-tools", crate::tools::view(s, p, overlays))
     } else if s.devices.visible {
         pane("pane-devices", crate::device::view(s, p, width, overlays))
-    } else if s.protected.visible && s.library.is_some() {
-        pane("pane-protected", crate::protected::view(s, p))
     } else if let Some(lib) = &s.library {
         library_pane(s, lib, p, height, overlays)
     } else {
@@ -432,7 +423,14 @@ fn library_pane(
     if !s.selected_books.is_empty() {
         pane = pane.child(catalogue_bulk_bar(s, lib, p, height, overlays));
     }
-    pane = pane.child(row().w_full().grow(1.).min_h(0.).child(split_body));
+    pane = pane.child(
+        row()
+            .key("library-body")
+            .w_full()
+            .grow(1.)
+            .min_h(0.)
+            .child(split_body),
+    );
     if s.drop_hover_library {
         pane = pane.border(2., p.primary);
     }
@@ -510,6 +508,7 @@ fn welcome(s: &State, p: Palette) -> El {
     }
     card_body = card_body.child(
         text("Compatible with existing Calibre libraries.")
+            .key("welcome-calibre-note")
             .font(TextStyle::new(12., 430.))
             .color(p.on_surface_variant)
             .align(rune::Align::Center),
@@ -578,7 +577,6 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     if s.busy
         || s.tools_visible
         || s.devices.visible
-        || s.protected.visible
         || s.annotations.is_some()
         || s.editor.is_some()
         || s.full_text.is_some()
@@ -599,21 +597,22 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
             a.confirm = false;
             return true;
         }
-        if s.confirming_removal
-            || s.bulk_panel.is_some()
-            || s.conversion_visible
-            || s.saved_searches_open
-            || s.format_change.is_some()
-            || s.attachments.is_some()
-        {
-            s.confirming_removal = false;
+        let details_inline = s.details_visible
+            && (s.confirming_removal
+                || s.conversion_visible
+                || s.format_change.is_some()
+                || s.attachments.is_some());
+        if details_inline || s.bulk_panel.is_some() || s.saved_searches_open {
+            if s.details_visible {
+                s.confirming_removal = false;
+                s.conversion_visible = false;
+                s.convert_target_combo.close();
+                s.format_change = None;
+                s.attachments = None;
+            }
             s.bulk_panel = None;
             s.bulk_convert_combo.close();
-            s.conversion_visible = false;
-            s.convert_target_combo.close();
             s.saved_searches_open = false;
-            s.format_change = None;
-            s.attachments = None;
             return true;
         }
         return false;
@@ -691,53 +690,87 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     }
 }
 
+fn shortcut_keycaps(spec: &str) -> Vec<String> {
+    spec.parse::<rune::Shortcut>()
+        .map(|sc| sc.keycaps())
+        .unwrap_or_else(|_| vec![spec.to_owned()])
+}
+
 fn mount_shortcuts_dialog(p: Palette, kit: &rune_kit::Kit, overlays: &mut Vec<El>) {
-    type ShortcutGroup<'a> = (&'a str, &'a [(&'a [&'a str], &'a str)]);
-    let modifier = if cfg!(target_os = "macos") {
-        "Cmd"
-    } else {
-        "Ctrl"
-    };
+    enum ShortcutKeys<'a> {
+        Spec(&'a str),
+        Caps(&'a [&'a str]),
+    }
+    type ShortcutGroup<'a> = (&'a str, &'a [(ShortcutKeys<'a>, &'a str)]);
+    let mod_cap = shortcut_keycaps("mod+a")
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "Ctrl".to_owned());
+    let shift_cap = shortcut_keycaps("shift+a")
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "Shift".to_owned());
     let groups: &[ShortcutGroup<'_>] = &[
         (
             "Library",
             &[
-                (&[modifier, "O"], "Open library"),
-                (&[modifier, "Shift", "N"], "Create library"),
-                (&[modifier, "I"], "Add books to library"),
-                (&[modifier, "R"], "Refresh library"),
-                (&[modifier, ","], "Open preferences"),
-                (&[modifier, "/"], "Toggle keyboard shortcuts"),
+                (ShortcutKeys::Spec("mod+o"), "Open library"),
+                (ShortcutKeys::Spec("mod+shift+n"), "Create library"),
+                (ShortcutKeys::Spec("mod+i"), "Add books to library"),
+                (ShortcutKeys::Spec("mod+r"), "Refresh library"),
+                (ShortcutKeys::Spec("mod+comma"), "Open preferences"),
+                (ShortcutKeys::Spec("mod+slash"), "Toggle keyboard shortcuts"),
             ],
         ),
         (
             "Navigation and view",
             &[
-                (&["↑", "↓"], "Move book selection"),
-                (&["/"], "Focus library search"),
-                (&[modifier, "F"], "Focus library search"),
-                (&[modifier, "Shift", "F"], "Find in book text"),
-                (&[modifier, "Shift", "T"], "Toggle tag browser"),
-                (&[modifier, "Shift", "G"], "Toggle cover grid"),
-                (&[modifier, "Shift", "D"], "Toggle book details"),
-                (&["Double-click"], "Open book in default reader app"),
-                (&["Right-click"], "Open book or category context menu"),
-                (&["Esc"], "Close open dialog, menu, or panel"),
+                (ShortcutKeys::Caps(&["↑", "↓"]), "Move book selection"),
+                (ShortcutKeys::Caps(&["/"]), "Focus library search"),
+                (ShortcutKeys::Spec("mod+f"), "Focus library search"),
+                (ShortcutKeys::Spec("mod+shift+f"), "Find in book text"),
+                (ShortcutKeys::Spec("mod+shift+t"), "Toggle tag browser"),
+                (ShortcutKeys::Spec("mod+shift+g"), "Toggle cover grid"),
+                (ShortcutKeys::Spec("mod+shift+d"), "Toggle book details"),
+                (
+                    ShortcutKeys::Caps(&["Double-click"]),
+                    "Open book in default reader app",
+                ),
+                (
+                    ShortcutKeys::Caps(&["Right-click"]),
+                    "Open book or category context menu",
+                ),
+                (
+                    ShortcutKeys::Caps(&["Esc"]),
+                    "Close open dialog, menu, or panel",
+                ),
             ],
         ),
         (
             "Editing",
             &[
-                (&["E"], "Edit metadata for the selected book or books"),
-                (&["V"], "Open selected book"),
-                (&["C"], "Show or hide conversion options"),
-                (&["O"], "Show book folder on disk"),
-                (&["M"], "Merge selected books (2+)"),
-                (&["Delete"], "Remove selected books"),
-                (&[modifier, "A"], "Select all matching books"),
-                (&["Shift", "Click"], "Select range of books"),
-                (&[modifier, "Click"], "Toggle book selection"),
-                (&[modifier, "S"], "Save metadata changes"),
+                (
+                    ShortcutKeys::Caps(&["E"]),
+                    "Edit metadata for the selected book or books",
+                ),
+                (ShortcutKeys::Caps(&["V"]), "Open selected book"),
+                (
+                    ShortcutKeys::Caps(&["C"]),
+                    "Show or hide conversion options",
+                ),
+                (ShortcutKeys::Caps(&["O"]), "Show book folder on disk"),
+                (ShortcutKeys::Caps(&["M"]), "Merge selected books (2+)"),
+                (ShortcutKeys::Caps(&["Delete"]), "Remove selected books"),
+                (ShortcutKeys::Spec("mod+a"), "Select all matching books"),
+                (
+                    ShortcutKeys::Caps(&["__SHIFT__", "Click"]),
+                    "Select range of books",
+                ),
+                (
+                    ShortcutKeys::Caps(&["__MOD__", "Click"]),
+                    "Toggle book selection",
+                ),
+                (ShortcutKeys::Spec("mod+s"), "Save metadata changes"),
             ],
         ),
     ];
@@ -748,12 +781,24 @@ fn mount_shortcuts_dialog(p: Palette, kit: &rune_kit::Kit, overlays: &mut Vec<El
         }
         rows = rows.child(section(group_title, p));
         for (keys, desc) in *entries {
+            let caps_owned: Vec<String> = match keys {
+                ShortcutKeys::Spec(spec) => shortcut_keycaps(spec),
+                ShortcutKeys::Caps(list) => list
+                    .iter()
+                    .map(|&c| match c {
+                        "__MOD__" => mod_cap.clone(),
+                        "__SHIFT__" => shift_cap.clone(),
+                        other => other.to_owned(),
+                    })
+                    .collect(),
+            };
+            let cap_refs: Vec<&str> = caps_owned.iter().map(String::as_str).collect();
             rows = rows.child(
                 row()
                     .w_full()
                     .center_y()
                     .gap(12.)
-                    .child(row().w(156.).child(Keybind::new(keys).build(kit)))
+                    .child(row().w(156.).child(Keybind::new(&cap_refs).build(kit)))
                     .child(muted(*desc, p).grow(1.)),
             );
         }
@@ -783,11 +828,7 @@ fn mount_cover_preview(
     let (win_w, win_h) = cx.window_size();
     let window = [win_w, win_h];
     let reduced_motion = cx.is_reduced_motion();
-    let authors = if book.authors.is_empty() {
-        "Unknown author".to_owned()
-    } else {
-        book.authors.join(" & ")
-    };
+    let authors = theme::display_authors(&book.authors);
     overlays.push(
         rune_kit::scrim("cover-lightbox-scrim", |s: &mut State| {
             s.cover_lightbox = false
@@ -966,6 +1007,9 @@ fn tag_browser_section(
                         let f_pick = f_ctx.clone();
                         let v_pick = v_ctx.clone();
                         tx.popup_menu(menu, press, move |s: &mut State, picked, _| {
+                            if s.busy {
+                                return;
+                            }
                             let Some(id) = picked else { return };
                             match id {
                                 "include" => {
@@ -1072,15 +1116,15 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
             },
         ));
 
-    let filter_box = text_input_control(
+    let filter_box = theme::search_input_control(
         &s.tag_browser_filter,
         "Filter categories",
         "Filter categories…",
         p,
         !s.busy,
         |s: &mut State| &mut s.tag_browser_filter,
+        |s: &mut State, _| s.tag_browser_filter.replace_text(""),
     )
-    .leading_icon(kit.glyph.search)
     .on_focus_change(|s: &mut State, focused, _| s.set_input_focus("tb-filter", focused))
     .build(kit)
     .key("tb-filter");
@@ -1203,6 +1247,9 @@ fn open_columns_menu(s: &State, anchor: impl Into<rune::PopupAnchor>, tx: &mut r
         }
     }
     tx.popup_menu(menu, anchor, |s: &mut State, picked, _| {
+        if s.busy {
+            return;
+        }
         if let Some(key) = picked {
             s.toggle_list_column(key);
         }
@@ -1374,6 +1421,9 @@ fn open_book_context_menu(id: i64, s: &mut State, press: rune::PointerPress, tx:
         menu,
         press,
         move |s: &mut State, picked, tx: &mut rune::Tx| {
+            if s.busy {
+                return;
+            }
             let Some(action) = picked else { return };
             match action {
                 "view" => s.view_book(tx),
@@ -1436,11 +1486,7 @@ fn book_grid_card(s: &State, i: usize, p: Palette) -> El {
                     .align(rune::Align::Center),
             )
     };
-    let author_line = if book.authors.is_empty() {
-        "Unknown author".to_owned()
-    } else {
-        book.authors.join(" & ")
-    };
+    let author_line = theme::display_authors(&book.authors);
     let mut content = col()
         .w_full()
         .h_full()
@@ -1597,11 +1643,7 @@ fn book_cell(s: &State, i: usize, col_id: &str, p: Palette) -> rune_kit::Cell {
                 .key(format!("select-book-{id}")),
         ),
         "title" => {
-            let author_line = if book.authors.is_empty() {
-                "Unknown author".to_string()
-            } else {
-                book.authors.join(" & ")
-            };
+            let author_line = theme::display_authors(&book.authors);
             let mut title_block = col()
                 .w_full()
                 .min_w(0.)
@@ -1846,24 +1888,24 @@ fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
 
 fn catalogue_search(s: &State, p: Palette) -> El {
     let kit = theme::kit_ref(p);
-    let mut search_input = text_input_control(
+    theme::search_input_control(
         &s.query,
         "Filter books",
         "Search title, author, tag, series, or format…",
         p,
         !s.busy,
         |s: &mut State| &mut s.query,
-    )
-    .leading_icon(kit.glyph.search)
-    .on_focus_change(|s: &mut State, focused, _| s.set_input_focus("search", focused))
-    .on_change(|s: &mut State, _| s.filter());
-    if !s.query.text.is_empty() && !s.busy {
-        search_input = search_input.clear_button().on_action(|s: &mut State, _| {
+        |s: &mut State, _| {
             s.query.replace_text("");
             s.filter();
-        });
-    }
-    search_input.build(kit).key("search").grow(1.).min_w(200.)
+        },
+    )
+    .on_focus_change(|s: &mut State, focused, _| s.set_input_focus("search", focused))
+    .on_change(|s: &mut State, _| s.filter())
+    .build(kit)
+    .key("search")
+    .grow(1.)
+    .min_w(200.)
 }
 
 fn catalogue_sort(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
@@ -1975,6 +2017,7 @@ fn catalogue_filter_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &
         ));
     }
     let research_group = row()
+        .key("catalogue-research-group")
         .center_y()
         .gap(8.)
         .child(
@@ -1993,6 +2036,7 @@ fn catalogue_filter_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &
                 .key("open-annotations"),
         );
     let mut view_group = row()
+        .key("catalogue-view-group")
         .center_y()
         .gap(8.)
         .flex_wrap()
@@ -2055,7 +2099,7 @@ fn catalogue_bulk_bar(
         None => false,
     };
     if height >= 680. || !active_panel {
-        bulk_bar = bulk_bar.child(bulk_actions(s, p));
+        bulk_bar = bulk_bar.child(bulk_actions(s, p).key("bulk-actions-row"));
     }
     match s.bulk_panel {
         Some(BulkPanel::Merge) if s.selected_books.len() >= 2 => {
@@ -2112,7 +2156,6 @@ fn open_bulk_more_menu(s: &mut State, tx: &mut rune::Tx) {
 
 fn open_devices_for_bulk_selection(s: &mut State) {
     s.close_tools();
-    s.protected = Default::default();
     if s.selected_books.len() == 1
         && let Some(&id) = s.selected_books.iter().next()
         && s.selected != Some(id)
@@ -2192,16 +2235,14 @@ fn merge_confirmation(s: &State, lib: &crate::Library, p: Palette) -> El {
         .and_then(|tid| lib.books.iter().find(|b| b.id == tid))
         .map(|b| b.title.as_str())
         .unwrap_or("target book");
-    Card::new()
-        .accent(p.primary)
-        .title(
-            format!("Merge {}?", theme::plural(n, "book", "books")),
-            Some(&glyphs::INFO),
-        )
+    Callout::info()
+        .title(format!("Merge {}?", theme::plural(n, "book", "books")))
         .description(format!(
             "Merge {} into “{target_title}”?",
             theme::plural(n, "selected book", "selected books")
         ))
+        .description_color(p.on_primary_container)
+        .wrap_anywhere()
         .action(button("bulk-merge-cancel", "Cancel", p, !s.busy, |s, _| {
             s.bulk_panel = None
         }))
@@ -2220,8 +2261,6 @@ fn merge_confirmation(s: &State, lib: &crate::Library, p: Palette) -> El {
             |s, _| s.merge_selected_books(true),
         ))
         .build(theme::kit_ref(p))
-        .fill(p.surface_container)
-        .border(1., p.primary.alpha(0.45))
         .key("bulk-confirm-merge")
 }
 
@@ -2285,16 +2324,14 @@ fn bulk_conversion(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
 
 fn removal_confirmation(s: &State, p: Palette) -> El {
     let n = s.selected_books.len();
-    Card::new()
-        .accent(p.error)
-        .title(
-            format!("Remove {}?", theme::plural(n, "book", "books")),
-            Some(&glyphs::WARNING),
-        )
+    Callout::danger()
+        .title(format!("Remove {}?", theme::plural(n, "book", "books")))
         .description(format!(
             "Move {} to library trash?",
             theme::plural(n, "selected book", "selected books")
         ))
+        .description_color(p.on_error_container)
+        .wrap_anywhere()
         .action(button(
             "bulk-confirm-remove-no",
             "Cancel",
@@ -2314,8 +2351,6 @@ fn removal_confirmation(s: &State, p: Palette) -> El {
             |s, _| s.bulk_remove_selected(),
         ))
         .build(theme::kit_ref(p))
-        .fill(p.surface_container)
-        .border(1., p.error.alpha(0.45))
         .key("bulk-confirm-remove")
 }
 
@@ -2603,6 +2638,7 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
         .shadow(2., 8., p.shadow)
     } else {
         col()
+            .key("cover-placeholder")
             .w(88.)
             .h(132.)
             .radius(8.)
@@ -2617,20 +2653,26 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
             )
     };
 
-    let mut hero_meta = col().grow(1.).min_w(0.).items_start().gap(4.).child(
-        text(&book.title)
-            .font(TextStyle::new(17.5, 650.))
-            .color(p.on_surface)
-            .wrap()
-            .min_w(0.)
-            .wrap_anywhere(),
-    );
+    let mut hero_meta = col()
+        .key("detail-hero-meta")
+        .grow(1.)
+        .min_w(0.)
+        .items_start()
+        .gap(4.)
+        .child(
+            text(&book.title)
+                .font(TextStyle::new(17.5, 650.))
+                .color(p.on_surface)
+                .wrap()
+                .min_w(0.)
+                .wrap_anywhere(),
+        );
 
     let mut meta_links = col()
         .key("detail-meta-links")
         .w_full()
         .items_start()
-        .gap(0.);
+        .gap(2.);
     if book.authors.is_empty() {
         meta_links = meta_links.child(muted("Unknown author", p).key("detail-author-empty"));
     } else {
@@ -2638,16 +2680,21 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
         for (i, author) in book.authors.iter().enumerate() {
             let a = author.clone();
             authors_row = authors_row.child(
-                crate::theme::value_button(author)
-                    .variant(rune_kit::ButtonVariant::GhostMuted)
-                    .disabled(s.busy)
-                    .on_press(move |s: &mut State| s.filter_by_field("authors", &a))
+                Link::new(author)
+                    .variant(LinkVariant::Muted)
+                    .control_size(ControlSize::Small)
+                    .truncate()
+                    .help(author)
+                    .a11y_label(format!("Filter by author {author}"))
+                    .aria_disabled(s.busy)
+                    .on_press(move |s: &mut State| {
+                        if !s.busy {
+                            s.filter_by_field("authors", &a);
+                        }
+                    })
                     .build(kit)
-                    .h(22.)
-                    .px(0.)
                     .max_w_full()
-                    .key(format!("detail-author-{i}"))
-                    .label(format!("Filter by author {author}")),
+                    .key(format!("detail-author-{i}")),
             );
         }
         meta_links = meta_links.child(authors_row);
@@ -2657,16 +2704,21 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
         let sr = series_raw.clone();
         meta_links = meta_links.child(
             row().key("detail-series-row").w_full().child(
-                crate::theme::value_button(series_label)
-                    .variant(rune_kit::ButtonVariant::Ghost)
-                    .disabled(s.busy)
-                    .on_press(move |s: &mut State| s.filter_by_field("series", &sr))
+                Link::new(&series_label)
+                    .variant(LinkVariant::Accent)
+                    .control_size(ControlSize::Small)
+                    .truncate()
+                    .help(&series_label)
+                    .a11y_label(format!("Filter by series {series_raw}"))
+                    .aria_disabled(s.busy)
+                    .on_press(move |s: &mut State| {
+                        if !s.busy {
+                            s.filter_by_field("series", &sr);
+                        }
+                    })
                     .build(kit)
-                    .h(22.)
-                    .px(0.)
                     .max_w_full()
-                    .key("detail-series")
-                    .label(format!("Filter by series {series_raw}")),
+                    .key("detail-series"),
             ),
         );
     }
@@ -2674,16 +2726,21 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
         let pn = pub_name.clone();
         meta_links = meta_links.child(
             row().key("detail-publisher-row").w_full().child(
-                crate::theme::value_button(pub_name)
-                    .variant(rune_kit::ButtonVariant::GhostMuted)
-                    .disabled(s.busy)
-                    .on_press(move |s: &mut State| s.filter_by_field("publisher", &pn))
+                Link::new(pub_name)
+                    .variant(LinkVariant::Muted)
+                    .control_size(ControlSize::Small)
+                    .truncate()
+                    .help(pub_name)
+                    .a11y_label(format!("Filter by publisher {pub_name}"))
+                    .aria_disabled(s.busy)
+                    .on_press(move |s: &mut State| {
+                        if !s.busy {
+                            s.filter_by_field("publisher", &pn);
+                        }
+                    })
                     .build(kit)
-                    .h(22.)
-                    .px(0.)
                     .max_w_full()
-                    .key("detail-publisher")
-                    .label(format!("Filter by publisher {pub_name}")),
+                    .key("detail-publisher"),
             ),
         );
     }
@@ -2808,7 +2865,7 @@ fn details_metadata_section(
         .child(Divider::horizontal().build(kit).opacity(0.5))
         .child(section("Book details", p));
     if !info_rows.is_empty() {
-        meta_box = meta_box.child(theme::metadata_list(info_rows, p));
+        meta_box = meta_box.child(theme::metadata_list(info_rows, p).key("detail-meta-list"));
     }
     if let Some(text_body) = desc {
         let char_count = text_body.chars().count();
@@ -2821,6 +2878,7 @@ fn details_metadata_section(
         };
         meta_box = meta_box.child(
             text(shown)
+                .key("detail-description")
                 .font(TextStyle::new(12.5, 430.))
                 .color(p.on_surface_variant)
                 .wrap()
@@ -2857,8 +2915,11 @@ fn details_formats_section(
 ) -> Vec<El> {
     let kit = theme::kit_ref(p);
     let mut items = vec![
-        Divider::horizontal().build(kit).opacity(0.5),
-        section("Formats & conversion", p),
+        Divider::horizontal()
+            .build(kit)
+            .opacity(0.5)
+            .key("detail-formats-divider"),
+        section("Formats & conversion", p).key("detail-formats-section"),
     ];
     if !book.formats.is_empty() {
         let fmt_idx = s.format.min(book.formats.len().saturating_sub(1));
@@ -3268,7 +3329,12 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
     panel = panel
         .children(details_formats_section(s, book, p, overlays))
         .children(details_files_section(s, book, p))
-        .child(Divider::horizontal().build(kit).opacity(0.5));
+        .child(
+            Divider::horizontal()
+                .build(kit)
+                .opacity(0.5)
+                .key("detail-remove-divider"),
+        );
     panel = if s.confirming_removal {
         panel.child(
             theme::confirmation(

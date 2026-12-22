@@ -4,14 +4,14 @@ use rusqlite::{Connection, OptionalExtension, params, types::Value as Sql};
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
-pub struct Column {
+pub(crate) struct Column {
     pub(crate) id: i64,
-    pub key: String,
-    pub name: String,
-    pub kind: String,
+    pub(crate) key: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
     pub(crate) multiple: bool,
     pub(crate) normalized: bool,
-    pub editable: bool,
+    pub(crate) editable: bool,
     stored_editable: bool,
     pub(crate) display: Value,
 }
@@ -65,7 +65,7 @@ impl Column {
             ", "
         }
     }
-    pub fn text(&self, value: &Value) -> String {
+    pub(crate) fn text(&self, value: &Value) -> String {
         let is_names = self.display["is_names"] == true;
         match value {
             Value::Array(v) => {
@@ -483,6 +483,27 @@ pub fn delete(root: &std::path::Path, label: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn series_index_metadata(key: &str) -> Value {
+    json!({
+        "table": null,
+        "column": null,
+        "datatype": "float",
+        "is_multiple": {},
+        "kind": "field",
+        "name": "",
+        "search_terms": [key],
+        "label": key.trim_start_matches('#'),
+        "colnum": null,
+        "display": {},
+        "is_custom": false,
+        "is_category": false,
+        "link_column": null,
+        "category_sort": null,
+        "is_editable": false,
+        "is_csp": false,
+    })
+}
+
 /// Encode stored custom fields using calibre's device field-metadata and JsonCodec layouts.
 /// A schema describes column separators; a book also carries its value and series position.
 pub fn device_fields(
@@ -539,7 +560,9 @@ pub fn device_fields(
             }
             if c.kind == "series" {
                 let key = format!("{}_index", c.key);
-                fields.insert(key.clone(),json!({"table":null,"column":null,"datatype":"float","is_multiple":{},"kind":"field","name":"","search_terms":[key],"label":key.trim_start_matches('#'),"colnum":null,"display":{},"is_custom":false,"is_category":false,"link_column":null,"category_sort":null,"is_editable":false,"is_csp":false,"rec_index":at+1}));
+                let mut idx_meta = series_index_metadata(&key);
+                idx_meta["rec_index"] = json!(at + 1);
+                fields.insert(key, idx_meta);
             }
         }
         fields.insert(c.key, entry);

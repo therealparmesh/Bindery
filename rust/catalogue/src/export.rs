@@ -222,13 +222,15 @@ pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<St
                 .iter()
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
-                .join(match key {
-                    "authors" => " & ",
-                    "tags" => ", ",
-                    _ if custom_def.is_some_and(|d| d["display"]["is_names"] == true) => " & ",
-                    _ if key.starts_with('#') => ", ",
-                    _ => ",",
-                }),
+                .join(
+                    if custom_def.is_some_and(|d| d["display"]["is_names"] == true) {
+                        " & "
+                    } else if key.starts_with('#') {
+                        ", "
+                    } else {
+                        ","
+                    },
+                ),
             Value::Number(n) => n.as_f64().map(|v| v.to_string()).unwrap_or_default(),
             Value::Bool(b) => if *b { "yes" } else { "no" }.to_owned(),
             _ => text.to_owned(),

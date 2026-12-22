@@ -127,7 +127,7 @@ fn inspect_book(
     Ok(())
 }
 pub fn library(root: &Path) -> Result<Report> {
-    let library = Library::open(root).map_err(std::io::Error::other)?;
+    let library = Library::open(root)?;
     let by_id: BTreeMap<_, _> = library.books.iter().map(|b| (b.id, b)).collect();
     let sensitive = !same_file::is_same_file(root.join("metadata.db"), root.join("METADATA.DB"))
         .unwrap_or(false);

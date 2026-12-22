@@ -2,14 +2,11 @@
 use crate::{
     State, Update,
     theme::{self, Palette},
-    ui::{
-        BadgeTone, badge, button, card, filled_button, headline, muted, text_input_control,
-        title_sm, top_bar,
-    },
+    ui::{BadgeTone, badge, button, card, filled_button, headline, muted, title_sm},
 };
 use bindery_catalogue::full_text::Results;
 use rune::{El, ScrollSpec, TextEdit, col, row};
-use rune_kit::ScrollBar;
+use rune_kit::{ScrollBar, Toolbar};
 
 pub struct Pane {
     query: TextEdit,
@@ -59,12 +56,9 @@ impl State {
 
 pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
     let ready = !s.busy;
-    let bar = row()
-        .w_full()
-        .center_y()
-        .gap(8.)
-        .child(headline("Find in book text", p).grow(1.))
-        .child(button(
+    let bar = Toolbar::new()
+        .leading(headline("Find in book text", p))
+        .trailing(button(
             "book-text-close",
             "Back to library",
             p,
@@ -83,13 +77,13 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         .min_h(0.)
         .gap(14.)
         .child(
-            card(p).padding(16.).child(
+            card(p).key("full-text-search-card").padding(16.).child(
                 row()
                     .w_full()
                     .center_y()
                     .gap(8.)
                     .child(
-                        text_input_control(
+                        theme::search_input_control(
                             &pane.query,
                             "Words or phrase",
                             "Search inside all books (use quotes for an exact phrase)…",
@@ -102,8 +96,14 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                                     &mut s.scratch_edit
                                 }
                             },
+                            |s: &mut State, _| {
+                                if let Some(p) = s.full_text.as_mut() {
+                                    p.query.replace_text("");
+                                    p.result = None;
+                                    p.page = 0;
+                                }
+                            },
                         )
-                        .leading_icon(theme::kit_ref(p).glyph.search)
                         .on_submit(|s: &mut State, _| s.find_book_text())
                         .build(theme::kit_ref(p))
                         .key("book-text-query")
@@ -135,17 +135,24 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
 
     if let Some(results) = &pane.result {
         let n = results.hits.len();
-        let mut status_row = row().center_y().gap(8.).child(badge(
-            theme::plural(n, "match", "matches"),
-            BadgeTone::Neutral,
-            p,
-        ));
-        if results.unreadable > 0 {
-            status_row = status_row.child(badge(
-                format!("{} unreadable", results.unreadable),
-                BadgeTone::Subtle,
+        let mut status_row = row()
+            .key("full-text-status-row")
+            .center_y()
+            .gap(8.)
+            .child(badge(
+                theme::plural(n, "match", "matches"),
+                BadgeTone::Neutral,
                 p,
             ));
+        if results.unreadable > 0 {
+            status_row = status_row.child(
+                badge(
+                    format!("{} unreadable", results.unreadable),
+                    BadgeTone::Subtle,
+                    p,
+                )
+                .key("full-text-unreadable"),
+            );
         }
         content = content.child(status_row);
         let mut list_inner = col().w_full().gap(8.).shrink_by(0.);
@@ -158,22 +165,11 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                 .map(|b| b.title.as_str())
                 .unwrap_or("Untitled book");
             let snippet = hit.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
-            let content = col()
-                .w_full()
-                .gap(6.)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(8.)
-                        .child(title_sm(title, p).min_w(0.).truncate().grow(1.))
-                        .child(badge(&hit.format, BadgeTone::Subtle, p)),
-                )
-                .child(muted(&snippet, p).min_w(0.).wrap_anywhere());
             list_inner = list_inner.child(
                 rune_kit::ListRow::new(title)
                     .key(format!("text-hit-{id}-{}", hit.format))
-                    .title_with(move |_, _| content)
+                    .description(snippet)
+                    .trailing_accessory(badge(&hit.format, BadgeTone::Subtle, p))
                     .disabled(!ready)
                     .on_press(move |s: &mut State| {
                         if !s.busy {
@@ -181,8 +177,6 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                         }
                     })
                     .build(theme::kit_ref(p))
-                    .role("button")
-                    .description(format!("{} — {snippet}", hit.format))
                     .padding(14.)
                     .radius(12.)
                     .fill(p.surface_container_low)
@@ -197,6 +191,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             };
             list_inner = list_inner.child(
                 col()
+                    .key("full-text-no-hits")
                     .w_full()
                     .center()
                     .py(36.)
@@ -220,6 +215,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             let total_pages = n.div_ceil(25);
             content = content.child(
                 row()
+                    .key("full-text-pager")
                     .center_y()
                     .gap(8.)
                     .child(button(
@@ -250,6 +246,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
     } else if !s.busy {
         content = content.child(
             col()
+                .key("full-text-empty-prompt")
                 .w_full()
                 .grow(1.)
                 .center()
@@ -271,18 +268,13 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         .fill(p.surface)
         .w_full()
         .h_full()
-        .key_layer(|s: &mut State, k, _| {
-            if s.busy || s.shortcuts_open || s.popup_menu.is_some() {
-                return false;
-            }
-            if crate::ui::is_plain_escape(k) {
+        .on_escape(|s: &mut State, _| {
+            if !s.busy {
                 s.full_text = None;
                 s.focused_inputs.clear();
-                return true;
             }
-            false
         })
-        .child(top_bar(bar, p))
+        .child(theme::top_bar_toolbar(bar, p))
         .child(
             row()
                 .w_full()

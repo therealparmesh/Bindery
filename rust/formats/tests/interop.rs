@@ -1,4 +1,5 @@
 use bindery_formats::{convert, read_metadata};
+use image::GenericImageView;
 use std::{
     collections::BTreeMap,
     fs,
@@ -99,11 +100,9 @@ fn cover_contains_rendered_title_and_author() {
         changed_author.view(100, 1010, 1000, 180).to_image()
     );
 }
-use image::GenericImageView;
 
 #[test]
 fn embedded_edits_retain_unrelated_members_and_the_unique_identifier() {
-    use std::collections::BTreeMap;
     fn members(path: &Path) -> BTreeMap<String, Vec<u8>> {
         let mut zip = ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
         (0..zip.len())

@@ -549,10 +549,7 @@ pub fn edit_for_library(
         .all(|c| matches!(c,Component::Normal(n) if !n.to_string_lossy().starts_with('.')))
         || path.starts_with("koboExtStorage/")
         || path.contains('\\')
-        || !volume
-            .join(rel)
-            .canonicalize()
-            .is_ok_and(|p| p.starts_with(&volume) && p.is_file())
+        || !folder::verify_no_symlinks_within(&volume, &volume.join(rel)).is_ok_and(|p| p.is_file())
     {
         return Err(
             "Select a sideloaded book on the reader. Store titles and system files are protected."
@@ -1175,5 +1172,30 @@ mod tests {
         .unwrap();
         assert!(create);
         assert_eq!(shelves, BTreeSet::from(["Reference".to_string()]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_rejects_internal_symlink_book_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Kobo");
+        fs::create_dir_all(root.join(".kobo")).unwrap();
+        fs::write(root.join("real.epub"), b"epub").unwrap();
+        std::os::unix::fs::symlink(root.join("real.epub"), root.join("link.epub")).unwrap();
+        let profile = crate::DRIVERS
+            .iter()
+            .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
+            .unwrap();
+        assert!(
+            edit(
+                &root,
+                profile,
+                Storage::Main,
+                "link.epub",
+                "Favorites",
+                Action::CreateAndAdd,
+            )
+            .is_err()
+        );
     }
 }

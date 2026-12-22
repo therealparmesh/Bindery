@@ -1,5 +1,6 @@
 //! Embeds `assets/icon.ico` as the Windows executable icon resource (`RT_ICON` / `RT_GROUP_ICON`)
 //! without external build-dependencies or `rc.exe`.
+#![forbid(unsafe_code)]
 
 use std::{env, fs, path::PathBuf};
 

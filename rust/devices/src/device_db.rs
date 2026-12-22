@@ -33,12 +33,8 @@ pub(crate) fn local(path: &str) -> bool {
 }
 
 fn connection(root: &Path, path: &str) -> io::Result<Connection> {
-    let path = root.join(path).canonicalize()?;
-    if !path.starts_with(root) {
-        return Err(io::Error::other(
-            "Reader database is outside the mounted storage",
-        ));
-    }
+    let path = crate::folder::verify_no_symlinks_within(root, &root.join(path))
+        .map_err(|_| io::Error::other("Reader database is outside the mounted storage"))?;
     crate::folder::open_sqlite(
         &path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -157,7 +153,8 @@ pub(crate) fn kobo(
 }
 
 pub(crate) fn sony_books(root: &Path) -> io::Result<(Vec<DeviceBook>, i64)> {
-    let (mut books, offset) = sony(root, &connection(root, "Sony_Reader/database/books.db")?)
+    let root = root.canonicalize()?;
+    let (mut books, offset) = sony(&root, &connection(&root, "Sony_Reader/database/books.db")?)
         .map_err(io::Error::other)?;
     books.sort_by(|a, b| a.path.cmp(&b.path));
     Ok((books, offset))

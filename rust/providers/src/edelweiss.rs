@@ -1,7 +1,7 @@
 //! Edelweiss direct-SKU metadata. Upstream disables its keyword route because it returns unrelated books.
 use crate::{
     BookMetadata, Lookup, Providers,
-    http::FetchError,
+    http::{FetchError, public_web_url},
     listings::{parse_page, sel, text},
     metadata::isbn,
 };
@@ -28,6 +28,8 @@ fn normalize_edelweiss_date(raw: &str) -> Option<String> {
     if trimmed.len() == 7
         && trimmed.is_ascii()
         && trimmed.as_bytes()[4] == b'-'
+        && trimmed[..4].bytes().all(|b| b.is_ascii_digit())
+        && trimmed[5..7].bytes().all(|b| b.is_ascii_digit())
         && let Ok(y) = trimmed[..4].parse::<i32>()
         && let Ok(m) = trimmed[5..7].parse::<u32>()
         && (1000..=9999).contains(&y)
@@ -125,7 +127,7 @@ impl Providers {
                 ("blockView", "1"),
             ])
             .finish();
-        let bytes = self.request(url, Some(&body))?;
+        let bytes = self.request(url.clone(), Some(&body))?;
         let page = parse_page(&bytes, "Edelweiss")?;
         let Some(row) = page
             .select(&sel("div[data-priority]"))
@@ -173,6 +175,7 @@ impl Providers {
             value("[class*=pev_categories]")
                 .split('/')
                 .map(|s| s.trim().trim_start_matches('&').trim())
+                .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(", "),
         );
@@ -191,7 +194,8 @@ impl Providers {
         let cover = row
             .select(&sel("img[src]"))
             .find_map(|e| e.attr("src"))
-            .and_then(|s| Url::parse(s.split('?').next()?).ok())
+            .and_then(|s| url.join(s.split('?').next()?).ok())
+            .filter(public_web_url)
             .map(|s| s.to_string())
             .unwrap_or_default();
         self.remember_cover("Edelweiss", sku, isbns.first(), &cover)?;
@@ -210,6 +214,7 @@ impl Providers {
                         .select(&sel("[id]"))
                         .find(|e| e.attr("id") == Some(&format!("desc_{sku}{key}-content")))
                         .map(text)
+                        .filter(|s| !s.is_empty())
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
@@ -265,6 +270,7 @@ mod tests {
             normalize_edelweiss_date("2024-05-14T00:00:00Z").as_deref(),
             Some("2024-05-14")
         );
+        assert_eq!(normalize_edelweiss_date("2024-+5"), None);
         assert_eq!(normalize_edelweiss_date("TBD"), None);
         assert_eq!(normalize_edelweiss_date(""), None);
     }
