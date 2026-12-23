@@ -1326,9 +1326,10 @@ impl State {
         let connection = w.connection.clone();
         let accepted = formats.clone();
         let send = move || {
-            let book = TransferBook::from_wireless_library(&root, id, &formats)
-                .map_err(|e| e.to_string())?;
             if metadata_only {
+                let book = TransferBook::from_wireless_library(&root, id, &formats)
+                    .or_else(|_| TransferBook::from_wireless_metadata(&root, id))
+                    .map_err(|e| e.to_string())?;
                 connection
                     .update_metadata(book)
                     .map_err(|e| e.to_string())?;
@@ -1337,6 +1338,8 @@ impl State {
                     crate::theme::StatusLevel::Success,
                 ));
             }
+            let book = TransferBook::from_wireless_library(&root, id, &formats)
+                .map_err(|e| e.to_string())?;
             connection.send(book).map_err(|e| e.to_string())?;
             Ok(Update::Notice(
                 "Sent book to wireless reader.".into(),
@@ -1387,7 +1390,10 @@ impl State {
                     let count = batch.len();
                     match connection.send_batch(batch) {
                         Ok(()) => sent = count,
-                        Err(e) => errors.push(e.to_string()),
+                        Err(e) => {
+                            sent = bindery_devices::wireless::partial_sent(&e);
+                            errors.push(e.to_string());
+                        }
                     }
                 }
                 let (msg, level) = if errors.is_empty() {
@@ -1608,12 +1614,14 @@ fn wireless_card(s: &State, p: Palette) -> El {
                     |s, _| s.send_selected_wireless(),
                 ));
             }
+            let can_sync_wireless =
+                can_send_book || (!s.busy && s.book().is_some_and(|b| d.book_on_device(b)));
             actions = actions
                 .child(tonal_button(
                     "wireless-update-metadata",
                     "Sync book details",
                     p,
-                    can_send_book,
+                    can_sync_wireless,
                     |s, _| s.send_wireless(true),
                 ))
                 .child(button(
@@ -1789,7 +1797,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
         } else {
             active = active.child(
                 muted(
-                    "Waiting for a wireless reader (such as KOReader or XTEINK X4 Pro) to connect…",
+                    "Waiting for a wireless reader (KOReader, Calibre Companion, CrossPoint, XTEINK X4 Pro, etc.) to connect…",
                     p,
                 )
                 .key("wireless-waiting"),

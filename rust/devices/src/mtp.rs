@@ -200,11 +200,15 @@ fn device_flags(vendor: u16, product: u16) -> u32 {
         .map_or(0, |i| KNOWN.flags[i])
 }
 
+pub(crate) fn is_known_mtp_device(vendor: u16, product: u16) -> bool {
+    KNOWN.ids.binary_search(&(vendor, product)).is_ok()
+}
+
 fn devices() -> io::Result<impl Iterator<Item = mtp_rs::MtpDeviceInfo>> {
     Ok(MtpDevice::list_devices_with_known(&KNOWN.ids)
         .map_err(io::Error::other)?
         .into_iter()
-        .filter(|d| cfg!(windows) || d.vendor_id != 0x05ac))
+        .filter(|d| d.vendor_id != 0x05ac))
 }
 
 pub fn readers() -> io::Result<Vec<ReaderInfo>> {
@@ -482,10 +486,18 @@ impl Reader {
                                         | ".bindery-cover-index"
                                 )));
                     }
+                    if r.filename.starts_with("._") {
+                        return false;
+                    }
                     Path::new(&r.filename)
                         .extension()
                         .and_then(|e| e.to_str())
-                        .is_some_and(|e| EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+                        .is_some_and(|e| {
+                            !["mbp", "tan", "rar", "zip", "xml"]
+                                .iter()
+                                .any(|skip| e.eq_ignore_ascii_case(skip))
+                                && EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x))
+                        })
                 })
                 .map(|r| Entry {
                     id: r.handle.0,
@@ -599,6 +611,39 @@ impl Reader {
                 .delete(found.handle)
                 .await
                 .map_err(io::Error::other)?;
+            // Prune now-empty parent subdirectories created by send templates,
+            // stopping before storage roots and top-level device folders.
+            let protected_roots = [
+                "documents",
+                "kindle",
+                "books",
+                "nook",
+                "document",
+                "ebooks",
+                "my books",
+                ".notebooks",
+                "system",
+                "amazon-cover-bug",
+            ];
+            for depth in (0..folders.len()).rev() {
+                let (folder_id, ref folder_name) = folders[depth];
+                if depth == 0
+                    && protected_roots
+                        .iter()
+                        .any(|r| folder_name.eq_ignore_ascii_case(r))
+                {
+                    break;
+                }
+                let Ok(children) = storage.list_objects(Some(ObjectHandle(folder_id))).await else {
+                    break;
+                };
+                if !children.is_empty() {
+                    break;
+                }
+                if storage.delete(ObjectHandle(folder_id)).await.is_err() {
+                    break;
+                }
+            }
             let cover_err = if self.is_kindle() {
                 // A sibling .sdr directory may hold notes or other formats'
                 // assets. Only the selected object and its indexed cover belong here.

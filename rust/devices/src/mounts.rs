@@ -16,7 +16,11 @@ pub fn eject_mounted(root: &Path) -> io::Result<()> {
         ));
     }
     let readers = crate::scan_usb(false)?;
-    eject_volumes(root, &readers, eject_volume)
+    let force_unmount = readers
+        .iter()
+        .find(|r| r.mounts.iter().any(|p| same_mount(p, root)))
+        .is_some_and(|r| r.candidates.iter().any(|d| d.class.ends_with(".HANLINV5")));
+    eject_volumes(root, &readers, |p| eject_volume(p, force_unmount))
 }
 
 fn same_mount(a: &Path, b: &Path) -> bool {
@@ -50,17 +54,53 @@ fn eject_volumes(
         .map(std::path::PathBuf::as_path)
         .chain(std::iter::once(root))
     {
-        if path.try_exists()? {
+        if volume_present_for_eject(path)? {
             eject(path)?;
         }
     }
     Ok(())
 }
 
-fn eject_volume(root: &Path) -> io::Result<()> {
+fn volume_present_for_eject(path: &Path) -> io::Result<bool> {
+    match path.try_exists() {
+        Ok(false) => Ok(false),
+        Ok(true) => {
+            #[cfg(target_os = "linux")]
+            {
+                // Static mountpoint directories stay on disk after a sibling eject unmounts them.
+                if let Ok(out) = Command::new("findmnt")
+                    .args(["--mountpoint"])
+                    .arg(path)
+                    .output()
+                {
+                    return Ok(out.status.success());
+                }
+            }
+            Ok(true)
+        }
+        Err(err) => {
+            // On Windows multi-LUN readers, ejecting the first LUN can leave the sibling
+            // drive letter assigned with ERROR_NOT_READY (21) or ERROR_DEVICE_NOT_CONNECTED (1167).
+            if matches!(err.raw_os_error(), Some(21 | 1167)) {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn eject_volume(root: &Path, force_unmount: bool) -> io::Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = force_unmount;
     #[cfg(target_os = "macos")]
     {
-        let output = Command::new("diskutil").arg("eject").arg(root).output()?;
+        let args: &[&str] = if force_unmount {
+            &["unmount", "force"]
+        } else {
+            &["eject"]
+        };
+        let output = Command::new("diskutil").args(args).arg(root).output()?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -75,48 +115,66 @@ fn eject_volume(root: &Path) -> io::Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        let gio = Command::new("gio").args(["mount", "-u"]).arg(root).output();
-        if let Ok(out) = &gio
-            && out.status.success()
-        {
-            return Ok(());
-        }
-        let udisks = Command::new("findmnt")
+        // Resolve the backing block device before unmounting so we can power off / eject
+        // the USB reader after unmount (otherwise e-ink readers stay stuck in USB mode
+        // and immediately re-mount on the next scan).
+        let dev = Command::new("findmnt")
             .args(["-n", "-o", "SOURCE", "--mountpoint"])
             .arg(root)
             .output()
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .map(|dev| {
-                Command::new("udisksctl")
-                    .args(["unmount", "-b", &dev])
+            .filter(|s| !s.is_empty());
+        let gio = Command::new("gio").args(["mount", "-e"]).arg(root).output();
+        if let Ok(out) = &gio
+            && out.status.success()
+        {
+            return Ok(());
+        }
+        let udisks_unmount = dev.as_deref().map(|d| {
+            Command::new("udisksctl")
+                .args(["unmount", "-b", d])
+                .output()
+        });
+        let unmounted_via_udisks = udisks_unmount
+            .as_ref()
+            .is_some_and(|res| res.as_ref().is_ok_and(|o| o.status.success()));
+        let umount = if unmounted_via_udisks {
+            None
+        } else {
+            Some(Command::new("umount").arg(root).output())
+        };
+        let unmounted = unmounted_via_udisks
+            || umount
+                .as_ref()
+                .is_some_and(|res| res.as_ref().is_ok_and(|o| o.status.success()));
+        if unmounted {
+            if let Some(d) = dev.as_deref() {
+                let powered_off = Command::new("udisksctl")
+                    .args(["power-off", "-b", d])
                     .output()
-            });
-        if let Some(Ok(out)) = &udisks
-            && out.status.success()
-        {
+                    .is_ok_and(|o| o.status.success());
+                if !powered_off {
+                    let _ = Command::new("eject").arg(d).output();
+                }
+            }
             return Ok(());
         }
-        let umount = Command::new("umount").arg(root).output();
-        if let Ok(out) = &umount
-            && out.status.success()
-        {
-            return Ok(());
-        }
-        let eject = Command::new("eject").arg(root).output();
+        let eject = Command::new("eject")
+            .arg(dev.as_deref().map_or(root, Path::new))
+            .output();
         if let Ok(out) = &eject
             && out.status.success()
         {
             return Ok(());
         }
         let msg = umount
-            .ok()
+            .and_then(Result::ok)
             .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                udisks
+                udisks_unmount
                     .and_then(Result::ok)
                     .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
                     .filter(|s| !s.is_empty())
@@ -212,26 +270,103 @@ fn windows_ioctl_eject_script(drive: &str) -> String {
 using System;\n\
 using System.Runtime.InteropServices;\n\
 public static class BinderyWinEject {{\n\
+    [StructLayout(LayoutKind.Sequential)]\n\
+    struct STORAGE_DEVICE_NUMBER {{ public uint DeviceType; public uint DeviceNumber; public uint PartitionNumber; }}\n\
+    [StructLayout(LayoutKind.Sequential)]\n\
+    struct SP_DEVINFO_DATA {{ public uint cbSize; public Guid ClassGuid; public uint DevInst; public IntPtr Reserved; }}\n\
+    [StructLayout(LayoutKind.Sequential)]\n\
+    struct SP_DEVICE_INTERFACE_DATA {{ public uint cbSize; public Guid InterfaceClassGuid; public uint Flags; public IntPtr Reserved; }}\n\
     [DllImport(\"kernel32.dll\", SetLastError = true, CharSet = CharSet.Unicode)]\n\
     static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);\n\
     [DllImport(\"kernel32.dll\", SetLastError = true)]\n\
     static extern bool DeviceIoControl(IntPtr h, uint code, byte[] inBuf, uint inSize, IntPtr outBuf, uint outSize, out uint ret, IntPtr ov);\n\
     [DllImport(\"kernel32.dll\", SetLastError = true)]\n\
     static extern bool CloseHandle(IntPtr h);\n\
+    [DllImport(\"setupapi.dll\", SetLastError = true, CharSet = CharSet.Unicode)]\n\
+    static extern IntPtr SetupDiGetClassDevs(ref Guid classGuid, IntPtr enumerator, IntPtr hwndParent, uint flags);\n\
+    [DllImport(\"setupapi.dll\", SetLastError = true)]\n\
+    static extern bool SetupDiEnumDeviceInterfaces(IntPtr set, IntPtr info, ref Guid guid, uint idx, ref SP_DEVICE_INTERFACE_DATA data);\n\
+    [DllImport(\"setupapi.dll\", SetLastError = true, CharSet = CharSet.Unicode)]\n\
+    static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr set, ref SP_DEVICE_INTERFACE_DATA data, IntPtr detail, uint size, out uint req, ref SP_DEVINFO_DATA dev);\n\
+    [DllImport(\"setupapi.dll\", SetLastError = true)]\n\
+    static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);\n\
+    [DllImport(\"cfgmgr32.dll\")]\n\
+    static extern uint CM_Get_Parent(out uint parent, uint devInst, uint flags);\n\
+    [DllImport(\"cfgmgr32.dll\", CharSet = CharSet.Unicode)]\n\
+    static extern uint CM_Request_Device_Eject(uint devInst, out int vetoType, System.Text.StringBuilder vetoName, int nameLen, uint flags);\n\
+    static bool TryDeviceNumber(IntPtr h, out uint diskNum) {{\n\
+        diskNum = 0;\n\
+        int sz = Marshal.SizeOf(typeof(STORAGE_DEVICE_NUMBER));\n\
+        IntPtr buf = Marshal.AllocHGlobal(sz);\n\
+        try {{\n\
+            uint ret;\n\
+            if (!DeviceIoControl(h, 0x002D1080u, null, 0, buf, (uint)sz, out ret, IntPtr.Zero)) return false;\n\
+            diskNum = ((STORAGE_DEVICE_NUMBER)Marshal.PtrToStructure(buf, typeof(STORAGE_DEVICE_NUMBER))).DeviceNumber;\n\
+            return true;\n\
+        }} finally {{ Marshal.FreeHGlobal(buf); }}\n\
+    }}\n\
+    static bool TryPnPEject(uint diskNum) {{\n\
+        Guid diskGuid = new Guid(\"53F56307-B6BF-11D0-94F2-00A0C91EFB8B\");\n\
+        IntPtr set = SetupDiGetClassDevs(ref diskGuid, IntPtr.Zero, IntPtr.Zero, 0x12u);\n\
+        if (set == new IntPtr(-1)) return false;\n\
+        try {{\n\
+            for (uint i = 0; ; i++) {{\n\
+                SP_DEVICE_INTERFACE_DATA ifData = new SP_DEVICE_INTERFACE_DATA {{ cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVICE_INTERFACE_DATA)) }};\n\
+                if (!SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref diskGuid, i, ref ifData)) break;\n\
+                SP_DEVINFO_DATA devData = new SP_DEVINFO_DATA {{ cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVINFO_DATA)) }};\n\
+                uint req;\n\
+                SetupDiGetDeviceInterfaceDetail(set, ref ifData, IntPtr.Zero, 0, out req, ref devData);\n\
+                if (req == 0) continue;\n\
+                IntPtr detail = Marshal.AllocHGlobal((int)req);\n\
+                try {{\n\
+                    Marshal.WriteInt32(detail, IntPtr.Size == 8 ? 8 : 6);\n\
+                    if (!SetupDiGetDeviceInterfaceDetail(set, ref ifData, detail, req, out req, ref devData)) continue;\n\
+                    string path = Marshal.PtrToStringUni(IntPtr.Add(detail, 4));\n\
+                    IntPtr dh = CreateFile(path, 0u, 3u, IntPtr.Zero, 3u, 0u, IntPtr.Zero);\n\
+                    if (dh == new IntPtr(-1)) continue;\n\
+                    uint num;\n\
+                    bool matched = TryDeviceNumber(dh, out num) && num == diskNum;\n\
+                    CloseHandle(dh);\n\
+                    if (!matched) continue;\n\
+                    uint parent;\n\
+                    if (CM_Get_Parent(out parent, devData.DevInst, 0u) != 0u) return false;\n\
+                    int veto;\n\
+                    var sb = new System.Text.StringBuilder(260);\n\
+                    return CM_Request_Device_Eject(parent, out veto, sb, sb.Capacity, 0u) == 0u && veto == 0;\n\
+                }} finally {{ Marshal.FreeHGlobal(detail); }}\n\
+            }}\n\
+            return false;\n\
+        }} finally {{ SetupDiDestroyDeviceInfoList(set); }}\n\
+    }}\n\
     public static int Eject(string drive) {{\n\
         IntPtr h = CreateFile(@\"\\\\.\\\" + drive, 0xC0000000u, 3u, IntPtr.Zero, 3u, 0u, IntPtr.Zero);\n\
         if (h == new IntPtr(-1)) return Marshal.GetLastWin32Error();\n\
+        uint diskNum = 0;\n\
+        bool hasDisk = TryDeviceNumber(h, out diskNum);\n\
+        bool ejected = false;\n\
+        int lastErr = 0;\n\
         try {{\n\
             uint ret;\n\
-            if (!DeviceIoControl(h, 0x00090018u, null, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero)) return Marshal.GetLastWin32Error();\n\
-            if (!DeviceIoControl(h, 0x00090020u, null, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero)) return Marshal.GetLastWin32Error();\n\
-            byte[] allow = new byte[] {{ 0 }};\n\
-            DeviceIoControl(h, 0x002D4804u, allow, 1, IntPtr.Zero, 0, out ret, IntPtr.Zero);\n\
-            if (!DeviceIoControl(h, 0x002D4808u, null, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero)) return Marshal.GetLastWin32Error();\n\
-            return 0;\n\
+            bool locked = false;\n\
+            for (int attempt = 0; attempt < 5; attempt++) {{\n\
+                if (DeviceIoControl(h, 0x00090018u, null, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero)) {{ locked = true; break; }}\n\
+                lastErr = Marshal.GetLastWin32Error();\n\
+                System.Threading.Thread.Sleep(200);\n\
+            }}\n\
+            if (locked) {{\n\
+                if (DeviceIoControl(h, 0x00090020u, null, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero)) {{\n\
+                    byte[] allow = new byte[] {{ 0 }};\n\
+                    DeviceIoControl(h, 0x002D4804u, allow, 1, IntPtr.Zero, 0, out ret, IntPtr.Zero);\n\
+                    if (DeviceIoControl(h, 0x002D4808u, null, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero)) {{ ejected = true; }}\n\
+                    else {{ lastErr = Marshal.GetLastWin32Error(); }}\n\
+                }} else {{ lastErr = Marshal.GetLastWin32Error(); }}\n\
+            }}\n\
         }} finally {{\n\
             CloseHandle(h);\n\
         }}\n\
+        if (ejected) return 0;\n\
+        if (hasDisk && TryPnPEject(diskNum)) return 0;\n\
+        return lastErr != 0 ? lastErr : 1;\n\
     }}\n\
 }}\n\
 '@\n\
@@ -283,6 +418,12 @@ fn volumes(sysfs: &Path, blocks: &Path, mountinfo: &str) -> io::Result<Vec<PathB
             continue;
         }
         if !fields[5].split(',').any(|opt| opt == "rw") {
+            continue;
+        }
+        if let Some((_, after_dash)) = line.split_once(" - ")
+            && let Some(super_opts) = after_dash.split_ascii_whitespace().nth(2)
+            && !super_opts.split(',').any(|opt| opt == "rw")
+        {
             continue;
         }
         let Some((major, minor)) = fields[2].split_once(':') else {

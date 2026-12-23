@@ -53,7 +53,13 @@ pub fn save_connection(
         opts[2] = password.into();
         opts[4] = use_fixed_port.into();
         opts[5] = if use_fixed_port { port_trimmed } else { "9090" }.into();
-        opts[11] = bind.trim().into();
+        let bind_trimmed = bind.trim();
+        opts[11] = if bind_trimmed == "0.0.0.0" {
+            ""
+        } else {
+            bind_trimmed
+        }
+        .into();
     })
 }
 

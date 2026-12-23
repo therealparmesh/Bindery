@@ -207,7 +207,17 @@ impl Peer {
             {
                 Some(e.to_string())
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                if changed || marks_changed || !future.is_empty() {
+                    self.sync.event = Some(Event::Synchronized {
+                        changed,
+                        marks: marks_changed.then(|| self.sync.marks.iter().copied().collect()),
+                        future,
+                        transfer_error: Some(e.to_string()),
+                    });
+                }
+                return Err(e);
+            }
         };
         let report_transfer = transfer_error.is_some() || self.sync.format_update_failed;
         self.sync.format_update_failed = transfer_error.is_some();

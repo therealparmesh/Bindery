@@ -232,7 +232,7 @@ impl Mobi {
         opts: &Value,
         payload: &Path,
     ) -> io::Result<Vec<u8>> {
-        let pages = pages::offsets(book, opts, self.length, payload)?;
+        let pages = pages::offsets(book, opts, self.length, payload);
         let count = u16::try_from(pages.len())
             .map_err(|_| io::Error::other("Kindle page count exceeds APNX capacity"))?;
         let guid = uuid::Uuid::new_v4().simple().to_string();
@@ -307,7 +307,7 @@ pub(crate) fn upload(
     // Thumbnail caching is optional and independent of APNX generation.
     let cover_result = (|| -> io::Result<()> {
         if model == "KINDLE2"
-            && let Some(name) = cover_for(&book.file, &book.format, mobi.as_ref())?
+            && let Some(name) = cover_for(payload, &book.format, mobi.as_ref())?
             && let Some(dir) = subdir(root, Path::new("system/thumbnails"), false)?
             && let Some(cover) = covers::thumbnail(&book.file, None, 500, 75)?
         {
@@ -446,16 +446,10 @@ mod tests {
         };
         let opts = json!([true, "accurate", "#count", "#method"]);
         let len = html.len() as u32;
-        assert_eq!(
-            pages::offsets(&book, &opts, len, &file).unwrap(),
-            [2429, 2457]
-        );
+        assert_eq!(pages::offsets(&book, &opts, len, &file), [2429, 2457]);
         book.metadata["#method"] = Value::Null;
-        assert_eq!(pages::offsets(&book, &opts, len, &file).unwrap(), [5, 2248]);
+        assert_eq!(pages::offsets(&book, &opts, len, &file), [5, 2248]);
         book.metadata["#count"] = json!(2);
-        assert_eq!(
-            pages::offsets(&book, &opts, len, &file).unwrap(),
-            [0, len / 2]
-        );
+        assert_eq!(pages::offsets(&book, &opts, len, &file), [0, len / 2]);
     }
 }

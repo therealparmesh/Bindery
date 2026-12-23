@@ -196,9 +196,9 @@ pub(crate) fn check_database(
     } else {
         prefs["support_newer_firmware"].as_bool().unwrap_or(false)
     };
-    if ver < 53 || (!allow_newer && ver > max) {
+    if ver < 1 || (!allow_newer && ver > max) {
         return Err(format!(
-            "Unsupported Kobo database version {ver} (expected 53–{max})"
+            "Unsupported Kobo database version {ver} (expected 1–{max})"
         ));
     }
     let major = fw.first().copied().unwrap_or_default();

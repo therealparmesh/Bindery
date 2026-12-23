@@ -187,6 +187,35 @@ pub(crate) fn plan(
                 refresh = true;
             }
         }
+        let pb_meta = if refresh {
+            let pb = folder::apply_device_plugboard(
+                &m,
+                &boards,
+                "device_db",
+                &profile.config,
+                stored.as_ref(),
+            )?;
+            if let Some(ts) = pb["title_sort"]
+                .as_str()
+                .filter(|s| !s.is_empty() && Some(*s) != m["title_sort"].as_str())
+                .or_else(|| {
+                    pb["title"]
+                        .as_str()
+                        .filter(|s| !s.is_empty() && Some(*s) != m["title"].as_str())
+                })
+            {
+                m["_pb_title_sort"] = json!(ts);
+            }
+            if let Some(asort) = pb["author_sort"]
+                .as_str()
+                .filter(|s| !s.is_empty() && Some(*s) != m["author_sort"].as_str())
+            {
+                m["_pb_author_sort"] = json!(asort);
+            }
+            Some(pb)
+        } else {
+            None
+        };
         let previous: BTreeSet<String> = old["_rune_sony_collections"]
             .as_array()
             .map(|a| {
@@ -232,14 +261,8 @@ pub(crate) fn plan(
             m["_rune_sony_collections"] = json!(generated.keys().collect::<Vec<_>>());
             if rules.auto && new_path != Some(b.path.as_str()) {
                 let file = root.join(&b.path).metadata()?;
-                let m = folder::apply_device_plugboard(
-                    &m,
-                    &boards,
-                    "device_db",
-                    &profile.config,
-                    stored.as_ref(),
-                )?;
-                let title = m["title"]
+                let pb = pb_meta.as_ref().unwrap_or(&m);
+                let title = pb["title"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Unknown");
@@ -247,8 +270,8 @@ pub(crate) fn plan(
                     b.path.clone(),
                     FirmwareBook {
                         title: title.into(),
-                        author: author(&m, settings, profile.config == "PRST1"),
-                        sort: m["title_sort"]
+                        author: author(pb, settings, profile.config == "PRST1"),
+                        sort: pb["title_sort"]
                             .as_str()
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned)
@@ -263,6 +286,10 @@ pub(crate) fn plan(
                     },
                 );
             }
+        }
+        if let Some(obj) = m.as_object_mut() {
+            obj.remove("_pb_title_sort");
+            obj.remove("_pb_author_sort");
         }
         if let Some(i) = index
             && (known || refresh)

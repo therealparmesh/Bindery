@@ -2,9 +2,26 @@ use super::*;
 use bindery_devices::xteink::{Book, Entry, Session, Settings, send_formats};
 use std::{
     io,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
     time::Duration,
 };
+
+struct InFlightGuard(Arc<AtomicUsize>);
+impl InFlightGuard {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 struct Snapshot {
     session: Session,
@@ -38,17 +55,24 @@ enum Command {
 struct Monitor {
     commands: Sender<Command>,
     events: Receiver<Presence>,
+    in_flight: Arc<AtomicUsize>,
 }
 impl Monitor {
     fn start(endpoint: String, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (commands, input) = mpsc::channel();
         let (output, events) = mpsc::channel();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let busy = Arc::clone(&in_flight);
         std::thread::spawn(move || {
             let mut reader = None::<Session>;
             let mut ejected = None::<String>;
             let mut previous_error = String::new();
             loop {
-                let event = if let Some(s) = &reader {
+                let event = if busy.load(Ordering::Acquire) > 0 {
+                    // Pause 1s liveness polling while an upload/download/verify transfer
+                    // is occupying the X4's single-threaded ESP32 HTTP/SPI-SD bus.
+                    None
+                } else if let Some(s) = &reader {
                     if let Err(err) = s.reader.check(1) {
                         reader = None;
                         Some(Presence::Away(err.to_string()))
@@ -105,7 +129,11 @@ impl Monitor {
                 }
             }
         });
-        Self { commands, events }
+        Self {
+            commands,
+            events,
+            in_flight,
+        }
     }
 }
 pub(super) struct Panel {
@@ -291,7 +319,14 @@ impl State {
         };
         let s = st.session.clone();
         let dir = directory.unwrap_or_else(|| st.dir.clone());
+        let in_flight = self
+            .devices
+            .xteink
+            .monitor
+            .as_ref()
+            .map(|m| Arc::clone(&m.in_flight));
         self.run(label, move || {
+            let _guard = in_flight.as_ref().map(InFlightGuard::acquire);
             let result = operation(&s);
             let (message, level) = match result {
                 Ok(msg) => (msg, crate::theme::StatusLevel::Success),
@@ -354,8 +389,15 @@ impl State {
         let session = st.session.clone();
         let browse_dir = st.dir.clone();
         let dir = self.devices.xteink.saved.directory.clone();
+        let in_flight = self
+            .devices
+            .xteink
+            .monitor
+            .as_ref()
+            .map(|m| Arc::clone(&m.in_flight));
         let send_targets = self.book_send_targets(ids);
         let send = move || {
+            let _guard = in_flight.as_ref().map(InFlightGuard::acquire);
             let accepted = send_formats();
             let transfer = |id| {
                 let book = TransferBook::from_library(&root, id, &accepted)?;
@@ -422,9 +464,11 @@ impl State {
         let expected_id = session.reader.identity.clone();
         let path = b.path.clone();
         let name = super::safe_remote_filename(&path);
+        let in_flight = x.monitor.as_ref().map(|m| Arc::clone(&m.in_flight));
         if import {
             let Some(root) = self.root() else { return };
             self.run("Adding X4 book to library…", move || {
+                let _guard = in_flight.as_ref().map(InFlightGuard::acquire);
                 let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
                 let book = tmp.path().join(&name);
                 session.download(&path, &book).map_err(|e| e.to_string())?;
@@ -448,6 +492,7 @@ impl State {
                         let reader = session;
                         let library = s.root();
                         s.run("Saving X4 book…", move || {
+                            let _guard = in_flight.as_ref().map(InFlightGuard::acquire);
                             let dest =
                                 crate::actions::export_destination(library.as_deref(), &dest)?;
                             reader.download(&remote, &dest).map_err(|e| e.to_string())?;
@@ -786,7 +831,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     }
     section_body = section_body.child(
         muted(
-            "X4 Pro connects through Wireless reader above. On the Pro, open Calibre Transfer, then Search and select this computer.",
+            "Readers with Calibre Transfer (such as X4 Pro or CrossPoint) connect through Wireless reader above; wired USB readers appear under USB readers.",
             p,
         )
         .key("xteink-pro-hint")

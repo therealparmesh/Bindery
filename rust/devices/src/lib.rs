@@ -297,7 +297,8 @@ fn scan_usb(_allow_mount: bool) -> io::Result<Vec<UsbReader>> {
                 .interfaces()
                 .map(|i| (i.class(), i.subclass(), i.protocol(), i.interface_string()))
                 .collect();
-            let mtp = is_mtp_usb_device(d.vendor_id(), &ifaces);
+            let mtp = is_mtp_usb_device(d.vendor_id(), &ifaces)
+                || mtp::is_known_mtp_device(d.vendor_id(), d.product_id());
             if candidates.is_empty() && !mtp {
                 return None;
             }
@@ -384,12 +385,20 @@ fn scan_usb(_allow_mount: bool) -> io::Result<Vec<UsbReader>> {
 }
 
 pub fn preferred_format<'a>(preferred: &'a [String], available: &[String]) -> Option<&'a str> {
-    preferred
-        .iter()
-        .find(|fmt| {
-            available
+    for want in preferred {
+        if available
+            .iter()
+            .any(|other| other.eq_ignore_ascii_case(want))
+        {
+            return Some(want.as_str());
+        }
+        if let Some(canon) = bindery_formats::canonical_output_format(want)
+            && available
                 .iter()
-                .any(|other| other.eq_ignore_ascii_case(fmt))
-        })
-        .map(String::as_str)
+                .any(|other| other.eq_ignore_ascii_case(canon))
+        {
+            return Some(canon);
+        }
+    }
+    None
 }

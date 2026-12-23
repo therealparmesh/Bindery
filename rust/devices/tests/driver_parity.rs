@@ -334,7 +334,7 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
 
             let report = kobo_metadata::sync(&dev, &lib, &books).unwrap();
             assert_eq!(report.matched, 2);
-            assert_eq!(report.updated, 1);
+            assert_eq!(report.updated, 2);
 
             struct KoboRow {
                 title: String,
@@ -395,7 +395,8 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
             assert_eq!(row.isbn, "9780441172696");
             assert_eq!(row.language, "en");
 
-            // Purchased store kepub must NOT have core metadata or Series overwritten when update_purchased_kepubs is false
+            // Purchased store kepub must NOT have core metadata overwritten when update_purchased_kepubs is false,
+            // while series metadata IS updated when update_series is enabled (matching calibre driver.py:3284-3290).
             let (store_title, store_series): (String, Option<String>) = conn
                 .query_row(
                     "SELECT Title, Series FROM content WHERE ContentID = 'store-kepub-uuid-1'",
@@ -404,7 +405,7 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
                 )
                 .unwrap();
             assert_eq!(store_title, "Store Original");
-            assert_eq!(store_series, None);
+            assert_eq!(store_series.as_deref(), Some("Dune Chronicles"));
             drop(conn);
 
             // Second sync with unchanged library metadata is a no-op (report.updated == 0)

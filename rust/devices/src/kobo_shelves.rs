@@ -25,20 +25,18 @@ pub enum Action {
 }
 
 fn protected(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "shortlist"
-            | "wishlist"
-            | "im_reading"
-            | "read"
-            | "closed"
-            | "expired"
-            | "preview"
-            | "recommendation"
-            | "archived"
-            | "deleted"
-            | "overdrive"
-    )
+    matches!(name, "Im_Reading" | "Read" | "Closed")
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "shortlist"
+                | "wishlist"
+                | "expired"
+                | "preview"
+                | "recommendation"
+                | "archived"
+                | "deleted"
+                | "overdrive"
+        )
 }
 fn check_name(name: &str) -> Result<()> {
     if name.trim().is_empty() || name.chars().any(char::is_control) || protected(name) {
@@ -144,10 +142,17 @@ fn shelves_for_book(
                 continue;
             }
             let tags = field == "tags" || custom["datatype"] == "text";
+            let composite_delim = crate::collections::composite_delimiter(custom);
             let values = val
                 .as_array()
                 .map_or(std::slice::from_ref(val), Vec::as_slice);
             for value in values.iter().filter_map(Value::as_str) {
+                if let Some(delim) = composite_delim {
+                    for part in value.split(delim) {
+                        add(part);
+                    }
+                    continue;
+                }
                 if tags && value.starts_with('[') && value.ends_with(']') {
                     continue;
                 }
@@ -585,6 +590,9 @@ pub fn edit_for_library(
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
         .map_err(|_| "Kobo firmware database version is unavailable")?;
     let fw = crate::kobo_catalogue::firmware(&main);
+    if ver < 53 {
+        return Err(format!("Kobo database version {ver} does not support bookshelves").into());
+    }
     crate::kobo_catalogue::check_database(ver, &fw, &prefs, legacy)?;
 
     for (table, fields) in [
@@ -814,10 +822,17 @@ fn sync(
     let global = folder::config_file("global.py.json").unwrap_or(Value::Null);
     let mode = global["manage_device_metadata"].as_str();
     let automatic = matches!(mode, Some("on_send" | "on_connect"));
-    if (sending || prefs.is_null()) && !automatic {
+    // Match calibre: newly sent books are always added to configured shelves even in
+    // manual mode; on_send replaces the sent book's shelves and prunes empty ones;
+    // explicit sync_all runs when configured, pruning stale shelves in on_connect mode.
+    if prefs.is_null() && !automatic {
         return Ok(0);
     }
-    let remove_stale = !sending && mode == Some("on_connect");
+    let remove_stale = if sending {
+        automatic
+    } else {
+        mode == Some("on_connect")
+    };
     let create = prefs["create_collections"].as_bool().unwrap_or(false);
     let delete_empty = prefs["delete_empty_collections"]
         .as_bool()
@@ -836,7 +851,8 @@ fn sync(
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
         .unwrap_or(0);
     let fw = crate::kobo_catalogue::firmware(&root);
-    let supported = crate::kobo_catalogue::check_database(ver, &fw, &prefs, legacy).is_ok();
+    let supported =
+        ver >= 53 && crate::kobo_catalogue::check_database(ver, &fw, &prefs, legacy).is_ok();
     if !(supported || crate::kobo_catalogue::pre_shelf(legacy, ver))
         || !table_exists(&tx, "content")?
     {
@@ -944,7 +960,7 @@ fn sync(
         }
     }
 
-    if automatic && delete_empty && !sending {
+    if automatic && delete_empty {
         changes += delete_empty_bookshelves(&tx, &exclude)?;
     }
 

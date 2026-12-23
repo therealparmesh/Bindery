@@ -16,9 +16,8 @@ use std::{
 
 const MEDIA: &str = "database/cache/media.xml";
 const CARD: &str = "Sony Reader/database/cache.xml";
-const CARD_TEMPLATE: &str = r#"<cache xmlns="http://www.kinoma.com/FskCache/1"></cache>"#;
-const EXT_TEMPLATE: &str =
-    r#"<cacheExt xmlns="http://www.sony.com/xmlns/product/prs/device/1"></cacheExt>"#;
+const CARD_TEMPLATE: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<cache xmlns=\"http://www.kinoma.com/FskCache/1\"></cache>";
+const EXT_TEMPLATE: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<cacheExt xmlns=\"http://www.sony.com/xmlns/product/prs/device/1\"></cacheExt>";
 
 mod collections;
 mod index;
@@ -341,12 +340,30 @@ fn append(raw: &str, edits: &mut Edits, node: Node<'_, '_>, body: String) -> io:
     Ok(())
 }
 fn finish(mut src: String, mut edits: Edits) -> io::Result<String> {
-    edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
+    edits.sort_by_key(|e| (std::cmp::Reverse(e.0.start), std::cmp::Reverse(e.0.end)));
     for (range, text) in edits {
         src.replace_range(range, &text)
     }
     Document::parse(&src).map_err(io::Error::other)?;
     Ok(src)
+}
+
+fn insert_before_playlists(
+    raw: &str,
+    edits: &mut Edits,
+    parent: Node<'_, '_>,
+    texts: String,
+    mut playlists: String,
+) -> io::Result<()> {
+    if !texts.is_empty() {
+        if let Some(first_playlist) = parent.children().find(|n| firmware_named(n, "playlist")) {
+            let pos = first_playlist.range().start;
+            edits.push((pos..pos, texts));
+        } else {
+            playlists.insert_str(0, &texts);
+        }
+    }
+    append(raw, edits, parent, playlists)
 }
 fn next_id(doc: &Document<'_>) -> u64 {
     let max = doc
@@ -487,13 +504,13 @@ pub(crate) fn xml_send(
         attrs.push(("tz", "0"));
     }
     let mut edits = Edits::new();
-    let mut added = String::new();
+    let mut added_texts = String::new();
     if let Some(node) = existing {
         for (k, v) in attrs {
             set_attr(&raw, &mut edits, node, k, v)
         }
     } else {
-        added = index::text_record(&ns, &id, sid, &path, &attrs);
+        added_texts = index::text_record(&ns, &id, sid, &path, &attrs);
     }
     let mut lists = index::Xml {
         raw: &raw,
@@ -502,8 +519,9 @@ pub(crate) fn xml_send(
         source: if storage == Storage::Main { 0 } else { sid },
         next: &mut next,
     };
-    added.push_str(&lists.reconcile(plan, Some((&path, &id)), &mut edits)?);
-    append(&raw, &mut edits, parent, added)?;
+    let (extra_texts, extra_playlists) = lists.reconcile(plan, Some((&path, &id)), &mut edits)?;
+    added_texts.push_str(&extra_texts);
+    insert_before_playlists(&raw, &mut edits, parent, added_texts, extra_playlists)?;
     if let Some((path, master)) = master {
         let master_doc = Document::parse(&master).map_err(io::Error::other)?;
         let mut bump = Edits::new();
@@ -733,8 +751,8 @@ fn reconnect_xml(
         source: sid,
         next: &mut next,
     };
-    let new = lists.reconcile(plan, None, &mut edits)?;
-    append(&raw, &mut edits, parent, new)?;
+    let (extra_texts, extra_playlists) = lists.reconcile(plan, None, &mut edits)?;
+    insert_before_playlists(&raw, &mut edits, parent, extra_texts, extra_playlists)?;
     if !edits.is_empty() {
         let master_bump = if next != before {
             if storage == Storage::Main {

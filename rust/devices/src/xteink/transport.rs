@@ -149,9 +149,10 @@ impl Reader {
         if let Ok(reader) = Self::connect("e-paper.local") {
             return Ok(reader);
         }
-        let socket = UdpSocket::bind("0.0.0.0:0")?;
-        socket.connect("192.168.3.3:80")?;
-        if let IpAddr::V4(ip) = socket.local_addr()?.ip()
+        if let Ok(socket) = UdpSocket::bind("0.0.0.0:0")
+            && socket.connect("192.168.3.3:80").is_ok()
+            && let Ok(local) = socket.local_addr()
+            && let IpAddr::V4(ip) = local.ip()
             && ip.octets()[..3] == [192, 168, 3]
         {
             return Self::connect("192.168.3.3");
@@ -318,7 +319,7 @@ impl Reader {
         expected: Option<u64>,
         out: &mut dyn Write,
     ) -> io::Result<Sha256> {
-        let mut resp = checked(agent(30).get(self.url(&quote(path, true))).call())?;
+        let mut resp = checked(agent(90).get(self.url(&quote(path, true))).call())?;
         let content = resp.body().content_length();
         let mut input = resp.body_mut().as_reader();
         let mut hash = Sha256::new();
@@ -385,7 +386,7 @@ impl Reader {
                 && !entry.folder
                 && entry.size.is_none_or(|s| s == size)
                 && self
-                    .download(&path, Some(size), &mut io::sink())
+                    .download(&join(dir, &entry.name), Some(size), &mut io::sink())
                     .is_ok_and(|actual| actual == *digest)
             {
                 return Ok(Some(entry.name));
@@ -429,12 +430,21 @@ impl Reader {
         if size == 0 {
             return Err(io::Error::other("The library file is empty."));
         }
-        if let Some((parent, leaf)) = dir.rsplit_once('/').filter(|(_, n)| !n.is_empty())
-            && !self.lookup(parent, leaf)?.is_some_and(|e| e.folder)
-        {
-            return Err(io::Error::other(format!(
-                "Destination folder does not exist on the reader: {dir}"
-            )));
+        if dir != "/" {
+            let mut cur = String::from("/");
+            for part in dir[1..].split('/') {
+                if !self
+                    .lookup(&cur, part)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|e| e.folder)
+                {
+                    return Err(io::Error::other(format!(
+                        "Destination folder does not exist on the reader: {dir}"
+                    )));
+                }
+                cur = join(&cur, part);
+            }
         }
         let path = join(&dir, name);
         let existing = self.lookup(&dir, name)?;

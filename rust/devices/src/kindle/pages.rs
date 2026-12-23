@@ -171,7 +171,7 @@ pub(super) fn offsets(
     opts: &Value,
     length: u32,
     payload: &std::path::Path,
-) -> io::Result<Vec<u32>> {
+) -> Vec<u32> {
     let count = field(book, &opts[2])
         .and_then(|v| {
             v.as_i64()
@@ -179,15 +179,13 @@ pub(super) fn offsets(
                 .or_else(|| v.as_str()?.trim().parse().ok())
         })
         .unwrap_or(0);
-    if count != 0 {
-        let count = u32::try_from(count)
-            .ok()
-            .filter(|&n| n > 0 && n <= length && n <= u16::MAX.into())
-            .ok_or_else(|| {
-                io::Error::other("Kindle page count exceeds the text or APNX capacity")
-            })?;
+    if let Ok(count) = u32::try_from(count)
+        && count > 0
+        && count <= length
+        && count <= u32::from(u16::MAX)
+    {
         let step = length / count;
-        return Ok((0..count).map(|n| n * step).collect());
+        return (0..count).map(|n| n * step).collect();
     }
     let method = field(book, &opts[3])
         .and_then(Value::as_str)
@@ -204,10 +202,10 @@ pub(super) fn offsets(
     {
         let pages = from_markup(&html, method);
         if !pages.is_empty() && pages.len() <= usize::from(u16::MAX) {
-            return Ok(pages);
+            return pages;
         }
     }
-    Ok((0..length).step_by(2300).collect())
+    (0..length).step_by(2300).collect()
 }
 
 /// Resolve only the configured scalar custom columns in the library read transaction.

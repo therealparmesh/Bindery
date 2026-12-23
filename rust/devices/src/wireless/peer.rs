@@ -27,18 +27,21 @@ impl std::error::Error for PeerRejected {}
 pub(super) struct TransferRefused {
     message: String,
     pub(super) partial: bool,
+    pub(super) sent: usize,
 }
 impl TransferRefused {
     fn new(message: String) -> Self {
         Self {
             message,
             partial: false,
+            sent: 0,
         }
     }
-    fn partial(message: String) -> Self {
+    fn partial(message: String, sent: usize) -> Self {
         Self {
             message,
             partial: true,
+            sent,
         }
     }
     fn wrap(err: io::Error) -> io::Error {
@@ -76,19 +79,25 @@ impl UploadTargets {
         targets
     }
 
-    fn reserve(&mut self, path: &str, incoming: Option<&str>) -> io::Result<()> {
-        if path.contains('\\') || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+    fn reserve(&mut self, path: &str, incoming: Option<&str>) -> io::Result<String> {
+        let normalized = path.replace('\\', "/");
+        let normalized = normalized.trim_start_matches('/');
+        if normalized.is_empty()
+            || normalized
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "The reader returned an invalid book path.",
             ));
         }
-        let key = unicase::UniCase::new(path.to_owned());
+        let key = unicase::UniCase::new(normalized.to_owned());
         if let Some(existing) = self.0.get(&key) {
-            crate::require_same_book(path, incoming, existing.as_deref())?;
+            crate::require_same_book(normalized, incoming, existing.as_deref())?;
         }
         self.0.insert(key, incoming.map(str::to_owned));
-        Ok(())
+        Ok(normalized.to_owned())
     }
 
     // Reservations are case-insensitive, but the inventory uses the reader's exact spelling.
@@ -317,7 +326,7 @@ impl Peer {
             && info["ccVersionNumber"].as_f64().is_some_and(|v| v < 128.0)
         {
             // The misspelling is part of the SmartDevice wire protocol.
-            peer.call(17, json!({"messageKind":2,"lastestKnownAppVersion":128}))?;
+            let _ = peer.call(17, json!({"messageKind":2,"lastestKnownAppVersion":128}));
         }
         if !password.is_empty() {
             let hash = info["passwordHash"].as_str().ok_or_else(|| {
@@ -408,9 +417,13 @@ impl Peer {
         if info["canAcceptLibraryInfo"] == true {
             let mut fields: Value =
                 serde_json::from_str(include_str!("../../data/field_metadata.json"))?;
+            let live_custom = library
+                .root
+                .as_deref()
+                .and_then(|root| bindery_catalogue::custom::device_fields(root, None).ok());
+            let custom_fields = live_custom.as_ref().unwrap_or(&library.custom_fields);
             if let Some(base) = fields.as_object_mut() {
-                let n = library
-                    .custom_fields
+                let n = custom_fields
                     .values()
                     .filter_map(|f| f["rec_index"].as_u64())
                     .max()
@@ -421,7 +434,7 @@ impl Peer {
                         field["rec_index"] = json!(i + n);
                     }
                 }
-                base.extend(library.custom_fields.clone());
+                base.extend(custom_fields.clone());
             }
             let prefs = folder::config_file("metadata_sources/global.json")?;
             let links = prefs["id_link_rules"]
@@ -508,8 +521,14 @@ impl Peer {
         Ok(())
     }
     pub(super) fn eject(&mut self) {
-        let _ = self.write(12, json!({"ejecting": true}));
-        let _ = self.input.get_mut().flush();
+        if self.write(12, json!({"ejecting": true})).is_ok() && self.input.get_mut().flush().is_ok()
+        {
+            let _ = self
+                .input
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = self.receive();
+        }
     }
     fn resolve_new_books(&mut self, metadata: &mut [Value]) -> io::Result<bool> {
         let mut updates = Vec::new();
@@ -582,6 +601,10 @@ impl Peer {
             if let Some(obj) = item.as_object_mut() {
                 obj.remove("_new_book_");
             }
+            item["_series_sort_"] = json!(
+                bindery_catalogue::export::filename_field(item, "series", 0, "")
+                    .unwrap_or_default()
+            );
             updates.push(item.clone());
         }
         if !updates.is_empty()
@@ -977,7 +1000,7 @@ impl Peer {
             if !uploaded.is_empty() {
                 return Err(io::Error::new(
                     err.kind(),
-                    TransferRefused::partial(err.to_string()),
+                    TransferRefused::partial(err.to_string(), uploaded.len()),
                 ));
             }
             return Err(err);
@@ -1131,10 +1154,16 @@ impl Peer {
             {
                 // A refusal here must end the connection. The peer expects
                 // raw bytes next and would treat any further frame as data.
-                if unicase::UniCase::new(changed) != unicase::UniCase::new(path.as_str()) {
-                    targets.reserve(changed, metadata["uuid"].as_str())?;
-                }
-                path = changed.to_string();
+                let normalized =
+                    if unicase::UniCase::new(changed) != unicase::UniCase::new(path.as_str()) {
+                        targets.reserve(changed, metadata["uuid"].as_str())?
+                    } else {
+                        changed
+                            .replace('\\', "/")
+                            .trim_start_matches('/')
+                            .to_owned()
+                    };
+                path = normalized;
             }
         }
         let mut remaining = len;
@@ -1207,9 +1236,20 @@ impl Peer {
                 TransferRefused::new("The book is no longer listed on this reader.".into()),
             ));
         }
-        self.call(13, json!({"lpaths":[path]}))?;
-        self.receive()?;
+        match self
+            .call(13, json!({"lpaths":[path]}))
+            .and_then(|_| self.receive())
+        {
+            Ok(_) => {}
+            Err(e) if e.get_ref().is_some_and(|v| v.is::<PeerRejected>()) => {
+                return Err(TransferRefused::wrap(e));
+            }
+            Err(e) => return Err(e),
+        }
         cache.books.remove(path);
+        if let Some(collections) = self.send_metadata(&[], cache.books.values(), false)? {
+            cache.remember_collections(&collections);
+        }
         let _ = cache.persist();
         Ok(cache.device_books())
     }

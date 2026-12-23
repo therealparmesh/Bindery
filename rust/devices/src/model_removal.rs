@@ -77,6 +77,12 @@ fn sony_t1(root: &Path, path: &str) -> Result<Plan> {
             "DELETE FROM books WHERE _id=? AND file_path=?",
             params![id, path],
         )?;
+        if exists(&db, "collection")? && exists(&db, "collections")? {
+            db.execute(
+                "DELETE FROM collection WHERE _id NOT IN (SELECT DISTINCT collection_id FROM collections)",
+                [],
+            )?;
+        }
     }
     Ok(Plan {
         db: Some(db),
@@ -126,6 +132,8 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
     let url = format!("file://{raw}");
     let has_image = column(&db, "content", "ImageID")?;
     let image = if has_image { "ImageID" } else { "NULL" };
+    let has_accessibility = column(&db, "content", "Accessibility")?;
+    let has_downloaded = column(&db, "content", "IsDownloaded")?;
     let mut query = format!(
         "SELECT ContentID,{image} FROM content WHERE BookID IS NULL AND ContentID IN (?,?)"
     );
@@ -139,11 +147,17 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
         // sideloaded type before editing a matching catalogue entry.
         query += " AND ContentType IN (16,901,999,'16','901','999')";
     }
-    if column(&db, "content", "Accessibility")? {
-        query += " AND Accessibility=-1";
-    }
-    if column(&db, "content", "IsDownloaded")? {
-        query += " AND IsDownloaded IN (1,'true')";
+    if has_accessibility && has_downloaded {
+        // Allow both active sideloaded rows and firmware deletion tombstones at this path.
+        query += " AND ((Accessibility=-1 AND lower(CAST(IsDownloaded AS TEXT)) IN ('1','true')) \
+                   OR (Accessibility=1 AND lower(CAST(IsDownloaded AS TEXT)) IN ('0','false')))";
+    } else {
+        if has_accessibility {
+            query += " AND Accessibility=-1";
+        }
+        if has_downloaded {
+            query += " AND lower(CAST(IsDownloaded AS TEXT)) IN ('1','true')";
+        }
     }
     let ids = db
         .prepare(&query)?
@@ -151,11 +165,13 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if count > 1 || count != ids.len() as i64 {
+    if count != ids.len() as i64 {
         return Err("Kobo catalogue entry is protected or ambiguous".into());
     }
     let mut files = Vec::new();
-    if let Some((id, image)) = ids.first() {
+    let tolino = crate::kobo_covers::is_tolino(profile.usb_product, Some(&main));
+    let mut cover_images: Vec<String> = Vec::new();
+    for (id, image) in &ids {
         for (table, col) in [
             ("volume_shortcovers", "volumeid"),
             ("content_keys", "volumeid"),
@@ -184,21 +200,24 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
                 }
             }
         }
-        let tolino = crate::kobo_covers::is_tolino(profile.usb_product, Some(&main));
-        let derived;
-        let image = if !legacy && image.as_deref().is_none_or(str::is_empty) {
-            derived = crate::kobo_covers::image_id(id, tolino, ver);
-            Some(&derived)
-        } else {
-            image.as_ref()
-        };
-        if let Some(image) = image
-            && crate::kobo_covers::valid_image_id(image)
-        {
+        if !legacy && image.as_deref().is_none_or(str::is_empty) {
+            cover_images.push(crate::kobo_covers::image_id(id, tolino, ver));
+        } else if let Some(img) = image {
+            cover_images.push(img.clone());
+        }
+    }
+    // Pre-uploaded covers exist before Kobo firmware imports a newly sent book.
+    if ids.is_empty() && !legacy {
+        cover_images.push(crate::kobo_covers::image_id(&url, tolino, ver));
+    }
+    cover_images.sort();
+    cover_images.dedup();
+    for image in cover_images {
+        if crate::kobo_covers::valid_image_id(&image) {
             let shared: bool = has_image
                 && db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM content WHERE ImageID=?)",
-                    [image],
+                    [&image],
                     |r| r.get(0),
                 )?;
             if !shared {

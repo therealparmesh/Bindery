@@ -399,11 +399,21 @@ struct Options {
 impl Options {
     fn new(config: &Preferences) -> Self {
         let gray = config.upload_grayscale;
-        let color = &config.letterbox_fs_covers_color;
-        let n = color
+        let hex = config
+            .letterbox_fs_covers_color
+            .trim()
             .strip_prefix('#')
-            .and_then(|s| u32::from_str_radix(s, 16).ok())
-            .unwrap_or(0);
+            .unwrap_or_default();
+        let n = if hex.len() == 3 {
+            u32::from_str_radix(hex, 16)
+                .map(|v| {
+                    let (r, g, b) = ((v >> 8) & 0xf, (v >> 4) & 0xf, v & 0xf);
+                    ((r * 0x11) << 16) | ((g * 0x11) << 8) | (b * 0x11)
+                })
+                .unwrap_or(0)
+        } else {
+            u32::from_str_radix(hex, 16).unwrap_or(0)
+        };
         Self {
             gray,
             dither: gray && config.dithered_covers,

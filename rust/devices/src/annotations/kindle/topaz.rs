@@ -6,6 +6,19 @@ pub(super) fn location(pos: u32) -> u32 {
     (f64::from(pos) / 33.33 + 1.) as u32
 }
 
+fn clipping_location(raw: &str) -> Option<u32> {
+    let lower = raw.to_ascii_lowercase();
+    let slice = lower
+        .find("location")
+        .map(|i| &raw[i + "location".len()..])
+        .or_else(|| lower.find("loc.").map(|i| &raw[i + "loc.".len()..]))
+        .unwrap_or(raw);
+    slice
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u32>().ok())
+}
+
 pub(super) fn marks(
     data: &[u8],
     title: &str,
@@ -39,11 +52,7 @@ pub(super) fn marks(
                         a.source_user == "kindle"
                             && a.kind == AnnotationKind::Highlight
                             && a.book_title == title
-                            && a.location
-                                .split(|c: char| !c.is_ascii_digit())
-                                .find(|s| !s.is_empty())
-                                .and_then(|s| s.parse::<u32>().ok())
-                                == Some(loc)
+                            && clipping_location(&a.location) == Some(loc)
                     })
                     .map_or_else(|| "Highlight text unavailable".into(), |a| a.text.clone());
                 (AnnotationKind::Highlight, text)

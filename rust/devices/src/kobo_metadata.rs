@@ -450,6 +450,10 @@ pub fn sync_for_device(
     device: &str,
     storage: Option<folder::Storage>,
 ) -> io::Result<SyncReport> {
+    let legacy = device == "KOBO";
+    if legacy {
+        return Ok(SyncReport::default());
+    }
     let root = root.canonicalize()?;
     if !crate::kobo_db::present(&root)? {
         return Ok(SyncReport::default());
@@ -466,9 +470,8 @@ pub fn sync_for_device(
     let ver: i64 = kobo_db
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
         .unwrap_or(0);
-    let legacy = device == "KOBO";
     let fw = crate::kobo_catalogue::firmware(&root);
-    if crate::kobo_catalogue::check_database(ver, &fw, &raw_prefs, legacy).is_err() {
+    if ver < 53 || crate::kobo_catalogue::check_database(ver, &fw, &raw_prefs, legacy).is_err() {
         return Ok(SyncReport::default());
     }
     let lib_db = folder::open_sqlite(
@@ -512,16 +515,19 @@ pub fn sync_for_device(
 
         let is_purchased_kepub =
             !content_id.starts_with("file:///mnt/") && !content_id.starts_with("/mnt/");
-        let protected_store = book.kobo.as_ref().is_some_and(|k| !k.allows_shelves)
-            || (is_purchased_kepub && !settings.update_purchased_kepubs);
-        if protected_store {
+        if book.kobo.as_ref().is_some_and(|k| !k.allows_shelves) {
+            continue;
+        }
+        let update_core = settings.update_core_metadata
+            && (!is_purchased_kepub || settings.update_purchased_kepubs);
+        if !update_core && !update_series {
             continue;
         }
 
         // calibre tries the actual format, then EPUB for KEPUB. Keep Bindery's
         // device_db rules as the fallback for existing libraries.
         let mut meta = std::borrow::Cow::Borrowed(&raw_meta);
-        if settings.update_core_metadata {
+        if update_core {
             let format = plugboard_format(&content_id).to_ascii_lowercase();
             for candidate in [
                 Some(format.as_str()),
@@ -554,16 +560,13 @@ pub fn sync_for_device(
                 .filter(|s| !s.is_empty());
             let series_index = meta["series_index"].as_f64();
             let series_number = if series.is_some() {
-                if settings.use_series_index_template
-                    && !settings.series_index_template.trim().is_empty()
-                {
-                    let rendered =
-                        render_template(&settings.series_index_template, &meta, Some(&stored))?;
-                    let trimmed = rendered.trim();
-                    if trimmed.is_empty() {
+                if settings.use_series_index_template {
+                    if settings.series_index_template.trim().is_empty() {
                         None
                     } else {
-                        Some(trimmed.to_owned())
+                        let rendered =
+                            render_template(&settings.series_index_template, &meta, Some(&stored))?;
+                        Some(rendered.trim().to_owned())
                     }
                 } else {
                     series_index
@@ -600,7 +603,7 @@ pub fn sync_for_device(
         }
 
         // 2. Subtitle
-        if settings.update_core_metadata
+        if update_core
             && settings.update_subtitle
             && ver >= 65
             && let Some(sub_col) = col("Subtitle")
@@ -618,7 +621,7 @@ pub fn sync_for_device(
         }
 
         // 3. Book stats
-        if settings.update_core_metadata
+        if update_core
             && settings.update_bookstats
             && ver >= 168
             && fw.as_slice() >= &[4, 32, 19501][..]
@@ -647,7 +650,7 @@ pub fn sync_for_device(
         }
 
         // 4. Core metadata
-        if settings.update_core_metadata {
+        if update_core {
             if let Some(title_col) = col("Title")
                 && let Some(title) = meta["title"].as_str().filter(|s| !s.is_empty())
             {
@@ -674,7 +677,10 @@ pub fn sync_for_device(
                 updates.push((date_col, date.map_or(Sql::Null, Sql::Text)));
             }
             if let Some(desc_col) = col("Description") {
-                let desc = meta["comments"].as_str().map(str::to_owned);
+                let desc = meta["comments"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 updates.push((desc_col, desc.map_or(Sql::Null, Sql::Text)));
             }
             if let Some(isbn_col) = col("ISBN") {

@@ -22,6 +22,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Returns how many books were already sent before a partial batch refusal.
+pub fn partial_sent(err: &io::Error) -> usize {
+    err.get_ref()
+        .and_then(|inner| inner.downcast_ref::<peer::TransferRefused>())
+        .filter(|r| r.partial)
+        .map_or(0, |r| r.sent)
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct LibraryIdentity {
     pub name: String,
@@ -313,26 +321,31 @@ impl Wireless {
                         if stopped.load(Ordering::Acquire) {
                             break;
                         }
-                        match Peer::open(incoming, &options.library, &options.password).and_then(
-                            |mut p| {
+                        match Peer::open(incoming, &options.library, &options.password) {
+                            Ok(mut p) => {
                                 attempts.remove(&remote.ip());
-                                let books = p.books(&mut cache)?;
-                                Ok((p, books))
-                            },
-                        ) {
-                            Ok((p, books)) => {
-                                report(Event::Connected {
-                                    name: p.name.clone(),
-                                    formats: p.formats.clone(),
-                                    books,
-                                });
-                                let mut p = p;
-                                if let Some(event) = p.sync.event.take() {
-                                    report(event);
+                                match p.books(&mut cache) {
+                                    Ok(books) => {
+                                        report(Event::Connected {
+                                            name: p.name.clone(),
+                                            formats: p.formats.clone(),
+                                            books,
+                                        });
+                                        if let Some(event) = p.sync.event.take() {
+                                            report(event);
+                                        }
+                                        peer = Some(p);
+                                        heartbeat = Instant::now();
+                                        last_activity = Instant::now();
+                                    }
+                                    Err(e) => {
+                                        if let Some(event) = p.sync.event.take() {
+                                            report(event);
+                                        }
+                                        socket.lock().unwrap_or_else(|e| e.into_inner()).take();
+                                        report(Event::Disconnected(e.to_string()));
+                                    }
                                 }
-                                peer = Some(p);
-                                heartbeat = Instant::now();
-                                last_activity = Instant::now();
                             }
                             Err(e) => {
                                 socket.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -479,6 +492,7 @@ impl Wireless {
 
 impl Drop for Wireless {
     fn drop(&mut self) {
+        let _ = self.connection.eject();
         self.stop.store(true, Ordering::Release);
         if let Some(s) = self
             .active

@@ -13,15 +13,16 @@ use std::{
 use uuid::Uuid;
 
 fn components(path: &str) -> io::Result<Vec<String>> {
-    if path.is_empty()
-        || path.contains('\\')
-        || !Path::new(path)
+    let normalized = path.replace('\\', "/");
+    let trimmed = normalized.trim_matches('/');
+    if trimmed.is_empty()
+        || !Path::new(trimmed)
             .components()
             .all(|c| matches!(c, Component::Normal(_)))
     {
         return Err(io::Error::other("Invalid MTP destination folder"));
     }
-    Ok(path
+    Ok(trimmed
         .split('/')
         .filter(|c| !c.is_empty())
         .map(str::to_owned)
@@ -83,16 +84,65 @@ fn file_chunks(mut file: File) -> impl Stream<Item = io::Result<Bytes>> + Unpin 
     }))
 }
 
-async fn put<S>(
+async fn replace_without_rename<F, S>(
+    storage: &Storage,
+    parent: Option<ObjectHandle>,
+    old: &mtp_rs::mtp::ObjectInfo,
+    name: &str,
+    len: u64,
+    open: &F,
+) -> io::Result<()>
+where
+    F: Fn() -> io::Result<S>,
+    S: Stream<Item = io::Result<Bytes>> + Unpin + Send,
+{
+    let input = open()?;
+    let mut backup = tempfile::NamedTempFile::new()?;
+    super::catalogue::transfer(storage, old.handle, old.size, backup.as_file_mut()).await?;
+    backup.as_file().sync_all()?;
+    // Open the restore stream while the original is still on the reader.
+    // A local open failure after deletion could discard the only copy.
+    let restore_file = backup.reopen()?;
+    storage.delete(old.handle).await.map_err(io::Error::other)?;
+    match storage
+        .upload(parent, NewObjectInfo::file(name, len), input)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if let Some(handle) = e.partial {
+                let _ = storage.delete(handle).await;
+            }
+            if let Err(restore) = storage
+                .upload(
+                    parent,
+                    NewObjectInfo::file(&old.filename, old.size),
+                    file_chunks(restore_file),
+                )
+                .await
+            {
+                let (_, path) = backup.keep().map_err(io::Error::other)?;
+                return Err(io::Error::other(format!(
+                    "Could not update {name} ({e}) or restore it ({restore}). Original saved at {}",
+                    path.display()
+                )));
+            }
+            Err(io::Error::other(e.to_string()))
+        }
+    }
+}
+
+async fn put<F, S>(
     storage: &Storage,
     parent: Option<ObjectHandle>,
     name: &str,
     len: u64,
-    input: S,
+    open: F,
     book: Option<BookTarget<'_>>,
     supports_rename: bool,
 ) -> io::Result<()>
 where
+    F: Fn() -> io::Result<S>,
     S: Stream<Item = io::Result<Bytes>> + Unpin + Send,
 {
     let existing = super::named_object(storage, parent, name).await?;
@@ -113,45 +163,14 @@ where
     if let Some(old) = old
         && !supports_rename
     {
-        let mut backup = tempfile::NamedTempFile::new()?;
-        super::catalogue::transfer(storage, old.handle, old.size, backup.as_file_mut()).await?;
-        backup.as_file().sync_all()?;
-        // Open the restore stream while the original is still on the reader.
-        // A local open failure after deletion could discard the only copy.
-        let restore_file = backup.reopen()?;
-        storage.delete(old.handle).await.map_err(io::Error::other)?;
-        match storage
-            .upload(parent, NewObjectInfo::file(name, len), input)
-            .await
-        {
-            Ok(_) => return Ok(()),
-            Err(e) => {
-                if let Some(handle) = e.partial {
-                    let _ = storage.delete(handle).await;
-                }
-                if let Err(restore) = storage
-                    .upload(
-                        parent,
-                        NewObjectInfo::file(&old.filename, old.size),
-                        file_chunks(restore_file),
-                    )
-                    .await
-                {
-                    let (_, path) = backup.keep().map_err(io::Error::other)?;
-                    return Err(io::Error::other(format!(
-                        "Could not update {name} ({e}) or restore it ({restore}). Original saved at {}",
-                        path.display()
-                    )));
-                }
-                return Err(io::Error::other(e.to_string()));
-            }
-        }
+        return replace_without_rename(storage, parent, old, name, len, &open).await;
     }
     let temp = if old.is_some() {
         format!("bindery-{}.part", Uuid::new_v4())
     } else {
         name.into()
     };
+    let input = open()?;
     let new = match storage
         .upload(parent, NewObjectInfo::file(&temp, len), input)
         .await
@@ -166,9 +185,12 @@ where
     };
     if let Some(old) = old {
         let backup = format!("bindery-{}.backup", Uuid::new_v4());
-        if let Err(e) = storage.rename(old.handle, &backup).await {
+        if storage.rename(old.handle, &backup).await.is_err() {
+            // Some MTP devices (including 12th-gen Kindles and Windows WPD) advertise
+            // SetObjectPropValue but reject filename renames. Clean up the staged copy
+            // and fall back to local-backup + delete + upload.
             let _ = storage.delete(new).await;
-            return Err(io::Error::other(e));
+            return replace_without_rename(storage, parent, old, name, len, &open).await;
         }
         if let Err(e) = storage.rename(new, name).await {
             let restored = storage.rename(old.handle, &old.filename).await;
@@ -178,7 +200,7 @@ where
                     "Could not replace {name} ({e}) or restore its name ({restore}). Look for {backup} in the same folder on the reader."
                 )));
             }
-            return Err(io::Error::other(e));
+            return replace_without_rename(storage, parent, old, name, len, &open).await;
         }
         storage.delete(old.handle).await.map_err(io::Error::other)?;
     }
@@ -196,9 +218,7 @@ pub(super) async fn put_book(
     let name = destination
         .last()
         .ok_or_else(|| io::Error::other("Missing MTP book name"))?;
-    let file = File::open(path)?;
-    let len = file.metadata()?.len();
-    let chunks = file_chunks(file);
+    let len = std::fs::metadata(path)?.len();
     let target = BookTarget {
         reader,
         path: &destination.join("/"),
@@ -209,7 +229,7 @@ pub(super) async fn put_book(
         parent,
         name,
         len,
-        chunks,
+        || Ok(file_chunks(File::open(path)?)),
         Some(target),
         reader.device.supports_rename(),
     )
@@ -222,12 +242,14 @@ pub(super) async fn put_bytes(
     bytes: Vec<u8>,
     supports_rename: bool,
 ) -> io::Result<()> {
+    let len = bytes.len() as u64;
+    let bytes = Bytes::from(bytes);
     put(
         storage,
         parent,
         name,
-        bytes.len() as u64,
-        stream::iter([Ok(Bytes::from(bytes))]),
+        len,
+        move || Ok(stream::iter([Ok(bytes.clone())])),
         None,
         supports_rename,
     )
@@ -257,6 +279,9 @@ pub(super) async fn default_path(
         .unwrap_or_else(|| ["documents", "kindle", "books"].map(str::to_owned).into());
     if prefix.is_none() {
         for path in &send_to {
+            if path.trim().is_empty() {
+                continue;
+            }
             let parts = components(path)?;
             if directory(storage, &parts, false).await?.is_some() {
                 prefix = Some(parts);
@@ -367,20 +392,25 @@ async fn extras(
     supports_rename: bool,
 ) -> io::Result<()> {
     let mobi = Mobi::read(prepared)?;
-    if let Some(key) = crate::kindle::cover_for(&book.file, &book.format, mobi.as_ref())?
-        && let Some(t) = covers::thumbnail(&book.file, None, 500, 75)?
-    {
-        let sys = directory(storage, &["system".into(), "thumbnails".into()], true).await?;
-        let cache = directory(storage, &["amazon-cover-bug".into()], true).await?;
-        put_bytes(storage, sys, &key, t.jpeg.clone(), supports_rename).await?;
-        put_bytes(storage, cache, &key, t.jpeg, supports_rename).await?;
-        let hash = format!(
-            "{:x}",
-            Sha1::digest(path.join("/").to_lowercase().as_bytes())
-        );
-        // Calibre looks up the thumbnail here when removing an MTP book.
-        put_bytes(storage, cache, &hash, key.into_bytes(), supports_rename).await?;
+    // Thumbnail caching is optional and must not block APNX page-map upload.
+    let cover_result: io::Result<()> = async {
+        if let Some(key) = crate::kindle::cover_for(prepared, &book.format, mobi.as_ref())?
+            && let Some(t) = covers::thumbnail(&book.file, None, 500, 75)?
+        {
+            let sys = directory(storage, &["system".into(), "thumbnails".into()], true).await?;
+            let cache = directory(storage, &["amazon-cover-bug".into()], true).await?;
+            put_bytes(storage, sys, &key, t.jpeg.clone(), supports_rename).await?;
+            put_bytes(storage, cache, &key, t.jpeg, supports_rename).await?;
+            let hash = format!(
+                "{:x}",
+                Sha1::digest(path.join("/").to_lowercase().as_bytes())
+            );
+            // Calibre looks up the thumbnail here when removing an MTP book.
+            put_bytes(storage, cache, &hash, key.into_bytes(), supports_rename).await?;
+        }
+        Ok(())
     }
+    .await;
     let prefs = folder::config_file("device_drivers_KINDLE2.py.json")?;
     let opts = &prefs["extra_customization"];
     let overwrite_apnx = opts[4].as_bool().unwrap_or(true);
@@ -411,7 +441,7 @@ async fn extras(
             put_bytes(storage, dir, &apnx_name, map, supports_rename).await?;
         }
     }
-    Ok(())
+    cover_result
 }
 
 pub(super) async fn remove_cover(storage: &Storage, path: &str) -> io::Result<()> {
@@ -534,6 +564,7 @@ pub(super) async fn restore(storage: &Storage, supports_rename: bool) -> io::Res
         return Ok(());
     };
     let current = super::complete_listing(storage, Some(sys)).await?;
+    let mut first_err: Option<io::Error> = None;
     for known in super::complete_listing(storage, Some(cache)).await? {
         if known.is_folder()
             || !known.filename.starts_with("thumbnail_")
@@ -548,21 +579,32 @@ pub(super) async fn restore(storage: &Storage, supports_rename: bool) -> io::Res
         {
             continue;
         }
-        let mut transfer = storage
-            .download(known.handle, ByteRange::Full)
-            .await
-            .map_err(io::Error::other)?;
-        let mut bytes = Vec::with_capacity(known.size as usize);
-        while let Some(chunk) = transfer.next_chunk().await {
-            bytes.extend(chunk.map_err(io::Error::other)?);
-            if bytes.len() as u64 > known.size {
-                return Err(io::Error::other("Invalid MTP thumbnail length"));
+        let step: io::Result<()> = async {
+            let mut transfer = storage
+                .download(known.handle, ByteRange::Full)
+                .await
+                .map_err(io::Error::other)?;
+            let mut bytes = Vec::with_capacity(known.size as usize);
+            while let Some(chunk) = transfer.next_chunk().await {
+                bytes.extend(chunk.map_err(io::Error::other)?);
+                if bytes.len() as u64 > known.size {
+                    return Err(io::Error::other("Invalid MTP thumbnail length"));
+                }
             }
+            if bytes.len() as u64 != known.size {
+                return Err(io::Error::other("Interrupted MTP cover restoration"));
+            }
+            put_bytes(storage, Some(sys), &known.filename, bytes, supports_rename).await
         }
-        if bytes.len() as u64 != known.size {
-            return Err(io::Error::other("Interrupted MTP cover restoration"));
+        .await;
+        if let Err(err) = step
+            && first_err.is_none()
+        {
+            first_err = Some(err);
         }
-        put_bytes(storage, Some(sys), &known.filename, bytes, supports_rename).await?;
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(())
 }
@@ -598,16 +640,17 @@ mod tests {
                     .await
                     .unwrap();
                 let storage = dev.storages().await.unwrap().remove(0);
-                let chunks = stream::iter([
-                    Ok(Bytes::from_static(b"partial")),
-                    Err(io::Error::other("simulated source read failure")),
-                ]);
                 let result = put(
                     &storage,
                     None,
                     "metadata.calibre",
                     20,
-                    chunks,
+                    || {
+                        Ok(stream::iter([
+                            Ok(Bytes::from_static(b"partial")),
+                            Err(io::Error::other("simulated source read failure")),
+                        ]))
+                    },
                     None,
                     supports_rename,
                 )

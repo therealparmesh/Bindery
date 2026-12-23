@@ -763,8 +763,11 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
         .as_array()
         .expect("Classics collection");
     assert_eq!(classics.len(), 1);
-    let (_, resend) = ops.iter().rev().find(|(op, _)| *op == 7).unwrap();
-    assert_eq!(resend["count"], 1);
+    let (_, resend) = ops
+        .iter()
+        .rev()
+        .find(|(op, b)| *op == 7 && b["count"] == 1)
+        .expect("resend SEND_BOOKLISTS with count == 1");
     let mut expected = batch_booklist.1["collections"].clone();
     for paths in expected.as_object_mut().unwrap().values_mut() {
         for path in paths.as_array_mut().unwrap() {
@@ -774,6 +777,9 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
         }
     }
     assert_eq!(resend["collections"], expected);
+    // Deleting a book also sends a zero-count SEND_BOOKLISTS to update client collections.
+    let (_, after_delete) = ops.iter().rev().find(|(op, _)| *op == 7).unwrap();
+    assert_eq!(after_delete["count"], 0);
 
     // Verify ejecting NOOP was sent
     assert!(ops.iter().any(|(c, b)| *c == 12 && b["ejecting"] == true));

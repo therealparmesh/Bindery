@@ -25,9 +25,15 @@ fn generated(book: &TransferBook) -> io::Result<DynamicImage> {
 
 fn encode(image: &DynamicImage, format: ImageFormat) -> io::Result<Vec<u8>> {
     let mut data = Cursor::new(Vec::new());
-    image
-        .write_to(&mut data, format)
-        .map_err(io::Error::other)?;
+    if format == ImageFormat::Jpeg {
+        DynamicImage::ImageRgb8(image.to_rgb8())
+            .write_to(&mut data, format)
+            .map_err(io::Error::other)?;
+    } else {
+        image
+            .write_to(&mut data, format)
+            .map_err(io::Error::other)?;
+    }
     Ok(data.into_inner())
 }
 
@@ -85,8 +91,12 @@ pub(crate) fn write(root: &Path, rel: &Path, book: &TransferBook, model: &str) -
         .file_stem()
         .and_then(|n| n.to_str())
         .ok_or_else(|| io::Error::other("Invalid reader thumbnail name"))?;
-    let width = (model == "WEBOS").then_some(120);
-    let img = covers::resized_image(&book.file, width, height)?;
+    let img = if model == "WEBOS" {
+        covers::resized_image(&book.file, None, height)?
+            .map(|i| i.resize(120, height, FilterType::Lanczos3))
+    } else {
+        covers::resized_image(&book.file, None, height)?
+    };
     let store = |dir: &Path, name: &str, bytes: &[u8]| -> io::Result<()> {
         let parent = subdir(root, dir, true)?
             .ok_or_else(|| io::Error::other("Missing thumbnail directory"))?;
@@ -125,9 +135,11 @@ pub(crate) fn write(root: &Path, rel: &Path, book: &TransferBook, model: &str) -
         _ => {
             let img = match img {
                 Some(v) => v,
-                None => {
-                    generated(book)?.resize(width.unwrap_or(height), height, FilterType::Lanczos3)
-                }
+                None => generated(book)?.resize(
+                    if model == "WEBOS" { 120 } else { height },
+                    height,
+                    FilterType::Lanczos3,
+                ),
             };
             match model {
                 "ALEX" => store(

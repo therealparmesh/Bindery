@@ -126,7 +126,7 @@ pub(super) fn sql(db: &Connection, plan: &Plan, store: i64) -> rusqlite::Result<
     for name in names {
         let mut group = db
             .query_row(
-                "SELECT _id FROM collection WHERE title=? AND source_id=?",
+                "SELECT _id FROM collection WHERE title=? ORDER BY (source_id=?) DESC, _id ASC LIMIT 1",
                 [rusqlite::types::Value::Text(name.clone()), store.into()],
                 |r| r.get::<_, i64>(0),
             )
@@ -216,7 +216,7 @@ impl Xml<'_> {
         plan: &Plan,
         new_book: Option<(&str, &str)>,
         edits: &mut Edits,
-    ) -> io::Result<String> {
+    ) -> io::Result<(String, String)> {
         let mut ids = BTreeMap::new();
         let mut lists = BTreeMap::new();
         for node in self
@@ -259,7 +259,8 @@ impl Xml<'_> {
             ids.insert(path, id.to_owned());
         }
         let names: BTreeSet<_> = plan.order.keys().chain(plan.remove.keys()).collect();
-        let mut extra = String::new();
+        let mut extra_texts = String::new();
+        let mut extra_playlists = String::new();
         for (path, book) in &plan.titles {
             if ids.contains_key(path.as_str()) {
                 continue;
@@ -278,20 +279,19 @@ impl Xml<'_> {
             let date = chrono::DateTime::from_timestamp_millis(book.modified)
                 .ok_or_else(|| io::Error::other("Sony book date is out of range"))?;
             let date = plan.clock.date(date);
-            extra.push_str(&text_record(
-                self.ns,
-                &id,
-                self.source.max(1),
-                path,
-                &[
-                    ("title", &book.title),
-                    ("titleSorter", &book.sort),
-                    ("author", &book.author),
-                    ("mime", mime),
-                    ("size", &book.size.to_string()),
-                    ("date", &date),
-                ],
-            ));
+            let size = book.size.to_string();
+            let mut attrs = vec![
+                ("title", book.title.as_str()),
+                ("titleSorter", book.sort.as_str()),
+                ("author", book.author.as_str()),
+                ("mime", mime),
+                ("size", size.as_str()),
+                ("date", date.as_str()),
+            ];
+            if plan.clock.tz_field {
+                attrs.push(("tz", "0"));
+            }
+            extra_texts.push_str(&text_record(self.ns, &id, self.source.max(1), path, &attrs));
             ids.insert(path, id);
         }
         for name in names {
@@ -356,19 +356,19 @@ impl Xml<'_> {
                     .to_string()
                     .replacen('-', "", 1)
                     .to_ascii_uppercase();
-                extra.push_str(&format!(
+                extra_playlists.push_str(&format!(
                     "<playlist xmlns=\"{}\" uuid=\"{uuid}\" id=\"{pid}\" sourceid=\"{}\" title=\"{}\">",
                     self.ns,
                     self.source,
                     xml_escape(name)
                 ));
                 for id in desired {
-                    extra.push_str(&item(id));
+                    extra_playlists.push_str(&item(id));
                 }
-                extra.push_str("</playlist>");
+                extra_playlists.push_str("</playlist>");
             }
         }
-        Ok(extra)
+        Ok((extra_texts, extra_playlists))
     }
 }
 

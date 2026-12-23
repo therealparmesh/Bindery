@@ -499,6 +499,45 @@ impl TransferBook {
         Ok(book)
     }
 
+    /// Load library metadata for a metadata-only wireless sync even when the book
+    /// has no local format accepted by the reader.
+    pub fn from_wireless_metadata(root: &Path, id: i64) -> io::Result<Self> {
+        let root = root.canonicalize()?;
+        let mut db = open_sqlite(&root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(db_error)?;
+        let db = db.transaction().map_err(db_error)?;
+        let (directory, mut m) = read_library_book_metadata(&db, id)?
+            .ok_or_else(|| io::Error::other(rusqlite::Error::QueryReturnedNoRows))?;
+        if let Some(obj) = m.as_object_mut() {
+            for (k, v) in [
+                ("db_id", Value::Null),
+                ("book_producer", Value::Null),
+                ("publication_type", Value::Null),
+                ("rights", Value::Null),
+                ("thumbnail", Value::Null),
+                ("cover", Value::Null),
+                ("user_metadata", json!({})),
+                ("user_categories", json!({})),
+                ("link_maps", json!({})),
+            ] {
+                obj.insert(k.into(), v);
+            }
+        }
+        let plugboards = bindery_catalogue::plugboard::read(&db).map_err(io::Error::other)?;
+        let template_fields =
+            bindery_catalogue::custom::device_fields(&root, Some(id)).map_err(io::Error::other)?;
+        m["user_metadata"] = Value::Object(template_fields.clone());
+        let book_dir = verify_no_symlinks_within(&root, &root.join(&directory))?;
+        Ok(Self {
+            file: book_dir.join("metadata.opf"),
+            plugboards,
+            stored: bindery_catalogue::template::Stored::read(&db).map_err(io::Error::other)?,
+            template_fields,
+            metadata: m,
+            format: String::new(),
+        })
+    }
+
     pub fn from_library(root: &Path, id: i64, accepted: &[String]) -> io::Result<Self> {
         Self::from_library_with_apnx(root, id, accepted, &Value::Null)
     }
@@ -1068,8 +1107,15 @@ impl Profile {
                 }
             }
             "ORIZON" => {
-                if let Some(dir) = settings["extra_customization"][0].as_str() {
-                    profile.card_a = vec![dir.into()];
+                if let Some(val) = settings["extra_customization"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                {
+                    if let Some(dir) = val.as_str() {
+                        profile.card_a = vec![dir.into()];
+                    } else if val.is_null() {
+                        profile.card_a = vec![String::new()];
+                    }
                 }
             }
             "BOOX" => {
@@ -1531,7 +1577,10 @@ fn scan_mounted(
             }
             if typ.is_dir() {
                 if profile.config.starts_with("KINDLE")
-                    && path.extension().is_some_and(|e| e == "sdr")
+                    && path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("sdr"))
                 {
                     continue;
                 }
@@ -2040,7 +2089,10 @@ pub fn remove_mounted(
             // directory occupying a cache, thumbnail or bookmark file path.
             if !meta.is_file()
                 && !(meta.is_dir()
-                    && source.extension().is_some_and(|ext| ext == "sdr")
+                    && source
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("sdr"))
                     && profile.delete_exts.iter().any(|ext| ext == ".sdr"))
             {
                 return Err(io::Error::other("Unexpected reader companion file type"));
@@ -2288,13 +2340,23 @@ pub fn send_mounted(
     };
     let profile = profile.configured(&settings);
     let library_cover = book.file.with_file_name("cover.jpg");
-    let directory = profile
+    let mut directory = profile
         .dirs(storage)
         .iter()
         .find(|d| root.join(d).is_dir())
         .or_else(|| profile.dirs(storage).first())
         .map(String::as_str)
         .unwrap_or_default();
+    if profile.config == "NOOK_COLOR"
+        && storage == Storage::Main
+        && profile.usb_product >= 0x0b
+        && directory.starts_with("NOOK/")
+        && !root.join(directory).is_dir()
+        && fs::create_dir_all(root.join(directory)).is_err()
+        && root.join("NOOK").is_dir()
+    {
+        directory = "NOOK";
+    }
     let destination = if directory.is_empty() {
         root.clone()
     } else {
@@ -2337,10 +2399,21 @@ pub fn send_mounted(
         }
         out_book.prepared_for_format_with_cover(pb_dev, pb_format, &library_cover)?
     } else {
+        let pb_format = if profile.config == "KOBOTOUCH"
+            && book.format.eq_ignore_ascii_case("kepub")
+            && !has_format_plugboard(
+                &book.plugboards,
+                "kepub",
+                profile.plugboard_device(&book.plugboards, "kepub"),
+            ) {
+            "epub"
+        } else {
+            book.format.as_str()
+        };
         let pb_device = profile
-            .plugboard_device(&book.plugboards, &book.format)
+            .plugboard_device(&book.plugboards, pb_format)
             .to_owned();
-        book.prepared_for(&pb_device)?
+        book.prepared_for_format_with_cover(&pb_device, pb_format, &library_cover)?
     };
     // The Sony index has its own plugboard. Evaluate it against the original
     // library metadata, independently of the embedded format's plugboard.

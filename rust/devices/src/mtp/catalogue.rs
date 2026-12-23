@@ -44,25 +44,25 @@ pub(super) fn storage_key(info: &StorageInfo) -> Cow<'_, str> {
         .unwrap_or_else(|| Cow::Owned(info.id.0.to_string()))
 }
 
-// The Windows driver sorts writable storage by its native object ID, then makes
-// the first fixed storage the main one if a removable medium sorted ahead of it.
+// Sort storages deterministically, then promote the first writable non-removable
+// storage (including StorageType::Undefined internal flash) ahead of removable cards.
 pub(super) fn order_storages<T>(rows: &mut [T], info: impl Fn(&T) -> &StorageInfo) {
     if rows.iter().all(|r| info(r).wpd_object_id.is_some()) {
         rows.sort_by(|a, b| info(a).wpd_object_id.cmp(&info(b).wpd_object_id));
     } else {
         rows.sort_by_key(|r| info(r).id.0);
     }
-    if rows.first().is_some_and(|r| {
+    let any_writable = rows.iter().any(|r| info(r).is_writable);
+    let is_removable = |s: &StorageInfo| {
         matches!(
-            info(r).storage_type,
+            s.storage_type,
             StorageType::RemovableRam | StorageType::RemovableRom
         )
-    }) && let Some(index) = rows.iter().position(|r| {
-        matches!(
-            info(r).storage_type,
-            StorageType::FixedRam | StorageType::FixedRom
-        )
-    }) {
+    };
+    let is_preferred = |s: &StorageInfo| (!any_writable || s.is_writable) && !is_removable(s);
+    if rows.first().is_some_and(|r| !is_preferred(info(r)))
+        && let Some(index) = rows.iter().position(|r| is_preferred(info(r)))
+    {
         rows.swap(0, index);
     }
 }

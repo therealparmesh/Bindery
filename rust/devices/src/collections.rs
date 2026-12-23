@@ -26,12 +26,32 @@ fn text(v: &Value) -> String {
         _ => v.to_string(),
     }
 }
-fn names(v: &Value) -> Vec<String> {
+pub(crate) fn composite_delimiter(custom: &Value) -> Option<&str> {
+    if custom["datatype"] != "composite" {
+        return None;
+    }
+    custom["is_multiple2"]["ui_to_list"]
+        .as_str()
+        .or_else(|| custom["is_multiple"]["ui_to_list"].as_str())
+        .or_else(|| custom["is_multiple"].as_str())
+        .filter(|s| !s.is_empty())
+}
+fn names(v: &Value, custom: &Value) -> Vec<String> {
     if let Some(a) = v.as_array() {
         a.iter().map(text).filter(|s| !s.is_empty()).collect()
     } else {
         let s = text(v);
-        if s.is_empty() { vec![] } else { vec![s] }
+        if s.is_empty() {
+            vec![]
+        } else if let Some(delim) = composite_delimiter(custom) {
+            s.split(delim)
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(str::to_owned)
+                .collect()
+        } else {
+            vec![s]
+        }
     }
 }
 fn render(template: &str, category: &str, value: &str) -> String {
@@ -154,7 +174,7 @@ impl Rules {
             }
             let key = raw.to_lowercase();
             let custom = &m["user_metadata"][&key];
-            for val in names(value(m, &key)) {
+            for val in names(value(m, &key), custom) {
                 if (key == "tags" || custom["datatype"] == "text")
                     && val.starts_with('[')
                     && val.ends_with(']')
