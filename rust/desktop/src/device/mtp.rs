@@ -159,17 +159,25 @@ impl Browser {
     fn reload_with_notice(mut self, notice: Option<String>) -> Result<Update, String> {
         self.selected = None;
         self.pending_remove = None;
-        self.books.clear();
         self.entries = match &self.volume {
             Some(v) if self.catalogue => {
                 self.books = self.device.catalogue(v.id).map_err(|e| e.to_string())?;
                 self.books.iter().map(|b| b.entry.clone()).collect()
             }
-            Some(v) => self
-                .device
-                .list(v.id, self.parent())
-                .map_err(|e| e.to_string())?,
-            None => vec![],
+            Some(v) => {
+                let entries = self
+                    .device
+                    .list(v.id, self.parent())
+                    .map_err(|e| e.to_string())?;
+                // Keep the cached volume catalogue populated so Folders view and
+                // "Send to this folder" preserve on-device badges and filters.
+                self.books = self.device.catalogue(v.id).unwrap_or_default();
+                entries
+            }
+            None => {
+                self.books.clear();
+                vec![]
+            }
         };
         Ok(Update::Mtp(Response::Page(
             self,
@@ -359,8 +367,9 @@ impl State {
             return;
         };
         let filename = browser
-            .books
-            .get(index)
+            .catalogue
+            .then(|| browser.books.get(index))
+            .flatten()
             .map(|b| b.filename.as_str())
             .unwrap_or(&entry.name);
         let name = super::safe_remote_filename(filename);
@@ -774,8 +783,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     {
         let id = entry.id;
         let display_name = browser
-            .books
-            .get(sel_idx)
+            .catalogue
+            .then(|| browser.books.get(sel_idx))
+            .flatten()
             .map(|b| b.title.as_str())
             .unwrap_or(&entry.name);
         let mut actions = row()
@@ -834,7 +844,11 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .key(format!("mtp-dir-{id}")),
             );
         } else {
-            let (title, detail) = if let Some(book) = browser.books.get(index) {
+            let (title, detail) = if let Some(book) = browser
+                .catalogue
+                .then(|| browser.books.get(index))
+                .flatten()
+            {
                 (book.title.as_str(), book.authors.join(" & "))
             } else {
                 (entry.name.as_str(), String::new())

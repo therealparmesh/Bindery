@@ -28,6 +28,7 @@ pub(super) struct OfferItem {
 pub(crate) struct Prompt {
     root: PathBuf,
     single_selected: Option<i64>,
+    has_ready: bool,
     offers: Vec<OfferItem>,
     after: AfterConversion,
 }
@@ -35,7 +36,7 @@ pub(crate) struct Prompt {
 fn run_conversion(mut prompt: Prompt, persist_always: bool) -> Result<Update> {
     let mut failures = Vec::new();
     let total = prompt.offers.len();
-    if total == 1 {
+    if total == 1 && !prompt.has_ready {
         if let Some(item) = prompt.offers.into_iter().next() {
             item.offer
                 .attach(&prompt.root, item.id)
@@ -50,22 +51,30 @@ fn run_conversion(mut prompt: Prompt, persist_always: bool) -> Result<Update> {
                 ));
             }
         }
-        if failures.len() == total {
+        if failures.len() == total && !prompt.has_ready {
             return Err(format!(
                 "Could not convert any selected book: {}",
                 failures.join("; ")
             ));
         }
     }
-    let mut warning = (!failures.is_empty()).then(|| {
-        format!(
+    let mut warning = if failures.is_empty() {
+        None
+    } else if failures.len() == total {
+        Some(format!(
+            "Could not convert {} ({}).",
+            crate::theme::plural(total, "book", "books"),
+            failures.join("; ")
+        ))
+    } else {
+        Some(format!(
             "Converted {} of {}; {} failed ({}).",
             total - failures.len(),
             crate::theme::plural(total, "book", "books"),
             failures.len(),
             failures.join("; ")
-        )
-    });
+        ))
+    };
     if persist_always {
         match bindery_devices::conversion::set_auto_confirm(true) {
             Ok(()) => prompt.after.persisted_auto_convert = true,
@@ -121,6 +130,7 @@ impl State {
             let prompt = Prompt {
                 root,
                 single_selected: Some(book.id),
+                has_ready: false,
                 offers: vec![OfferItem {
                     id: book.id,
                     title: book.title,
@@ -155,13 +165,16 @@ impl State {
         self.run(label, move || {
             let fs = formats().map_err(|e| e.to_string())?;
             let mut offers = Vec::new();
+            let mut has_ready = false;
             for book in books {
-                if let Ok(Some(offer)) = Offer::for_book(&root, &book, &fs) {
-                    offers.push(OfferItem {
+                match Offer::for_book(&root, &book, &fs) {
+                    Ok(Some(offer)) => offers.push(OfferItem {
                         id: book.id,
                         title: book.title,
                         offer,
-                    });
+                    }),
+                    Ok(None) => has_ready = true,
+                    Err(_) => {}
                 }
             }
             if offers.is_empty() {
@@ -170,6 +183,7 @@ impl State {
             let prompt = Prompt {
                 root,
                 single_selected: None,
+                has_ready,
                 offers,
                 after,
             };
@@ -523,6 +537,90 @@ mod tests {
         assert!(
             msg.contains("Sent 1 book to Reader."),
             "missing send result: {msg}"
+        );
+    }
+
+    #[test]
+    fn batch_conversion_failure_still_sends_already_ready_books() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Library");
+        let volume = tmp.path().join("Reader");
+        fs::create_dir(&volume).unwrap();
+        bindery_catalogue::create(&lib).unwrap();
+
+        let good_src = tmp.path().join("ready.epub");
+        fs::write(
+            &good_src,
+            include_bytes!("../../../formats/tests/fixtures/harbour.epub"),
+        )
+        .unwrap();
+        let good_id = bindery_catalogue::add(
+            &lib,
+            &good_src,
+            &bindery_catalogue::Import {
+                title: "Already Ready".into(),
+                authors: vec!["Ada".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Add a corrupt .cbz so Offer::for_book plans a conversion to epub that fails during attach.
+        let bad_src = tmp.path().join("broken.cbz");
+        fs::write(&bad_src, b"not a valid zip archive").unwrap();
+        let bad_id = bindery_catalogue::add(
+            &lib,
+            &bad_src,
+            &bindery_catalogue::Import {
+                title: "Broken CBZ".into(),
+                authors: vec!["Bob".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let library = Library::open(&lib).unwrap();
+        let bad_book = library.books.iter().find(|b| b.id == bad_id).unwrap();
+        let offer = Offer::for_book(&lib, bad_book, &["epub".to_owned()])
+            .unwrap()
+            .expect("expected conversion offer for CBZ -> EPUB");
+        let vol = volume.clone();
+        let prompt = Prompt {
+            root: lib,
+            single_selected: None,
+            has_ready: true,
+            offers: vec![OfferItem {
+                id: bad_id,
+                title: "Broken CBZ".into(),
+                offer,
+            }],
+            after: AfterConversion {
+                generation: None,
+                mounted_folder: Some(volume),
+                mtp_generation: None,
+                xteink: None,
+                persisted_auto_convert: false,
+                send: Box::new(move || {
+                    Ok(Update::Folder(
+                        vol,
+                        vec![],
+                        None,
+                        format!("Sent book {good_id}"),
+                        crate::theme::StatusLevel::Success,
+                    ))
+                }),
+            },
+        };
+
+        let update = run_conversion(prompt, false)
+            .expect("batch with ready book must still proceed when all conversions fail");
+        let Update::DeviceConverted(_, _, warning) = update else {
+            panic!("Expected Update::DeviceConverted")
+        };
+        let warning = warning.expect("expected conversion failure warning");
+        assert!(
+            warning.contains("Broken CBZ"),
+            "warning should identify failing book: {warning}"
         );
     }
 }

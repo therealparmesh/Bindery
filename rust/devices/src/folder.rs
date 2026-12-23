@@ -3,12 +3,52 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{self, Seek, Write},
     path::{Component, Path, PathBuf},
 };
 use tempfile::NamedTempFile;
+use unicode_normalization::UnicodeNormalization;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FileId {
+    #[cfg(unix)]
+    id: (u64, u64),
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+fn file_id(path: &Path) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).ok()?;
+        Some(FileId {
+            id: (meta.dev(), meta.ino()),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FileId {
+            path: path.canonicalize().ok()?,
+        })
+    }
+}
+
+fn same_file_on_disk(a: &Path, b: &Path) -> bool {
+    match (file_id(a), file_id(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn nfc_eq_ignore_ascii_case(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || a.nfc()
+            .collect::<String>()
+            .eq_ignore_ascii_case(&b.nfc().collect::<String>())
+}
 
 pub(crate) fn nullable_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
@@ -1494,6 +1534,16 @@ fn scan_mounted(
             Some((b.path.clone(), (b, i)))
         })
         .collect();
+    let cached_by_id: HashMap<FileId, String> = cached
+        .keys()
+        .filter_map(|path| {
+            let rel = Path::new(path);
+            rel.components()
+                .all(|c| matches!(c, Component::Normal(_)))
+                .then(|| file_id(&root.join(rel)).map(|fid| (fid, path.clone())))
+                .flatten()
+        })
+        .collect();
     refresh &= cached.len() == records.len();
     let mut books = if profile.kobo()
         && storage == Storage::CardA
@@ -1513,7 +1563,12 @@ fn scan_mounted(
         Vec::new()
     };
     for b in &mut books {
-        if let Some((c, idx)) = cached.get(&b.path) {
+        let hit = cached.get(&b.path).or_else(|| {
+            file_id(&root.join(&b.path))
+                .and_then(|fid| cached_by_id.get(&fid))
+                .and_then(|key| cached.get(key))
+        });
+        if let Some((c, idx)) = hit {
             let size_ok = records[*idx]["size"].as_u64().is_none_or(|expected| {
                 verify_no_symlinks_within(&root, &root.join(&b.path))
                     .and_then(|p| p.metadata())
@@ -1530,10 +1585,11 @@ fn scan_mounted(
             }
         }
     }
-    let mut indexed = books
+    let mut indexed = books.iter().map(|b| b.path.clone()).collect::<HashSet<_>>();
+    let mut indexed_ids = books
         .iter()
-        .map(|b| b.path.clone())
-        .collect::<std::collections::HashSet<_>>();
+        .filter_map(|b| file_id(&root.join(&b.path)))
+        .collect::<HashSet<_>>();
     let mut stack = if profile.scan_root {
         vec![root.clone()]
     } else {
@@ -1610,10 +1666,19 @@ fn scan_mounted(
                 continue;
             }
             let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
-            if !indexed.insert(rel.clone()) {
+            let fid = file_id(&path);
+            if !indexed.insert(rel.clone())
+                || fid
+                    .as_ref()
+                    .is_some_and(|id| !indexed_ids.insert(id.clone()))
+            {
                 continue;
             }
-            let previous = cached.get(&rel);
+            let previous = cached.get(&rel).or_else(|| {
+                fid.as_ref()
+                    .and_then(|id| cached_by_id.get(id))
+                    .and_then(|key| cached.get(key))
+            });
             let size = entry.metadata()?.len();
             if let Some((book, i)) = previous
                 && records[*i]["size"].as_u64().is_none_or(|n| n == size)
@@ -2114,8 +2179,23 @@ pub fn remove_mounted(
         .as_ref()
         .map(|p| p.canonicalize())
         .transpose()?;
+    let selected_id = file_id(&path);
     let mut records = metadata_cache_for(&root, profile)?;
-    records.retain(|r| r["lpath"] != selected.path);
+    records.retain(|r| {
+        if r["lpath"] == selected.path {
+            return false;
+        }
+        if let Some(target_id) = &selected_id
+            && let Some(p) = r["lpath"].as_str()
+            && Path::new(p)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+            && file_id(&root.join(p)).as_ref() == Some(target_id)
+        {
+            return false;
+        }
+        true
+    });
     let mut cache = NamedTempFile::new_in(&root)?;
     serde_json::to_writer_pretty(&mut cache, &records)?;
     cache.as_file().sync_all()?;
@@ -2290,13 +2370,13 @@ fn resolve_send_name(
             continue;
         };
         if path != name {
-            // Preserve the spelling of existing files on case-insensitive
-            // readers. A case-sensitive volume can hold both names.
-            if !path.eq_ignore_ascii_case(&name) {
+            // Preserve the spelling of existing files on case-insensitive or
+            // normalization-insensitive readers. A case-sensitive volume can hold both names.
+            if !nfc_eq_ignore_ascii_case(path, &name) {
                 continue;
             }
             let cached = root.join(path);
-            if !cached.try_exists()? || cached.canonicalize()? != target.canonicalize()? {
+            if !cached.try_exists()? || !same_file_on_disk(&cached, &target) {
                 continue;
             }
             name = path.to_owned();
@@ -2341,10 +2421,11 @@ fn copy_payload(source: &mut (impl io::Read + Seek), target: &mut File) -> io::R
 }
 
 fn transfer_backup(path: &Path, dir: &Path) -> io::Result<NamedTempFile> {
-    let backup = tempfile::Builder::new()
+    let mut backup = tempfile::Builder::new()
         .prefix(".bindery-restore-")
         .tempfile_in(dir)?;
-    fs::copy(path, backup.path())?;
+    let mut src = File::open(path)?;
+    io::copy(&mut src, backup.as_file_mut())?;
     backup.as_file().sync_all()?;
     Ok(backup)
 }
@@ -2650,9 +2731,27 @@ pub fn send_mounted(
     } else {
         0
     };
+    let cache_path = root.join(profile.mounted_cache());
+    let existing_cache_len = match fs::symlink_metadata(&cache_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Refusing to overwrite a symlink metadata cache on the reader",
+            ));
+        }
+        Ok(meta) if meta.file_type().is_file() => meta.len(),
+        Ok(_) => 0,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+    let cache_overhead = if sony_incoming.is_some() {
+        existing_cache_len.saturating_mul(2)
+    } else {
+        existing_cache_len
+    };
     check_space(
         fs2::available_space(&dest)?,
-        size.saturating_add(backup),
+        size.saturating_add(backup).saturating_add(cache_overhead),
         storage == Storage::Main,
     )?;
     book.metadata["size"] = json!(size);
@@ -2722,7 +2821,6 @@ pub fn send_mounted(
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let cache_path = root.join(profile.mounted_cache());
     let previous_cache = match fs::symlink_metadata(&cache_path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(io::Error::new(
@@ -2730,7 +2828,9 @@ pub fn send_mounted(
                 "Refusing to overwrite a symlink metadata cache on the reader",
             ));
         }
-        Ok(meta) if meta.file_type().is_file() => Some(transfer_backup(&cache_path, &root)?),
+        Ok(meta) if meta.file_type().is_file() && sony_plan.is_some() => {
+            Some(transfer_backup(&cache_path, &root)?)
+        }
         Ok(_) => None,
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
@@ -3703,5 +3803,130 @@ mod driver_prefs_tests {
         assert!(!is_noclobber_unsupported(&io::Error::from(
             io::ErrorKind::NotFound
         )));
+    }
+
+    #[test]
+    fn send_mounted_overwrite_and_second_book_with_existing_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
+        let epub = tmp.path().join("harbour.epub");
+        fs::write(
+            &epub,
+            include_bytes!("../../formats/tests/fixtures/harbour.epub"),
+        )
+        .unwrap();
+        let id1 = bindery_catalogue::add(
+            &lib,
+            &epub,
+            &bindery_catalogue::Import {
+                title: "First Book".into(),
+                authors: vec!["Ada".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id2 = bindery_catalogue::add(
+            &lib,
+            &epub,
+            &bindery_catalogue::Import {
+                title: "Second Book".into(),
+                authors: vec!["Ada".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dev = tmp.path().join("Reader");
+        fs::create_dir_all(&dev).unwrap();
+        let profile = Profile::folder();
+        let first = send_mounted(&dev, &lib, id1, &profile, Storage::Main).unwrap();
+        // Sending a second book when metadata.calibre already exists and then
+        // overwriting the first book both exercise transfer_backup (must work on Windows too).
+        let second = send_mounted(&dev, &lib, id2, &profile, Storage::Main).unwrap();
+        let overwritten = send_mounted(&dev, &lib, id1, &profile, Storage::Main).unwrap();
+        assert_eq!(overwritten.path, first.path);
+        let books = open_mounted(&dev, &profile, Storage::Main).unwrap();
+        assert_eq!(books.len(), 2);
+        assert!(books.iter().any(|b| b.path == first.path));
+        assert!(books.iter().any(|b| b.path == second.path));
+    }
+
+    #[test]
+    fn scan_and_remove_deduplicate_same_file_case_and_nfd_aliases() {
+        assert!(nfc_eq_ignore_ascii_case(
+            "Cafe\u{0301}.epub",
+            "caf\u{00e9}.epub"
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = tmp.path().join("Reader");
+        fs::create_dir_all(&dev).unwrap();
+        let epub_bytes = include_bytes!("../../formats/tests/fixtures/harbour.epub");
+
+        let profile = Profile::folder();
+        let cache_name = profile.mounted_cache();
+
+        // Test case-differing alias (applies on macOS/Windows/FAT32/exFAT).
+        fs::create_dir_all(dev.join("books")).unwrap();
+        fs::write(dev.join("books/dune.epub"), epub_bytes).unwrap();
+        let case_insensitive = dev.join("Books/Dune.epub").try_exists().unwrap_or(false);
+        if case_insensitive {
+            let cache = json!([{
+                "lpath": "Books/Dune.epub",
+                "title": "Dune",
+                "authors": ["Frank Herbert"],
+                "uuid": "uuid-dune-case",
+                "size": epub_bytes.len(),
+            }]);
+            save_json(&dev.join(cache_name), &cache).unwrap();
+            let books = open_mounted(&dev, &profile, Storage::Main).unwrap();
+            assert_eq!(
+                books.len(),
+                1,
+                "case alias must not produce duplicate books"
+            );
+            assert_eq!(books[0].uuid.as_deref(), Some("uuid-dune-case"));
+            let cache_after: Vec<Value> =
+                serde_json::from_slice(&fs::read(dev.join(cache_name)).unwrap()).unwrap();
+            assert_eq!(cache_after.len(), 1);
+            let after_remove =
+                remove_mounted(&dev, Some(&profile), Storage::Main, &books[0]).unwrap();
+            assert!(after_remove.is_empty());
+            let cache_empty: Vec<Value> =
+                serde_json::from_slice(&fs::read(dev.join(cache_name)).unwrap()).unwrap();
+            assert!(cache_empty.is_empty());
+        }
+
+        // Test NFD on disk vs NFC in metadata cache (applies on macOS APFS/HFS+).
+        let nfd_dev = tmp.path().join("NfdReader");
+        fs::create_dir_all(&nfd_dev).unwrap();
+        fs::write(nfd_dev.join("Cafe\u{0301}.epub"), epub_bytes).unwrap();
+        let norm_insensitive = nfd_dev
+            .join("Caf\u{00e9}.epub")
+            .try_exists()
+            .unwrap_or(false);
+        if norm_insensitive {
+            let cache = json!([{
+                "lpath": "Caf\u{00e9}.epub",
+                "title": "Caf\u{00e9}",
+                "authors": ["Ada"],
+                "uuid": "uuid-cafe-nfc",
+                "size": epub_bytes.len(),
+            }]);
+            save_json(&nfd_dev.join(cache_name), &cache).unwrap();
+            let books = open_mounted(&nfd_dev, &profile, Storage::Main).unwrap();
+            assert_eq!(
+                books.len(),
+                1,
+                "NFD/NFC alias must not produce duplicate books"
+            );
+            assert_eq!(books[0].uuid.as_deref(), Some("uuid-cafe-nfc"));
+            let after_remove =
+                remove_mounted(&nfd_dev, Some(&profile), Storage::Main, &books[0]).unwrap();
+            assert!(after_remove.is_empty());
+            let cache_empty: Vec<Value> =
+                serde_json::from_slice(&fs::read(nfd_dev.join(cache_name)).unwrap()).unwrap();
+            assert!(cache_empty.is_empty());
+        }
     }
 }
