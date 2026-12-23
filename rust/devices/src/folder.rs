@@ -2426,6 +2426,23 @@ fn ensure_nook_color_dir<'a>(root: &Path, directory: &'a str) -> io::Result<&'a 
     }
 }
 
+fn is_noclobber_unsupported(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
+    ) {
+        return true;
+    }
+    // On macOS, ENOTSUP (errno 45) is distinct from EOPNOTSUPP (102) and maps to
+    // ErrorKind::Uncategorized in std; msdosfs and exfat return ENOTSUP for
+    // hard_link / RENAME_EXCL inside tempfile::NamedTempFile::persist_noclobber.
+    #[cfg(target_os = "macos")]
+    if err.raw_os_error() == Some(45) {
+        return true;
+    }
+    false
+}
+
 pub fn send_mounted(
     root: &Path,
     library: &Path,
@@ -2723,24 +2740,19 @@ pub fn send_mounted(
     } else {
         match file.persist_noclobber(&target) {
             Ok(_) => {}
-            // FAT32/exFAT USB readers return ENOTSUP (macOS msdosfs/exfat) or fall back
-            // to EPERM hard_link (Linux vfat/exfat) on RENAME_EXCL/RENAME_NOREPLACE.
-            // Re-verify non-existence under the exclusive device_lock and persist via rename.
-            Err(e)
-                if matches!(
-                    e.error.kind(),
-                    io::ErrorKind::Unsupported
-                        | io::ErrorKind::PermissionDenied
-                        | io::ErrorKind::InvalidInput
-                ) =>
-            {
+            // FAT32/exFAT USB readers return ENOTSUP (errno 45 on macOS msdosfs/exfat,
+            // mapped to ErrorKind::Uncategorized by std) or fall back to EPERM hard_link
+            // (Linux vfat/exfat) on RENAME_EXCL/RENAME_NOREPLACE. Re-verify non-existence
+            // under the exclusive device_lock and persist via rename.
+            Err(e) if is_noclobber_unsupported(&e.error) => {
                 crate::diag::record(
                     "folder",
                     "stage_fallback",
                     format_args!(
-                        "driver={} kind={:?} lpath={}",
+                        "driver={} kind={:?} raw={:?} lpath={}",
                         profile.config,
                         e.error.kind(),
+                        e.error.raw_os_error(),
                         crate::diag::quote(&name),
                     ),
                 );
@@ -3670,5 +3682,26 @@ mod driver_prefs_tests {
         assert!(sent.path.starts_with("NOOK/"), "got {}", sent.path);
         assert!(!sent.path.starts_with("NOOK/Books/"), "got {}", sent.path);
         assert!(fallback_dev.join(&sent.path).is_file());
+    }
+
+    #[test]
+    fn noclobber_fallback_matches_unsupported_fs_errors_and_never_swallows_collisions() {
+        assert!(is_noclobber_unsupported(&io::Error::from(
+            io::ErrorKind::Unsupported
+        )));
+        assert!(is_noclobber_unsupported(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        assert!(is_noclobber_unsupported(&io::Error::from(
+            io::ErrorKind::InvalidInput
+        )));
+        #[cfg(target_os = "macos")]
+        assert!(is_noclobber_unsupported(&io::Error::from_raw_os_error(45)));
+        assert!(!is_noclobber_unsupported(&io::Error::from(
+            io::ErrorKind::AlreadyExists
+        )));
+        assert!(!is_noclobber_unsupported(&io::Error::from(
+            io::ErrorKind::NotFound
+        )));
     }
 }
