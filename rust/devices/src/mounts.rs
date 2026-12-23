@@ -16,13 +16,147 @@ pub fn eject_mounted(root: &Path) -> io::Result<()> {
         ));
     }
     let readers = crate::scan_usb(false)?;
-    let force_unmount = readers
-        .iter()
-        .find(|r| r.mounts.iter().any(|p| same_mount(p, root)))
-        .is_some_and(|r| r.candidates.iter().any(|d| d.class.ends_with(".HANLINV5")));
-    eject_volumes(root, &readers, volume_present_for_eject, |p| {
-        eject_volume(p, force_unmount)
-    })
+    #[cfg(target_os = "linux")]
+    {
+        eject_linux_reader(root, &readers)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let force_unmount = readers
+            .iter()
+            .find(|r| r.mounts.iter().any(|p| same_mount(p, root)))
+            .is_some_and(|r| r.candidates.iter().any(|d| d.class.ends_with(".HANLINV5")));
+        eject_volumes(root, &readers, volume_present_for_eject, |p| {
+            eject_volume(p, force_unmount)
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mount_source(root: &Path) -> Option<String> {
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .ok()
+        .and_then(|text| mount_source_in_mountinfo(root, &text))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            Command::new("findmnt")
+                .args(["-n", "-o", "SOURCE", "--mountpoint"])
+                .arg(root)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .next()
+                        .map(|s| s.trim().to_owned())
+                })
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// On Linux, unmount every mounted volume of a multi-LUN/multi-partition reader
+/// first, then power off / eject the USB drive so no sibling stays mounted
+/// during SCSI eject.
+#[cfg(target_os = "linux")]
+fn eject_linux_reader(root: &Path, readers: &[crate::UsbReader]) -> io::Result<()> {
+    let mut targets: Vec<(PathBuf, Option<String>)> = Vec::new();
+    eject_volumes(root, readers, volume_present_for_eject, |p| {
+        targets.push((p.to_path_buf(), linux_mount_source(p)));
+        Ok(())
+    })?;
+    if targets.len() == 1 {
+        let (path, dev) = &targets[0];
+        let gio = Command::new("gio").args(["mount", "-e"]).arg(path).output();
+        if let Ok(out) = &gio
+            && out.status.success()
+        {
+            return Ok(());
+        }
+        if let Err(err) = unmount_linux_volume(path, dev.as_deref()) {
+            let eject = Command::new("eject")
+                .arg(dev.as_deref().map_or(path.as_path(), Path::new))
+                .output();
+            if eject.is_ok_and(|o| o.status.success()) {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        if let Some(d) = dev.as_deref() {
+            power_off_linux_device(d);
+        }
+        return Ok(());
+    }
+    let mut devices = Vec::new();
+    for (path, dev) in &targets {
+        if volume_present_for_eject(path)? {
+            unmount_linux_volume(path, dev.as_deref())?;
+        }
+        if let Some(d) = dev.as_deref()
+            && !devices.iter().any(|existing: &String| existing == d)
+        {
+            devices.push(d.to_owned());
+        }
+    }
+    for d in &devices {
+        power_off_linux_device(d);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn unmount_linux_volume(root: &Path, dev: Option<&str>) -> io::Result<()> {
+    let udisks_unmount = dev.map(|d| {
+        Command::new("udisksctl")
+            .args(["unmount", "--no-user-interaction", "-b", d])
+            .output()
+    });
+    if udisks_unmount
+        .as_ref()
+        .is_some_and(|res| res.as_ref().is_ok_and(|o| o.status.success()))
+    {
+        return Ok(());
+    }
+    let gio = Command::new("gio").args(["mount", "-u"]).arg(root).output();
+    if let Ok(out) = &gio
+        && out.status.success()
+    {
+        return Ok(());
+    }
+    let umount = Command::new("umount").arg(root).output();
+    if let Ok(out) = &umount
+        && out.status.success()
+    {
+        return Ok(());
+    }
+    let msg = umount
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            udisks_unmount
+                .and_then(Result::ok)
+                .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            gio.ok()
+                .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "Unable to unmount device".into());
+    Err(io::Error::other(msg))
+}
+
+#[cfg(target_os = "linux")]
+fn power_off_linux_device(dev: &str) {
+    let powered_off = Command::new("udisksctl")
+        .args(["power-off", "--no-user-interaction", "-b", dev])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !powered_off {
+        let _ = Command::new("eject").arg(dev).output();
+    }
 }
 
 fn same_mount(a: &Path, b: &Path) -> bool {
@@ -96,6 +230,7 @@ fn volume_present_for_eject(path: &Path) -> io::Result<bool> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn eject_volume(root: &Path, force_unmount: bool) -> io::Result<()> {
     #[cfg(not(target_os = "macos"))]
     let _ = force_unmount;
@@ -125,96 +260,6 @@ fn eject_volume(root: &Path, force_unmount: bool) -> io::Result<()> {
             )));
         }
         Ok(())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // Resolve the backing block device before unmounting so we can power off / eject
-        // the USB reader after unmount (otherwise e-ink readers stay stuck in USB mode
-        // and immediately re-mount on the next scan).
-        let dev = std::fs::read_to_string("/proc/self/mountinfo")
-            .ok()
-            .and_then(|text| mount_source_in_mountinfo(root, &text))
-            .or_else(|| {
-                Command::new("findmnt")
-                    .args(["-n", "-o", "SOURCE", "--mountpoint"])
-                    .arg(root)
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .and_then(|o| {
-                        String::from_utf8_lossy(&o.stdout)
-                            .lines()
-                            .next()
-                            .map(|s| s.trim().to_owned())
-                    })
-                    .filter(|s| !s.is_empty())
-            });
-        let gio = Command::new("gio").args(["mount", "-e"]).arg(root).output();
-        if let Ok(out) = &gio
-            && out.status.success()
-        {
-            return Ok(());
-        }
-        let udisks_unmount = dev.as_deref().map(|d| {
-            Command::new("udisksctl")
-                .args(["unmount", "--no-user-interaction", "-b", d])
-                .output()
-        });
-        let unmounted_via_udisks = udisks_unmount
-            .as_ref()
-            .is_some_and(|res| res.as_ref().is_ok_and(|o| o.status.success()));
-        let umount = if unmounted_via_udisks {
-            None
-        } else {
-            Some(Command::new("umount").arg(root).output())
-        };
-        let unmounted = unmounted_via_udisks
-            || umount
-                .as_ref()
-                .is_some_and(|res| res.as_ref().is_ok_and(|o| o.status.success()));
-        if unmounted {
-            if let Some(d) = dev.as_deref() {
-                let powered_off = Command::new("udisksctl")
-                    .args(["power-off", "--no-user-interaction", "-b", d])
-                    .output()
-                    .is_ok_and(|o| o.status.success());
-                if !powered_off {
-                    let _ = Command::new("eject").arg(d).output();
-                }
-            }
-            return Ok(());
-        }
-        let eject = Command::new("eject")
-            .arg(dev.as_deref().map_or(root, Path::new))
-            .output();
-        if let Ok(out) = &eject
-            && out.status.success()
-        {
-            return Ok(());
-        }
-        let msg = umount
-            .and_then(Result::ok)
-            .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                udisks_unmount
-                    .and_then(Result::ok)
-                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
-                    .filter(|s| !s.is_empty())
-            })
-            .or_else(|| {
-                gio.ok()
-                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
-                    .filter(|s| !s.is_empty())
-            })
-            .or_else(|| {
-                eject
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| "Unable to unmount or eject device".into());
-        Err(io::Error::other(msg))
     }
     #[cfg(target_os = "windows")]
     {
@@ -425,7 +470,8 @@ exit ([BinderyWinEject]::Eject('{drive}'))"
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn mount_source_in_mountinfo(target: &Path, mountinfo: &str) -> Option<String> {
-    for line in mountinfo.lines() {
+    // Scan in reverse so overmounts (e.g., actual /dev/sdXN over systemd autofs) win.
+    for line in mountinfo.lines().rev() {
         let mut fields = line.split_ascii_whitespace();
         let Some(mp) = fields.nth(4) else {
             continue;

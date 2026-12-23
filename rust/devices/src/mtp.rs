@@ -613,21 +613,24 @@ impl Reader {
                 .map_err(io::Error::other)?;
             // Prune now-empty parent subdirectories created by send templates,
             // stopping before storage roots, device/system folders, and configured destinations.
-            let settings = self.settings().unwrap_or(serde_json::Value::Null);
-            for depth in (0..folders.len()).rev() {
-                if is_protected_folder(&folders[..=depth], &settings) {
-                    break;
-                }
-                let folder_id = folders[depth].0;
-                let Ok(children) = complete_listing(&storage, Some(ObjectHandle(folder_id))).await
-                else {
-                    break;
-                };
-                if !children.is_empty() {
-                    break;
-                }
-                if storage.delete(ObjectHandle(folder_id)).await.is_err() {
-                    break;
+            // Skip pruning if settings cannot be read so custom destinations are never deleted.
+            if let Ok(settings) = self.settings() {
+                for depth in (0..folders.len()).rev() {
+                    if is_protected_folder(&folders[..=depth], &settings) {
+                        break;
+                    }
+                    let folder_id = folders[depth].0;
+                    let Ok(children) =
+                        complete_listing(&storage, Some(ObjectHandle(folder_id))).await
+                    else {
+                        break;
+                    };
+                    if !children.is_empty() {
+                        break;
+                    }
+                    if storage.delete(ObjectHandle(folder_id)).await.is_err() {
+                        break;
+                    }
                 }
             }
             let cover_err = if self.is_kindle() {

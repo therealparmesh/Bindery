@@ -8,12 +8,14 @@ fn identify(p: &Profile, path: &Path) -> Option<Storage> {
     let (primary, legacy) = p.drive_info_names();
     for name in [primary, legacy] {
         let file = path.join(name);
-        if file.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            let info: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
-            return match info["location_code"].as_str()? {
-                "main" => Some(Storage::Main),
-                "A" | "carda" => Some(Storage::CardA),
-                "B" | "cardb" => Some(Storage::CardB),
+        if file.symlink_metadata().is_ok_and(|m| m.is_file())
+            && let Ok(bytes) = std::fs::read(file)
+            && let Ok(info) = serde_json::from_slice::<Value>(&bytes)
+        {
+            return match info["location_code"].as_str() {
+                Some("main") => Some(Storage::Main),
+                Some("A" | "carda") => Some(Storage::CardA),
+                Some("B" | "cardb") => Some(Storage::CardB),
                 _ => None,
             };
         }

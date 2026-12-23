@@ -69,11 +69,11 @@ impl Peer {
             return Ok(());
         };
         let now = Utc::now();
-        let mut changed = false;
         let mut marks_changed = false;
         let mut future = Vec::new();
         let mut updates = Vec::new();
         let mut files = Vec::new();
+        let mut candidate_errors = Vec::new();
         for item in inventory.iter() {
             DeviceBook::from_metadata(item)?;
         }
@@ -85,10 +85,12 @@ impl Peer {
             now,
         )
         .map_err(io::Error::other)?;
+        // Read-status/date writes are already committed in metadata.db; capture
+        // `changed` up front so an early post_db() error never drops the UI refresh.
+        let changed = decisions.iter().any(|d| d.changed);
         let post_db = || -> io::Result<Option<String>> {
             for (index, (item, decision)) in inventory.iter_mut().zip(decisions).enumerate() {
                 let Some(id) = decision.id else { continue };
-                changed |= decision.changed;
                 if self.sync.read()
                     && self.sync.options["setTempMarkWhenReadInfoSynced"] == true
                     && decision.warnings.is_empty()
@@ -148,7 +150,13 @@ impl Peer {
                     continue;
                 }
                 if decision.format.is_some() {
-                    let mut book = candidate?;
+                    let mut book = match candidate {
+                        Ok(book) => book,
+                        Err(e) => {
+                            candidate_errors.push(format!("{path}: {e}"));
+                            continue;
+                        }
+                    };
                     if crate::require_same_book(
                         &path,
                         book.metadata["uuid"].as_str(),
@@ -203,12 +211,13 @@ impl Peer {
                 super::cache::remember_collections_in_slice(inventory, &collections);
             }
             match self.refresh_formats(files, inventory) {
-                Ok(()) => Ok(None),
+                Ok(()) => Ok((!candidate_errors.is_empty()).then(|| candidate_errors.join("\n"))),
                 Err(e)
                     if e.get_ref()
                         .is_some_and(|v| v.is::<super::peer::TransferRefused>()) =>
                 {
-                    Ok(Some(e.to_string()))
+                    candidate_errors.push(e.to_string());
+                    Ok(Some(candidate_errors.join("\n")))
                 }
                 Err(e) => Err(e),
             }

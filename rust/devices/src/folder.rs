@@ -2459,8 +2459,9 @@ pub fn send_mounted(
     };
     // The Sony index has its own plugboard. Evaluate it against the original
     // library metadata, independently of the embedded format's plugboard.
-    let sony_fields = if matches!(profile.config.as_str(), "PRST1" | "PRS505") {
-        Some(book.plugboarded(&profile.config, "device_db")?)
+    let sony_incoming = if matches!(profile.config.as_str(), "PRST1" | "PRS505") {
+        let device_db = book.plugboarded(&profile.config, "device_db")?;
+        Some((book.metadata.clone(), device_db))
     } else {
         None
     };
@@ -2557,7 +2558,7 @@ pub fn send_mounted(
     file.as_file().sync_all()?;
     book.metadata["lpath"] = json!(name);
     let record = DeviceBook::from_metadata(&book.metadata)?;
-    let sony_plan = if matches!(profile.config.as_str(), "PRST1" | "PRS505") {
+    let sony_plan = if let Some((ref library_meta, ref device_db)) = sony_incoming {
         book.metadata["user_metadata"] = Value::Object(book.template_fields.clone());
         Some(crate::sony::plan(
             &root,
@@ -2566,7 +2567,11 @@ pub fn send_mounted(
             &settings,
             Some(&library),
             &mut records,
-            Some(&book.metadata),
+            Some(crate::sony::Incoming {
+                cached: &book.metadata,
+                library: library_meta,
+                device_db,
+            }),
         )?)
     } else {
         records.retain(|v| v["lpath"] != name);
@@ -2629,12 +2634,41 @@ pub fn send_mounted(
     if previous.is_some() {
         file.persist(&target)?;
     } else {
-        file.persist_noclobber(&target)?;
+        match file.persist_noclobber(&target) {
+            Ok(_) => {}
+            // FAT32/exFAT USB readers return ENOTSUP (macOS msdosfs/exfat) or fall back
+            // to EPERM hard_link (Linux vfat/exfat) on RENAME_EXCL/RENAME_NOREPLACE.
+            // Re-verify non-existence under the exclusive device_lock and persist via rename.
+            Err(e)
+                if matches!(
+                    e.error.kind(),
+                    io::ErrorKind::Unsupported
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::InvalidInput
+                ) =>
+            {
+                match fs::symlink_metadata(&target) {
+                    Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {
+                        e.file.persist(&target)?;
+                    }
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!(
+                                "Skipped {name}. A file appeared on the reader during the transfer."
+                            ),
+                        ));
+                    }
+                    Err(meta_err) => return Err(meta_err),
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
     if let Err(e) = cache.persist(&cache_path) {
         return Err(undo_transfer(e.error, previous, &target));
     }
-    if let (Some(plan), Some(fields)) = (&sony_plan, sony_fields) {
+    if let (Some(plan), Some((_, fields))) = (&sony_plan, sony_incoming) {
         for key in ["title", "title_sort", "authors", "author_sort"] {
             book.metadata[key] = fields[key].clone();
         }

@@ -95,14 +95,14 @@ impl UploadTargets {
         Ok(normalized.to_owned())
     }
 
-    fn reserve(&mut self, path: &str, incoming: Option<&str>) -> io::Result<String> {
+    fn reserve(&mut self, path: &str, incoming: Option<&str>) -> io::Result<()> {
         let normalized = Self::normalize(path)?;
         let key = unicase::UniCase::new(normalized.clone());
         if let Some(existing) = self.0.get(&key) {
             crate::require_same_book(&normalized, incoming, existing.as_deref())?;
         }
         self.0.insert(key, incoming.map(str::to_owned));
-        Ok(normalized)
+        Ok(())
     }
 
     // Reservations are case-insensitive, but the inventory uses the reader's exact spelling.
@@ -331,7 +331,11 @@ impl Peer {
             && info["ccVersionNumber"].as_f64().is_some_and(|v| v < 128.0)
         {
             // The misspelling is part of the SmartDevice wire protocol.
-            let _ = peer.call(17, json!({"messageKind":2,"lastestKnownAppVersion":128}));
+            match peer.call(17, json!({"messageKind":2,"lastestKnownAppVersion":128})) {
+                Ok(_) => {}
+                Err(e) if e.get_ref().is_some_and(|v| v.is::<PeerRejected>()) => {}
+                Err(e) => return Err(e),
+            }
         }
         if !password.is_empty() {
             let hash = info["passwordHash"].as_str().ok_or_else(|| {
@@ -574,7 +578,9 @@ impl Peer {
             let ext = Path::new(&lpath)
                 .extension()
                 .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
+                .filter(|s| {
+                    !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
                 .unwrap_or("bin");
             let tmp_dir = tempfile::tempdir()?;
             let tmp_path = tmp_dir.path().join(format!("sideloaded.{ext}"));

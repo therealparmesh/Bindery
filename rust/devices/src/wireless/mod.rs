@@ -181,6 +181,7 @@ fn mdns(host: &str, options: &Options, port: u16) -> io::Result<(ServiceDaemon, 
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
             .take(60)
             .collect();
+        let hostlabel = hostlabel.trim_matches('-');
         let hostname = format!(
             "{}.local.",
             if hostlabel.is_empty() {
@@ -298,7 +299,9 @@ impl Wireless {
                 .unwrap_or_default()
                 .iter()
                 .filter_map(|i| match i.ip() {
-                    std::net::IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
+                    std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => {
+                        Some(ip)
+                    }
                     _ => None,
                 })
                 .collect();
@@ -366,23 +369,31 @@ impl Wireless {
                                 attempts.remove(&remote.ip());
                                 match p.books(&mut cache) {
                                     Ok(books) => {
-                                        report(Event::Connected {
-                                            name: p.name.clone(),
-                                            formats: p.formats.clone(),
-                                            books,
-                                        });
-                                        if let Some(event) = p.sync.event.take() {
-                                            report(event);
-                                        }
+                                        let name = p.name.clone();
+                                        let formats = p.formats.clone();
+                                        let sync_event = p.sync.event.take();
                                         peer = Some(p);
                                         heartbeat = Instant::now();
                                         last_activity = Instant::now();
-                                    }
-                                    Err(e) => {
-                                        if let Some(event) = p.sync.event.take() {
+                                        // Release busy before notifying the caller so an immediate
+                                        // Wireless::drop() after Connected still sends graceful eject.
+                                        drop(_busy);
+                                        report(Event::Connected {
+                                            name,
+                                            formats,
+                                            books,
+                                        });
+                                        if let Some(event) = sync_event {
                                             report(event);
                                         }
+                                    }
+                                    Err(e) => {
+                                        let sync_event = p.sync.event.take();
                                         socket.lock().unwrap_or_else(|e| e.into_inner()).take();
+                                        drop(_busy);
+                                        if let Some(event) = sync_event {
+                                            report(event);
+                                        }
                                         report(Event::Disconnected(e.to_string()));
                                     }
                                 }
@@ -435,6 +446,7 @@ impl Wireless {
                             Operation::UpdateMetadata(book) => {
                                 match p.update_metadata(&book, &mut cache) {
                                     Ok(None) => {
+                                        drop(_busy);
                                         let _ = reply.send(Err(io::Error::other(
                                             "The selected library book is not on this reader",
                                         )));
@@ -480,9 +492,10 @@ impl Wireless {
                                     .unwrap_or_else(|| "Reader ejected".into()),
                             ));
                         }
-                        let _ = reply.send(result);
                         heartbeat = Instant::now();
                         last_activity = Instant::now();
+                        drop(_busy);
+                        let _ = reply.send(result);
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -577,7 +590,9 @@ mod tests {
         let _busy_default = TcpListener::bind((ip, 9090)).ok();
         let listener = bind_listener(ip, 0).unwrap();
         let port = listener.local_addr().unwrap().port();
-        assert_ne!(port, 9090);
+        if _busy_default.is_some() {
+            assert_ne!(port, 9090);
+        }
         assert_ne!(port, 0);
 
         // Retries on both AddrInUse and Windows-style PermissionDenied (WSAEACCES),

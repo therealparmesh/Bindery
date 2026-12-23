@@ -57,6 +57,29 @@ pub(super) fn periodical(
     Some((name.into(), date))
 }
 
+fn plugboard_sorts(base: &Value, pb: &Value) -> (Option<String>, Option<String>) {
+    let title_sort = pb["title_sort"]
+        .as_str()
+        .filter(|s| !s.is_empty() && Some(*s) != base["title_sort"].as_str())
+        .or_else(|| {
+            pb["title"]
+                .as_str()
+                .filter(|s| !s.is_empty() && Some(*s) != base["title"].as_str())
+        })
+        .map(str::to_owned);
+    let author_sort = pb["author_sort"]
+        .as_str()
+        .filter(|s| !s.is_empty() && Some(*s) != base["author_sort"].as_str())
+        .map(str::to_owned);
+    (title_sort, author_sort)
+}
+
+pub(crate) struct Incoming<'a> {
+    pub cached: &'a Value,
+    pub library: &'a Value,
+    pub device_db: &'a Value,
+}
+
 /// Keep firmware-only books and shelves; only this reader's previously derived
 /// assignments are candidates for removal. Track those in the ordinary device cache.
 pub(crate) fn plan(
@@ -66,7 +89,7 @@ pub(crate) fn plan(
     settings: &Value,
     library: Option<&Path>,
     cache: &mut Vec<Value>,
-    incoming: Option<&Value>,
+    incoming: Option<Incoming<'_>>,
 ) -> io::Result<Plan> {
     let mode = folder::config_file("global.py.json")?;
     let rules = Rules::new(
@@ -83,14 +106,16 @@ pub(crate) fn plan(
         let (books, offset) = crate::device_db::sony_books(root)?;
         (books, offset, super::XmlClock::default())
     };
-    let new_path = incoming.and_then(|v| v["lpath"].as_str());
-    if let (Some(path), Some(meta)) = (new_path, incoming)
+    let new_path = incoming
+        .as_ref()
+        .and_then(|inc| inc.cached["lpath"].as_str());
+    if let (Some(path), Some(inc)) = (new_path, incoming.as_ref())
         && !actual.iter().any(|b| b.path == path)
     {
-        actual.push(DeviceBook::from_metadata(meta)?);
+        actual.push(DeviceBook::from_metadata(inc.cached)?);
     }
     let refresh_covers = incoming.is_none() && settings["extra_customization"][2] == true;
-    let db = if rules.auto || incoming.is_some() {
+    let db = if rules.auto {
         library
             .map(|p| {
                 crate::folder::open_sqlite(
@@ -158,10 +183,12 @@ pub(crate) fn plan(
         let known = old["uuid"].as_str().is_some();
         let mut m = old.clone();
         let mut refresh = false;
-        if let Some(meta) = incoming
+        let mut incoming_pb: Option<(&Value, &Value)> = None;
+        if let Some(inc) = incoming.as_ref()
             && new_path == Some(&b.path)
         {
-            m = meta.clone();
+            m = inc.cached.clone();
+            incoming_pb = Some((inc.library, inc.device_db));
             refresh = true;
         } else if rules.auto
             && let (Some(db), Some(lib), Some(uuid)) =
@@ -188,7 +215,11 @@ pub(crate) fn plan(
                 refresh = true;
             }
         }
-        let pb_meta = if refresh {
+        let (pb_sorts, pb_meta) = if let Some((base, pb)) = incoming_pb {
+            // Use the pre-computed device_db plugboard evaluated against untransformed
+            // library metadata so format + device_db plugboards never double-apply.
+            (plugboard_sorts(base, pb), None)
+        } else if refresh {
             let pb = folder::apply_device_plugboard(
                 &m,
                 &boards,
@@ -196,27 +227,16 @@ pub(crate) fn plan(
                 &profile.config,
                 stored.as_ref(),
             )?;
-            if let Some(ts) = pb["title_sort"]
-                .as_str()
-                .filter(|s| !s.is_empty() && Some(*s) != m["title_sort"].as_str())
-                .or_else(|| {
-                    pb["title"]
-                        .as_str()
-                        .filter(|s| !s.is_empty() && Some(*s) != m["title"].as_str())
-                })
-            {
-                m["_pb_title_sort"] = json!(ts);
-            }
-            if let Some(asort) = pb["author_sort"]
-                .as_str()
-                .filter(|s| !s.is_empty() && Some(*s) != m["author_sort"].as_str())
-            {
-                m["_pb_author_sort"] = json!(asort);
-            }
-            Some(pb)
+            (plugboard_sorts(&m, &pb), Some(pb))
         } else {
-            None
+            ((None, None), None)
         };
+        if let Some(ts) = pb_sorts.0 {
+            m["_pb_title_sort"] = json!(ts);
+        }
+        if let Some(asort) = pb_sorts.1 {
+            m["_pb_author_sort"] = json!(asort);
+        }
         let previous: BTreeSet<String> = old["_rune_sony_collections"]
             .as_array()
             .map(|a| {

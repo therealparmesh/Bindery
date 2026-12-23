@@ -301,8 +301,13 @@ fn scan_usb(_allow_mount: bool) -> io::Result<Vec<UsbReader>> {
                 .map(|i| (i.class(), i.subclass(), i.protocol(), i.interface_string()))
                 .collect();
             let has_mass_storage = ifaces.iter().any(|i| i.0 == 8);
+            let has_mtp_class = ifaces
+                .iter()
+                .any(|&(c, s, p, _)| matches!((c, s, p), (6, 1, 1) | (0xFF, 1, 1)));
             let mtp = is_mtp_usb_device(d.vendor_id(), &ifaces)
-                || (!has_mass_storage && mtp::is_known_mtp_device(d.vendor_id(), d.product_id()));
+                || (d.vendor_id() != 0x05ac
+                    && (has_mtp_class || !has_mass_storage)
+                    && mtp::is_known_mtp_device(d.vendor_id(), d.product_id()));
             if candidates.is_empty() && !mtp {
                 return None;
             }

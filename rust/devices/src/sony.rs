@@ -22,7 +22,7 @@ const EXT_TEMPLATE: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<cacheEx
 mod collections;
 mod index;
 mod volumes;
-pub(crate) use collections::{Plan, plan};
+pub(crate) use collections::{Incoming, Plan, plan};
 pub(crate) use volumes::coordinate_ids;
 fn author(metadata: &Value, settings: &Value, t1: bool) -> String {
     let authors = &metadata["authors"];
@@ -943,7 +943,11 @@ mod tests {
                 &Value::Null,
                 None,
                 &mut cache,
-                Some(&book.metadata),
+                Some(Incoming {
+                    cached: &book.metadata,
+                    library: &book.metadata,
+                    device_db: &book.metadata,
+                }),
             )
             .unwrap();
             xml_send(

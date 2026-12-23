@@ -19,14 +19,17 @@ struct Activity {
 struct InFlightGuard(Arc<Activity>);
 impl InFlightGuard {
     fn acquire(activity: &Arc<Activity>) -> Self {
-        activity.generation.fetch_add(1, Ordering::AcqRel);
-        activity.in_flight.fetch_add(1, Ordering::AcqRel);
+        // Increment in_flight before generation (and bump generation before
+        // decrementing on drop) with SeqCst so Monitor never misses a brief overlap.
+        activity.in_flight.fetch_add(1, Ordering::SeqCst);
+        activity.generation.fetch_add(1, Ordering::SeqCst);
         Self(Arc::clone(activity))
     }
 }
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.0.generation.fetch_add(1, Ordering::SeqCst);
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -73,15 +76,15 @@ impl Monitor {
             let mut ejected = None::<String>;
             let mut previous_error = String::new();
             loop {
-                let event = if activity.in_flight.load(Ordering::Acquire) > 0 {
+                let event = if activity.in_flight.load(Ordering::SeqCst) > 0 {
                     // Pause 1s liveness polling while an upload/download/verify transfer
                     // is occupying the X4's single-threaded ESP32 HTTP/SPI-SD bus.
                     None
                 } else if let Some(s) = &reader {
-                    let epoch = activity.generation.load(Ordering::Acquire);
+                    let epoch = activity.generation.load(Ordering::SeqCst);
                     if let Err(err) = s.reader.check(1) {
-                        if activity.in_flight.load(Ordering::Acquire) > 0
-                            || activity.generation.load(Ordering::Acquire) != epoch
+                        if activity.in_flight.load(Ordering::SeqCst) > 0
+                            || activity.generation.load(Ordering::SeqCst) != epoch
                         {
                             // A transfer overlapped this 1s probe; do not treat
                             // ESP32 HTTP contention as a disconnect.
@@ -847,7 +850,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     }
     section_body = section_body.child(
         muted(
-            "Readers with Calibre Transfer (such as X4 Pro or CrossPoint) connect through Wireless reader above; wired USB readers appear under USB readers.",
+            "Readers with Calibre Transfer (such as X4 Pro or CrossPoint) connect through Wireless reader above; wired USB readers appear under USB e-readers.",
             p,
         )
         .key("xteink-pro-hint")
