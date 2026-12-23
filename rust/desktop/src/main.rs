@@ -620,6 +620,7 @@ impl State {
             if self.library.is_some() {
                 self.pending_external_files.clear();
             }
+            self.reset_repair();
             let prefs = std::mem::take(&mut self.tools.prefs);
             self.tools = Default::default();
             self.tools.prefs = prefs;

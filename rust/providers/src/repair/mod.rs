@@ -61,6 +61,7 @@ fn trusted(url: &Url) -> bool {
         "ssl-images-amazon.com",
     ];
     url.scheme() == "https"
+        && url.port().is_none()
         && public_web_url(url)
         && url
             .domain()
@@ -134,11 +135,32 @@ impl From<String> for Failure {
 impl Batch {
     fn fetch(&mut self, raw: &str, limit: usize) -> Result<Vec<u8>, Failure> {
         let mut url = Url::parse(raw).map_err(|e| e.to_string())?;
+        let mut first_host = None::<String>;
         for hop in 0..=8 {
             if !trusted(&url) {
                 return Err("Unexpected store URL or redirect".to_string().into());
             }
-            let host = url.domain().unwrap_or_default().to_owned();
+            let host = url
+                .domain()
+                .unwrap_or_default()
+                .trim_end_matches('.')
+                .to_owned();
+            let origin_host = first_host.get_or_insert_with(|| host.clone());
+            if ((host == "google.com" || host.ends_with(".google.com"))
+                && url.path().starts_with("/sorry/"))
+                || ((host.starts_with("amazon.") || host.contains(".amazon."))
+                    && url.path().starts_with("/ap/"))
+                || host == "consent.google.com"
+            {
+                self.paused.insert(host.clone(), 403);
+                if origin_host != &host {
+                    self.paused.insert(origin_host.clone(), 403);
+                }
+                return Err(Failure {
+                    code: 403,
+                    message: format!("{host} requested verification or sign-in."),
+                });
+            }
             if let Some(&code) = self.paused.get(&host) {
                 return Err(Failure {
                     code,
@@ -181,6 +203,7 @@ impl Batch {
             if !(200..300).contains(&code) {
                 if code == 429
                     || (host == "www.googleapis.com" && matches!(code, 401 | 403))
+                    || (host == "www.barnesandnoble.com" && code == 403)
                     || (code == 503 && res.headers().contains_key("retry-after"))
                 {
                     self.paused.insert(host.clone(), code);
@@ -222,7 +245,12 @@ impl Batch {
             {
                 return Err(reason);
             }
-            let bytes = self.fetch(url, limit).map_err(|e| e.message)?;
+            let bytes = self.fetch(url, limit).map_err(|e| {
+                if matches!(e.code, 403 | 503) {
+                    self.paused.insert(cdn.to_owned(), e.code);
+                }
+                e.message
+            })?;
             if crate::kindle_covers::image_size(&bytes).is_some() {
                 if let Some(providers) = &self.providers {
                     let _ = providers.store_kindle_image(id, &bytes);
@@ -252,14 +280,22 @@ impl Batch {
         }
         let result = match source {
             "Google Books" => self.google(key)?,
-            "Barnes & Noble" => match self.fetch(
-                &format!("https://www.barnesandnoble.com/w/?ean={key}"),
-                7_000_000,
-            ) {
-                Ok(html) => retailers::barnes(&html, key)?,
-                Err(e) if e.code == 404 => vec![],
-                Err(e) => return Err(e.message),
-            },
+            "Barnes & Noble" => {
+                let mut url = Url::parse("https://www.barnesandnoble.com/w/").unwrap();
+                url.query_pairs_mut().append_pair("ean", key);
+                match self.fetch(url.as_str(), 7_000_000) {
+                    Ok(html) => match retailers::barnes(&html, key) {
+                        Ok(editions) => editions,
+                        Err(crate::http::FetchError::Refused(msg)) => {
+                            self.paused.insert("www.barnesandnoble.com".into(), 403);
+                            return Err(msg);
+                        }
+                        Err(crate::http::FetchError::Unavailable(msg)) => return Err(msg),
+                    },
+                    Err(e) if e.code == 404 => vec![],
+                    Err(e) => return Err(e.message),
+                }
+            }
             "Amazon Kindle" => {
                 if let Some(msg) = &self.kindle_pause {
                     return Err(msg.clone());

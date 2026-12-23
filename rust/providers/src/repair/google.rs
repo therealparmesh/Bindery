@@ -40,7 +40,10 @@ fn keyed(bytes: &[u8], key: &str) -> Result<Vec<Edition>, String> {
             if let Some(gid) = v["id"].as_str().filter(|s| valid(s)) {
                 covers.push(cover(gid, 0))
             }
-            let link = link.replacen("http://", "https://", 1);
+            let link = link
+                .strip_prefix("http://")
+                .map(|rest| format!("https://{rest}"))
+                .unwrap_or_else(|| link.to_owned());
             if !covers.contains(&link) {
                 covers.push(link)
             }
@@ -129,7 +132,7 @@ impl Batch {
         url.query_pairs_mut()
             .append_pair("q", &query)
             .append_pair("max-results", "5");
-        let bytes = self.download(url.as_str(), 7_000_000)?;
+        let bytes = self.fetch(url.as_str(), 7_000_000).map_err(|e| e.message)?;
         let doc =
             roxmltree::Document::parse(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
@@ -140,10 +143,12 @@ impl Batch {
                 .and_then(|s| s.rsplit('/').next())
                 .filter(|s| valid(s))
             {
-                let detail = self.download(
-                    &format!("https://www.google.com/books/feeds/volumes/{gid}"),
-                    7_000_000,
-                )?;
+                let detail = self
+                    .fetch(
+                        &format!("https://www.google.com/books/feeds/volumes/{gid}"),
+                        7_000_000,
+                    )
+                    .map_err(|e| e.message)?;
                 if let Some(edition) = feed_detail(&detail, gid, key)? {
                     result.push(edition)
                 }

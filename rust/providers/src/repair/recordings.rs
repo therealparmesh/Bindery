@@ -347,3 +347,203 @@ fn language_normalizes_trimmed_case_insensitive_names_and_codes() {
     assert_eq!(language("FRENCH"), "fra");
     assert_eq!(language("   "), "");
 }
+
+#[test]
+fn trusted_rejects_explicit_ports_and_fetch_blocks_verification_redirects() {
+    assert!(trusted(
+        &Url::parse("https://www.amazon.com/dp/B000000001").unwrap()
+    ));
+    assert!(!trusted(
+        &Url::parse("https://www.amazon.com:8443/dp/B000000001").unwrap()
+    ));
+
+    // Amazon redirect to /ap/signin pauses Kindle for the batch.
+    let calls = Arc::new(Mutex::new(0usize));
+    let c = calls.clone();
+    let mut batch = Batch::with_providers(None);
+    batch.captured_http = Some(Box::new(move |_, _| {
+        *c.lock().unwrap() += 1;
+        ureq::http::Response::builder()
+            .status(302)
+            .header("Location", "https://www.amazon.com/ap/signin?openid=1")
+            .body(ureq::Body::builder().data(Vec::<u8>::new()))
+            .unwrap()
+    }));
+    let err1 = batch
+        .lookup("Amazon Kindle", "B000000001", false)
+        .unwrap_err();
+    assert!(err1.contains("verification or sign-in"));
+    assert!(batch.lookup("Amazon Kindle", "B000000002", false).is_err());
+    assert_eq!(*calls.lock().unwrap(), 1);
+
+    // Google feed redirect to consent.google.com pauses books.google.com.
+    let calls = Arc::new(Mutex::new(0usize));
+    let c = calls.clone();
+    let mut batch = Batch::with_providers(None);
+    batch.captured_http = Some(Box::new(move |_, _| {
+        *c.lock().unwrap() += 1;
+        ureq::http::Response::builder()
+            .status(302)
+            .header("Location", "https://consent.google.com/m?continue=x")
+            .body(ureq::Body::builder().data(Vec::<u8>::new()))
+            .unwrap()
+    }));
+    assert!(
+        batch
+            .lookup("Google Books", "9780743273565", true)
+            .unwrap_err()
+            .contains("verification or sign-in")
+    );
+    assert!(
+        batch
+            .lookup("Google Books", "9781736110591", true)
+            .unwrap_err()
+            .contains("paused")
+    );
+    assert_eq!(*calls.lock().unwrap(), 1);
+
+    // Trailing-dot host shares pause key with normalized host.
+    let mut batch = Batch::with_providers(None);
+    batch
+        .paused
+        .insert("www.barnesandnoble.com".to_owned(), 429);
+    batch.captured_http = Some(Box::new(|_, _| panic!("paused host must not be fetched")));
+    assert!(
+        batch
+            .download("https://www.barnesandnoble.com./w/?ean=9780743273565", 1024)
+            .unwrap_err()
+            .contains("paused")
+    );
+}
+
+#[test]
+fn barnes_pauses_on_challenge_and_http_403() {
+    // 1. HTTP 200 verification challenge pauses www.barnesandnoble.com.
+    let calls = Arc::new(Mutex::new(0usize));
+    let c = calls.clone();
+    let mut batch = Batch::with_providers(None);
+    batch.captured_http = Some(Box::new(move |_, _| {
+        *c.lock().unwrap() += 1;
+        ureq::http::Response::new(ureq::Body::builder().data("<form id='captcha-form'></form>"))
+    }));
+    assert!(
+        batch
+            .lookup("Barnes & Noble", "9780743273565", true)
+            .unwrap_err()
+            .contains("verification")
+    );
+    assert!(
+        batch
+            .lookup("Barnes & Noble", "9781736110591", true)
+            .unwrap_err()
+            .contains("paused")
+    );
+    assert_eq!(*calls.lock().unwrap(), 1);
+
+    // 2. HTTP 403 pauses www.barnesandnoble.com.
+    let calls = Arc::new(Mutex::new(0usize));
+    let c = calls.clone();
+    let mut batch = Batch::with_providers(None);
+    batch.captured_http = Some(Box::new(move |_, _| {
+        *c.lock().unwrap() += 1;
+        ureq::http::Response::builder()
+            .status(403)
+            .body(ureq::Body::builder().data(Vec::<u8>::new()))
+            .unwrap()
+    }));
+    assert!(
+        batch
+            .lookup("Barnes & Noble", "9780743273565", true)
+            .is_err()
+    );
+    assert!(
+        batch
+            .lookup("Barnes & Noble", "9781736110591", true)
+            .unwrap_err()
+            .contains("paused")
+    );
+    assert_eq!(*calls.lock().unwrap(), 1);
+}
+
+#[test]
+fn kindle_cdn_pauses_on_http_403_and_503_without_retry_after() {
+    for status in [403u16, 503u16] {
+        let (_dir, providers, waits) = test_providers();
+        let calls = Arc::new(Mutex::new(0usize));
+        let c = calls.clone();
+        let mut batch = Batch::with_providers(Some(providers));
+        batch.captured_http = Some(Box::new(move |_, _| {
+            *c.lock().unwrap() += 1;
+            ureq::http::Response::builder()
+                .status(status)
+                .body(ureq::Body::builder().data(Vec::<u8>::new()))
+                .unwrap()
+        }));
+        let first = crate::kindle_covers::image_url("B000000041");
+        let second = crate::kindle_covers::image_url("B000000042");
+        assert!(batch.download(&first, 12_000_000).is_err());
+        let err = batch.download(&second, 12_000_000).unwrap_err();
+        assert!(err.contains("paused"), "status {status}: {err}");
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(waits.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn kindle_dp_404_returns_empty_and_caches_miss() {
+    let calls = Arc::new(Mutex::new(0usize));
+    let c = calls.clone();
+    let mut batch = Batch::with_providers(None);
+    batch.captured_http = Some(Box::new(move |_, _| {
+        *c.lock().unwrap() += 1;
+        ureq::http::Response::builder()
+            .status(404)
+            .body(ureq::Body::builder().data(Vec::<u8>::new()))
+            .unwrap()
+    }));
+    assert!(
+        batch
+            .lookup("Amazon Kindle", "B000000099", false)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        batch
+            .lookup("Amazon Kindle", "B000000099", false)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(*calls.lock().unwrap(), 1);
+}
+
+#[test]
+fn google_keyed_only_upgrades_leading_http_scheme() {
+    let mut batch = Batch {
+        google_key: "fixture".into(),
+        ..Batch::with_providers(None)
+    };
+    let payload = json!({
+        "items": [{
+            "id": "abc123",
+            "saleInfo": { "isEbook": true },
+            "volumeInfo": {
+                "title": "Night Harbor",
+                "authors": ["A. Reader"],
+                "industryIdentifiers": [{ "type": "ISBN_13", "identifier": "9780743273565" }],
+                "imageLinks": {
+                    "large": "https://books.google.com/books/content?id=abc123&next=http://example.com"
+                }
+            }
+        }]
+    })
+    .to_string();
+    batch.captured_http = Some(Box::new(move |_, _| {
+        ureq::http::Response::new(ureq::Body::builder().data(payload.clone()))
+    }));
+    let editions = batch.lookup("Google Books", "9780743273565", true).unwrap();
+    assert_eq!(editions.len(), 1);
+    assert_eq!(
+        editions[0].covers[1],
+        "https://books.google.com/books/content?id=abc123&next=http://example.com"
+    );
+}

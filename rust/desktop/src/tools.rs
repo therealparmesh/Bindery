@@ -126,6 +126,9 @@ impl Tools {
     pub(super) fn set_tab(&mut self, tab: Tab) {
         self.close_popovers();
         self.clear_confirmations();
+        if self.tab == Tab::Repair && tab != Tab::Repair {
+            self.repair.reset(false);
+        }
         self.tab = tab;
     }
     pub(crate) fn open_bulk_tab(&mut self) {
@@ -208,6 +211,9 @@ impl State {
         self.tools.duplicate_groups = None;
         self.tools.bulk.sr_preview.clear();
         self.tools.close_popovers();
+        if self.tools.tab == Tab::Repair {
+            self.reset_repair();
+        }
         self.focused_inputs.clear();
         self.clear_message();
         if !self.tools.prefs.loaded {

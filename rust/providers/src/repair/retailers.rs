@@ -1,4 +1,5 @@
-use super::{Batch, Edition, language, normalize_isbn, trusted};
+use super::{Batch, Edition, Failure, language, normalize_isbn, trusted};
+use crate::http::FetchError;
 use crate::listings::{asin, first, parse_page, sel, text};
 use regex::Regex;
 use scraper::Html;
@@ -55,9 +56,12 @@ fn bn_product(doc: &Html, key: &str) -> Option<Edition> {
                 else {
                     continue;
                 };
+                let Some(title) = field("title").and_then(Value::as_str) else {
+                    continue;
+                };
                 let mut r = Edition {
                     source: "Barnes & Noble".into(),
-                    title: field("title")?.as_str()?.into(),
+                    title: title.into(),
                     publisher: publisher.into(),
                     pubdate: nested("publicationDate").chars().take(10).collect(),
                     language: language(nested("language")),
@@ -103,8 +107,8 @@ fn bn_product(doc: &Html, key: &str) -> Option<Edition> {
     }
     None
 }
-pub(super) fn barnes(bytes: &[u8], key: &str) -> Result<Vec<Edition>, String> {
-    let doc = parse_page(bytes, "Barnes & Noble").map_err(|e| e.to_string())?;
+pub(super) fn barnes(bytes: &[u8], key: &str) -> Result<Vec<Edition>, FetchError> {
+    let doc = parse_page(bytes, "Barnes & Noble")?;
     let mut found = bn_product(&doc, key);
     let mut variants = false;
     for group in crate::nook::groups(&doc) {
@@ -126,7 +130,7 @@ pub(super) fn barnes(bytes: &[u8], key: &str) -> Result<Vec<Edition>, String> {
         }
     }
     if found.is_none() && !variants {
-        return Err("Could not read the B&N edition listing".into());
+        return Err("Could not read the B&N edition listing".to_owned().into());
     }
     Ok(found.into_iter().collect())
 }
@@ -194,7 +198,7 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
         "#seriesBulletWidget_feature_div, #rpi-attribute-book_details-series",
     )) {
         if let Some(c) = AMAZON_SERIES_RE.captures(&text(n)) {
-            number = c[1].parse::<f64>().ok();
+            number = c[1].parse::<f64>().ok().filter(|n| n.is_finite());
             series = c[2].trim().into()
         }
     }
@@ -243,17 +247,19 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
     })
 }
 impl Batch {
-    fn kindle_page(&mut self, url: &str) -> Result<Html, String> {
-        let data = self.fetch(url, 7_000_000).map_err(|e| {
+    fn kindle_page(&mut self, url: &str) -> Result<Html, Failure> {
+        let data = self.fetch(url, 7_000_000).inspect_err(|e| {
             if matches!(e.code, 403 | 429 | 503) {
                 self.kindle_pause = Some(e.message.clone());
             }
-            e.message
         })?;
         parse_page(&data, "Amazon Kindle").map_err(|e| {
             let msg = e.to_string();
             self.kindle_pause = Some(msg.clone());
-            msg
+            Failure {
+                code: 403,
+                message: msg,
+            }
         })
     }
     pub(super) fn kindle(&mut self, key: &str, by_isbn: bool) -> Result<Vec<Edition>, String> {
@@ -263,7 +269,7 @@ impl Batch {
             url.query_pairs_mut()
                 .append_pair("i", "digital-text")
                 .append_pair("k", key);
-            let doc = self.kindle_page(url.as_str())?;
+            let doc = self.kindle_page(url.as_str()).map_err(|e| e.message)?;
             for n in doc.select(&sel("[data-asin]")) {
                 if let Some(id) = n
                     .attr("data-asin")
@@ -289,11 +295,12 @@ impl Batch {
                         out.push(edition)
                     }
                 }
+                Err(e) if e.code == 404 => (),
                 Err(e) => {
                     if self.kindle_pause.is_some() {
-                        return Err(e);
+                        return Err(e.message);
                     }
-                    error = Some(e)
+                    error = Some(e.message)
                 }
             }
         }
@@ -428,5 +435,57 @@ mod tests {
         assert_eq!(editions[0].pubdate, "2024-05-14");
         assert_eq!(editions[0].language, "eng");
         assert_eq!(editions[0].authors, vec!["Jane Doe"]);
+    }
+
+    #[test]
+    fn bn_product_skips_matching_object_missing_title_and_finds_next() {
+        let table = serde_json::json!([
+            {
+                "_1": 2,
+                "_3": 4,
+                "_5": 6,
+                "_7": 8
+            },
+            "productType",
+            "eBook",
+            "handle",
+            "9780743273565",
+            "ean",
+            { "_9": 4 },
+            "vendor",
+            "Scribner",
+            "value",
+            "title",
+            "Night Harbor",
+            {
+                "_1": 2,
+                "_3": 4,
+                "_5": 6,
+                "_7": 8,
+                "_10": 11
+            }
+        ])
+        .to_string();
+        let arg = serde_json::to_string(&table).unwrap();
+        let html = format!(
+            "<html><head><script>streamController.enqueue({arg});</script></head><body></body></html>"
+        );
+        let editions = barnes(html.as_bytes(), "9780743273565").unwrap();
+        assert_eq!(editions.len(), 1);
+        assert_eq!(editions[0].title, "Night Harbor");
+    }
+
+    #[test]
+    fn amazon_detail_ignores_non_finite_series_number() {
+        let huge = "9".repeat(400);
+        let html = format!(
+            r#"<html><input name="ASIN" value="B000000001"><strong id="binding">Kindle Edition</strong>
+            <h1 id="productTitle">Night Harbor</h1>
+            <div id="seriesBulletWidget_feature_div">Book {huge} of 999: Atlantic</div>
+            <table id="productDetails"><tr><th>ISBN-13:</th><td>9780743273565</td></tr></table></html>"#
+        );
+        let doc = parse_page(html.as_bytes(), "Amazon").unwrap();
+        let edition = amazon_detail(&doc, "B000000001", Some("9780743273565")).unwrap();
+        assert_eq!(edition.number, None);
     }
 }

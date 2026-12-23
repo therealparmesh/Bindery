@@ -12,7 +12,12 @@ use unicode_normalization::UnicodeNormalization;
 use zip::ZipArchive;
 
 pub fn isbn(raw: &str) -> String {
-    bindery_providers::repair::normalize_isbn(raw).unwrap_or_default()
+    let s = raw.trim();
+    let s = s
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("isbn:"))
+        .map_or(s, |_| &s[5..]);
+    bindery_providers::repair::normalize_isbn(s).unwrap_or_default()
 }
 pub fn asin(raw: &str) -> String {
     let s = raw.trim().to_ascii_uppercase();
@@ -37,15 +42,51 @@ fn prefixed_asin(raw: &str) -> String {
         .unwrap_or_default()
 }
 fn non_isbn_label_before(text: &str, start: usize) -> bool {
-    let prefix =
-        text[..start].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '#' | '-'));
-    let word = prefix
-        .rsplit(|c: char| !c.is_ascii_alphabetic())
-        .next()
-        .unwrap_or("");
-    word.eq_ignore_ascii_case("lccn")
-        || word.eq_ignore_ascii_case("issn")
-        || word.eq_ignore_ascii_case("oclc")
+    let mut prefix = text[..start]
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '#' | '-' | '.'));
+    for _ in 0..2 {
+        let word = prefix
+            .rsplit(|c: char| !c.is_ascii_alphabetic())
+            .next()
+            .unwrap_or("");
+        if word.eq_ignore_ascii_case("lccn")
+            || word.eq_ignore_ascii_case("issn")
+            || word.eq_ignore_ascii_case("oclc")
+            || word.eq_ignore_ascii_case("doi")
+        {
+            return true;
+        }
+        if word.eq_ignore_ascii_case("no") || word.eq_ignore_ascii_case("num") {
+            prefix = prefix[..prefix.len() - word.len()].trim_end_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ':' | '#' | '-' | '.')
+            });
+            continue;
+        }
+        break;
+    }
+    false
+}
+fn bounded_match(text: &str, m: regex::Match<'_>) -> bool {
+    let before = &text[..m.start()];
+    let after = &text[m.end()..];
+    if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '/')
+        || after.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || after
+            .trim_start_matches([' ', '-'])
+            .starts_with(|c: char| c.is_ascii_digit())
+    {
+        return false;
+    }
+    if before.trim_end_matches(' ').ends_with('-') {
+        let trimmed = before.trim_end_matches([' ', '-']);
+        if trimmed.ends_with(|c: char| c.is_ascii_digit()) {
+            let lower = trimmed.to_ascii_lowercase();
+            if !(lower.ends_with("isbn-10") || lower.ends_with("isbn-13")) {
+                return false;
+            }
+        }
+    }
+    true
 }
 pub fn norm(s: &str) -> String {
     let mut folded = String::with_capacity(s.len());
@@ -199,14 +240,20 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
     e.authors = values(m, "creator");
     for n in m.children().filter(|n| n.tag_name().name() == "identifier") {
         let s = n.text().unwrap_or("");
-        let num = isbn(s);
-        if !num.is_empty() {
-            e.isbns.insert(num);
-        }
-        let key = if n
+        let scheme = n
             .attributes()
-            .any(|a| a.name() == "scheme" && kindle_key(&a.value().to_ascii_lowercase()))
+            .find(|a| a.name() == "scheme")
+            .map(|a| a.value().trim().to_ascii_lowercase());
+        if scheme
+            .as_deref()
+            .is_none_or(|v| matches!(v, "" | "isbn" | "uri"))
         {
+            let num = isbn(s);
+            if !num.is_empty() {
+                e.isbns.insert(num);
+            }
+        }
+        let key = if scheme.as_deref().is_some_and(kindle_key) {
             let direct = asin(s);
             if direct.is_empty() {
                 prefixed_asin(s)
@@ -267,9 +314,15 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
         }
     }
     static BLOCKS: LazyLock<Selector> =
-        LazyLock::new(|| Selector::parse("p,li,td,div,body").unwrap());
-    static NESTED: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("p,li,td,tr,dd,div,pre,blockquote,body").unwrap());
+    static NESTED_DIV: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse(":scope > div, :scope > p").unwrap());
+    static NESTED_BODY: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse(
+            ":scope > p, :scope > li, :scope > td, :scope > tr, :scope > dd, :scope > div, :scope > pre, :scope > blockquote, :scope > ul, :scope > ol, :scope > dl, :scope > table, :scope > section, :scope > article",
+        )
+        .unwrap()
+    });
     let mut seen = BTreeSet::new();
     let html_pages = pages
         .iter()
@@ -291,8 +344,13 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
             .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned());
         let html = Html::parse_document(&text);
         for block in html.select(&BLOCKS) {
-            if block.value().name() == "body" && block.child_elements().next().is_some()
-                || block.value().name() == "div" && block.select(&NESTED).next().is_some()
+            let has_direct_text = block.children().any(|c| match c.value() {
+                scraper::Node::Text(t) => !t.trim().is_empty(),
+                _ => false,
+            });
+            if !has_direct_text
+                && (block.value().name() == "body" && block.select(&NESTED_BODY).next().is_some()
+                    || block.value().name() == "div" && block.select(&NESTED_DIV).next().is_some())
             {
                 continue;
             }
@@ -302,11 +360,7 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
             for pat in PATTERNS.iter() {
                 for c in pat.captures_iter(&text) {
                     let m = c.get(1).unwrap();
-                    if non_isbn_label_before(&text, m.start())
-                        || text[m.end()..]
-                            .trim_start_matches([' ', '-'])
-                            .starts_with(|c: char| c.is_ascii_digit())
-                    {
+                    if non_isbn_label_before(&text, m.start()) || !bounded_match(&text, m) {
                         continue;
                     }
                     let v = isbn(m.as_str());
@@ -317,11 +371,7 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
             }
             for c in ANY_ISBN.captures_iter(&text) {
                 let m = c.get(1).unwrap();
-                if non_isbn_label_before(&text, m.start())
-                    || text[m.end()..]
-                        .trim_start_matches([' ', '-'])
-                        .starts_with(|c: char| c.is_ascii_digit())
-                {
+                if !bounded_match(&text, m) {
                     continue;
                 }
                 let v = isbn(m.as_str());

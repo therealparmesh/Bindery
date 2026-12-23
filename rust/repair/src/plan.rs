@@ -72,10 +72,15 @@ struct Verification<'a, S> {
     sources: &'a mut S,
     stop: &'a AtomicBool,
     notes: &'a mut Vec<String>,
-    complete: bool,
+    isbn_store_error: bool,
 }
 impl<S: Sources> Verification<'_, S> {
-    fn query(&mut self, key: &str, stores: &[&str], by_isbn: bool) -> Result<Vec<Edition>, String> {
+    fn query(
+        &mut self,
+        key: &str,
+        stores: &[&str],
+        by_isbn: bool,
+    ) -> Result<(Vec<Edition>, bool), String> {
         let orig_title = self.original["title"].as_str().unwrap_or("");
         let orig_authors = strings(&self.original["authors"]);
         let has_orig = known(orig_title) && orig_authors.iter().any(|a| known(a));
@@ -95,6 +100,7 @@ impl<S: Sources> Verification<'_, S> {
             authors = orig_authors.clone();
         }
         let mut matches = vec![];
+        let mut complete = true;
         for &store in stores {
             if self.stop.load(Ordering::Relaxed) {
                 return Err("Cancelled".into());
@@ -102,7 +108,10 @@ impl<S: Sources> Verification<'_, S> {
             match self.sources.lookup(store, key, by_isbn) {
                 Err(e) => {
                     self.notes.push(format!("{store} unavailable ({e})"));
-                    self.complete = false;
+                    complete = false;
+                    if by_isbn {
+                        self.isbn_store_error = true;
+                    }
                 }
                 Ok(mut rows) => {
                     if rows.is_empty() {
@@ -119,13 +128,13 @@ impl<S: Sources> Verification<'_, S> {
                         self.notes.push(format!(
                             "{store} edition conflicts with the book title or authors"
                         ));
-                        self.complete = false;
+                        complete = false;
                     }
                     matches.extend(rows);
                 }
             }
         }
-        Ok(matches)
+        Ok((matches, complete))
     }
     fn score(
         &self,
@@ -195,15 +204,15 @@ impl<S: Sources> Verification<'_, S> {
         const MAX_ISBNS: usize = 8;
         const MAX_ASINS: usize = 4;
         let e = self.evidence;
-        let mut found: Vec<(String, String, Vec<Edition>)> = vec![];
+        let mut found: Vec<(String, String, Vec<Edition>, bool)> = vec![];
         let mut queried_isbns = BTreeSet::new();
 
         // 1. Test copyright-page ebook-labelled ISBNs first.
         for key in e.labelled.iter().take(MAX_ISBNS) {
             queried_isbns.insert(key.clone());
-            let rows = self.query(key, &STORES, true)?;
+            let (rows, cand_complete) = self.query(key, &STORES, true)?;
             if !rows.is_empty() {
-                found.push(("isbn".to_owned(), key.clone(), rows));
+                found.push(("isbn".to_owned(), key.clone(), rows, cand_complete));
             }
         }
 
@@ -217,18 +226,18 @@ impl<S: Sources> Verification<'_, S> {
                 if !queried_isbns.insert(key.clone()) {
                     continue;
                 }
-                let rows = self.query(key, &STORES, true)?;
+                let (rows, cand_complete) = self.query(key, &STORES, true)?;
                 if rows.iter().any(|r| !r.needs_ebook_evidence) {
-                    found.push(("isbn".to_owned(), key.clone(), rows));
+                    found.push(("isbn".to_owned(), key.clone(), rows, cand_complete));
                 }
             }
         }
 
-        // 3. If no ISBN verified (and either there were no ISBNs or all ISBN
-        //    store checks completed cleanly), test candidate ASINs on Amazon Kindle.
-        if found.is_empty() && (queried_isbns.is_empty() || self.complete) {
+        // 3. If no ISBN verified (and either there were no ISBNs or no ISBN
+        //    store lookup failed with an error), test candidate ASINs on Amazon Kindle.
+        if found.is_empty() && (queried_isbns.is_empty() || !self.isbn_store_error) {
             for key in e.asins.iter().take(MAX_ASINS) {
-                let mut rows = self.query(key, &[STORES[1]], false)?;
+                let (mut rows, mut cand_complete) = self.query(key, &[STORES[1]], false)?;
                 if !e.labelled.is_empty() {
                     rows.retain(|r| {
                         r.listed_isbn.is_empty() || e.labelled.contains(&r.listed_isbn)
@@ -249,15 +258,17 @@ impl<S: Sources> Verification<'_, S> {
                             name = "isbn";
                             value = number.clone();
                         } else if !queried_isbns.contains(number) {
-                            let confirm = self.query(number, &[STORES[0], STORES[2]], true)?;
+                            let (confirm, confirm_complete) =
+                                self.query(number, &[STORES[0], STORES[2]], true)?;
                             if !confirm.is_empty() {
                                 name = "isbn";
                                 value = number.clone();
+                                cand_complete &= confirm_complete;
                                 rows.extend(confirm);
                             }
                         }
                     }
-                    found.push((name.into(), value, rows));
+                    found.push((name.into(), value, rows, cand_complete));
                 }
             }
         }
@@ -272,14 +283,14 @@ impl<S: Sources> Verification<'_, S> {
             })
             .unwrap();
         let multi = found.len() > 1;
-        let (k, v, mut rows) = found.swap_remove(best_idx);
+        let (k, v, mut rows, cand_complete) = found.swap_remove(best_idx);
         if multi {
             self.notes.push(format!(
                 "Multiple ebook editions matched; selected closest match ({k}:{v})"
             ));
         }
         rows.sort_by_key(|r| STORES.iter().position(|s| *s == r.source).unwrap_or(3));
-        let complete = self.complete
+        let complete = cand_complete
             && rows
                 .iter()
                 .all(|r| !r.publisher.is_empty() || !r.pubdate.is_empty());
@@ -408,7 +419,7 @@ pub(crate) fn fields<S: Sources>(
         sources,
         stop,
         notes,
-        complete: true,
+        isbn_store_error: false,
     }
     .resolve()?;
     let mut out = Fields::new();

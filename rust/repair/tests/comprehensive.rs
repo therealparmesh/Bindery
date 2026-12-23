@@ -601,3 +601,270 @@ fn edition_read_extracts_unlabelled_copyright_isbns_for_store_filtering() {
     assert!(ev.isbns.contains("9780156030304"), "{ev:?}");
     assert!(ev.isbns.contains("9780306406157"), "{ev:?}");
 }
+
+#[test]
+fn edition_read_rejects_partial_numbers_and_non_isbn_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let epub = dir.path().join("boundaries.epub");
+    epub_with_copyright(
+        &epub,
+        concat!(
+            "Support: 1-800-555-0197 (ebook)<br/>",
+            "DOI: 10.1000/0156030306 (ebook)<br/>",
+            "DOI: 2023046211 (ebook)<br/>",
+            "OCLC No. 2023046211 (ebook)<br/>",
+            "OCLC Num. 2023046211 (ebook)<br/>",
+            "LCCN. 2023046211 (ebook)<br/>",
+            "eBook ISBN: 0156030306X<br/>",
+            "eBook ISBN-13 978-0-15-603030-4<br/>",
+            "Copyright 2024<br/>978-0-306-40615-7 (ebook)"
+        ),
+    );
+    let ev = edition::read(&epub).unwrap();
+    assert_eq!(
+        ev.labelled.into_iter().collect::<Vec<_>>(),
+        vec!["9780156030304", "9780306406157"]
+    );
+    assert!(ev.isbns.is_empty(), "{:?}", ev.isbns);
+}
+
+#[test]
+fn edition_read_checks_opf_scheme_and_strips_isbn_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opf-schemes.epub");
+    let f = fs::File::create(&path).unwrap();
+    let mut z = ZipWriter::new(f);
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let defl = SimpleFileOptions::default();
+    z.start_file("mimetype", stored).unwrap();
+    z.write_all(b"application/epub+zip").unwrap();
+    z.start_file("META-INF/container.xml", defl).unwrap();
+    z.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+    z.start_file("book.opf", defl).unwrap();
+    z.write_all(br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf"><dc:identifier id="u" opf:scheme="LCCN">2023046211</dc:identifier><dc:identifier opf:scheme="OCLC">2023046211</dc:identifier><dc:identifier>isbn:978-0-15-603030-4</dc:identifier><dc:title>Draft Title</dc:title><dc:creator>Draft Author</dc:creator></metadata><manifest><item id="c" href="copy.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#).unwrap();
+    z.start_file("copy.xhtml", defl).unwrap();
+    z.write_all(b"<html><body><p>All rights reserved.</p></body></html>")
+        .unwrap();
+    z.finish().unwrap();
+
+    let ev = edition::read(&path).unwrap();
+    assert_eq!(
+        ev.isbns.into_iter().collect::<Vec<_>>(),
+        vec!["9780156030304"]
+    );
+    assert_eq!(edition::isbn("ISBN: 978-0-15-603030-4"), "9780156030304");
+}
+
+#[test]
+fn edition_read_scans_body_br_div_direct_text_and_extra_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, body, expected) in [
+        (
+            "body-br.epub",
+            "<body>eBook ISBN: 978-0-15-603030-4<br/>Copyright 2024</body>",
+            "9780156030304",
+        ),
+        (
+            "div-direct.epub",
+            "<body><div>eBook ISBN: 978-0-306-40615-7<p>Copyright 2024</p></div></body>",
+            "9780306406157",
+        ),
+        (
+            "table-tr.epub",
+            "<body><table><tr><td>eBook ISBN</td><td>978-0-15-603030-4</td></tr></table></body>",
+            "9780156030304",
+        ),
+        (
+            "dl-dd.epub",
+            "<body><dl><dd>eBook ISBN: 978-0-306-40615-7</dd></dl></body>",
+            "9780306406157",
+        ),
+        (
+            "pre.epub",
+            "<body><pre>eBook ISBN: 978-0-15-603030-4</pre></body>",
+            "9780156030304",
+        ),
+        (
+            "blockquote.epub",
+            "<body><blockquote>eBook ISBN: 978-0-306-40615-7</blockquote></body>",
+            "9780306406157",
+        ),
+    ] {
+        let path = dir.path().join(name);
+        let f = fs::File::create(&path).unwrap();
+        let mut z = ZipWriter::new(f);
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let defl = SimpleFileOptions::default();
+        z.start_file("mimetype", stored).unwrap();
+        z.write_all(b"application/epub+zip").unwrap();
+        z.start_file("META-INF/container.xml", defl).unwrap();
+        z.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+        z.start_file("book.opf", defl).unwrap();
+        z.write_all(br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="u">id1</dc:identifier><dc:title>Draft Title</dc:title><dc:creator>Draft Author</dc:creator></metadata><manifest><item id="c" href="copy.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#).unwrap();
+        z.start_file("copy.xhtml", defl).unwrap();
+        z.write_all(format!("<html>{body}</html>").as_bytes())
+            .unwrap();
+        z.finish().unwrap();
+
+        let ev = edition::read(&path).unwrap();
+        assert!(ev.labelled.contains(expected), "{name}: {ev:?}");
+    }
+}
+
+#[test]
+fn per_candidate_completeness_and_asin_fallback_after_isbn_conflict() {
+    struct FallibleSources {
+        editions: BTreeMap<(String, String), Vec<Edition>>,
+        errors: BTreeMap<(String, String), String>,
+    }
+    impl Sources for FallibleSources {
+        fn lookup(
+            &mut self,
+            store: &str,
+            key: &str,
+            _by_isbn: bool,
+        ) -> Result<Vec<Edition>, String> {
+            if let Some(err) = self.errors.get(&(store.to_owned(), key.to_owned())) {
+                return Err(err.clone());
+            }
+            Ok(self
+                .editions
+                .get(&(store.to_owned(), key.to_owned()))
+                .cloned()
+                .unwrap_or_default())
+        }
+        fn download(&mut self, url: &str, _limit: usize) -> Result<Vec<u8>, String> {
+            Err(format!("missing cover {url}"))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+
+    // Case 1: Candidate #1 errors on a store, candidate #2 succeeds cleanly across all stores.
+    // Wipe mode should still clear unresolved series because the winning candidate was complete.
+    let epub1 = dir.path().join("two-labelled.epub");
+    epub_with_copyright(
+        &epub1,
+        "EPUB ISBN: 978-0-15-603030-4<br/>Kindle ISBN: 978-0-306-40615-7",
+    );
+    let id1 = bindery_catalogue::add(
+        &lib,
+        &epub1,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            fields: BTreeMap::from([("series".into(), "Stale Series".into())]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut clean_edition = sample_edition(
+        "Google Books",
+        "9780306406157",
+        "Draft Title",
+        "Draft Author",
+    );
+    clean_edition.series.clear();
+    clean_edition.number = None;
+    let mut sources = FallibleSources {
+        editions: BTreeMap::from([(
+            ("Google Books".into(), "9780306406157".into()),
+            vec![clean_edition],
+        )]),
+        errors: BTreeMap::from([(
+            ("Google Books".into(), "9780156030304".into()),
+            "timeout".into(),
+        )]),
+    };
+    let previews = preview_with(
+        &lib,
+        &[id1],
+        Mode::Wipe,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    assert!(previews[0].actionable(), "{:?}", previews[0]);
+    assert_eq!(
+        previews[0].changes.get("series").map(String::as_str),
+        Some(""),
+        "winning candidate was complete, so Wipe should clear stale series: {:?}",
+        previews[0].changes
+    );
+
+    // Case 2: Unlabelled ISBN conflicts with a different book (no store outage) -> ASIN fallback
+    // still runs; if the ISBN had a store error, ASIN fallback is blocked.
+    let epub2 = dir.path().join("conflict-then-asin.epub");
+    epub_with_copyright(&epub2, "ISBN: 978-0-15-603030-4");
+    let id2 = bindery_catalogue::add(
+        &lib,
+        &epub2,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            fields: BTreeMap::from([("identifiers".into(), "amazon:B074TWG8V7".into())]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut conflict_sources = FallibleSources {
+        editions: BTreeMap::from([
+            (
+                ("Google Books".into(), "9780156030304".into()),
+                vec![sample_edition(
+                    "Google Books",
+                    "9780156030304",
+                    "Unrelated Book",
+                    "Other Author",
+                )],
+            ),
+            (
+                ("Amazon Kindle".into(), "B074TWG8V7".into()),
+                vec![sample_edition(
+                    "Amazon Kindle",
+                    "",
+                    "Draft Title",
+                    "Draft Author",
+                )],
+            ),
+        ]),
+        errors: BTreeMap::new(),
+    };
+    let previews = preview_with(
+        &lib,
+        &[id2],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut conflict_sources,
+    )
+    .unwrap();
+    assert!(previews[0].actionable(), "{:?}", previews[0]);
+
+    let mut outage_sources = FallibleSources {
+        editions: BTreeMap::from([(
+            ("Amazon Kindle".into(), "B074TWG8V7".into()),
+            vec![sample_edition(
+                "Amazon Kindle",
+                "",
+                "Draft Title",
+                "Draft Author",
+            )],
+        )]),
+        errors: BTreeMap::from([(
+            ("Google Books".into(), "9780156030304".into()),
+            "HTTP 503".into(),
+        )]),
+    };
+    let previews = preview_with(
+        &lib,
+        &[id2],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut outage_sources,
+    )
+    .unwrap();
+    assert!(previews[0].skipped.is_some(), "{:?}", previews[0]);
+}

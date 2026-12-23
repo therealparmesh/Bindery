@@ -20,7 +20,7 @@ pub(super) struct Settings {
     configured: bool,
     key: TextEdit,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum RepairScope {
     #[default]
     Selected,
@@ -130,6 +130,9 @@ impl State {
         }
     }
     fn preview_repair(&mut self) {
+        if self.busy {
+            return;
+        }
         let (Some(path), Some(library)) = (self.root(), &self.library) else {
             return;
         };
@@ -156,7 +159,11 @@ impl State {
         pane.previews.clear();
         pane.artwork = None;
         pane.page = 0;
-        self.run("Looking up ebook editions…", move || {
+        let label = format!(
+            "Looking up ebook editions for {}…",
+            crate::theme::plural(ids.len(), "book", "books")
+        );
+        self.run(&label, move || {
             Ok(Update::Repair(
                 path.clone(),
                 bindery_repair::preview(&path, &ids, mode, &token),
@@ -164,18 +171,17 @@ impl State {
         });
     }
     pub(crate) fn received_repair(&mut self, path: PathBuf, result: crate::Result<Vec<Preview>>) {
-        let cancelled = self
-            .tools
-            .repair
-            .cancel
-            .take()
-            .is_none_or(|t| t.load(Ordering::Relaxed));
-        if cancelled {
-            self.set_info("Lookup canceled.");
+        let token = self.tools.repair.cancel.take();
+        if self.root() != Some(path) {
             return;
         }
-        if self.root() != Some(path) || !self.tools_visible {
+        if !self.tools_visible || self.tools.tab != Tab::Repair {
             self.clear_message();
+            return;
+        }
+        let cancelled = token.is_none_or(|t| t.load(Ordering::Relaxed));
+        if cancelled {
+            self.set_info("Lookup canceled.");
             return;
         }
         match result {
@@ -247,10 +253,16 @@ impl State {
         }
         let Some(root) = self.root() else { return };
         let rows = std::mem::take(&mut self.tools.repair.previews);
+        let actionable = rows.iter().filter(|p| p.actionable()).count();
         self.tools.repair.page = 0;
         self.tools.repair.artwork = None;
+        self.tools.repair.cover_loading = false;
         self.repair_cover_loader.cancel();
-        self.run("Saving repairs…", move || {
+        let label = format!(
+            "Saving {}…",
+            crate::theme::plural(actionable, "repair", "repairs")
+        );
+        self.run(&label, move || {
             let mut count = 0;
             let mut errors = vec![];
             for p in rows {
@@ -262,14 +274,26 @@ impl State {
                     }
                 }
             }
-            let mut status = format!("Repaired {}.", crate::theme::plural(count, "book", "books"));
-            let level = if !errors.is_empty() {
-                status += &format!(" {}", errors.join("; "));
-                crate::theme::StatusLevel::Error
-            } else if count == 0 {
-                crate::theme::StatusLevel::Info
+            let (status, level) = if !errors.is_empty() {
+                (
+                    format!(
+                        "Repaired {}; {} failed: {}",
+                        crate::theme::plural(count, "book", "books"),
+                        errors.len(),
+                        errors.join("; ")
+                    ),
+                    crate::theme::StatusLevel::Error,
+                )
             } else {
-                crate::theme::StatusLevel::Success
+                let level = if count == 0 {
+                    crate::theme::StatusLevel::Info
+                } else {
+                    crate::theme::StatusLevel::Success
+                };
+                (
+                    format!("Repaired {}.", crate::theme::plural(count, "book", "books")),
+                    level,
+                )
             };
             Ok(Update::Catalogue(
                 crate::Library::open(&root)?,
@@ -464,12 +488,17 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         |s, _| s.preview_repair(),
                     )),
             );
-        if pane.cancel.is_some() {
+        if let Some(token) = &pane.cancel {
+            let canceling = token.load(Ordering::Relaxed);
             setup = setup.child(row().child(danger_button(
                 "repair-stop",
-                "Cancel lookup",
+                if canceling {
+                    "Canceling…"
+                } else {
+                    "Cancel lookup"
+                },
                 p,
-                true,
+                !canceling,
                 false,
                 |s, _| {
                     if let Some(token) = &s.tools.repair.cancel {
@@ -484,70 +513,100 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         let page = pane.page.min(pane.previews.len() - 1);
         let preview = &pane.previews[page];
         let count = pane.previews.iter().filter(|x| x.actionable()).count();
-        let mut results = col()
-            .key("repair-results")
-            .w_full()
-            .gap(10.)
-            .child(
+        let apply_btn = if pane.mode == Mode::Wipe {
+            danger_button(
+                "repair-apply",
+                &format!(
+                    "Wipe and save {}",
+                    crate::theme::plural(count, "repair", "repairs")
+                ),
+                p,
+                ready && count > 0,
+                true,
+                |s, _| s.commit_repair(),
+            )
+        } else {
+            filled_button(
+                "repair-apply",
+                &format!("Save {}", crate::theme::plural(count, "repair", "repairs")),
+                p,
+                ready && count > 0,
+                |s, _| s.commit_repair(),
+            )
+        };
+        let mut results = col().key("repair-results").w_full().gap(10.).child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.)
+                .child(
+                    col()
+                        .grow(1.)
+                        .min_w(0.)
+                        .gap(2.)
+                        .child(
+                            heading(&preview.title, 16., p)
+                                .wrap()
+                                .min_w(0.)
+                                .wrap_anywhere(),
+                        )
+                        .child(muted(
+                            format!("Book {} of {}", page + 1, pane.previews.len()),
+                            p,
+                        )),
+                )
+                .child(badge(
+                    format!("{count} ready to update"),
+                    BadgeTone::Primary,
+                    p,
+                )),
+        );
+        if pane.mode == Mode::Wipe {
+            results = results.child(
                 row()
+                    .key("repair-wipe-warning")
                     .w_full()
                     .center_y()
                     .gap(8.)
+                    .child(badge("Wipe and rebuild", BadgeTone::Error, p))
                     .child(
-                        col()
-                            .grow(1.)
-                            .min_w(0.)
-                            .gap(2.)
-                            .child(
-                                heading(&preview.title, 16., p)
-                                    .wrap()
-                                    .min_w(0.)
-                                    .wrap_anywhere(),
-                            )
-                            .child(muted(
-                                format!("Book {} of {}", page + 1, pane.previews.len()),
-                                p,
-                            )),
-                    )
-                    .child(badge(
-                        format!("{count} ready to update"),
-                        BadgeTone::Primary,
-                        p,
-                    )),
-            )
-            .child(
-                row()
-                    .gap(8.)
-                    .flex_wrap()
-                    .child(button(
-                        "repair-previous",
-                        "Previous book",
-                        p,
-                        ready && page > 0,
-                        |s, _| s.repair_page(s.tools.repair.page.saturating_sub(1)),
-                    ))
-                    .child(button(
-                        "repair-next",
-                        "Next book",
-                        p,
-                        ready && page + 1 < pane.previews.len(),
-                        |s, _| s.repair_page(s.tools.repair.page + 1),
-                    ))
-                    .child(button(
-                        "repair-discard",
-                        "Discard preview",
-                        p,
-                        ready,
-                        |s, _| s.reset_repair(),
-                    ))
-                    .child(filled_button(
-                        "repair-apply",
-                        &format!("Save {}", crate::theme::plural(count, "repair", "repairs")),
-                        p,
-                        ready && count > 0,
-                        |s, _| s.commit_repair(),
-                    )),
+                        muted(
+                            "Saving replaces verified book details and clears personal notes, ratings, and tags.",
+                            p,
+                        )
+                        .min_w(0.)
+                        .wrap_anywhere()
+                        .grow(1.),
+                    ),
             );
+        }
+        results = results.child(
+            row()
+                .gap(8.)
+                .flex_wrap()
+                .child(button(
+                    "repair-previous",
+                    "Previous book",
+                    p,
+                    ready && page > 0,
+                    |s, _| s.repair_page(s.tools.repair.page.saturating_sub(1)),
+                ))
+                .child(button(
+                    "repair-next",
+                    "Next book",
+                    p,
+                    ready && page + 1 < pane.previews.len(),
+                    |s, _| s.repair_page(s.tools.repair.page + 1),
+                ))
+                .child(button(
+                    "repair-discard",
+                    "Discard preview",
+                    p,
+                    ready,
+                    |s, _| s.reset_repair(),
+                ))
+                .child(apply_btn),
+        );
         if let Some(reason) = &preview.skipped {
             results = results.child(
                 row()
@@ -866,5 +925,263 @@ mod tests {
         wait(&mut rt);
         assert_eq!(value(), "");
         assert!(!bindery_providers::repair::google_key_configured().unwrap());
+    }
+
+    fn make_book_library(work: &Path, name: &str, count: usize) -> PathBuf {
+        let root = work.join(name);
+        bindery_catalogue::create(&root).unwrap();
+        let path = work.join(format!("{name}.txt"));
+        fs::write(&path, b"original text").unwrap();
+        for i in 0..count {
+            bindery_catalogue::add(
+                &root,
+                &path,
+                &bindery_catalogue::Import {
+                    title: if i == 0 {
+                        "The Harbor".into()
+                    } else {
+                        format!("The Harbor {i}")
+                    },
+                    authors: vec!["Ada North".into()],
+                    fields: [("identifiers".into(), "isbn:9781736110591".into())].into(),
+                    cover: None,
+                },
+            )
+            .unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn cancel_lookup_busy_guard_and_library_switch() {
+        let work = tempfile::tempdir().unwrap();
+        let root_a = make_book_library(work.path(), "LibA", 1);
+        let root_b = make_book_library(work.path(), "LibB", 1);
+        let mut state = State::default();
+        state.set_library(Library::open(&root_a).unwrap());
+        let mut rt = Runtime::new(
+            state,
+            ui::view,
+            (1100., 780.),
+            Env {
+                system_dark: false,
+                scale: 1.,
+            },
+        );
+        click(&mut rt, "primary-nav/segments/#0/segment2");
+        click(&mut rt, "edition-repair");
+
+        // preview_repair while busy must not leave a dangling cancel token.
+        rt.state.busy = true;
+        rt.state.preview_repair();
+        assert!(rt.state.tools.repair.cancel.is_none());
+        rt.state.busy = false;
+
+        // Mid-lookup cancellation disables repair-stop, switches label, and discards partial results.
+        let token = Arc::new(AtomicBool::new(false));
+        rt.state.tools.repair.cancel = Some(token.clone());
+        rt.state.busy = true;
+        rt.invalidate();
+        rt.frame(1. / 60.);
+        assert!(
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("repair-stop"))
+                .expect("repair-stop button")
+                .focusable
+        );
+        click(&mut rt, "repair-stop");
+        assert!(token.load(Ordering::Relaxed));
+        assert_eq!(rt.state.message, "Canceling lookup…");
+        assert!(
+            !rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("repair-stop"))
+                .expect("repair-stop button")
+                .focusable,
+            "repair-stop should be disabled once canceling"
+        );
+        assert!(
+            rt.elements()
+                .into_iter()
+                .any(|e| e.text.as_deref() == Some("Canceling…"))
+        );
+
+        let mut source = Recorded(vec![]);
+        let rows = previews(&root_a, &mut source);
+        let root_a_id = rt.state.root().unwrap();
+        rt.state.busy = false;
+        rt.state.received_repair(root_a_id.clone(), Ok(rows));
+        assert!(rt.state.tools.repair.cancel.is_none());
+        assert!(rt.state.tools.repair.previews.is_empty());
+        assert_eq!(rt.state.message, "Lookup canceled.");
+
+        // Switching library signals any in-flight cancel token and stale callbacks do not clobber status.
+        let token2 = Arc::new(AtomicBool::new(false));
+        rt.state.tools.repair.cancel = Some(token2.clone());
+        rt.state.set_library(Library::open(&root_b).unwrap());
+        assert!(
+            token2.load(Ordering::Relaxed),
+            "library switch must signal in-flight repair cancel token"
+        );
+        rt.state.set_success("Switched to LibB.");
+        rt.state.received_repair(root_a_id, Ok(vec![]));
+        assert_eq!(
+            rt.state.message, "Switched to LibB.",
+            "stale repair callback from previous library must not overwrite status"
+        );
+    }
+
+    #[test]
+    fn partial_apply_failure_reports_counts_and_error_level() {
+        let work = tempfile::tempdir().unwrap();
+        let root = make_book_library(work.path(), "PartialLib", 2);
+        let mut state = State::default();
+        state.set_library(Library::open(&root).unwrap());
+        let mut rt = Runtime::new(
+            state,
+            ui::view,
+            (1100., 780.),
+            Env {
+                system_dark: false,
+                scale: 1.,
+            },
+        );
+        click(&mut rt, "primary-nav/segments/#0/segment2");
+        click(&mut rt, "edition-repair");
+
+        struct TwoBooks;
+        impl Sources for TwoBooks {
+            fn lookup(&mut self, store: &str, _: &str, _: bool) -> Result<Vec<Edition>, String> {
+                if store != "Barnes & Noble" {
+                    return Ok(vec![]);
+                }
+                Ok(vec![
+                    Edition {
+                        source: store.into(),
+                        title: "The Harbor".into(),
+                        authors: vec!["Ada North".into()],
+                        publisher: "Harbor Press".into(),
+                        ..Default::default()
+                    },
+                    Edition {
+                        source: store.into(),
+                        title: "The Harbor 1".into(),
+                        authors: vec!["Ada North".into()],
+                        publisher: "Harbor Press".into(),
+                        ..Default::default()
+                    },
+                ])
+            }
+            fn download(&mut self, _: &str, _: usize) -> Result<Vec<u8>, String> {
+                Ok(vec![])
+            }
+        }
+        let rows = bindery_repair::preview_with(
+            &root,
+            &[1, 2],
+            Mode::Merge,
+            &AtomicBool::new(false),
+            &mut TwoBooks,
+        )
+        .unwrap();
+        assert_eq!(rows.iter().filter(|p| p.actionable()).count(), 2);
+
+        // Mutate book 2 after preview so its snapshot check fails on apply.
+        bindery_catalogue::edit(
+            &root,
+            2,
+            &[("publisher".into(), "Concurrent Edit".into())].into(),
+            None,
+        )
+        .unwrap();
+
+        rt.state.tools.repair.cancel = Some(Arc::new(AtomicBool::new(false)));
+        let root_id = rt.state.root().unwrap();
+        rt.state.received_repair(root_id, Ok(rows));
+        rt.invalidate();
+        click(&mut rt, "repair-apply");
+        assert_eq!(rt.state.message, "Saving 2 repairs…");
+
+        let mut tx = crate::Tx::default();
+        let until = Instant::now() + Duration::from_secs(15);
+        while !rt.state.poll_job(&mut tx) {
+            assert!(Instant::now() < until, "Timed out applying partial repair");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
+        assert!(
+            rt.state
+                .message
+                .starts_with("Repaired 1 book; 1 failed: The Harbor 1:"),
+            "unexpected partial failure status: {}",
+            rt.state.message
+        );
+        assert_eq!(
+            bindery_catalogue::metadata(&root, 1).unwrap()["publisher"],
+            "Harbor Press"
+        );
+        assert_eq!(
+            bindery_catalogue::metadata(&root, 2).unwrap()["publisher"],
+            "Concurrent Edit"
+        );
+    }
+
+    #[test]
+    fn wipe_confirmation_warning_and_tab_reset_behavior() {
+        let work = tempfile::tempdir().unwrap();
+        let root = make_book_library(work.path(), "WipeLib", 1);
+        let mut state = State::default();
+        state.set_library(Library::open(&root).unwrap());
+        let mut rt = Runtime::new(
+            state,
+            ui::view,
+            (1100., 780.),
+            Env {
+                system_dark: false,
+                scale: 1.,
+            },
+        );
+        click(&mut rt, "primary-nav/segments/#0/segment2");
+        click(&mut rt, "edition-repair");
+        click(&mut rt, "repair-mode/segment1");
+        assert_eq!(rt.state.tools.repair.mode, Mode::Wipe);
+
+        let mut source = Recorded(vec![]);
+        let rows = bindery_repair::preview_with(
+            &root,
+            &[1],
+            Mode::Wipe,
+            &AtomicBool::new(false),
+            &mut source,
+        )
+        .unwrap();
+        rt.state.tools.repair.cancel = Some(Arc::new(AtomicBool::new(false)));
+        let root_id = rt.state.root().unwrap();
+        rt.state.received_repair(root_id, Ok(rows));
+        rt.invalidate();
+        rt.frame(1. / 60.);
+        assert!(
+            rt.find("repair-wipe-warning").is_some(),
+            "Wipe confirmation stage must show a Wipe warning"
+        );
+        assert!(
+            rt.elements()
+                .into_iter()
+                .any(|e| e.text.as_deref() == Some("Wipe and save 1 repair")),
+            "Wipe confirmation stage must label apply button destructively"
+        );
+
+        // Direct Tools::set_tab (e.g. Tools -> Preferences) leaving Tab::Repair must clear previews.
+        rt.state.tools.select_preferences_tab();
+        assert!(rt.state.tools.repair.previews.is_empty());
+
+        // Re-entering Tab::Repair via open_tools() after checking books should default scope to Checked.
+        click(&mut rt, "library-settings");
+        click(&mut rt, "edition-repair");
+        rt.state.close_tools();
+        rt.state.selected_books.insert(1);
+        rt.state.open_tools();
+        assert_eq!(rt.state.tools.repair.scope, RepairScope::Checked);
     }
 }

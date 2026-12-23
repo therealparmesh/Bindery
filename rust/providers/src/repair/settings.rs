@@ -13,7 +13,9 @@ fn read(path: &Path) -> std::io::Result<Map<String, Value>> {
     }
 }
 pub fn google_key_configured() -> Result<bool, String> {
-    let path = crate::Providers::new()?.config.join(FILE);
+    let path = crate::config::config_dir()
+        .ok_or("No configuration directory")?
+        .join(FILE);
     let prefs = read(&path).map_err(|e| e.to_string())?;
     Ok(prefs
         .get("google_key")
@@ -21,7 +23,9 @@ pub fn google_key_configured() -> Result<bool, String> {
         .is_some_and(|s| !s.trim().is_empty()))
 }
 pub fn set_google_key(key: &str) -> Result<(), String> {
-    let path = crate::Providers::new()?.config.join(FILE);
+    let path = crate::config::config_dir()
+        .ok_or("No configuration directory")?
+        .join(FILE);
     save(&path, key)
 }
 fn save(path: &Path, key: &str) -> Result<(), String> {
