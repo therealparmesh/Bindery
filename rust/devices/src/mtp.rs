@@ -289,6 +289,17 @@ impl Reader {
                     break;
                 }
                 Err(e) => {
+                    crate::diag::record(
+                        "mtp",
+                        "open_retry",
+                        format_args!(
+                            "vid={:04x} pid={:04x} attempt={} err={}",
+                            descriptor.vendor_id,
+                            descriptor.product_id,
+                            attempt + 1,
+                            crate::diag::quote(&e.to_string()),
+                        ),
+                    );
                     last_err = Some(e);
                     if attempt < 2 {
                         std::thread::sleep(std::time::Duration::from_millis(150 * (attempt + 1)));
@@ -325,6 +336,17 @@ impl Reader {
             ));
         }
         device.cover_warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+        crate::diag::record(
+            "mtp",
+            "open_ok",
+            format_args!(
+                "vid={:04x} pid={:04x} model={} warnings={}",
+                device.vendor,
+                device.product,
+                crate::diag::quote(&device.device.device_info().model),
+                warnings.len(),
+            ),
+        );
         Ok(device)
     }
     pub fn is_kindle(&self) -> bool {
@@ -415,7 +437,18 @@ impl Reader {
             ));
         }
         let _operation = self.operation()?;
-        block_on(async {
+        crate::diag::record(
+            "mtp",
+            "send_start",
+            format_args!(
+                "mode=default vid={:04x} pid={:04x} volume={volume} fmt={} title={}",
+                self.vendor,
+                self.product,
+                book.format,
+                crate::diag::quote(book.metadata["title"].as_str().unwrap_or("Unknown")),
+            ),
+        );
+        let result = block_on(async {
             let storage = self
                 .device
                 .storage(StorageId(volume))
@@ -427,13 +460,33 @@ impl Reader {
             let (path, meta, extras_err) = kindle::send(&storage, book, &settings, self).await?;
             let mut sent_book = book.clone();
             sent_book.metadata = meta;
-            self.after_transfer(&storage, Some((&path.join("/"), &sent_book)), "sent")
+            let joined = path.join("/");
+            self.after_transfer(&storage, Some((&joined, &sent_book)), "sent")
                 .await?;
             if let Some(err) = extras_err {
                 return Err(err);
             }
-            Ok(())
-        })
+            Ok(joined)
+        });
+        match &result {
+            Ok(path) => crate::diag::record(
+                "mtp",
+                "send_ok",
+                format_args!(
+                    "mode=default volume={volume} lpath={}",
+                    crate::diag::quote(path)
+                ),
+            ),
+            Err(err) => crate::diag::record(
+                "mtp",
+                "send_err",
+                format_args!(
+                    "mode=default volume={volume} err={}",
+                    crate::diag::quote(&err.to_string()),
+                ),
+            ),
+        }
+        result.map(|_| ())
     }
     fn restore_covers(&self) -> io::Result<()> {
         if self.is_kindle() {
@@ -515,7 +568,18 @@ impl Reader {
             return self.send_default(volume, book);
         }
         let _operation = self.operation()?;
-        block_on(async {
+        crate::diag::record(
+            "mtp",
+            "send_start",
+            format_args!(
+                "mode=folder vid={:04x} pid={:04x} volume={volume} fmt={} title={}",
+                self.vendor,
+                self.product,
+                book.format,
+                crate::diag::quote(book.metadata["title"].as_str().unwrap_or("Unknown")),
+            ),
+        );
+        let result = block_on(async {
             let storage = self
                 .device
                 .storage(StorageId(volume))
@@ -564,9 +628,30 @@ impl Reader {
             .await?;
             let mut sent_book = book.clone();
             sent_book.metadata = prepared.metadata;
-            self.after_transfer(&storage, Some((&path.join("/"), &sent_book)), "sent")
-                .await
-        })
+            let joined = path.join("/");
+            self.after_transfer(&storage, Some((&joined, &sent_book)), "sent")
+                .await?;
+            Ok((joined, payload_len))
+        });
+        match &result {
+            Ok((path, bytes)) => crate::diag::record(
+                "mtp",
+                "send_ok",
+                format_args!(
+                    "mode=folder volume={volume} lpath={} bytes={bytes}",
+                    crate::diag::quote(path),
+                ),
+            ),
+            Err(err) => crate::diag::record(
+                "mtp",
+                "send_err",
+                format_args!(
+                    "mode=folder volume={volume} err={}",
+                    crate::diag::quote(&err.to_string()),
+                ),
+            ),
+        }
+        result.map(|_| ())
     }
     /// Revalidate the selection in its original volume and folder before deleting a single file.
     pub fn remove(&self, volume: u64, folders: &[(u64, String)], entry: &Entry) -> io::Result<()> {
@@ -652,8 +737,22 @@ impl Reader {
             };
             self.after_transfer(&storage, None, "removed").await?;
             if let Some(err) = cover_err {
+                crate::diag::record(
+                    "mtp",
+                    "remove_cover_err",
+                    format_args!(
+                        "volume={volume} name={} err={}",
+                        crate::diag::quote(&entry.name),
+                        crate::diag::quote(&err.to_string()),
+                    ),
+                );
                 return Err(err);
             }
+            crate::diag::record(
+                "mtp",
+                "remove_ok",
+                format_args!("volume={volume} name={}", crate::diag::quote(&entry.name)),
+            );
             Ok(())
         })
     }
@@ -711,7 +810,28 @@ impl Reader {
 
     pub fn download(&self, volume: u64, entry: &Entry, path: &Path) -> io::Result<()> {
         let _operation = self.operation()?;
-        block_on(self.download_entry(volume, entry, path)).map(|_| ())
+        let result = block_on(self.download_entry(volume, entry, path)).map(|_| ());
+        match &result {
+            Ok(()) => crate::diag::record(
+                "mtp",
+                "download_ok",
+                format_args!(
+                    "volume={volume} name={} bytes={}",
+                    crate::diag::quote(&entry.name),
+                    entry.size,
+                ),
+            ),
+            Err(err) => crate::diag::record(
+                "mtp",
+                "download_err",
+                format_args!(
+                    "volume={volume} name={} err={}",
+                    crate::diag::quote(&entry.name),
+                    crate::diag::quote(&err.to_string()),
+                ),
+            ),
+        }
+        result
     }
 
     async fn download_entry(

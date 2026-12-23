@@ -37,6 +37,11 @@
 - **Android reading apps:** On the Devices page, choose Kindle or EPUB defaults separately for USB storage and MTP. Per-device MTP preferences take precedence.
 - **Damaged caches:** Bindery can list files on a folder device even if its metadata cache fails to parse. Back up and repair the cache before sending, removing, or updating books.
 
+## Transfer Diagnostics
+
+- Bindery keeps the most recent 512 single-line metadata-only device events (USB discovery changes, OS eject steps, USBMS/Kobo/Kindle/Sony sends and rollbacks, MTP, Calibre Wireless, XTEINK X4, and auto-conversion) in memory. Copy or clear them from **Devices → Advanced device settings → Transfer debug log**.
+- Set `BINDERY_DEVICE_LOG=1` (or `stderr`) to mirror live logs to standard error, or `BINDERY_DEVICE_LOG=/path/to/device.log` to append to a file. Wireless passwords, hashes, and book contents are never logged.
+
 ## Verification
 
 The [Calibre compatibility suite](../parity/README.md) tests all 103 USB profiles, the folder driver, 1,519 MTP vendor/product IDs ([`data/mtp_ids.json`](data/mtp_ids.json)), and wireless loopback transfers. Physical USB discovery, firmware indexing, and cable disconnection still require hardware testing.

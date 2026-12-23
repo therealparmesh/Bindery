@@ -314,6 +314,11 @@ pub(crate) fn upload(
             write_at(&dir.join(&name), &cover.jpeg)?;
             let cache = subdir(root, Path::new("amazon-cover-bug"), true)?.unwrap();
             write_at(&cache.join(&name), &cover.jpeg)?;
+            crate::diag::record(
+                "kindle",
+                "cover_ok",
+                format_args!("driver={model} file={}", crate::diag::quote(&name)),
+            );
         }
         Ok(())
     })();
@@ -341,7 +346,17 @@ pub(crate) fn upload(
             .join(stem)
             .with_added_extension("apnx");
         if opts[4].as_bool().unwrap_or(true) || !dest.exists() {
-            write_at(&dest, &mobi.apnx(book, opts, payload)?)?;
+            let apnx = mobi.apnx(book, opts, payload)?;
+            write_at(&dest, &apnx)?;
+            crate::diag::record(
+                "kindle",
+                "apnx_ok",
+                format_args!(
+                    "driver={model} dest={} bytes={}",
+                    crate::diag::quote(&dest.display().to_string()),
+                    apnx.len(),
+                ),
+            );
         }
     }
     cover_result

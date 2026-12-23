@@ -286,6 +286,17 @@ impl Wireless {
         if udp.is_none() {
             warnings.push("UDP discovery ports are in use".into());
         }
+        crate::diag::record(
+            "wireless",
+            "listen_ok",
+            format_args!(
+                "bind={} port={port} udp_port={udp_port:?} mdns={} password_set={} warnings={}",
+                options.bind,
+                daemon.is_some(),
+                !options.password.is_empty(),
+                warnings.len(),
+            ),
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let busy = Arc::new(AtomicBool::new(false));
         let active = Arc::new(Mutex::new(None));
@@ -341,6 +352,15 @@ impl Wireless {
             while !stopped.load(Ordering::Acquire) {
                 if let Ok((mut incoming, remote)) = listener.accept() {
                     if let Some(p) = &peer {
+                        crate::diag::record(
+                            "wireless",
+                            "reject_busy",
+                            format_args!(
+                                "remote={} active={}",
+                                remote.ip(),
+                                crate::diag::quote(&p.name),
+                            ),
+                        );
                         use std::io::Write;
                         let bytes = serde_json::to_vec(&(
                             18,
@@ -352,6 +372,11 @@ impl Wireless {
                         let _ = write!(incoming, "{}", bytes.len())
                             .and_then(|()| incoming.write_all(&bytes));
                     } else if attempts.get(&remote.ip()).copied().unwrap_or(0) >= 5 {
+                        crate::diag::record(
+                            "wireless",
+                            "reject_rate_limit",
+                            format_args!("remote={}", remote.ip()),
+                        );
                         report(Event::Disconnected(format!(
                             "Too many connection attempts from {}. Restart wireless sharing to try again.",
                             remote.ip()
@@ -372,6 +397,16 @@ impl Wireless {
                                         let name = p.name.clone();
                                         let formats = p.formats.clone();
                                         let sync_event = p.sync.event.take();
+                                        crate::diag::record(
+                                            "wireless",
+                                            "peer_connect_ok",
+                                            format_args!(
+                                                "remote={} reader={} books={}",
+                                                remote.ip(),
+                                                crate::diag::quote(&name),
+                                                books.len(),
+                                            ),
+                                        );
                                         peer = Some(p);
                                         heartbeat = Instant::now();
                                         last_activity = Instant::now();
@@ -388,6 +423,15 @@ impl Wireless {
                                         }
                                     }
                                     Err(e) => {
+                                        crate::diag::record(
+                                            "wireless",
+                                            "peer_connect_err",
+                                            format_args!(
+                                                "remote={} stage=books err={}",
+                                                remote.ip(),
+                                                crate::diag::quote(&e.to_string()),
+                                            ),
+                                        );
                                         let sync_event = p.sync.event.take();
                                         socket.lock().unwrap_or_else(|e| e.into_inner()).take();
                                         drop(_busy);
@@ -399,6 +443,15 @@ impl Wireless {
                                 }
                             }
                             Err(e) => {
+                                crate::diag::record(
+                                    "wireless",
+                                    "peer_connect_err",
+                                    format_args!(
+                                        "remote={} stage=handshake err={}",
+                                        remote.ip(),
+                                        crate::diag::quote(&e.to_string()),
+                                    ),
+                                );
                                 socket.lock().unwrap_or_else(|e| e.into_inner()).take();
                                 report(Event::Disconnected(e.to_string()));
                             }
@@ -414,6 +467,16 @@ impl Wireless {
                         };
                         let _busy = BusyGuard::acquire(&in_flight);
                         let mut eject = false;
+                        let op_name = match &operation {
+                            Operation::Storage(_) => "storage",
+                            Operation::Refresh => "refresh",
+                            Operation::Send(_) => "send",
+                            Operation::SendBatch(_) => "send_batch",
+                            Operation::UpdateMetadata(_) => "update_metadata",
+                            Operation::Download(_, _) => "download",
+                            Operation::Delete(_) => "delete",
+                            Operation::Eject => "eject",
+                        };
                         let result = match operation {
                             Operation::Storage(tx) => p.storage().map(|space| {
                                 let _ = tx.send(space);
@@ -472,25 +535,50 @@ impl Wireless {
                         if let Some(event) = p.sync.event.take() {
                             report(event);
                         }
+                        if op_name != "storage" {
+                            match &result {
+                                Ok(()) => crate::diag::record(
+                                    "wireless",
+                                    "op_ok",
+                                    format_args!(
+                                        "op={op_name} reader={}",
+                                        crate::diag::quote(&p.name),
+                                    ),
+                                ),
+                                Err(err) => crate::diag::record(
+                                    "wireless",
+                                    "op_err",
+                                    format_args!(
+                                        "op={op_name} reader={} err={}",
+                                        crate::diag::quote(&p.name),
+                                        crate::diag::quote(&err.to_string()),
+                                    ),
+                                ),
+                            }
+                        }
                         if eject
                             || result.as_ref().is_err_and(|e| {
                                 !e.get_ref()
                                     .is_some_and(|inner| inner.is::<peer::TransferRefused>())
                             })
                         {
+                            let reason = result
+                                .as_ref()
+                                .err()
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| "Reader ejected".into());
+                            crate::diag::record(
+                                "wireless",
+                                "peer_disconnect",
+                                format_args!("reason={}", crate::diag::quote(&reason)),
+                            );
                             if let Some(stream) =
                                 socket.lock().unwrap_or_else(|e| e.into_inner()).take()
                             {
                                 let _ = stream.shutdown(Shutdown::Both);
                             }
                             peer = None;
-                            report(Event::Disconnected(
-                                result
-                                    .as_ref()
-                                    .err()
-                                    .map(ToString::to_string)
-                                    .unwrap_or_else(|| "Reader ejected".into()),
-                            ));
+                            report(Event::Disconnected(reason));
                         }
                         heartbeat = Instant::now();
                         last_activity = Instant::now();

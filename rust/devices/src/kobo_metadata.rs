@@ -471,6 +471,11 @@ pub fn sync_for_device(
         .unwrap_or(0);
     let fw = crate::kobo_catalogue::firmware(&root);
     if ver < 53 || crate::kobo_catalogue::check_database(ver, &fw, &raw_prefs, false).is_err() {
+        crate::diag::record(
+            "kobo",
+            "metadata_sync_skip",
+            format_args!("driver={device} db_ver={ver} fw={fw:?}"),
+        );
         return Ok(SyncReport::default());
     }
     let lib_db = folder::open_sqlite(
@@ -778,6 +783,14 @@ pub fn sync_for_device(
     }
 
     tx.commit().map_err(io::Error::other)?;
+    crate::diag::record(
+        "kobo",
+        "metadata_sync_ok",
+        format_args!(
+            "driver={device} storage={storage:?} matched={} updated={}",
+            report.matched, report.updated,
+        ),
+    );
     Ok(report)
 }
 

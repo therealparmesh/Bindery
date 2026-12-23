@@ -15,21 +15,45 @@ pub fn eject_mounted(root: &Path) -> io::Result<()> {
             "Mounted device path does not exist",
         ));
     }
+    crate::diag::record(
+        "mounts",
+        "eject_start",
+        format_args!("root={}", crate::diag::quote(&root.display().to_string())),
+    );
     let readers = crate::scan_usb(false)?;
-    #[cfg(target_os = "linux")]
-    {
-        eject_linux_reader(root, &readers)
+    let result = {
+        #[cfg(target_os = "linux")]
+        {
+            eject_linux_reader(root, &readers)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let force_unmount = readers
+                .iter()
+                .find(|r| r.mounts.iter().any(|p| same_mount(p, root)))
+                .is_some_and(|r| r.candidates.iter().any(|d| d.class.ends_with(".HANLINV5")));
+            eject_volumes(root, &readers, volume_present_for_eject, |p| {
+                eject_volume(p, force_unmount)
+            })
+        }
+    };
+    match &result {
+        Ok(()) => crate::diag::record(
+            "mounts",
+            "eject_ok",
+            format_args!("root={}", crate::diag::quote(&root.display().to_string())),
+        ),
+        Err(err) => crate::diag::record(
+            "mounts",
+            "eject_err",
+            format_args!(
+                "root={} err={}",
+                crate::diag::quote(&root.display().to_string()),
+                crate::diag::quote(&err.to_string()),
+            ),
+        ),
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let force_unmount = readers
-            .iter()
-            .find(|r| r.mounts.iter().any(|p| same_mount(p, root)))
-            .is_some_and(|r| r.candidates.iter().any(|d| d.class.ends_with(".HANLINV5")));
-        eject_volumes(root, &readers, volume_present_for_eject, |p| {
-            eject_volume(p, force_unmount)
-        })
-    }
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -71,6 +95,14 @@ fn eject_linux_reader(root: &Path, readers: &[crate::UsbReader]) -> io::Result<(
         if let Ok(out) = &gio
             && out.status.success()
         {
+            crate::diag::record(
+                "mounts",
+                "eject_step",
+                format_args!(
+                    "os=linux tool=gio action=eject path={}",
+                    crate::diag::quote(&path.display().to_string()),
+                ),
+            );
             return Ok(());
         }
         if let Err(err) = unmount_linux_volume(path, dev.as_deref()) {
@@ -78,6 +110,14 @@ fn eject_linux_reader(root: &Path, readers: &[crate::UsbReader]) -> io::Result<(
                 .arg(dev.as_deref().map_or(path.as_path(), Path::new))
                 .output();
             if eject.is_ok_and(|o| o.status.success()) {
+                crate::diag::record(
+                    "mounts",
+                    "eject_step",
+                    format_args!(
+                        "os=linux tool=eject action=fallback path={}",
+                        crate::diag::quote(&path.display().to_string()),
+                    ),
+                );
                 return Ok(());
             }
             return Err(err);
@@ -115,18 +155,42 @@ fn unmount_linux_volume(root: &Path, dev: Option<&str>) -> io::Result<()> {
         .as_ref()
         .is_some_and(|res| res.as_ref().is_ok_and(|o| o.status.success()))
     {
+        crate::diag::record(
+            "mounts",
+            "eject_step",
+            format_args!(
+                "os=linux tool=udisksctl action=unmount dev={}",
+                crate::diag::quote(dev.unwrap_or_default()),
+            ),
+        );
         return Ok(());
     }
     let gio = Command::new("gio").args(["mount", "-u"]).arg(root).output();
     if let Ok(out) = &gio
         && out.status.success()
     {
+        crate::diag::record(
+            "mounts",
+            "eject_step",
+            format_args!(
+                "os=linux tool=gio action=unmount path={}",
+                crate::diag::quote(&root.display().to_string()),
+            ),
+        );
         return Ok(());
     }
     let umount = Command::new("umount").arg(root).output();
     if let Ok(out) = &umount
         && out.status.success()
     {
+        crate::diag::record(
+            "mounts",
+            "eject_step",
+            format_args!(
+                "os=linux tool=umount action=unmount path={}",
+                crate::diag::quote(&root.display().to_string()),
+            ),
+        );
         return Ok(());
     }
     let msg = umount
@@ -154,8 +218,28 @@ fn power_off_linux_device(dev: &str) {
         .args(["power-off", "--no-user-interaction", "-b", dev])
         .output()
         .is_ok_and(|o| o.status.success());
-    if !powered_off {
-        let _ = Command::new("eject").arg(dev).output();
+    if powered_off {
+        crate::diag::record(
+            "mounts",
+            "eject_step",
+            format_args!(
+                "os=linux tool=udisksctl action=power_off dev={}",
+                crate::diag::quote(dev)
+            ),
+        );
+    } else {
+        let ok = Command::new("eject")
+            .arg(dev)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        crate::diag::record(
+            "mounts",
+            "eject_step",
+            format_args!(
+                "os=linux tool=eject action=power_off dev={} ok={ok}",
+                crate::diag::quote(dev),
+            ),
+        );
     }
 }
 
@@ -242,6 +326,11 @@ fn eject_volume(root: &Path, force_unmount: bool) -> io::Result<()> {
             &["eject"]
         };
         let output = Command::new("diskutil").args(args).arg(root).output()?;
+        let action = if force_unmount {
+            "unmount force"
+        } else {
+            "eject"
+        };
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -250,15 +339,19 @@ fn eject_volume(root: &Path, force_unmount: bool) -> io::Result<()> {
             } else {
                 stdout.trim()
             };
-            let action = if force_unmount {
-                "unmount force"
-            } else {
-                "eject"
-            };
             return Err(io::Error::other(format!(
                 "diskutil {action} failed: {detail}"
             )));
         }
+        crate::diag::record(
+            "mounts",
+            "eject_step",
+            format_args!(
+                "os=macos tool=diskutil action={} path={}",
+                crate::diag::quote(action),
+                crate::diag::quote(&root.display().to_string()),
+            ),
+        );
         Ok(())
     }
     #[cfg(target_os = "windows")]
@@ -272,6 +365,11 @@ fn eject_volume(root: &Path, force_unmount: bool) -> io::Result<()> {
         if let Ok(out) = &ioctl
             && out.status.success()
         {
+            crate::diag::record(
+                "mounts",
+                "eject_step",
+                format_args!("os=windows tool=ioctl drive={drive}"),
+            );
             return Ok(());
         }
         // Fallback 1: Shell.Application verb (only trust it if the volume actually unmounts).
@@ -289,6 +387,11 @@ fn eject_volume(root: &Path, force_unmount: bool) -> io::Result<()> {
         {
             for _ in 0..20 {
                 if !Path::new(&drive_root).exists() {
+                    crate::diag::record(
+                        "mounts",
+                        "eject_step",
+                        format_args!("os=windows tool=shell_eject drive={drive}"),
+                    );
                     return Ok(());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -302,6 +405,11 @@ fn eject_volume(root: &Path, force_unmount: bool) -> io::Result<()> {
             && out.status.success()
             && !Path::new(&drive_root).exists()
         {
+            crate::diag::record(
+                "mounts",
+                "eject_step",
+                format_args!("os=windows tool=mountvol drive={drive}"),
+            );
             return Ok(());
         }
         Err(io::Error::other(format!(

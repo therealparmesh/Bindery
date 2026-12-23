@@ -854,6 +854,17 @@ pub(crate) fn reconnect(
     if previous != rows {
         crate::folder::save_json(&cache, &rows)?;
     }
+    crate::diag::record(
+        "sony",
+        "reconnect_ok",
+        format_args!(
+            "driver={} storage={storage:?} collections={} titles={} covers={}",
+            profile.config,
+            plan.order.len(),
+            plan.titles.len(),
+            plan.covers.len(),
+        ),
+    );
     Ok(())
 }
 

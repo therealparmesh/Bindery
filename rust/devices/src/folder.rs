@@ -1748,13 +1748,45 @@ pub fn open_mounted_for_library(
         crate::sony::coordinate_ids(&checked, profile, storage)?;
         crate::sony::reconnect(&checked, profile, storage, library)?;
     }
-    if crate::kindle::newer(&profile.config) && storage == Storage::Main {
-        let _ = crate::kindle::restore(&checked);
+    if crate::kindle::newer(&profile.config)
+        && storage == Storage::Main
+        && let Err(err) = crate::kindle::restore(&checked)
+    {
+        crate::diag::record(
+            "kindle",
+            "restore_err",
+            format_args!(
+                "driver={} root={} err={}",
+                profile.config,
+                crate::diag::quote(&checked.display().to_string()),
+                crate::diag::quote(&err.to_string()),
+            ),
+        );
     }
-    if let Ok(_lock) = device_lock(&checked) {
-        let _ = update_driveinfo(&checked, profile, storage, library, None);
+    if let Ok(_lock) = device_lock(&checked)
+        && let Err(err) = update_driveinfo(&checked, profile, storage, library, None)
+    {
+        crate::diag::record(
+            "folder",
+            "driveinfo_err",
+            format_args!(
+                "driver={} storage={storage:?} err={}",
+                profile.config,
+                crate::diag::quote(&err.to_string()),
+            ),
+        );
     }
     let books = scan_mounted(&checked, profile, storage, true)?;
+    crate::diag::record(
+        "folder",
+        "open_ok",
+        format_args!(
+            "driver={} storage={storage:?} root={} books={}",
+            profile.config,
+            crate::diag::quote(&checked.display().to_string()),
+            books.len(),
+        ),
+    );
     let manage_mode = config_file("global.py.json")
         .ok()
         .and_then(|g| g["manage_device_metadata"].as_str().map(str::to_owned))
@@ -1965,6 +1997,15 @@ pub fn update_mounted_metadata(
     if updated > 0 {
         save_json(&root.join(profile.mounted_cache()), &records)?;
     }
+    crate::diag::record(
+        "folder",
+        "update_metadata_ok",
+        format_args!(
+            "driver={} requested={} updated={updated}",
+            profile.config,
+            book_ids.len(),
+        ),
+    );
     Ok(updated)
 }
 
@@ -1987,6 +2028,15 @@ pub fn remove_mounted(
     }
     let folder = Profile::folder();
     let profile = model.unwrap_or(&folder);
+    crate::diag::record(
+        "folder",
+        "remove_start",
+        format_args!(
+            "driver={} storage={storage:?} lpath={}",
+            profile.config,
+            crate::diag::quote(&selected.path),
+        ),
+    );
     let root = check_root(root)?;
     let _lock = device_lock(&root)?;
     let rel = Path::new(&selected.path);
@@ -2134,6 +2184,16 @@ pub fn remove_mounted(
         plan.commit()
     })();
     if let Err(e) = edit {
+        crate::diag::record(
+            "folder",
+            "remove_rollback",
+            format_args!(
+                "driver={} storage={storage:?} lpath={} err={}",
+                profile.config,
+                crate::diag::quote(&selected.path),
+                crate::diag::quote(&e.to_string()),
+            ),
+        );
         let e = undo_removal(e, written, moved);
         if let Some(s) = main_stage {
             let _ = fs::remove_dir(s);
@@ -2168,6 +2228,15 @@ pub fn remove_mounted(
             next = d.parent();
         }
     }
+    crate::diag::record(
+        "folder",
+        "remove_ok",
+        format_args!(
+            "driver={} storage={storage:?} lpath={}",
+            profile.config,
+            crate::diag::quote(&selected.path),
+        ),
+    );
     mounted_books(&root, profile, storage)
 }
 
@@ -2384,6 +2453,16 @@ pub fn send_mounted(
         TransferBook::from_library(&library, id, &formats)?
     };
     let profile = profile.configured(&settings);
+    crate::diag::record(
+        "folder",
+        "send_start",
+        format_args!(
+            "driver={} storage={storage:?} id={id} fmt={} title={}",
+            profile.config,
+            book.format,
+            crate::diag::quote(book.metadata["title"].as_str().unwrap_or("Unknown")),
+        ),
+    );
     let library_cover = book.file.with_file_name("cover.jpg");
     let mut directory = profile
         .dirs(storage)
@@ -2416,6 +2495,14 @@ pub fn send_mounted(
         None
     };
     let prepared = if let Some(copy) = &converted {
+        crate::diag::record(
+            "kobo",
+            "prepare_ok",
+            format_args!(
+                "driver={} src_fmt={} kepub={}",
+                profile.config, book.format, copy.kepub,
+            ),
+        );
         if copy.kepub {
             if name.len() >= 5 && name.as_bytes()[name.len() - 5..].eq_ignore_ascii_case(b".epub") {
                 name.truncate(name.len() - 5);
@@ -2647,6 +2734,16 @@ pub fn send_mounted(
                         | io::ErrorKind::InvalidInput
                 ) =>
             {
+                crate::diag::record(
+                    "folder",
+                    "stage_fallback",
+                    format_args!(
+                        "driver={} kind={:?} lpath={}",
+                        profile.config,
+                        e.error.kind(),
+                        crate::diag::quote(&name),
+                    ),
+                );
                 match fs::symlink_metadata(&target) {
                     Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {
                         e.file.persist(&target)?;
@@ -2666,6 +2763,16 @@ pub fn send_mounted(
         }
     }
     if let Err(e) = cache.persist(&cache_path) {
+        crate::diag::record(
+            "folder",
+            "send_rollback",
+            format_args!(
+                "driver={} stage=cache lpath={} err={}",
+                profile.config,
+                crate::diag::quote(&name),
+                crate::diag::quote(&e.error.to_string()),
+            ),
+        );
         return Err(undo_transfer(e.error, previous, &target));
     }
     if let (Some(plan), Some((_, fields))) = (&sony_plan, sony_incoming) {
@@ -2686,13 +2793,33 @@ pub fn send_mounted(
             )
         };
         if let Err(e) = index {
+            crate::diag::record(
+                "sony",
+                "send_rollback",
+                format_args!(
+                    "driver={} lpath={} err={}",
+                    profile.config,
+                    crate::diag::quote(&name),
+                    crate::diag::quote(&e.to_string()),
+                ),
+            );
             let e = undo_transfer(e, previous, &target);
             return Err(undo_transfer(e, previous_cache, &cache_path));
         }
     }
-    let _ = update_driveinfo(&root, &profile, storage, Some(&library), None);
-    if let Some(apnx_book) = &apnx_book {
-        let _ = crate::kindle::upload(
+    if let Err(err) = update_driveinfo(&root, &profile, storage, Some(&library), None) {
+        crate::diag::record(
+            "folder",
+            "driveinfo_err",
+            format_args!(
+                "driver={} storage={storage:?} err={}",
+                profile.config,
+                crate::diag::quote(&err.to_string()),
+            ),
+        );
+    }
+    if let Some(apnx_book) = &apnx_book
+        && let Err(err) = crate::kindle::upload(
             &root,
             &profile.config,
             profile.usb_product,
@@ -2700,21 +2827,66 @@ pub fn send_mounted(
             apnx_book,
             &target,
             &settings,
+        )
+    {
+        crate::diag::record(
+            "kindle",
+            "sidecar_err",
+            format_args!(
+                "driver={} lpath={} err={}",
+                profile.config,
+                crate::diag::quote(&name),
+                crate::diag::quote(&err.to_string()),
+            ),
         );
     }
-    let _ = crate::reader_covers::write(&root, rel, &book, &profile.config);
-    if profile.kobo() {
-        // Stock treats a cover-cache failure as optional after delivering the book.
-        let _ = crate::kobo_covers::write(&root, rel, &profile, storage, &library_cover, &settings);
+    if let Err(err) = crate::reader_covers::write(&root, rel, &book, &profile.config) {
+        crate::diag::record(
+            "folder",
+            "cover_err",
+            format_args!(
+                "driver={} lpath={} err={}",
+                profile.config,
+                crate::diag::quote(&name),
+                crate::diag::quote(&err.to_string()),
+            ),
+        );
     }
-    if profile.config == "KOBOTOUCH" {
-        let _ = crate::kobo_send::after_send(
+    if profile.kobo()
+        && let Err(err) =
+            crate::kobo_covers::write(&root, rel, &profile, storage, &library_cover, &settings)
+    {
+        // Stock treats a cover-cache failure as optional after delivering the book.
+        crate::diag::record(
+            "kobo",
+            "cover_err",
+            format_args!(
+                "driver={} lpath={} err={}",
+                profile.config,
+                crate::diag::quote(&name),
+                crate::diag::quote(&err.to_string()),
+            ),
+        );
+    }
+    if profile.config == "KOBOTOUCH"
+        && let Err(err) = crate::kobo_send::after_send(
             &root,
             rel,
             &profile,
             storage,
             book.metadata["size"].as_u64().unwrap_or_default(),
             &settings,
+        )
+    {
+        crate::diag::record(
+            "kobo",
+            "after_send_err",
+            format_args!(
+                "driver={} lpath={} err={}",
+                profile.config,
+                crate::diag::quote(&name),
+                crate::diag::quote(&err.to_string()),
+            ),
         );
     }
     drop(converted);
@@ -2727,11 +2899,30 @@ pub fn send_mounted(
         if let Some(main) = main {
             crate::kobo_shelves::after_send(main, &profile, &library, &record, storage).map_err(
                 |error| {
+                    crate::diag::record(
+                        "kobo",
+                        "shelves_after_send_err",
+                        format_args!(
+                            "driver={} lpath={} err={}",
+                            profile.config,
+                            crate::diag::quote(&name),
+                            crate::diag::quote(&error.to_string()),
+                        ),
+                    );
                     io::Error::other(format!("Book sent. Kobo collection update failed. {error}"))
                 },
             )?;
         }
     }
+    crate::diag::record(
+        "folder",
+        "send_ok",
+        format_args!(
+            "driver={} storage={storage:?} lpath={} bytes={size} replace={replace}",
+            profile.config,
+            crate::diag::quote(&name),
+        ),
+    );
     Ok(record)
 }
 

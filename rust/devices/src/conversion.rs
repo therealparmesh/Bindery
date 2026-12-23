@@ -111,10 +111,44 @@ impl Offer {
     }
 
     pub fn attach(self, root: &Path, id: i64) -> bindery_catalogue::Result<()> {
+        let src = self.source.display().to_string();
+        crate::diag::record(
+            "convert",
+            "start",
+            format_args!(
+                "id={id} src={} dst={}",
+                crate::diag::quote(&src),
+                self.output
+            ),
+        );
         let tmp = tempfile::tempdir()?;
         let dest = tmp.path().join(format!("converted.{}", self.output));
-        conversion::convert(root, id, &self.source, &dest)?;
-        bindery_catalogue::attach_format(root, id, &dest, false)
+        let res = (|| -> bindery_catalogue::Result<()> {
+            conversion::convert(root, id, &self.source, &dest)?;
+            bindery_catalogue::attach_format(root, id, &dest, false)
+        })();
+        match &res {
+            Ok(()) => crate::diag::record(
+                "convert",
+                "ok",
+                format_args!(
+                    "id={id} src={} dst={}",
+                    crate::diag::quote(&src),
+                    self.output
+                ),
+            ),
+            Err(err) => crate::diag::record(
+                "convert",
+                "err",
+                format_args!(
+                    "id={id} src={} dst={} err={}",
+                    crate::diag::quote(&src),
+                    self.output,
+                    crate::diag::quote(&err.to_string()),
+                ),
+            ),
+        }
+        res
     }
 }
 pub fn auto_confirm() -> io::Result<bool> {

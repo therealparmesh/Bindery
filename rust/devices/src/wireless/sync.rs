@@ -238,6 +238,17 @@ impl Peer {
         };
         let report_transfer = transfer_error.is_some() || self.sync.format_update_failed;
         self.sync.format_update_failed = transfer_error.is_some();
+        crate::diag::record(
+            "wireless",
+            "sync_ok",
+            format_args!(
+                "reader={} books={} changed={changed} marks_changed={marks_changed} future={} transfer_err={}",
+                crate::diag::quote(&self.name),
+                inventory.len(),
+                future.len(),
+                transfer_error.is_some(),
+            ),
+        );
         if changed || marks_changed || !future.is_empty() || report_transfer {
             self.sync.event = Some(Event::Synchronized {
                 changed,

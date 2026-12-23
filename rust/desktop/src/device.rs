@@ -2636,12 +2636,65 @@ fn advanced_device_settings_card(s: &State, p: Palette) -> El {
         .build(kit)
         .key("driver-inventory"),
     );
+    let log_count = bindery_devices::diag::len();
+    let log_badge = if log_count == 0 {
+        "Empty".to_owned()
+    } else {
+        crate::theme::plural(log_count, "entry", "entries")
+    };
+    let debug_log_section = crate::theme::inset_panel(p).child(
+        col()
+            .w_full()
+            .gap(8.)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(heading("Transfer debug log", 14., p))
+                    .child(badge(log_badge, BadgeTone::Neutral, p)),
+            )
+            .child(muted(
+                "Records recent USB, MTP, Wireless, and XTEINK transfer events (metadata only). Set BINDERY_DEVICE_LOG=1 or a file path to mirror live logs.",
+                p,
+            ))
+            .child(
+                row()
+                    .gap(8.)
+                    .child(tonal_button(
+                        "device-debug-log-copy",
+                        "Copy debug log",
+                        p,
+                        log_count > 0,
+                        |s, tx| {
+                            let text = bindery_devices::diag::dump();
+                            if text.is_empty() {
+                                s.set_info("Transfer debug log is empty.");
+                            } else {
+                                tx.copy(text);
+                                s.set_success("Copied device transfer debug log to clipboard.");
+                            }
+                        },
+                    ))
+                    .child(button(
+                        "device-debug-log-clear",
+                        "Clear log",
+                        p,
+                        log_count > 0,
+                        |s, _| {
+                            bindery_devices::diag::clear();
+                            s.set_info("Cleared transfer debug log.");
+                        },
+                    )),
+            ),
+    );
     let body = col()
         .w_full()
         .pt(8.)
         .gap(12.)
         .child(reading_app_presets(s, p))
-        .child(drivers_section);
+        .child(drivers_section)
+        .child(debug_log_section);
     card(p).child(
         Collapsible::new("Advanced device settings", d.advanced_open)
             .title_with(move |_, _| heading("Advanced device settings", 17., p))
@@ -2887,6 +2940,42 @@ mod reading_app_and_kobo_tests {
         let saved2: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved2["save_template"], "{author_sort}/{title} - {authors}");
         assert_eq!(saved2["use_subdirs"], true);
+    }
+
+    #[test]
+    fn device_debug_log_copy_and_clear_buttons_work_in_advanced_settings() {
+        let sentinel = "sentinel=debug-log-ui-test";
+        bindery_devices::diag::record("folder", "send_ok", format_args!("{sentinel}"));
+        assert!(bindery_devices::diag::dump().contains(sentinel));
+
+        let mut state = State::default();
+        state.devices.visible = true;
+        state.devices.advanced_open = true;
+        let mut ui = Runtime::new(
+            state,
+            |s, cx| {
+                rune_kit::root(
+                    advanced_device_settings_card(s, crate::theme::palette(cx.system_dark())),
+                    Vec::new(),
+                )
+            },
+            (960., 680.),
+            Env {
+                scale: 1.,
+                system_dark: false,
+            },
+        );
+        ui.frame(1. / 60.);
+
+        click(&mut ui, "device-debug-log-copy");
+        assert_eq!(
+            ui.state.message,
+            "Copied device transfer debug log to clipboard."
+        );
+
+        click(&mut ui, "device-debug-log-clear");
+        assert_eq!(ui.state.message, "Cleared transfer debug log.");
+        assert!(!bindery_devices::diag::dump().contains(sentinel));
     }
 }
 

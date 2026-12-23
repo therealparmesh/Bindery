@@ -708,7 +708,26 @@ pub fn sync_all_for_device(
     device: &str,
     storage: Option<Storage>,
 ) -> Result<usize> {
-    sync(root, usb_product, library, books, device, storage, false)
+    let result = sync(root, usb_product, library, books, device, storage, false);
+    match &result {
+        Ok(changed) => crate::diag::record(
+            "kobo",
+            "shelves_sync_ok",
+            format_args!(
+                "driver={device} storage={storage:?} books={} changed={changed}",
+                books.len(),
+            ),
+        ),
+        Err(err) => crate::diag::record(
+            "kobo",
+            "shelves_sync_err",
+            format_args!(
+                "driver={device} storage={storage:?} err={}",
+                crate::diag::quote(&err.to_string()),
+            ),
+        ),
+    }
+    result
 }
 
 // Nickel adds the content row only after eject. A successful transfer gives us

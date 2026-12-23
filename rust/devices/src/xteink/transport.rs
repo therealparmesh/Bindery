@@ -501,6 +501,11 @@ impl Reader {
         let digest: [u8; 32] = digest.finalize().into();
         let verified = |name| (dir.clone(), name, size, super::hex(&digest));
         if original == Some(digest) && existing.as_ref().is_some_and(|e| e.name == name) {
+            crate::diag::record(
+                "xteink",
+                "upload_unchanged",
+                format_args!("path={} bytes={size}", crate::diag::quote(&path)),
+            );
             return Ok(verified(name.to_owned()));
         }
         if let Some(actual_name) = self.write_and_verify(&dir, name, &mut file, size, &digest)? {
@@ -530,6 +535,11 @@ impl Reader {
             && let Some(current) = self.lookup(&dir, name)?
             && !current.folder
         {
+            crate::diag::record(
+                "xteink",
+                "upload_append_retry",
+                format_args!("path={} bytes={size}", crate::diag::quote(&path)),
+            );
             let mut backup = tempfile::NamedTempFile::new()?;
             if self.download(&join(&dir, &current.name), current.size, &mut backup)?
                 != <[u8; 32]>::from(appended.finalize())

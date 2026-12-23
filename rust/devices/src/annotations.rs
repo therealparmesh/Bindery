@@ -576,6 +576,14 @@ pub fn import_from_mounted(
     if let Some(path) = clippings {
         kindle::save_clippings(library_root, &lib, &path)?;
     }
+    crate::diag::record(
+        "annotations",
+        "import_ok",
+        format_args!(
+            "root={} imported={imported} unmatched={unmatched}",
+            crate::diag::quote(&device_root.display().to_string()),
+        ),
+    );
     Ok((imported, unmatched))
 }
 

@@ -7,6 +7,7 @@ pub mod conversion;
 mod covers;
 mod device_cache;
 mod device_db;
+pub mod diag;
 pub mod folder;
 mod kindle;
 pub use kindle::assets::stage_mounted;
@@ -258,6 +259,8 @@ pub fn connected_usb() -> io::Result<Vec<UsbReader>> {
 
 // Ejection rechecks ownership without mounting any volumes.
 fn scan_usb(_allow_mount: bool) -> io::Result<Vec<UsbReader>> {
+    static LAST_SIGNATURE: LazyLock<std::sync::Mutex<Option<String>>> =
+        LazyLock::new(|| std::sync::Mutex::new(None));
     let mut registry = drivers();
     if let Some(driver) = registry
         .iter_mut()
@@ -268,9 +271,16 @@ fn scan_usb(_allow_mount: bool) -> io::Result<Vec<UsbReader>> {
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let mounted = std::cell::OnceCell::new();
-    Ok(nusb::list_devices()
+    let readers: Vec<UsbReader> = nusb::list_devices()
         .wait()
-        .map_err(io::Error::other)?
+        .map_err(|err| {
+            diag::record(
+                "usb",
+                "scan_err",
+                format_args!("err={}", diag::quote(&err.to_string())),
+            );
+            io::Error::other(err)
+        })?
         .filter(|d| d.class() != 9) // A USB hub does not own its downstream readers.
         .filter_map(|d| {
             let mut candidates = registry
@@ -390,7 +400,40 @@ fn scan_usb(_allow_mount: bool) -> io::Result<Vec<UsbReader>> {
             }
             Some(reader)
         })
-        .collect())
+        .collect();
+    let summary = readers
+        .iter()
+        .map(|r| {
+            let drivers = r
+                .candidates
+                .iter()
+                .map(|c| {
+                    c.profile
+                        .as_ref()
+                        .map_or(c.transport.as_str(), |p| &p.config)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let mounts = r
+                .mounts
+                .iter()
+                .map(|m| m.display().to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{}[drivers={drivers};mounts={mounts}]", r.label)
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let mut last = LAST_SIGNATURE.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_deref() != Some(summary.as_str()) {
+        *last = Some(summary.clone());
+        diag::record(
+            "usb",
+            "scan_changed",
+            format_args!("count={} readers={}", readers.len(), diag::quote(&summary),),
+        );
+    }
+    Ok(readers)
 }
 
 pub fn preferred_format<'a>(preferred: &'a [String], available: &[String]) -> Option<&'a str> {

@@ -149,6 +149,15 @@ pub struct Session {
 impl Session {
     pub fn open(endpoint: &str) -> io::Result<Self> {
         let reader = Reader::find(endpoint)?;
+        crate::diag::record(
+            "xteink",
+            "open_ok",
+            format_args!(
+                "endpoint={} id={}",
+                crate::diag::quote(endpoint),
+                crate::diag::quote(&reader.identity),
+            ),
+        );
         let key = hex(&Sha256::digest(reader.identity.as_bytes()));
         let catalog = config()?
             .join("plugins/xteink_wifi_books")
@@ -234,6 +243,16 @@ impl Session {
         self.reader.check(3)?;
         let prepared = book.prepared_for("XteinkCalibrePlugin")?;
         let title = prepared.metadata["title"].as_str().unwrap_or("Untitled");
+        crate::diag::record(
+            "xteink",
+            "send_start",
+            format_args!(
+                "dir={} fmt={} title={}",
+                crate::diag::quote(dir),
+                book.format,
+                crate::diag::quote(title),
+            ),
+        );
         let authors: Vec<String> = prepared.metadata["authors"]
             .as_array()
             .into_iter()
@@ -279,6 +298,11 @@ impl Session {
                 "Sent {actual_path}, but could not save the reader catalogue. {e}"
             ))
         })?;
+        crate::diag::record(
+            "xteink",
+            "send_ok",
+            format_args!("path={} bytes={size}", crate::diag::quote(&actual_path)),
+        );
         Ok(actual_path)
     }
     pub fn download(&self, remote: &str, dest: &Path) -> io::Result<()> {
@@ -293,6 +317,15 @@ impl Session {
         self.reader.download(remote, entry.size, &mut tmp)?;
         tmp.as_file().sync_all()?;
         tmp.persist(dest)?;
+        crate::diag::record(
+            "xteink",
+            "download_ok",
+            format_args!(
+                "remote={} size={:?}",
+                crate::diag::quote(remote),
+                entry.size
+            ),
+        );
         Ok(())
     }
     pub fn remove(&self, dir: &str, entry: &Entry) -> io::Result<()> {
@@ -315,6 +348,11 @@ impl Session {
                 ))
             })?;
         }
+        crate::diag::record(
+            "xteink",
+            "remove_ok",
+            format_args!("path={}", crate::diag::quote(&path)),
+        );
         Ok(())
     }
 }
