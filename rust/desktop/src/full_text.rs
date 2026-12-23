@@ -54,7 +54,7 @@ impl State {
     }
 }
 
-pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
+pub fn view(s: &State, pane: &Pane, insets: rune::ChromeInsets, p: Palette) -> El {
     let ready = !s.busy;
     let bar = Toolbar::new()
         .leading(headline("Find in book text", p))
@@ -291,7 +291,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                 s.focused_inputs.clear();
             }
         })
-        .child(theme::top_bar_toolbar(bar, p))
+        .child(theme::top_bar_toolbar(bar, insets, p))
         .child(
             row()
                 .w_full()

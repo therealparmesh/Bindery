@@ -2503,7 +2503,13 @@ fn metadata_top_bar(s: &State, editor: &Editor, p: Palette, ready: bool) -> Tool
     }))
 }
 
-pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El>) -> El {
+pub(crate) fn view(
+    s: &State,
+    editor: &Editor,
+    insets: rune::ChromeInsets,
+    p: Palette,
+    overlays: &mut Vec<El>,
+) -> El {
     let kit = theme::kit_ref(p);
     let ready = !s.busy;
     let fields = metadata_fields_card(editor, p, ready, overlays);
@@ -2539,7 +2545,7 @@ pub(crate) fn view(s: &State, editor: &Editor, p: Palette, overlays: &mut Vec<El
                 false
             }
         })
-        .child(theme::top_bar_toolbar(bar, p));
+        .child(theme::top_bar_toolbar(bar, insets, p));
     if editor.confirm_discard {
         root = root.child(
             row()

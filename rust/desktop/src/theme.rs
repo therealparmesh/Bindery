@@ -364,28 +364,52 @@ pub fn key_slug(raw: &str) -> String {
 }
 
 /// Edge-to-edge native desktop top bar backed by [`rune_kit::Toolbar`] with a hairline divider.
-pub fn top_bar_toolbar(toolbar: Toolbar, p: Palette) -> El {
+pub fn top_bar_toolbar(toolbar: Toolbar, insets: rune::ChromeInsets, p: Palette) -> El {
     let k = kit_ref(p);
+    let height = 56.0_f32.max(insets.height);
     col()
         .w_full()
         .fill(p.surface_container_low)
-        .child(toolbar.label("Page actions").build(k))
+        .pt(insets.top)
+        .child(
+            row()
+                .w_full()
+                .h(height)
+                .center_y()
+                .window_drag()
+                .pl(insets.leading)
+                .pr(insets.trailing)
+                .child(toolbar.label("Page actions").build(k).w_full()),
+        )
         .child(Divider::horizontal().build(k))
 }
 
 /// Edge-to-edge native desktop top bar for custom multi-item rows with a hairline bottom divider.
-pub fn top_bar(content: El, p: Palette) -> El {
+pub fn top_bar(content: El, insets: rune::ChromeInsets, p: Palette) -> El {
+    let left = if insets.leading > 0.0 {
+        insets.leading + 12.0
+    } else {
+        20.0
+    };
+    let right = if insets.trailing > 0.0 {
+        insets.trailing + 12.0
+    } else {
+        20.0
+    };
+    let height = 56.0_f32.max(insets.height);
     col()
         .w_full()
         .fill(p.surface_container_low)
+        .pt(insets.top)
         .child(
             content
                 .key("toolbar")
                 .role("toolbar")
                 .label("Page actions")
                 .window_drag()
-                .h(56.)
-                .px(20.),
+                .h(height)
+                .pl(left)
+                .pr(right),
         )
         .child(Divider::horizontal().build(kit_ref(p)))
 }

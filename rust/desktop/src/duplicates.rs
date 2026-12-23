@@ -274,7 +274,7 @@ impl State {
     }
 }
 
-pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
+pub fn view(s: &State, batch: &Batch, insets: rune::ChromeInsets, p: Palette) -> El {
     let ready = !s.busy;
     let Some(input) = batch.pending.front() else {
         return col()
@@ -449,7 +449,7 @@ pub fn view(s: &State, batch: &Batch, p: Palette) -> El {
                 s.finish_duplicate_review();
             }
         })
-        .child(theme::top_bar_toolbar(bar, p))
+        .child(theme::top_bar_toolbar(bar, insets, p))
         .child(crate::theme::scroll_page(
             "duplicates-scroll",
             content,

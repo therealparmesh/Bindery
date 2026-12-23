@@ -2290,6 +2290,7 @@ fn main() {
     };
     let mut app = rune::App::new(spec)
         .app_menu_title(APP_NAME)
+        .titlebar(rune::Titlebar::new(56.0))
         .on_popup_menu(|s: &mut State, req, _| {
             s.popup_menu = Some(req);
         })

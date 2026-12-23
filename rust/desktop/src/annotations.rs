@@ -965,7 +965,7 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
     }
 }
 
-pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
+pub fn view(s: &State, pane: &Pane, insets: rune::ChromeInsets, p: Palette) -> El {
     let ready = !s.busy;
     let active_book = pane.book_id.or(s.selected).and_then(|id| {
         s.library
@@ -1087,7 +1087,7 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
             }
             s.close_annotations();
         })
-        .child(theme::top_bar_toolbar(bar, p))
+        .child(theme::top_bar_toolbar(bar, insets, p))
         .child(crate::theme::scroll_page(
             "ann-scroll",
             content.child(list),

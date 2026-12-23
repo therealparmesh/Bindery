@@ -52,18 +52,25 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         s.theme_override.unwrap_or_else(|| cx.system_dark()),
         cx.system_increased_contrast(),
     );
+    let insets = cx.chrome_insets();
     let mut overlays = Vec::new();
     let in_library = !s.tools_visible && !s.devices.visible;
     let (base, allow_preview) = if let Some(pane) = &s.full_text {
-        (crate::full_text::view(s, pane, p), false)
+        (crate::full_text::view(s, pane, insets, p), false)
     } else if let Some(pane) = &s.annotations {
-        (crate::annotations::view(s, pane, p), false)
+        (crate::annotations::view(s, pane, insets, p), false)
     } else if let Some(batch) = &s.duplicate_review {
-        (crate::duplicates::view(s, batch, p), false)
+        (crate::duplicates::view(s, batch, insets, p), false)
     } else if in_library && let Some(editor) = &s.editor {
-        (crate::metadata::view(s, editor, p, &mut overlays), false)
+        (
+            crate::metadata::view(s, editor, insets, p, &mut overlays),
+            false,
+        )
     } else {
-        (window(s, p, cx.window_size(), &mut overlays), in_library)
+        (
+            window(s, p, cx.window_size(), insets, &mut overlays),
+            in_library,
+        )
     };
     mount_overlays(s, cx, p, allow_preview, base, overlays)
 }
@@ -84,14 +91,20 @@ pub(crate) fn status_banner_footer(
     })
 }
 
-fn window(s: &State, p: Palette, (width, height): (f32, f32), overlays: &mut Vec<El>) -> El {
+fn window(
+    s: &State,
+    p: Palette,
+    (width, height): (f32, f32),
+    insets: rune::ChromeInsets,
+    overlays: &mut Vec<El>,
+) -> El {
     let mut root = col()
         .key("window")
         .w_full()
         .h_full()
         .fill(p.surface)
         .key_layer(handle_library_key)
-        .child(navigation_bar(s, p, width))
+        .child(navigation_bar(s, p, width, insets))
         .child(workspace(s, p, width, height, overlays));
 
     if let Some(footer) = status_banner_footer(s, "window-status", 16., p) {
@@ -100,7 +113,7 @@ fn window(s: &State, p: Palette, (width, height): (f32, f32), overlays: &mut Vec
     root
 }
 
-fn navigation_bar(s: &State, p: Palette, width: f32) -> El {
+fn navigation_bar(s: &State, p: Palette, width: f32, insets: rune::ChromeInsets) -> El {
     let ready = !s.busy;
     let kit = theme::kit_ref(p);
     let bar = row()
@@ -111,11 +124,13 @@ fn navigation_bar(s: &State, p: Palette, width: f32) -> El {
         .child(navigation_tabs(s, p));
 
     // Keep the library identity and its actions together when the toolbar runs out of room.
-    let second_row = width < 1120. && s.library.is_some() && !s.tools_visible && !s.devices.visible;
+    let usable_width = (width - insets.leading - insets.trailing).max(0.0);
+    let second_row =
+        usable_width < 1120. && s.library.is_some() && !s.tools_visible && !s.devices.visible;
     let bar = if second_row {
         bar.child(el().grow(1.))
     } else {
-        library_controls(bar, s, p, width < 900., false)
+        library_controls(bar, s, p, usable_width < 900., false)
     };
     let (theme_label, theme_help) = match s.theme_override {
         None => ("Auto", "Using system appearance. Switch to light mode"),
@@ -145,7 +160,7 @@ fn navigation_bar(s: &State, p: Palette, width: f32) -> El {
                 .build(kit)
                 .key("toggle-shortcuts"),
         );
-    let header = top_bar(bar, p);
+    let header = top_bar(bar, insets, p);
     if second_row {
         col()
             .key("navigation-stacked")
