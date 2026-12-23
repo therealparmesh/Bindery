@@ -580,3 +580,24 @@ fn amazon_host_honors_regional_preference_and_strips_series_word_suffix() {
     assert_eq!(edition.series, "Courage To");
     assert_eq!(edition.number, Some(1.0));
 }
+
+#[test]
+fn google_feed_accepts_delisted_volume_without_buylink_as_needs_ebook_evidence() {
+    let search = br#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://www.google.com/books/feeds/volumes/uVMAEAAAQBAJ</id></entry></feed>"#;
+    let detail = br#"<entry xmlns="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/terms"><title>Unsettled</title><dc:creator>Steven E. Koonin</dc:creator><dc:publisher>BenBella Books</dc:publisher><dc:date>2021-04-27</dc:date><dc:language>en</dc:language><dc:identifier>ISBN:9781953295248</dc:identifier><dc:identifier>ISBN:195329524X</dc:identifier></entry>"#;
+    let mut batch = Batch::with_providers(None);
+    batch.captured_http = Some(Box::new(move |url, _| {
+        let body: &[u8] = if url.path().ends_with("/uVMAEAAAQBAJ") {
+            detail
+        } else {
+            search
+        };
+        ureq::http::Response::new(ureq::Body::builder().data(body.to_vec()))
+    }));
+    let editions = batch.lookup("Google Books", "9781953295248", true).unwrap();
+    assert_eq!(editions.len(), 1);
+    assert_eq!(editions[0].title, "Unsettled");
+    assert_eq!(editions[0].publisher, "BenBella Books");
+    assert_eq!(editions[0].pubdate, "2021-04-27");
+    assert!(editions[0].needs_ebook_evidence);
+}

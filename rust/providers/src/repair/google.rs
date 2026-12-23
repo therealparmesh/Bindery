@@ -80,12 +80,11 @@ fn feed_detail(bytes: &[u8], gid: &str, key: &str) -> Result<Option<Edition>, St
         })
         .collect();
     if !only(ids, key)
-        || !links
-            .get("buylink")
-            .and_then(|v| Url::parse(v).ok())
-            .is_some_and(|u| {
+        || !links.get("buylink").is_none_or(|v| {
+            Url::parse(v).ok().is_some_and(|u| {
                 u.domain() == Some("play.google.com") && u.path().starts_with("/store/books/")
             })
+        })
     {
         return Ok(None);
     }
