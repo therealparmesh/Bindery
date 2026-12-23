@@ -203,11 +203,14 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
         }
     }
     if let Some(num) = number {
-        let suffix_lower = format!(" ({series} Book {num})").to_lowercase();
+        let suffixes = [
+            format!(" ({series} Book {num})").to_lowercase(),
+            format!(" ({series} series Book {num})").to_lowercase(),
+        ];
         if let Some((pos, _)) = title
             .char_indices()
             .rev()
-            .find(|&(i, _)| title[i..].to_lowercase() == suffix_lower)
+            .find(|&(i, _)| suffixes.contains(&title[i..].to_lowercase()))
         {
             title.truncate(pos)
         }
@@ -263,9 +266,10 @@ impl Batch {
         })
     }
     pub(super) fn kindle(&mut self, key: &str, by_isbn: bool) -> Result<Vec<Edition>, String> {
+        let host = self.amazon_host.clone();
         let mut ids = Vec::new();
         if by_isbn {
-            let mut url = Url::parse("https://www.amazon.com/s").unwrap();
+            let mut url = Url::parse(&format!("https://{host}/s")).unwrap();
             url.query_pairs_mut()
                 .append_pair("i", "digital-text")
                 .append_pair("k", key);
@@ -289,7 +293,7 @@ impl Batch {
         let mut out = Vec::new();
         let mut error = None;
         for id in ids {
-            match self.kindle_page(&format!("https://www.amazon.com/dp/{id}")) {
+            match self.kindle_page(&format!("https://{host}/dp/{id}")) {
                 Ok(doc) => {
                     if let Some(edition) = amazon_detail(&doc, &id, by_isbn.then_some(key)) {
                         out.push(edition)

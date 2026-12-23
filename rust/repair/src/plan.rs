@@ -496,13 +496,19 @@ pub(crate) fn fields<S: Sources>(
             .collect()
     };
     ids.insert(id, key);
-    out.insert(
-        "identifiers".into(),
-        ids.into_iter()
-            .map(|(k, v)| format!("{k}:{v}"))
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
+    let formatted_ids = ids
+        .iter()
+        .map(|(k, v)| format!("{k}:{v}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let serialized_ids = if ids.values().any(|v| v.contains(',')) {
+        serde_json::to_string(&ids).unwrap_or_else(|_| formatted_ids.clone())
+    } else {
+        formatted_ids.clone()
+    };
+    if previous(original, "identifiers") != formatted_ids {
+        out.insert("identifiers".into(), serialized_ids);
+    }
     if wipe {
         for (k, v) in [("comments", ""), ("rating", "0"), ("tags", "")] {
             out.insert(k.into(), v.into());

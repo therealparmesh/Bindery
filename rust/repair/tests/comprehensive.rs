@@ -1023,3 +1023,61 @@ fn kindle_listed_isbn_upgrade_requires_confirmed_ebook_evidence() {
         Some("isbn:9780156030304")
     );
 }
+
+#[test]
+fn merge_preserves_custom_identifier_with_comma_colon_and_reports_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("book.epub");
+    epub_with_copyright(&epub, "eBook ISBN: 978-0-15-603030-4");
+    let custom_val = "https://example.org/a, ref:123";
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            fields: BTreeMap::from([(
+                "identifiers".into(),
+                serde_json::json!({"custom": custom_val}).to_string(),
+            )]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut sources = MockSources {
+        editions: BTreeMap::from([(
+            ("Google Books".into(), "9780156030304".into()),
+            vec![sample_edition(
+                "Google Books",
+                "9780156030304",
+                "Draft Title",
+                "Draft Author",
+            )],
+        )]),
+        covers: BTreeMap::new(),
+    };
+    let mut ticks = Vec::new();
+    let previews = bindery_repair::preview_with_progress(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+        |done, total| ticks.push((done, total)),
+    )
+    .unwrap();
+    assert_eq!(ticks, vec![(1, 1)]);
+    assert!(previews[0].actionable(), "{:?}", previews[0]);
+    assert!(
+        previews[0]
+            .descriptions()
+            .iter()
+            .any(|d| d.contains(&format!("custom:{custom_val}")))
+    );
+    assert!(previews[0].apply(&lib).unwrap());
+    let updated = bindery_catalogue::metadata(&lib, id).unwrap();
+    assert_eq!(updated["identifiers"]["custom"], custom_val);
+    assert_eq!(updated["identifiers"]["isbn"], "9780156030304");
+}

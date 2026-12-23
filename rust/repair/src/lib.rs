@@ -104,6 +104,18 @@ impl Preview {
                     .as_ref()
                     .map(|s| plan::previous(&s.fields, k))
                     .unwrap_or_default();
+                let after = if k == "identifiers" && v.starts_with('{') {
+                    serde_json::from_str::<BTreeMap<String, String>>(v)
+                        .map(|m| {
+                            m.into_iter()
+                                .map(|(ik, iv)| format!("{ik}:{iv}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_else(|_| v.clone())
+                } else {
+                    v.clone()
+                };
                 format!(
                     "{}: {} → {}",
                     k.replace('_', " "),
@@ -112,7 +124,7 @@ impl Preview {
                     } else {
                         &before
                     },
-                    if v.is_empty() { "(empty)" } else { v }
+                    if after.is_empty() { "(empty)" } else { &after }
                 )
             })
             .collect::<Vec<_>>();
@@ -254,21 +266,21 @@ fn prepare(
     preview.replacement = artwork;
     Ok(())
 }
-pub fn preview_with(
+pub fn preview_with_progress(
     root: &Path,
     ids: &[i64],
     mode: Mode,
     stop: &AtomicBool,
     sources: &mut impl Sources,
+    mut on_progress: impl FnMut(usize, usize),
 ) -> Result<Vec<Preview>, String> {
     let root = root.canonicalize().map_err(err)?;
     let lib = bindery_catalogue::library::Library::open(&root)?;
-    let mut results = vec![];
     let mut seen = BTreeSet::new();
-    for &id in ids {
-        if !seen.insert(id) {
-            continue;
-        }
+    let unique: Vec<i64> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+    let total = unique.len();
+    let mut results = vec![];
+    for (idx, id) in unique.into_iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -292,8 +304,27 @@ pub fn preview_with(
             p.skipped = Some(e);
         }
         results.push(p);
+        on_progress(idx + 1, total);
     }
     Ok(results)
+}
+pub fn preview_with(
+    root: &Path,
+    ids: &[i64],
+    mode: Mode,
+    stop: &AtomicBool,
+    sources: &mut impl Sources,
+) -> Result<Vec<Preview>, String> {
+    preview_with_progress(root, ids, mode, stop, sources, |_, _| {})
+}
+pub fn preview_progress(
+    root: &Path,
+    ids: &[i64],
+    mode: Mode,
+    stop: &AtomicBool,
+    on_progress: impl FnMut(usize, usize),
+) -> Result<Vec<Preview>, String> {
+    preview_with_progress(root, ids, mode, stop, &mut Batch::default(), on_progress)
 }
 pub fn preview(
     root: &Path,

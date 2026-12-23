@@ -547,3 +547,36 @@ fn google_keyed_only_upgrades_leading_http_scheme() {
         "https://books.google.com/books/content?id=abc123&next=http://example.com"
     );
 }
+
+#[test]
+fn amazon_host_honors_regional_preference_and_strips_series_word_suffix() {
+    assert_eq!(amazon_host_from(&json!({})), "www.amazon.com");
+    assert_eq!(
+        amazon_host_from(&json!({"domain": "uk"})),
+        "www.amazon.co.uk"
+    );
+    assert_eq!(
+        amazon_host_from(&json!({"domain": "au"})),
+        "www.amazon.com.au"
+    );
+    assert_eq!(
+        amazon_host_from(&json!({"domain": "invalid"})),
+        "www.amazon.com"
+    );
+    assert!(trusted(
+        &Url::parse("https://www.amazon.co.uk/dp/B074TWG8V7").unwrap()
+    ));
+
+    let html = r##"<html><body>
+        <input id="ASIN" value="B074TWG8V7"/>
+        <span id="productTitle">The Courage To Be Disliked (Courage To series Book 1)</span>
+        <span id="productSubtitle">Kindle Edition</span>
+        <div id="bylineInfo"><span class="author"><a href="#">Ichiro Kishimi</a></span></div>
+        <div id="seriesBulletWidget_feature_div">Book 1 of 2: Courage To</div>
+    </body></html>"##;
+    let doc = crate::listings::parse_page(html.as_bytes(), "Amazon Kindle").unwrap();
+    let edition = retailers::amazon_detail(&doc, "B074TWG8V7", None).unwrap();
+    assert_eq!(edition.title, "The Courage To Be Disliked");
+    assert_eq!(edition.series, "Courage To");
+    assert_eq!(edition.number, Some(1.0));
+}

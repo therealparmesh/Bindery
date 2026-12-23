@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -37,6 +37,7 @@ pub(super) struct RepairTools {
     artwork: Option<(Option<Image>, Image)>,
     cover_loading: bool,
     cancel: Option<Arc<AtomicBool>>,
+    progress: Option<(Arc<AtomicUsize>, usize)>,
 }
 impl Default for RepairTools {
     fn default() -> Self {
@@ -49,6 +50,7 @@ impl Default for RepairTools {
             artwork: None,
             cover_loading: false,
             cancel: None,
+            progress: None,
         }
     }
 }
@@ -154,24 +156,34 @@ impl State {
             return;
         }
         let token = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicUsize::new(0));
+        let total = ids.len();
+        let waker = self.devices.waker.clone();
         self.repair_cover_loader.cancel();
         pane.cancel = Some(token.clone());
+        pane.progress = Some((done.clone(), total));
         pane.previews.clear();
         pane.artwork = None;
         pane.page = 0;
         let label = format!(
             "Looking up ebook editions for {}…",
-            crate::theme::plural(ids.len(), "book", "books")
+            crate::theme::plural(total, "book", "books")
         );
         self.run(&label, move || {
             Ok(Update::Repair(
                 path.clone(),
-                bindery_repair::preview(&path, &ids, mode, &token),
+                bindery_repair::preview_progress(&path, &ids, mode, &token, move |n, _| {
+                    done.store(n, Ordering::Relaxed);
+                    if let Some(w) = &waker {
+                        w();
+                    }
+                }),
             ))
         });
     }
     pub(crate) fn received_repair(&mut self, path: PathBuf, result: crate::Result<Vec<Preview>>) {
         let token = self.tools.repair.cancel.take();
+        self.tools.repair.progress = None;
         if self.root() != Some(path) {
             return;
         }
@@ -490,7 +502,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             );
         if let Some(token) = &pane.cancel {
             let canceling = token.load(Ordering::Relaxed);
-            setup = setup.child(row().child(danger_button(
+            let mut progress_row = row().gap(10.).items_center().child(danger_button(
                 "repair-stop",
                 if canceling {
                     "Canceling…"
@@ -506,7 +518,12 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     }
                     s.set_info("Canceling lookup…");
                 },
-            )));
+            ));
+            if let Some((done, total)) = &pane.progress {
+                let n = done.load(Ordering::Relaxed);
+                progress_row = progress_row.child(muted(format!("Checked {n} of {total}…"), p));
+            }
+            setup = setup.child(progress_row);
         }
         panel = panel.child(setup);
     } else {

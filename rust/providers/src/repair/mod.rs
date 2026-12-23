@@ -56,6 +56,20 @@ fn trusted(url: &Url) -> bool {
         "google.com",
         "googleusercontent.com",
         "amazon.com",
+        "amazon.co.uk",
+        "amazon.de",
+        "amazon.fr",
+        "amazon.es",
+        "amazon.it",
+        "amazon.ca",
+        "amazon.com.au",
+        "amazon.co.jp",
+        "amazon.in",
+        "amazon.com.br",
+        "amazon.com.mx",
+        "amazon.nl",
+        "amazon.cn",
+        "amazon.se",
         "media-amazon.com",
         "images-amazon.com",
         "ssl-images-amazon.com",
@@ -81,6 +95,7 @@ pub struct Batch {
     providers: Option<crate::Providers>,
     http: ureq::Agent,
     google_key: String,
+    amazon_host: String,
     paused: HashMap<String, u16>,
     kindle_pause: Option<String>,
     cache: VecDeque<(CacheKey, Vec<Edition>)>,
@@ -91,6 +106,14 @@ fn google_key_from(prefs: &serde_json::Value) -> String {
         .unwrap_or("")
         .trim()
         .to_string()
+}
+fn amazon_host_from(prefs: &serde_json::Value) -> String {
+    let suffix = prefs["domain"]
+        .as_str()
+        .map(str::trim)
+        .and_then(crate::listings::amazon_suffix)
+        .unwrap_or("com");
+    format!("www.amazon.{suffix}")
 }
 
 impl Default for Batch {
@@ -104,6 +127,12 @@ impl Batch {
             .as_ref()
             .map(|p| google_key_from(&p.prefs(std::path::Path::new(settings::FILE))))
             .unwrap_or_default();
+        let amazon_host = providers
+            .as_ref()
+            .map(|p| {
+                amazon_host_from(&p.prefs(std::path::Path::new("metadata_sources/Amazon.com.json")))
+            })
+            .unwrap_or_else(|| "www.amazon.com".into());
         Self {
             #[cfg(test)]
             captured_http: None,
@@ -116,6 +145,7 @@ impl Batch {
                 .into(),
             providers,
             google_key,
+            amazon_host,
             paused: HashMap::new(),
             kindle_pause: None,
             cache: VecDeque::new(),
