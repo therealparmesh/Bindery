@@ -35,6 +35,18 @@ pub(crate) fn previous(v: &Value, key: &str) -> String {
         _ => v[key].as_str().unwrap_or("").into(),
     }
 }
+fn author_tokens(ns: &[String]) -> BTreeSet<String> {
+    ns.iter()
+        .flat_map(|a| bindery_catalogue::split_authors(a))
+        .filter(|a| known(a))
+        .map(|a| {
+            let s = norm(&a);
+            let mut p = s.split_whitespace().collect::<Vec<_>>();
+            p.sort_unstable();
+            p.join(" ")
+        })
+        .collect()
+}
 pub(crate) fn identity(
     title: &str,
     authors: &[String],
@@ -50,20 +62,8 @@ pub(crate) fn identity(
             return false;
         }
     }
-    let names = |ns: &[String]| {
-        ns.iter()
-            .flat_map(|a| bindery_catalogue::split_authors(a))
-            .filter(|a| known(a))
-            .map(|a| {
-                let s = norm(&a);
-                let mut p = s.split_whitespace().collect::<Vec<_>>();
-                p.sort_unstable();
-                p.join(" ")
-            })
-            .collect::<BTreeSet<_>>()
-    };
-    let a = names(authors);
-    let b = names(local_authors);
+    let a = author_tokens(authors);
+    let b = author_tokens(local_authors);
     a.is_empty() || b.is_empty() || !a.is_disjoint(&b)
 }
 struct Verification<'a, S> {
@@ -127,62 +127,157 @@ impl<S: Sources> Verification<'_, S> {
         }
         Ok(matches)
     }
-    fn resolve(&mut self) -> Result<(String, String, Vec<Edition>, bool), String> {
-        let e = self.evidence;
-        if e.labelled.len() > 1 {
-            return Err("multiple ebook ISBNs on the copyright pages".into());
-        }
-        let candidates = if e.labelled.is_empty() {
-            &e.isbns
-        } else {
-            &e.labelled
+    fn score(
+        &self,
+        kind: &str,
+        key: &str,
+        rows: &[Edition],
+    ) -> (bool, bool, usize, bool, usize, u8, bool, bool) {
+        let labelled = kind == "isbn" && self.evidence.labelled.contains(key);
+        let confirmed_ebook = rows.iter().any(|r| !r.needs_ebook_evidence);
+        let store_count = rows
+            .iter()
+            .map(|r| r.source.as_str())
+            .collect::<BTreeSet<_>>()
+            .len();
+        let ev_title = norm(&self.evidence.title);
+        let orig_title = norm(self.original["title"].as_str().unwrap_or(""));
+        let exact_title = rows.iter().any(|r| {
+            let t = norm(&r.title);
+            (!ev_title.is_empty() && t == ev_title) || (!orig_title.is_empty() && t == orig_title)
+        });
+        let local_authors = {
+            let mut set = author_tokens(&self.evidence.authors);
+            set.extend(author_tokens(&strings(&self.original["authors"])));
+            set
         };
-        if candidates.len() > 3 {
-            return Err("too many possible ISBNs".into());
-        }
-        let mut found = vec![];
-        for key in candidates {
+        let author_overlap = rows
+            .iter()
+            .map(|r| {
+                author_tokens(&r.authors)
+                    .intersection(&local_authors)
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
+        let has_day = rows.iter().any(|r| r.pubdate.len() == 10);
+        let has_pub = rows.iter().any(|r| !r.publisher.is_empty());
+        let has_cover = rows.iter().any(|r| !r.covers.is_empty());
+        let completeness = u8::from(has_day) + u8::from(has_pub) + u8::from(has_cover);
+        let is_isbn = kind == "isbn";
+        let matches_existing = self.original["identifiers"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(k, v)| {
+                let lower = k.to_ascii_lowercase();
+                let Some(val) = v.as_str() else {
+                    return false;
+                };
+                if kind == "isbn" {
+                    lower == "isbn" && crate::edition::isbn(val) == key
+                } else {
+                    kindle_key(&lower) && crate::edition::asin(val) == key
+                }
+            });
+        (
+            labelled,
+            confirmed_ebook,
+            store_count,
+            exact_title,
+            author_overlap,
+            completeness,
+            is_isbn,
+            matches_existing,
+        )
+    }
+    fn resolve(&mut self) -> Result<(String, String, Vec<Edition>, bool), String> {
+        const MAX_ISBNS: usize = 8;
+        const MAX_ASINS: usize = 4;
+        let e = self.evidence;
+        let mut found: Vec<(String, String, Vec<Edition>)> = vec![];
+        let mut queried_isbns = BTreeSet::new();
+
+        // 1. Test copyright-page ebook-labelled ISBNs first.
+        for key in e.labelled.iter().take(MAX_ISBNS) {
+            queried_isbns.insert(key.clone());
             let rows = self.query(key, &STORES, true)?;
-            if !rows.is_empty()
-                && (e.labelled.contains(key) || rows.iter().any(|r| !r.needs_ebook_evidence))
-            {
+            if !rows.is_empty() {
                 found.push(("isbn".to_owned(), key.clone(), rows));
             }
         }
-        if found.len() > 1 || !found.is_empty() && candidates.len() > 1 && !self.complete {
-            return Err("ambiguous ebook ISBNs".into());
-        }
-        if found.is_empty() && e.asins.len() == 1 && (candidates.is_empty() || self.complete) {
-            let key = e.asins.first().unwrap();
-            let mut rows = self.query(key, &[STORES[1]], false)?;
-            if !e.labelled.is_empty() {
-                rows.retain(|r| r.listed_isbn.is_empty() || e.labelled.contains(&r.listed_isbn));
+
+        // 2. If none matched, test all remaining ISBNs (from OPF, copyright
+        //    pages, and library metadata) and let the stores filter ebook vs print.
+        if found.is_empty() {
+            for key in &e.isbns {
+                if queried_isbns.len() >= MAX_ISBNS {
+                    break;
+                }
+                if !queried_isbns.insert(key.clone()) {
+                    continue;
+                }
+                let rows = self.query(key, &STORES, true)?;
+                if rows.iter().any(|r| !r.needs_ebook_evidence) {
+                    found.push(("isbn".to_owned(), key.clone(), rows));
+                }
             }
-            if !rows.is_empty() {
-                let mut name = "amazon";
-                let mut value = key.clone();
-                let linked = rows
-                    .iter()
-                    .filter_map(|r| (!r.listed_isbn.is_empty()).then_some(r.listed_isbn.clone()))
-                    .collect::<BTreeSet<_>>();
-                if linked.len() == 1 {
-                    let number = linked.first().unwrap();
-                    if e.labelled.contains(number) {
-                        name = "isbn";
-                        value = number.clone();
-                    } else {
-                        let confirm = self.query(number, &[STORES[0], STORES[2]], true)?;
-                        if !confirm.is_empty() {
+        }
+
+        // 3. If no ISBN verified (and either there were no ISBNs or all ISBN
+        //    store checks completed cleanly), test candidate ASINs on Amazon Kindle.
+        if found.is_empty() && (queried_isbns.is_empty() || self.complete) {
+            for key in e.asins.iter().take(MAX_ASINS) {
+                let mut rows = self.query(key, &[STORES[1]], false)?;
+                if !e.labelled.is_empty() {
+                    rows.retain(|r| {
+                        r.listed_isbn.is_empty() || e.labelled.contains(&r.listed_isbn)
+                    });
+                }
+                if !rows.is_empty() {
+                    let mut name = "amazon";
+                    let mut value = key.clone();
+                    let linked = rows
+                        .iter()
+                        .filter_map(|r| {
+                            (!r.listed_isbn.is_empty()).then_some(r.listed_isbn.clone())
+                        })
+                        .collect::<BTreeSet<_>>();
+                    if linked.len() == 1 {
+                        let number = linked.first().unwrap();
+                        if e.labelled.contains(number) {
                             name = "isbn";
                             value = number.clone();
-                            rows.extend(confirm);
+                        } else if !queried_isbns.contains(number) {
+                            let confirm = self.query(number, &[STORES[0], STORES[2]], true)?;
+                            if !confirm.is_empty() {
+                                name = "isbn";
+                                value = number.clone();
+                                rows.extend(confirm);
+                            }
                         }
                     }
+                    found.push((name.into(), value, rows));
                 }
-                found.push((name.into(), value, rows));
             }
         }
-        let (k, v, mut rows) = found.pop().ok_or("no verified ebook edition")?;
+
+        if found.is_empty() {
+            return Err("no verified ebook edition".into());
+        }
+        let best_idx = (0..found.len())
+            .max_by(|&a, &b| {
+                self.score(&found[a].0, &found[a].1, &found[a].2)
+                    .cmp(&self.score(&found[b].0, &found[b].1, &found[b].2))
+            })
+            .unwrap();
+        let multi = found.len() > 1;
+        let (k, v, mut rows) = found.swap_remove(best_idx);
+        if multi {
+            self.notes.push(format!(
+                "Multiple ebook editions matched; selected closest match ({k}:{v})"
+            ));
+        }
         rows.sort_by_key(|r| STORES.iter().position(|s| *s == r.source).unwrap_or(3));
         let complete = self.complete
             && rows

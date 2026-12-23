@@ -509,3 +509,95 @@ fn preview_falls_back_to_asin_when_labelled_isbn_is_unlisted_and_matches_split_a
     .unwrap();
     assert!(previews[0].skipped.is_some(), "{:?}", previews[0]);
 }
+
+#[test]
+fn preview_tests_multiple_ebook_isbns_and_picks_closest_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("multi.epub");
+    epub_with_copyright(
+        &epub,
+        "EPUB ISBN: 978-0-15-603030-4<br/>Kindle ISBN: 978-0-306-40615-7",
+    );
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Both labelled ISBNs verify, but 9780306406157 is corroborated by two stores
+    // with an exact title match while 9780156030304 only matches one store.
+    let mut sources = MockSources {
+        editions: BTreeMap::from([
+            (
+                ("Google Books".into(), "9780156030304".into()),
+                vec![sample_edition(
+                    "Google Books",
+                    "9780156030304",
+                    "Draft Title: Different Edition",
+                    "Draft Author",
+                )],
+            ),
+            (
+                ("Google Books".into(), "9780306406157".into()),
+                vec![sample_edition(
+                    "Google Books",
+                    "9780306406157",
+                    "Draft Title",
+                    "Draft Author",
+                )],
+            ),
+            (
+                ("Barnes & Noble".into(), "9780306406157".into()),
+                vec![sample_edition(
+                    "Barnes & Noble",
+                    "9780306406157",
+                    "Draft Title",
+                    "Draft Author",
+                )],
+            ),
+        ]),
+        covers: BTreeMap::new(),
+    };
+    let previews = preview_with(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    let p = &previews[0];
+    assert!(p.actionable(), "{p:?}");
+    assert_eq!(
+        p.changes.get("identifiers").map(String::as_str),
+        Some("isbn:9780306406157")
+    );
+    assert!(
+        p.notes
+            .iter()
+            .any(|n| n.contains("selected closest match (isbn:9780306406157)")),
+        "{:?}",
+        p.notes
+    );
+}
+
+#[test]
+fn edition_read_extracts_unlabelled_copyright_isbns_for_store_filtering() {
+    let dir = tempfile::tempdir().unwrap();
+    let epub = dir.path().join("unlabelled.epub");
+    epub_with_copyright(
+        &epub,
+        "Hardcover ISBN 978-0-15-603030-4 | ISBN 978-0-306-40615-7",
+    );
+    let ev = edition::read(&epub).unwrap();
+    assert!(ev.labelled.is_empty());
+    assert!(ev.isbns.contains("9780156030304"), "{ev:?}");
+    assert!(ev.isbns.contains("9780306406157"), "{ev:?}");
+}

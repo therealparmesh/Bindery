@@ -99,6 +99,10 @@ static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     let digital = r"(?:e[\s-]?book|e[\s-]?pub|digital|electronic|kindle)";
     [format!(r"(?i)\be[- ]?ISBN(?:-1[03])?\s*[:#]?\s*{number}"),format!(r"(?i)\b{digital}(?:\s+(?:edition|format))?\s*[:(]?\s*(?:ISBN(?:-1[03])?)?\s*[):#-]*\s*{number}"),format!(r"(?i)\b(?:ISBN(?:-1[03])?\s*[:#]?\s*)?{number}\s*\(\s*{digital}\s*\)")].iter().map(|p|Regex::new(p).unwrap()).collect()
 });
+static ANY_ISBN: LazyLock<Regex> = LazyLock::new(|| {
+    let number = r"((?:97[89](?:\s*-\s*| )?)?(?:[0-9](?:\s*-\s*| )?){9}[0-9Xx])";
+    Regex::new(&format!(r"(?i)\bISBN(?:-1[03])?\s*[:#]?\s*{number}")).unwrap()
+});
 
 fn flatten_block_text(el: scraper::ElementRef<'_>, out: &mut String) {
     for child in el.children() {
@@ -309,6 +313,20 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
                     if !v.is_empty() {
                         e.labelled.insert(v);
                     }
+                }
+            }
+            for c in ANY_ISBN.captures_iter(&text) {
+                let m = c.get(1).unwrap();
+                if non_isbn_label_before(&text, m.start())
+                    || text[m.end()..]
+                        .trim_start_matches([' ', '-'])
+                        .starts_with(|c: char| c.is_ascii_digit())
+                {
+                    continue;
+                }
+                let v = isbn(m.as_str());
+                if !v.is_empty() && !e.labelled.contains(&v) {
+                    e.isbns.insert(v);
                 }
             }
         }
