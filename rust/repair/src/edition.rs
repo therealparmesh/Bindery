@@ -25,6 +25,28 @@ pub fn asin(raw: &str) -> String {
 pub fn kindle_key(s: &str) -> bool {
     matches!(s, "asin" | "amazon" | "mobi-asin") || s.starts_with("amazon_")
 }
+fn prefixed_asin(raw: &str) -> String {
+    let s = raw.trim();
+    let rest = s
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("urn:"))
+        .map_or(s, |_| &s[4..]);
+    rest.split_once(':')
+        .filter(|(scheme, _)| kindle_key(&scheme.trim().to_ascii_lowercase()))
+        .map(|(_, val)| asin(val))
+        .unwrap_or_default()
+}
+fn non_isbn_label_before(text: &str, start: usize) -> bool {
+    let prefix =
+        text[..start].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '#' | '-'));
+    let word = prefix
+        .rsplit(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("");
+    word.eq_ignore_ascii_case("lccn")
+        || word.eq_ignore_ascii_case("issn")
+        || word.eq_ignore_ascii_case("oclc")
+}
 pub fn norm(s: &str) -> String {
     let mut folded = String::with_capacity(s.len());
     for ch in s.nfkc() {
@@ -53,18 +75,19 @@ impl Evidence {
         for (k, v) in ids {
             let lower = k.to_ascii_lowercase();
             // The generic reader preserves untyped dc:identifier values as URI.
-            let is_isbn = matches!(lower.as_str(), "isbn" | "uri");
-            let val = if is_isbn {
-                isbn(v)
-            } else if kindle_key(&lower) {
-                asin(v)
-            } else {
-                continue;
-            };
-            if !val.is_empty() {
-                if is_isbn {
+            if matches!(lower.as_str(), "isbn" | "uri") {
+                let val = isbn(v);
+                if !val.is_empty() {
                     self.isbns.insert(val);
-                } else {
+                } else if lower == "uri" {
+                    let key = prefixed_asin(v);
+                    if !key.is_empty() {
+                        self.asins.insert(key);
+                    }
+                }
+            } else if kindle_key(&lower) {
+                let val = asin(v);
+                if !val.is_empty() {
                     self.asins.insert(val);
                 }
             }
@@ -176,13 +199,21 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
         if !num.is_empty() {
             e.isbns.insert(num);
         }
-        if n.attributes()
+        let key = if n
+            .attributes()
             .any(|a| a.name() == "scheme" && kindle_key(&a.value().to_ascii_lowercase()))
         {
-            let key = asin(s);
-            if !key.is_empty() {
-                e.asins.insert(key);
+            let direct = asin(s);
+            if direct.is_empty() {
+                prefixed_asin(s)
+            } else {
+                direct
             }
+        } else {
+            prefixed_asin(s)
+        };
+        if !key.is_empty() {
+            e.asins.insert(key);
         }
     }
     let cover = m
@@ -267,9 +298,10 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
             for pat in PATTERNS.iter() {
                 for c in pat.captures_iter(&text) {
                     let m = c.get(1).unwrap();
-                    if text[m.end()..]
-                        .trim_start_matches([' ', '-'])
-                        .starts_with(|c: char| c.is_ascii_digit())
+                    if non_isbn_label_before(&text, m.start())
+                        || text[m.end()..]
+                            .trim_start_matches([' ', '-'])
+                            .starts_with(|c: char| c.is_ascii_digit())
                     {
                         continue;
                     }

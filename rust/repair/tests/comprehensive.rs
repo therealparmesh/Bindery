@@ -396,3 +396,116 @@ fn non_html_imprint_manifest_items_do_not_crowd_out_copyright_page() {
     let ev = edition::read(&path).unwrap();
     assert!(ev.labelled.contains("9780156030304"), "{ev:?}");
 }
+
+#[test]
+fn edition_read_ignores_lccn_ebook_and_extracts_urn_asin() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lccn-and-urn-asin.epub");
+    let f = fs::File::create(&path).unwrap();
+    let mut z = ZipWriter::new(f);
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let defl = SimpleFileOptions::default();
+    z.start_file("mimetype", stored).unwrap();
+    z.write_all(b"application/epub+zip").unwrap();
+    z.start_file("META-INF/container.xml", defl).unwrap();
+    z.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+    z.start_file("book.opf", defl).unwrap();
+    z.write_all(br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="u">urn:asin:B07BYL6ZJ6</dc:identifier><dc:title>Draft Title</dc:title><dc:creator>Draft Author</dc:creator></metadata><manifest><item id="c" href="copy.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#).unwrap();
+    z.start_file("copy.xhtml", defl).unwrap();
+    // 2023046211 passes the ISBN-10 mod-11 checksum but is an LCCN, not an ISBN.
+    z.write_all(b"<html><body><p>Identifiers: LCCN 2023046210 (print) | LCCN 2023046211 (ebook) | ISBN 9780593542927 (hardcover) | ISBN 9780593542934 (ebook)</p></body></html>").unwrap();
+    z.finish().unwrap();
+
+    let ev = edition::read(&path).unwrap();
+    assert_eq!(
+        ev.labelled.into_iter().collect::<Vec<_>>(),
+        vec!["9780593542934"]
+    );
+    assert_eq!(ev.asins.into_iter().collect::<Vec<_>>(), vec!["B07BYL6ZJ6"]);
+}
+
+#[test]
+fn preview_falls_back_to_asin_when_labelled_isbn_is_unlisted_and_matches_split_authors() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("book.epub");
+    let f = fs::File::create(&epub).unwrap();
+    let mut z = ZipWriter::new(f);
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let defl = SimpleFileOptions::default();
+    z.start_file("mimetype", stored).unwrap();
+    z.write_all(b"application/epub+zip").unwrap();
+    z.start_file("META-INF/container.xml", defl).unwrap();
+    z.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+    z.start_file("book.opf", defl).unwrap();
+    z.write_all(br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf"><dc:identifier id="u" opf:scheme="MOBI-ASIN">B074TWG8V7</dc:identifier><dc:title>Draft Title: Old Subtitle</dc:title><dc:creator>Lancing, Logan &amp; Lindsay, James</dc:creator></metadata><manifest><item id="c" href="copy.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#).unwrap();
+    z.start_file("copy.xhtml", defl).unwrap();
+    z.write_all(b"<html><body><p>eBook ISBN: 978-0-15-603030-4</p></body></html>")
+        .unwrap();
+    z.finish().unwrap();
+
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Logan Lancing".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Case 1: ASIN matches the labelled ebook ISBN -> verified and keeps isbn.
+    let mut matching_edition = sample_edition(
+        "Amazon Kindle",
+        "9780156030304",
+        "Draft Title: Store Marketing Subtitle",
+        "Logan Lancing",
+    );
+    matching_edition.authors.push("James Lindsay".into());
+    let mut sources = MockSources {
+        editions: BTreeMap::from([(
+            ("Amazon Kindle".into(), "B074TWG8V7".into()),
+            vec![matching_edition],
+        )]),
+        covers: BTreeMap::new(),
+    };
+    let previews = preview_with(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    assert!(previews[0].actionable(), "{:?}", previews[0]);
+    assert_eq!(
+        previews[0].changes.get("identifiers").map(String::as_str),
+        Some("isbn:9780156030304")
+    );
+
+    // Case 2: ASIN lists a conflicting ISBN -> rejected.
+    let conflicting = sample_edition(
+        "Amazon Kindle",
+        "9780306406157",
+        "Draft Title: Store Marketing Subtitle",
+        "Logan Lancing",
+    );
+    let mut sources = MockSources {
+        editions: BTreeMap::from([(
+            ("Amazon Kindle".into(), "B074TWG8V7".into()),
+            vec![conflicting],
+        )]),
+        covers: BTreeMap::new(),
+    };
+    let previews = preview_with(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    assert!(previews[0].skipped.is_some(), "{:?}", previews[0]);
+}

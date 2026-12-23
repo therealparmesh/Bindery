@@ -52,9 +52,10 @@ pub(crate) fn identity(
     }
     let names = |ns: &[String]| {
         ns.iter()
+            .flat_map(|a| bindery_catalogue::split_authors(a))
             .filter(|a| known(a))
             .map(|a| {
-                let s = norm(a);
+                let s = norm(&a);
                 let mut p = s.split_whitespace().collect::<Vec<_>>();
                 p.sort_unstable();
                 p.join(" ")
@@ -75,10 +76,13 @@ struct Verification<'a, S> {
 }
 impl<S: Sources> Verification<'_, S> {
     fn query(&mut self, key: &str, stores: &[&str], by_isbn: bool) -> Result<Vec<Edition>, String> {
+        let orig_title = self.original["title"].as_str().unwrap_or("");
+        let orig_authors = strings(&self.original["authors"]);
+        let has_orig = known(orig_title) && orig_authors.iter().any(|a| known(a));
         let title = if known(&self.evidence.title) {
             &self.evidence.title
         } else {
-            self.original["title"].as_str().unwrap_or("")
+            orig_title
         };
         let mut authors = self
             .evidence
@@ -88,7 +92,7 @@ impl<S: Sources> Verification<'_, S> {
             .cloned()
             .collect::<Vec<_>>();
         if authors.is_empty() {
-            authors = strings(&self.original["authors"]);
+            authors = orig_authors.clone();
         }
         let mut matches = vec![];
         for &store in stores {
@@ -106,7 +110,10 @@ impl<S: Sources> Verification<'_, S> {
                     }
                     let n = rows.len();
                     rows.retain(|r| {
-                        known(&r.title) && identity(&r.title, &r.authors, title, &authors)
+                        known(&r.title)
+                            && (identity(&r.title, &r.authors, title, &authors)
+                                || (has_orig
+                                    && identity(&r.title, &r.authors, orig_title, &orig_authors)))
                     });
                     if rows.len() != n {
                         self.notes.push(format!(
@@ -145,13 +152,12 @@ impl<S: Sources> Verification<'_, S> {
         if found.len() > 1 || !found.is_empty() && candidates.len() > 1 && !self.complete {
             return Err("ambiguous ebook ISBNs".into());
         }
-        if found.is_empty()
-            && e.labelled.is_empty()
-            && e.asins.len() == 1
-            && (candidates.is_empty() || self.complete)
-        {
+        if found.is_empty() && e.asins.len() == 1 && (candidates.is_empty() || self.complete) {
             let key = e.asins.first().unwrap();
             let mut rows = self.query(key, &[STORES[1]], false)?;
+            if !e.labelled.is_empty() {
+                rows.retain(|r| r.listed_isbn.is_empty() || e.labelled.contains(&r.listed_isbn));
+            }
             if !rows.is_empty() {
                 let mut name = "amazon";
                 let mut value = key.clone();
@@ -161,11 +167,16 @@ impl<S: Sources> Verification<'_, S> {
                     .collect::<BTreeSet<_>>();
                 if linked.len() == 1 {
                     let number = linked.first().unwrap();
-                    let confirm = self.query(number, &[STORES[0], STORES[2]], true)?;
-                    if !confirm.is_empty() {
+                    if e.labelled.contains(number) {
                         name = "isbn";
                         value = number.clone();
-                        rows.extend(confirm);
+                    } else {
+                        let confirm = self.query(number, &[STORES[0], STORES[2]], true)?;
+                        if !confirm.is_empty() {
+                            name = "isbn";
+                            value = number.clone();
+                            rows.extend(confirm);
+                        }
                     }
                 }
                 found.push((name.into(), value, rows));
