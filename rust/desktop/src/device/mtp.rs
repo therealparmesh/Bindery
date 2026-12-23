@@ -165,13 +165,20 @@ impl Browser {
                 self.books.iter().map(|b| b.entry.clone()).collect()
             }
             Some(v) => {
-                let entries = self
-                    .device
-                    .list(v.id, self.parent())
-                    .map_err(|e| e.to_string())?;
-                // Keep the cached volume catalogue populated so Folders view and
-                // "Send to this folder" preserve on-device badges and filters.
-                self.books = self.device.catalogue(v.id).unwrap_or_default();
+                // If removing the last book in a template-created subfolder pruned that
+                // folder, step back up until a surviving parent (or storage root) lists.
+                let entries = loop {
+                    match self.device.list(v.id, self.parent()) {
+                        Ok(entries) => break entries,
+                        Err(_) if !self.path.is_empty() => {
+                            self.path.pop();
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
+                };
+                // Read only the in-memory cached catalogue so Folders view never
+                // triggers a recursive crawl on uncached or read-only volumes.
+                self.books = self.device.cached_catalogue(v.id);
                 entries
             }
             None => {

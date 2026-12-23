@@ -11,13 +11,14 @@ fn identify(p: &Profile, path: &Path) -> Option<Storage> {
         if file.symlink_metadata().is_ok_and(|m| m.is_file())
             && let Ok(bytes) = std::fs::read(file)
             && let Ok(info) = serde_json::from_slice::<Value>(&bytes)
-        {
-            return match info["location_code"].as_str() {
+            && let Some(slot) = match info["location_code"].as_str() {
                 Some("main") => Some(Storage::Main),
                 Some("A" | "carda") => Some(Storage::CardA),
                 Some("B" | "cardb") => Some(Storage::CardB),
                 _ => None,
-            };
+            }
+        {
+            return Some(slot);
         }
     }
     ((p.kobo()
@@ -296,6 +297,8 @@ mod tests {
         p.config = "PRS505".into();
         std::fs::create_dir_all(paths[1].join("database/cache")).unwrap();
         std::fs::write(paths[1].join("database/cache/media.xml"), "<cache/>").unwrap();
+        // Valid JSON without location_code must fall through to firmware markers.
+        std::fs::write(paths[1].join("driveinfo.calibre"), b"{}").unwrap();
         assert_eq!(
             detect(&p, &paths, (0, 0, 0), None),
             [Some(CardA), Some(Main), Some(CardB)]

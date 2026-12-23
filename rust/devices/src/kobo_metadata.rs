@@ -491,8 +491,8 @@ pub fn sync_for_device(
     }
     let col = |name: &str| cols.get(&name.to_ascii_lowercase()).cloned();
 
-    let update_series = settings.update_core_metadata || settings.update_series;
-    let series_list = update_series && crate::kobo_catalogue::supports_series_list(ver, &fw);
+    let any_series = settings.update_core_metadata || settings.update_series;
+    let series_list = any_series && crate::kobo_catalogue::supports_series_list(ver, &fw);
     let store_ids = if series_list
         && !settings.force_series_id
         && col("SeriesID").is_some()
@@ -524,6 +524,7 @@ pub fn sync_for_device(
         }
         let update_core = settings.update_core_metadata
             && (!is_purchased_kepub || settings.update_purchased_kepubs);
+        let update_series = update_core || settings.update_series;
         if !update_core && !update_series {
             continue;
         }

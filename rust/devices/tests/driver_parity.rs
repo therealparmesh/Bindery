@@ -334,7 +334,7 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
 
             let report = kobo_metadata::sync(&dev, &lib, &books).unwrap();
             assert_eq!(report.matched, 2);
-            assert_eq!(report.updated, 2);
+            assert_eq!(report.updated, 1);
 
             struct KoboRow {
                 title: String,
@@ -395,8 +395,30 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
             assert_eq!(row.isbn, "9780441172696");
             assert_eq!(row.language, "en");
 
-            // Purchased store kepub must NOT have core metadata overwritten when update_purchased_kepubs is false,
-            // while series metadata IS updated when update_series is enabled (matching calibre driver.py:3284-3290).
+            // Purchased store kepub must stay completely untouched when both
+            // update_purchased_kepubs and update_series are false (calibre driver.py:3286-3291).
+            let (store_title, store_series): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT Title, Series FROM content WHERE ContentID = 'store-kepub-uuid-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(store_title, "Store Original");
+            assert_eq!(store_series, None);
+            drop(conn);
+
+            // Enabling update_series updates only Series on the purchased store kepub
+            // while keeping core metadata untouched when update_purchased_kepubs is false.
+            let prefs_path = cfg.join("device_drivers_KOBOTOUCH.py.json");
+            let mut prefs: serde_json::Value =
+                serde_json::from_slice(&fs::read(&prefs_path).unwrap()).unwrap();
+            prefs["update_series"] = json!(true);
+            fs::write(&prefs_path, serde_json::to_vec(&prefs).unwrap()).unwrap();
+            let series_report = kobo_metadata::sync(&dev, &lib, &books).unwrap();
+            assert_eq!(series_report.matched, 2);
+            assert_eq!(series_report.updated, 1);
+            let conn = Connection::open(&db_path).unwrap();
             let (store_title, store_series): (String, Option<String>) = conn
                 .query_row(
                     "SELECT Title, Series FROM content WHERE ContentID = 'store-kepub-uuid-1'",

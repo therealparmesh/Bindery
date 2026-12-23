@@ -44,22 +44,9 @@ fn alias_key(root: &Path, rel: &str) -> Option<(FileId, String)> {
     if !path.components().all(|c| matches!(c, Component::Normal(_))) {
         return None;
     }
-    let fid = file_id(&root.join(path))?;
-    Some((fid, rel.nfc().collect::<String>().to_ascii_lowercase()))
-}
-
-fn same_file_on_disk(a: &Path, b: &Path) -> bool {
-    match (file_id(a), file_id(b)) {
-        (Some(x), Some(y)) => x == y,
-        _ => false,
-    }
-}
-
-fn nfc_eq_ignore_ascii_case(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
-        || a.nfc()
-            .collect::<String>()
-            .eq_ignore_ascii_case(&b.nfc().collect::<String>())
+    let real = verify_no_symlinks_within(root, &root.join(path)).ok()?;
+    let fid = file_id(&real)?;
+    Some((fid, rel.nfc().collect::<String>().to_lowercase()))
 }
 
 pub(crate) fn nullable_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -2293,10 +2280,14 @@ pub fn remove_mounted(
         let settings = config_file(&format!("device_drivers_{}.py.json", profile.config))
             .unwrap_or(Value::Null);
         let configured = profile.configured(&settings);
-        let mut protected = std::collections::HashSet::new();
+        let mut protected = HashSet::new();
+        let mut protected_ids = HashSet::new();
         for dir in configured.dirs(storage).iter().filter(|d| !d.is_empty()) {
             let mut cur = root.join(dir);
             while cur != root && cur.starts_with(&root) {
+                if let Some(id) = file_id(&cur) {
+                    protected_ids.insert(id);
+                }
                 protected.insert(cur.clone());
                 let Some(parent) = cur.parent() else {
                     break;
@@ -2306,7 +2297,11 @@ pub fn remove_mounted(
         }
         let mut next = path.parent();
         while let Some(d) = next {
-            if d == root || protected.contains(d) || fs::remove_dir(d).is_err() {
+            if d == root
+                || protected.contains(d)
+                || file_id(d).is_some_and(|id| protected_ids.contains(&id))
+                || fs::remove_dir(d).is_err()
+            {
                 break;
             }
             next = d.parent();
@@ -2368,6 +2363,7 @@ fn resolve_send_name(
     if !target.try_exists()? {
         return Ok((name, false));
     }
+    let target_alias = alias_key(root, &name);
     let mut matched = false;
     for record in records {
         let Some(path) = record["lpath"].as_str() else {
@@ -2375,12 +2371,8 @@ fn resolve_send_name(
         };
         if path != name {
             // Preserve the spelling of existing files on case-insensitive or
-            // normalization-insensitive readers. A case-sensitive volume can hold both names.
-            if !nfc_eq_ignore_ascii_case(path, &name) {
-                continue;
-            }
-            let cached = root.join(path);
-            if !cached.try_exists()? || !same_file_on_disk(&cached, &target) {
+            // normalization-insensitive readers without following any symlinks.
+            if target_alias.is_none() || alias_key(root, path) != target_alias {
                 continue;
             }
             name = path.to_owned();
@@ -3858,10 +3850,6 @@ mod driver_prefs_tests {
 
     #[test]
     fn scan_and_remove_deduplicate_same_file_case_and_nfd_aliases() {
-        assert!(nfc_eq_ignore_ascii_case(
-            "Cafe\u{0301}.epub",
-            "caf\u{00e9}.epub"
-        ));
         let tmp = tempfile::tempdir().unwrap();
         let dev = tmp.path().join("Reader");
         fs::create_dir_all(&dev).unwrap();
@@ -3869,6 +3857,18 @@ mod driver_prefs_tests {
 
         let profile = Profile::folder();
         let cache_name = profile.mounted_cache();
+
+        // Ancestor directory symlinks must never be aliased to real directories.
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(dev.join("real")).unwrap();
+            fs::write(dev.join("real/book.epub"), epub_bytes).unwrap();
+            std::os::unix::fs::symlink(dev.join("real"), dev.join("link")).unwrap();
+            assert!(alias_key(&dev, "real/book.epub").is_some());
+            assert!(alias_key(&dev, "link/book.epub").is_none());
+            fs::remove_file(dev.join("link")).unwrap();
+            fs::remove_dir_all(dev.join("real")).unwrap();
+        }
 
         // Test case-differing alias (applies on macOS/Windows/FAT32/exFAT).
         fs::create_dir_all(dev.join("books")).unwrap();
@@ -3901,20 +3901,24 @@ mod driver_prefs_tests {
             assert!(cache_empty.is_empty());
         }
 
-        // Test NFD on disk vs NFC in metadata cache (applies on macOS APFS/HFS+).
+        // Test NFD + non-ASCII case alias on disk vs NFC in metadata cache (macOS APFS/HFS+).
         let nfd_dev = tmp.path().join("NfdReader");
         fs::create_dir_all(&nfd_dev).unwrap();
-        fs::write(nfd_dev.join("Cafe\u{0301}.epub"), epub_bytes).unwrap();
+        fs::write(nfd_dev.join("e\u{0301}te\u{0301}.epub"), epub_bytes).unwrap();
         let norm_insensitive = nfd_dev
-            .join("Caf\u{00e9}.epub")
+            .join("\u{00c9}t\u{00e9}.epub")
             .try_exists()
             .unwrap_or(false);
         if norm_insensitive {
+            assert_eq!(
+                alias_key(&nfd_dev, "e\u{0301}te\u{0301}.epub"),
+                alias_key(&nfd_dev, "\u{00c9}t\u{00e9}.epub"),
+            );
             let cache = json!([{
-                "lpath": "Caf\u{00e9}.epub",
-                "title": "Caf\u{00e9}",
+                "lpath": "\u{00c9}t\u{00e9}.epub",
+                "title": "\u{00c9}t\u{00e9}",
                 "authors": ["Ada"],
-                "uuid": "uuid-cafe-nfc",
+                "uuid": "uuid-ete-nfc",
                 "size": epub_bytes.len(),
             }]);
             save_json(&nfd_dev.join(cache_name), &cache).unwrap();
@@ -3922,9 +3926,9 @@ mod driver_prefs_tests {
             assert_eq!(
                 books.len(),
                 1,
-                "NFD/NFC alias must not produce duplicate books"
+                "NFD/NFC non-ASCII case alias must not produce duplicate books"
             );
-            assert_eq!(books[0].uuid.as_deref(), Some("uuid-cafe-nfc"));
+            assert_eq!(books[0].uuid.as_deref(), Some("uuid-ete-nfc"));
             let after_remove =
                 remove_mounted(&nfd_dev, Some(&profile), Storage::Main, &books[0]).unwrap();
             assert!(after_remove.is_empty());

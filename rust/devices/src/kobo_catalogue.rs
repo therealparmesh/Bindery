@@ -296,11 +296,10 @@ pub(crate) fn books(
             continue;
         }
         let disk = root.join(&path);
-        let entry = match disk.canonicalize() {
-            Ok(real) if real.starts_with(root) => Some(real),
-            Ok(_) => continue,
-            Err(_) if disk.is_symlink() => continue,
-            Err(_) => None,
+        let entry = match crate::folder::verify_no_symlinks_within(root, &disk) {
+            Ok(real) => Some(real),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => continue,
         };
         let available_file = entry.as_ref().is_some_and(|p| p.is_file());
         let mut groups = Vec::new();

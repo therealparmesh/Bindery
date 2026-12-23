@@ -165,6 +165,25 @@ impl Driver {
         }
     }
 
+    fn needs_usb_strings(&self) -> bool {
+        let model = self.class.rsplit('.').next().unwrap_or_default();
+        matches!(
+            model,
+            "ALEX"
+                | "N516"
+                | "KIBANO"
+                | "THEBOOK"
+                | "LIBREAIR"
+                | "AZBOOKA"
+                | "ODYSSEY"
+                | "EBK52"
+                | "ESLICK"
+                | "SHINEBOOK"
+                | "POCKETBOOK360"
+                | "ELONEX"
+        ) || (cfg!(unix) && matches!(model, "CYBOOK" | "ORIZON" | "MUSE"))
+    }
+
     /// calibre's can_handle checks for readers that share numeric USB IDs.
     /// Run after candidate(), using the strings from the same USB device.
     pub fn matches_usb_strings(&self, manufacturer: &str, product: &str, serial: &str) -> bool {
@@ -237,10 +256,10 @@ pub fn is_mtp_usb_device(vendor: u16, interfaces: &[(u8, u8, u8, Option<&str>)])
         0x1949, // Amazon Kindle
         0x1f85, // PocketBook
         0x2080, // Barnes & Noble NOOK
-        0x2207, // Rockchip / Onyx / Boyue
+        0x2207, // Rockchip / Supernote / Onyx / Boyue
         0x2237, // Kobo
         0x291a, // reMarkable
-        0x2d95, // Supernote / Onyx
+        0x2d95, // Onyx BOOX
     ];
     interfaces.iter().any(|&(class, subclass, protocol, name)| {
         let has_mtp_name = name.is_some_and(|v| v.to_ascii_lowercase().contains("mtp"));
@@ -287,14 +306,33 @@ fn scan_usb(_allow_mount: bool) -> io::Result<Vec<UsbReader>> {
                 .iter()
                 .filter(|driver| {
                     driver.candidate(d.vendor_id(), d.product_id(), d.device_version())
-                        && driver.matches_usb_strings(
-                            d.manufacturer_string().unwrap_or_default(),
-                            d.product_string().unwrap_or_default(),
-                            d.serial_number().unwrap_or_default(),
-                        )
                 })
                 .cloned()
                 .collect::<Vec<_>>();
+            if candidates.iter().any(Driver::needs_usb_strings) {
+                // On Windows, nusb only caches some string descriptors; fetch lazily
+                // only for devices whose numeric VID/PID requires string disambiguation.
+                let manufacturer = d
+                    .get_manufacturer_string()
+                    .wait()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let product = d
+                    .get_product_string()
+                    .wait()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let serial = d
+                    .get_serial_number_string()
+                    .wait()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                candidates
+                    .retain(|driver| driver.matches_usb_strings(&manufacturer, &product, &serial));
+            }
             #[cfg(target_os = "linux")]
             candidates.retain(|driver| {
                 !driver.class.ends_with(".PRST1")
@@ -314,10 +352,45 @@ fn scan_usb(_allow_mount: bool) -> io::Result<Vec<UsbReader>> {
             let has_mtp_class = ifaces
                 .iter()
                 .any(|&(c, s, p, _)| matches!((c, s, p), (6, 1, 1) | (0xFF, 1, 1)));
-            let mtp = is_mtp_usb_device(d.vendor_id(), &ifaces)
+            let mut mtp = is_mtp_usb_device(d.vendor_id(), &ifaces)
                 || (d.vendor_id() != 0x05ac
                     && (has_mtp_class || !has_mass_storage)
                     && mtp::is_known_mtp_device(d.vendor_id(), d.product_id()));
+            // On Windows, non-composite MTP devices outside KNOWN_MTP_VENDORS do not
+            // cache interface strings; probe lazily only for PTP/vendor interfaces.
+            if !mtp
+                && candidates.is_empty()
+                && d.vendor_id() != 0x05ac
+                && !has_mass_storage
+                && d.interfaces().any(|i| {
+                    i.interface_string().is_none()
+                        && matches!(
+                            (i.class(), i.subclass(), i.protocol()),
+                            (6, 1, 1) | (0xFF, _, _)
+                        )
+                })
+            {
+                let fetched: Vec<_> = d
+                    .interfaces()
+                    .map(|i| {
+                        let name = if i.interface_string().is_none()
+                            && matches!(
+                                (i.class(), i.subclass(), i.protocol()),
+                                (6, 1, 1) | (0xFF, _, _)
+                            ) {
+                            i.get_interface_string().wait().ok().flatten()
+                        } else {
+                            i.interface_string().map(str::to_owned)
+                        };
+                        (i.class(), i.subclass(), i.protocol(), name)
+                    })
+                    .collect();
+                let fetched_refs: Vec<_> = fetched
+                    .iter()
+                    .map(|(c, s, p, n)| (*c, *s, *p, n.as_deref()))
+                    .collect();
+                mtp = is_mtp_usb_device(d.vendor_id(), &fetched_refs);
+            }
             if candidates.is_empty() && !mtp {
                 return None;
             }

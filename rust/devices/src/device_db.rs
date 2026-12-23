@@ -100,10 +100,10 @@ fn sony(root: &Path, db: &Connection) -> rusqlite::Result<(Vec<DeviceBook>, i64)
         if !local(&path) {
             continue;
         }
-        let Ok(real) = root.join(&path).canonicalize() else {
+        let Ok(real) = crate::folder::verify_no_symlinks_within(root, &root.join(&path)) else {
             continue;
         };
-        if !real.starts_with(root) || !real.is_file() {
+        if !real.is_file() {
             continue;
         }
         if let Ok(stored) = row.get::<_, i64>(3)

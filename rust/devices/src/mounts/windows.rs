@@ -35,6 +35,9 @@ impl Mounts {
             return Vec::new();
         }
         self.select(&native::disks(instance_id))
+            .into_iter()
+            .filter(|path| native::is_writable_volume(path))
+            .collect()
     }
 
     fn select(&self, disks: &BTreeSet<Disk>) -> Vec<PathBuf> {
@@ -187,30 +190,6 @@ mod native {
                 }
                 let devpath = format!(r"\\.\{}:", char::from(letter));
                 let (disk, partition) = storage(OsStr::new(&devpath))?;
-                let mut flags = 0;
-                // SAFETY: root is NUL-terminated UTF-16, optional buffers are null with length 0, and &mut flags is writable.
-                let ok = unsafe {
-                    GetVolumeInformationW(
-                        root.as_ptr(),
-                        null_mut(),
-                        0,
-                        null_mut(),
-                        null_mut(),
-                        &mut flags,
-                        null_mut(),
-                        0,
-                    )
-                };
-                if ok == 0 || flags & FILE_READ_ONLY_VOLUME != 0 {
-                    return None;
-                }
-                let mut space = 0;
-                // SAFETY: root is NUL-terminated UTF-16 and &mut space is valid for writing u64.
-                if unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut space, null_mut(), null_mut()) }
-                    == 0
-                {
-                    return None;
-                }
                 Some(Volume {
                     disk,
                     partition,
@@ -218,6 +197,34 @@ mod native {
                 })
             })
             .collect()
+    }
+
+    /// Check volume writability and readiness only for drives already matched
+    /// to a USB reader's disks (avoiding critical-error prompts on unrelated drives).
+    pub(super) fn is_writable_volume(path: &Path) -> bool {
+        let Some(root) = wide(path.as_os_str()) else {
+            return false;
+        };
+        let mut flags = 0;
+        // SAFETY: root is NUL-terminated UTF-16, optional buffers are null with length 0, and &mut flags is writable.
+        let ok = unsafe {
+            GetVolumeInformationW(
+                root.as_ptr(),
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                &mut flags,
+                null_mut(),
+                0,
+            )
+        };
+        if ok == 0 || flags & FILE_READ_ONLY_VOLUME != 0 {
+            return false;
+        }
+        let mut space = 0;
+        // SAFETY: root is NUL-terminated UTF-16 and &mut space is valid for writing u64.
+        unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut space, null_mut(), null_mut()) != 0 }
     }
 
     fn locate(id: &OsStr) -> Option<u32> {
@@ -310,11 +317,15 @@ mod native {
         } else {
             root
         };
+        let mut ids = std::collections::BTreeMap::new();
         owned_nodes(root, children, |node| {
-            id(node).map(|v| v.to_string_lossy().into_owned())
+            let value = id(node)?;
+            let text = value.to_string_lossy().into_owned();
+            ids.insert(node, value);
+            Some(text)
         })
         .into_iter()
-        .filter_map(id)
+        .filter_map(|node| ids.remove(&node))
         .flat_map(|n| interfaces(&n))
         .filter(|p| is_book_disk(instance, p))
         .filter_map(|p| storage(&p).map(|(disk, _)| disk))

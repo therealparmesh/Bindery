@@ -190,6 +190,17 @@ impl Reader {
             None => self.refresh_catalogue(volume),
         }
     }
+
+    /// Return already-cached catalogue books for `volume` without triggering a
+    /// recursive MTP walk on cache miss.
+    pub fn cached_catalogue(&self, volume: u64) -> Vec<CatalogueBook> {
+        self.catalogue
+            .books
+            .lock()
+            .ok()
+            .and_then(|books| books.get(&volume).cloned())
+            .unwrap_or_default()
+    }
     async fn cache_parent(&self, storage: &Storage) -> io::Result<Option<ObjectHandle>> {
         let name = match (self.vendor, self.product) {
             (0x2080, _) => "NOOK",
