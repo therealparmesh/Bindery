@@ -184,7 +184,7 @@ impl<S: Sources> Verification<'_, S> {
                     return false;
                 };
                 if kind == "isbn" {
-                    lower == "isbn" && crate::edition::isbn(val) == key
+                    (lower == "isbn" || kindle_key(&lower)) && crate::edition::isbn(val) == key
                 } else {
                     kindle_key(&lower) && crate::edition::asin(val) == key
                 }
@@ -260,7 +260,7 @@ impl<S: Sources> Verification<'_, S> {
                         } else if !queried_isbns.contains(number) {
                             let (confirm, confirm_complete) =
                                 self.query(number, &[STORES[0], STORES[2]], true)?;
-                            if !confirm.is_empty() {
+                            if confirm.iter().any(|r| !r.needs_ebook_evidence) {
                                 name = "isbn";
                                 value = number.clone();
                                 cand_complete &= confirm_complete;

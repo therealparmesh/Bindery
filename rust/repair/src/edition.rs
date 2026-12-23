@@ -30,7 +30,7 @@ pub fn asin(raw: &str) -> String {
 pub fn kindle_key(s: &str) -> bool {
     matches!(s, "asin" | "amazon" | "mobi-asin") || s.starts_with("amazon_")
 }
-fn prefixed_asin(raw: &str) -> String {
+fn prefixed_kindle_value(raw: &str) -> Option<&str> {
     let s = raw.trim();
     let rest = s
         .get(..4)
@@ -38,8 +38,7 @@ fn prefixed_asin(raw: &str) -> String {
         .map_or(s, |_| &s[4..]);
     rest.split_once(':')
         .filter(|(scheme, _)| kindle_key(&scheme.trim().to_ascii_lowercase()))
-        .map(|(_, val)| asin(val))
-        .unwrap_or_default()
+        .map(|(_, val)| val)
 }
 fn non_isbn_label_before(text: &str, start: usize) -> bool {
     let mut prefix = text[..start]
@@ -112,26 +111,41 @@ pub struct Evidence {
     pub cover: Vec<u8>,
 }
 impl Evidence {
+    fn add_kindle(&mut self, raw: &str) {
+        let key = asin(raw);
+        if !key.is_empty() {
+            self.asins.insert(key);
+            return;
+        }
+        let num = isbn(raw);
+        if !num.is_empty() {
+            self.isbns.insert(num);
+        }
+    }
+    pub(crate) fn add_id(&mut self, scheme: Option<&str>, raw: &str) {
+        let lower = scheme.map(|s| s.trim().to_ascii_lowercase());
+        // The generic reader preserves untyped dc:identifier values as URI.
+        if lower
+            .as_deref()
+            .is_none_or(|v| matches!(v, "" | "isbn" | "uri"))
+        {
+            let num = isbn(raw);
+            if !num.is_empty() {
+                self.isbns.insert(num);
+                return;
+            }
+            if lower.as_deref() != Some("isbn")
+                && let Some(val) = prefixed_kindle_value(raw)
+            {
+                self.add_kindle(val);
+            }
+        } else if lower.as_deref().is_some_and(kindle_key) {
+            self.add_kindle(prefixed_kindle_value(raw).unwrap_or(raw));
+        }
+    }
     pub(crate) fn add_ids(&mut self, ids: &BTreeMap<String, String>) {
         for (k, v) in ids {
-            let lower = k.to_ascii_lowercase();
-            // The generic reader preserves untyped dc:identifier values as URI.
-            if matches!(lower.as_str(), "isbn" | "uri") {
-                let val = isbn(v);
-                if !val.is_empty() {
-                    self.isbns.insert(val);
-                } else if lower == "uri" {
-                    let key = prefixed_asin(v);
-                    if !key.is_empty() {
-                        self.asins.insert(key);
-                    }
-                }
-            } else if kindle_key(&lower) {
-                let val = asin(v);
-                if !val.is_empty() {
-                    self.asins.insert(val);
-                }
-            }
+            self.add_id(Some(k), v);
         }
     }
 }
@@ -243,29 +257,8 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
         let scheme = n
             .attributes()
             .find(|a| a.name() == "scheme")
-            .map(|a| a.value().trim().to_ascii_lowercase());
-        if scheme
-            .as_deref()
-            .is_none_or(|v| matches!(v, "" | "isbn" | "uri"))
-        {
-            let num = isbn(s);
-            if !num.is_empty() {
-                e.isbns.insert(num);
-            }
-        }
-        let key = if scheme.as_deref().is_some_and(kindle_key) {
-            let direct = asin(s);
-            if direct.is_empty() {
-                prefixed_asin(s)
-            } else {
-                direct
-            }
-        } else {
-            prefixed_asin(s)
-        };
-        if !key.is_empty() {
-            e.asins.insert(key);
-        }
+            .map(|a| a.value());
+        e.add_id(scheme, s);
     }
     let cover = m
         .children()

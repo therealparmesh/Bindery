@@ -868,3 +868,158 @@ fn per_candidate_completeness_and_asin_fallback_after_isbn_conflict() {
     .unwrap();
     assert!(previews[0].skipped.is_some(), "{:?}", previews[0]);
 }
+
+#[test]
+fn amazon_isbn10_identifiers_are_extracted_as_isbns_from_opf_and_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("amazon-isbn10.epub");
+    let f = fs::File::create(&path).unwrap();
+    let mut z = ZipWriter::new(f);
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let defl = SimpleFileOptions::default();
+    z.start_file("mimetype", stored).unwrap();
+    z.write_all(b"application/epub+zip").unwrap();
+    z.start_file("META-INF/container.xml", defl).unwrap();
+    z.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+    z.start_file("book.opf", defl).unwrap();
+    z.write_all(br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf"><dc:identifier id="u" opf:scheme="AMAZON">0156030306</dc:identifier><dc:identifier opf:scheme="AMAZON_UK">0-8044-2957-x</dc:identifier><dc:identifier>urn:asin:0306406152</dc:identifier><dc:identifier opf:scheme="LCCN">2023046211</dc:identifier><dc:title>Draft Title</dc:title><dc:creator>Draft Author</dc:creator></metadata><manifest><item id="c" href="copy.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#).unwrap();
+    z.start_file("copy.xhtml", defl).unwrap();
+    z.write_all(b"<html><body><p>All rights reserved.</p></body></html>")
+        .unwrap();
+    z.finish().unwrap();
+
+    let ev = edition::read(&path).unwrap();
+    assert!(ev.asins.is_empty(), "{ev:?}");
+    assert_eq!(
+        ev.isbns.into_iter().collect::<Vec<_>>(),
+        vec!["9780156030304", "9780306406157", "9780804429573"]
+    );
+
+    // Library metadata with only amazon:<ISBN-10> also resolves as an ISBN.
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let plain = dir.path().join("plain.epub");
+    epub_with_copyright(&plain, "All rights reserved.");
+    let id = bindery_catalogue::add(
+        &lib,
+        &plain,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            fields: BTreeMap::from([("identifiers".into(), "amazon:0156030306".into())]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut sources = MockSources {
+        editions: BTreeMap::from([(
+            ("Google Books".into(), "9780156030304".into()),
+            vec![sample_edition(
+                "Google Books",
+                "9780156030304",
+                "Draft Title",
+                "Draft Author",
+            )],
+        )]),
+        covers: BTreeMap::new(),
+    };
+    let previews = preview_with(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    assert!(previews[0].actionable(), "{:?}", previews[0]);
+    assert_eq!(
+        previews[0].changes.get("identifiers").map(String::as_str),
+        Some("isbn:9780156030304")
+    );
+}
+
+#[test]
+fn kindle_listed_isbn_upgrade_requires_confirmed_ebook_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let plain = dir.path().join("plain.epub");
+    epub_with_copyright(&plain, "All rights reserved.");
+    let id = bindery_catalogue::add(
+        &lib,
+        &plain,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            fields: BTreeMap::from([("identifiers".into(), "amazon:B074TWG8V7".into())]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Unconfirmed Google Atom feed hit (needs_ebook_evidence: true) must NOT upgrade the ASIN.
+    let mut unconfirmed_google = sample_edition(
+        "Google Books",
+        "9780156030304",
+        "Draft Title",
+        "Draft Author",
+    );
+    unconfirmed_google.needs_ebook_evidence = true;
+    unconfirmed_google.publisher = "Print Press".into();
+    let mut sources = MockSources {
+        editions: BTreeMap::from([
+            (
+                ("Amazon Kindle".into(), "B074TWG8V7".into()),
+                vec![sample_edition(
+                    "Amazon Kindle",
+                    "9780156030304",
+                    "Draft Title",
+                    "Draft Author",
+                )],
+            ),
+            (
+                ("Google Books".into(), "9780156030304".into()),
+                vec![unconfirmed_google],
+            ),
+        ]),
+        covers: BTreeMap::new(),
+    };
+    let previews = preview_with(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    assert!(previews[0].actionable(), "{:?}", previews[0]);
+    assert!(
+        !previews[0].changes.contains_key("identifiers"),
+        "unconfirmed feed hit must not upgrade amazon:B074TWG8V7: {:?}",
+        previews[0].changes
+    );
+    assert_eq!(
+        previews[0].changes.get("publisher").map(String::as_str),
+        Some("Verified Press")
+    );
+
+    // Confirmed ebook listing (needs_ebook_evidence: false) DOES upgrade to isbn.
+    sources
+        .editions
+        .get_mut(&("Google Books".into(), "9780156030304".into()))
+        .unwrap()[0]
+        .needs_ebook_evidence = false;
+    let previews = preview_with(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    assert!(previews[0].actionable(), "{:?}", previews[0]);
+    assert_eq!(
+        previews[0].changes.get("identifiers").map(String::as_str),
+        Some("isbn:9780156030304")
+    );
+}
