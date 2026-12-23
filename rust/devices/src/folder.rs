@@ -20,10 +20,13 @@ struct FileId {
 }
 
 fn file_id(path: &Path) -> Option<FileId> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let meta = fs::metadata(path).ok()?;
         Some(FileId {
             id: (meta.dev(), meta.ino()),
         })
@@ -34,6 +37,15 @@ fn file_id(path: &Path) -> Option<FileId> {
             path: path.canonicalize().ok()?,
         })
     }
+}
+
+fn alias_key(root: &Path, rel: &str) -> Option<(FileId, String)> {
+    let path = Path::new(rel);
+    if !path.components().all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let fid = file_id(&root.join(path))?;
+    Some((fid, rel.nfc().collect::<String>().to_ascii_lowercase()))
 }
 
 fn same_file_on_disk(a: &Path, b: &Path) -> bool {
@@ -1534,15 +1546,9 @@ fn scan_mounted(
             Some((b.path.clone(), (b, i)))
         })
         .collect();
-    let cached_by_id: HashMap<FileId, String> = cached
+    let cached_by_alias: HashMap<(FileId, String), String> = cached
         .keys()
-        .filter_map(|path| {
-            let rel = Path::new(path);
-            rel.components()
-                .all(|c| matches!(c, Component::Normal(_)))
-                .then(|| file_id(&root.join(rel)).map(|fid| (fid, path.clone())))
-                .flatten()
-        })
+        .filter_map(|path| alias_key(&root, path).map(|key| (key, path.clone())))
         .collect();
     refresh &= cached.len() == records.len();
     let mut books = if profile.kobo()
@@ -1564,9 +1570,9 @@ fn scan_mounted(
     };
     for b in &mut books {
         let hit = cached.get(&b.path).or_else(|| {
-            file_id(&root.join(&b.path))
-                .and_then(|fid| cached_by_id.get(&fid))
-                .and_then(|key| cached.get(key))
+            alias_key(&root, &b.path)
+                .and_then(|key| cached_by_alias.get(&key))
+                .and_then(|path| cached.get(path))
         });
         if let Some((c, idx)) = hit {
             let size_ok = records[*idx]["size"].as_u64().is_none_or(|expected| {
@@ -1586,9 +1592,9 @@ fn scan_mounted(
         }
     }
     let mut indexed = books.iter().map(|b| b.path.clone()).collect::<HashSet<_>>();
-    let mut indexed_ids = books
+    let mut indexed_aliases = books
         .iter()
-        .filter_map(|b| file_id(&root.join(&b.path)))
+        .filter_map(|b| alias_key(&root, &b.path))
         .collect::<HashSet<_>>();
     let mut stack = if profile.scan_root {
         vec![root.clone()]
@@ -1666,18 +1672,19 @@ fn scan_mounted(
                 continue;
             }
             let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
-            let fid = file_id(&path);
+            let alias = alias_key(&root, &rel);
             if !indexed.insert(rel.clone())
-                || fid
+                || alias
                     .as_ref()
-                    .is_some_and(|id| !indexed_ids.insert(id.clone()))
+                    .is_some_and(|key| !indexed_aliases.insert(key.clone()))
             {
                 continue;
             }
             let previous = cached.get(&rel).or_else(|| {
-                fid.as_ref()
-                    .and_then(|id| cached_by_id.get(id))
-                    .and_then(|key| cached.get(key))
+                alias
+                    .as_ref()
+                    .and_then(|key| cached_by_alias.get(key))
+                    .and_then(|path| cached.get(path))
             });
             let size = entry.metadata()?.len();
             if let Some((book, i)) = previous
@@ -2179,18 +2186,15 @@ pub fn remove_mounted(
         .as_ref()
         .map(|p| p.canonicalize())
         .transpose()?;
-    let selected_id = file_id(&path);
+    let selected_alias = alias_key(&root, &selected.path);
     let mut records = metadata_cache_for(&root, profile)?;
     records.retain(|r| {
         if r["lpath"] == selected.path {
             return false;
         }
-        if let Some(target_id) = &selected_id
+        if let Some(target_alias) = &selected_alias
             && let Some(p) = r["lpath"].as_str()
-            && Path::new(p)
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)))
-            && file_id(&root.join(p)).as_ref() == Some(target_id)
+            && alias_key(&root, p).as_ref() == Some(target_alias)
         {
             return false;
         }
