@@ -79,7 +79,7 @@ fn sony_t1(root: &Path, path: &str) -> Result<Plan> {
         )?;
         if exists(&db, "collection")? && exists(&db, "collections")? {
             db.execute(
-                "DELETE FROM collection WHERE _id NOT IN (SELECT DISTINCT collection_id FROM collections)",
+                "DELETE FROM collection WHERE NOT EXISTS (SELECT 1 FROM collections WHERE collection_id = collection._id)",
                 [],
             )?;
         }
@@ -116,9 +116,7 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
         .unwrap_or(serde_json::Value::Null);
     let fw = crate::kobo_catalogue::firmware(&main);
     let pre_shelf = crate::kobo_catalogue::pre_shelf(legacy, ver);
-    if !pre_shelf {
-        crate::kobo_catalogue::check_database(ver, &fw, &prefs, legacy)?;
-    }
+    crate::kobo_catalogue::check_database(ver, &fw, &prefs, legacy)?;
 
     let raw = format!(
         "/mnt/{}/{}",
@@ -187,7 +185,7 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
             "DELETE FROM content WHERE BookID IS NULL AND ContentID=?",
             [id],
         )?;
-        if profile.config == "KOBOTOUCH" {
+        if profile.config == "KOBOTOUCH" && ver >= 53 {
             for (table, col) in [
                 ("Bookmark", "VolumeID"),
                 ("ShelfContent", "ContentID"),

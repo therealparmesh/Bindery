@@ -85,7 +85,7 @@ pub(crate) fn coordinate_ids(root: &Path, profile: &Profile, storage: Storage) -
     }
     let mut cards = profile.card_storage.clone();
     let main = match storage {
-        Storage::Main => root.to_owned(),
+        Storage::Main => root.canonicalize()?,
         Storage::CardA | Storage::CardB => {
             let Some(main) = &profile.main_storage else {
                 return Ok(());

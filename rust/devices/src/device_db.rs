@@ -146,10 +146,12 @@ pub(crate) fn kobo(
     card: bool,
     settings: &serde_json::Value,
 ) -> io::Result<Vec<DeviceBook>> {
+    let main = main.canonicalize()?;
+    let root = root.canonicalize()?;
     crate::kobo_catalogue::books(
-        main,
-        root,
-        &crate::kobo_db::read(&main.canonicalize()?)?.db,
+        &main,
+        &root,
+        &crate::kobo_db::read(&main)?.db,
         profile,
         card,
         settings,

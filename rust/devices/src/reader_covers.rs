@@ -78,25 +78,25 @@ fn bookeen(img: Option<DynamicImage>, four: bool) -> io::Result<Vec<u8>> {
 }
 
 pub(crate) fn write(root: &Path, rel: &Path, book: &TransferBook, model: &str) -> io::Result<()> {
-    let height = match model {
-        "PDNOVEL" | "PDNOVEL_KOBO" => 130,
-        "LUMIREAD" => 200,
-        "CYBOOK" | "MUSE" | "DIVA" | "ORIZON" | "NOOK" => 144,
-        "ALEX" => 120,
-        "WEBOS" => 160,
+    let (max_width, max_height) = match model {
+        "PDNOVEL" | "PDNOVEL_KOBO" => (130, 130),
+        "LUMIREAD" => (200, 200),
+        "CYBOOK" | "MUSE" | "DIVA" | "ORIZON" => (96, 144),
+        "NOOK" => (144, 144),
+        "ALEX" => (120, 120),
+        "WEBOS" => (120, 160),
         _ => return Ok(()),
     };
     let parent = rel.parent().unwrap_or(Path::new(""));
+    let file_name = rel
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::other("Invalid reader thumbnail name"))?;
     let stem = rel
         .file_stem()
         .and_then(|n| n.to_str())
         .ok_or_else(|| io::Error::other("Invalid reader thumbnail name"))?;
-    let img = if model == "WEBOS" {
-        covers::resized_image(&book.file, None, height)?
-            .map(|i| i.resize(120, height, FilterType::Lanczos3))
-    } else {
-        covers::resized_image(&book.file, None, height)?
-    };
+    let img = covers::fit_image(&book.file, max_width, max_height)?;
     let store = |dir: &Path, name: &str, bytes: &[u8]| -> io::Result<()> {
         let parent = subdir(root, dir, true)?
             .ok_or_else(|| io::Error::other("Missing thumbnail directory"))?;
@@ -106,7 +106,7 @@ pub(crate) fn write(root: &Path, rel: &Path, book: &TransferBook, model: &str) -
         "CYBOOK" | "MUSE" | "DIVA" | "ORIZON" => {
             let four = model == "ORIZON";
             let name = if four {
-                format!("{}.thn", rel.file_name().unwrap().to_string_lossy())
+                format!("{file_name}.thn")
             } else {
                 format!("{stem}_6090.t2b")
             };
@@ -116,7 +116,7 @@ pub(crate) fn write(root: &Path, rel: &Path, book: &TransferBook, model: &str) -
         "PDNOVEL" | "PDNOVEL_KOBO" | "LUMIREAD" => {
             let img = match img {
                 Some(v) => v,
-                None => generated(book)?.resize(height, height, FilterType::Lanczos3),
+                None => generated(book)?.resize(max_width, max_height, FilterType::Lanczos3),
             };
             let jpeg = encode(&img, ImageFormat::Jpeg)?;
             let (dir, name) = match model {
@@ -125,7 +125,7 @@ pub(crate) fn write(root: &Path, rel: &Path, book: &TransferBook, model: &str) -
                         .strip_prefix("books")
                         .map(|rest| Path::new("covers").join(rest))
                         .unwrap_or_else(|_| parent.into()),
-                    format!("{}.jpg", rel.file_name().unwrap().to_string_lossy()),
+                    format!("{file_name}.jpg"),
                 ),
                 "PDNOVEL_KOBO" => (parent.join(".thumbnail"), format!("{stem}.jpg")),
                 _ => (parent.into(), format!("{stem}.jpg")),
@@ -135,11 +135,7 @@ pub(crate) fn write(root: &Path, rel: &Path, book: &TransferBook, model: &str) -
         _ => {
             let img = match img {
                 Some(v) => v,
-                None => generated(book)?.resize(
-                    if model == "WEBOS" { 120 } else { height },
-                    height,
-                    FilterType::Lanczos3,
-                ),
+                None => generated(book)?.resize(max_width, max_height, FilterType::Lanczos3),
             };
             match model {
                 "ALEX" => store(
@@ -207,5 +203,55 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn webos_and_rgba_covers_preserve_aspect_without_upscaling_or_jpeg_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib");
+        let dev = dir.path().join("dev");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&dev).unwrap();
+        let book = TransferBook {
+            file: lib.join("book.mobi"),
+            format: "mobi".into(),
+            metadata: serde_json::json!({"title":"Harbour","authors":["A Writer"]}),
+            plugboards: Default::default(),
+            stored: Default::default(),
+            template_fields: Default::default(),
+        };
+
+        // Wide RGBA PNG saved as cover.jpg must encode cleanly to JPEG and fit 120x160 -> 120x80.
+        let wide = image::RgbaImage::from_pixel(600, 400, image::Rgba([20, 80, 160, 128]));
+        wide.save_with_format(lib.join("cover.jpg"), ImageFormat::Png)
+            .unwrap();
+        write(&dev, Path::new(".palmkindle/Book.mobi"), &book, "WEBOS").unwrap();
+        let medium = image::load_from_memory(
+            &std::fs::read(dev.join(".palmkindle/coverCache/Book-medium.jpg")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((medium.width(), medium.height()), (120, 80));
+        let small = image::load_from_memory(
+            &std::fs::read(dev.join(".palmkindle/coverCache/Book-small.jpg")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((small.width(), small.height()), (52, 69));
+
+        write(&dev, Path::new("my documents/Book.epub"), &book, "NOOK").unwrap();
+        let nook =
+            image::load_from_memory(&std::fs::read(dev.join("my documents/Book.jpg")).unwrap())
+                .unwrap();
+        assert_eq!((nook.width(), nook.height()), (144, 96));
+
+        // Small covers below 120x160 must not be upscaled for WEBOS -medium.jpg.
+        let tiny = image::RgbImage::from_pixel(80, 100, image::Rgb([10, 20, 30]));
+        tiny.save_with_format(lib.join("cover.jpg"), ImageFormat::Jpeg)
+            .unwrap();
+        write(&dev, Path::new(".palmkindle/Tiny.mobi"), &book, "WEBOS").unwrap();
+        let tiny_med = image::load_from_memory(
+            &std::fs::read(dev.join(".palmkindle/coverCache/Tiny-medium.jpg")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((tiny_med.width(), tiny_med.height()), (80, 100));
     }
 }

@@ -450,8 +450,7 @@ pub fn sync_for_device(
     device: &str,
     storage: Option<folder::Storage>,
 ) -> io::Result<SyncReport> {
-    let legacy = device == "KOBO";
-    if legacy {
+    if device == "KOBO" {
         return Ok(SyncReport::default());
     }
     let root = root.canonicalize()?;
@@ -471,7 +470,7 @@ pub fn sync_for_device(
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
         .unwrap_or(0);
     let fw = crate::kobo_catalogue::firmware(&root);
-    if ver < 53 || crate::kobo_catalogue::check_database(ver, &fw, &raw_prefs, legacy).is_err() {
+    if ver < 53 || crate::kobo_catalogue::check_database(ver, &fw, &raw_prefs, false).is_err() {
         return Ok(SyncReport::default());
     }
     let lib_db = folder::open_sqlite(

@@ -70,18 +70,22 @@ pub(super) async fn embedded(
     };
     let m = if let Some(metadata) = sidecar {
         metadata
-    } else if let Ok(mut file) = File::create(&path)
-        && transfer(storage, ObjectHandle(entry.id), entry.size, &mut file)
-            .await
-            .is_ok()
-    {
-        if kfx {
-            bindery_formats::kfx_metadata::read(&path).unwrap_or_default()
-        } else {
-            bindery_formats::read_metadata(&path).unwrap_or_default()
-        }
     } else {
-        bindery_formats::BookMetadata::default()
+        let downloaded = match File::create(&path) {
+            Ok(mut file) => transfer(storage, ObjectHandle(entry.id), entry.size, &mut file)
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
+        if downloaded {
+            if kfx {
+                bindery_formats::kfx_metadata::read(&path).unwrap_or_default()
+            } else {
+                bindery_formats::read_metadata(&path).unwrap_or_default()
+            }
+        } else {
+            bindery_formats::BookMetadata::default()
+        }
     };
     let filename_title = stem.replace('_', " ");
     let cap = pattern.captures(&filename_title);

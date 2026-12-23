@@ -122,7 +122,7 @@ fn os_path(fixed: &[libc::c_char]) -> PathBuf {
             .collect(),
     ))
 }
-fn mounted_filesystems() -> io::Result<BTreeMap<PathBuf, PathBuf>> {
+fn mounted_filesystems() -> io::Result<BTreeMap<PathBuf, (PathBuf, bool)>> {
     // SAFETY: A null buffer with size 0 queries the number of mounted filesystems.
     let count = unsafe { libc::getfsstat(ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     if count < 0 {
@@ -153,7 +153,13 @@ fn mounted_filesystems() -> io::Result<BTreeMap<PathBuf, PathBuf>> {
         };
         return Ok(elements
             .iter()
-            .map(|v| (os_path(&v.f_mntfromname), os_path(&v.f_mntonname)))
+            .map(|v| {
+                let writable = (v.f_flags & (libc::MNT_RDONLY as u32)) == 0;
+                (
+                    os_path(&v.f_mntfromname),
+                    (os_path(&v.f_mntonname), writable),
+                )
+            })
             .collect());
     }
 }
@@ -168,11 +174,17 @@ pub struct Mounts {
     devices: HashMap<u64, Vec<(u32, PathBuf)>>,
 }
 impl Mounts {
-    fn from_entries(media: Vec<(u64, String)>, mounts: &BTreeMap<PathBuf, PathBuf>) -> Self {
+    fn from_entries(
+        media: Vec<(u64, String)>,
+        mounts: &BTreeMap<PathBuf, (PathBuf, bool)>,
+    ) -> Self {
         // Ventura can report FAT volumes as fat://diskNsM/volume-name.
         // Keep the direct /dev node authoritative if the kernel reports both.
         let mut aliases = BTreeMap::new();
-        for (source, dest) in mounts {
+        for (source, (dest, writable)) in mounts {
+            if !writable {
+                continue;
+            }
             let raw = source.as_os_str().as_bytes();
             if let Some(pos) = raw.windows(3).position(|part| part == b"://")
                 && let Some(rest) = raw.get(pos + 3..)
@@ -194,6 +206,8 @@ impl Mounts {
             let device = Path::new("/dev").join(name);
             if let Some(point) = mounts
                 .get(&device)
+                .filter(|(_, writable)| *writable)
+                .map(|(dest, _)| dest)
                 .or_else(|| aliases.get(&device).copied())
                 .filter(|p| p.is_absolute())
             {
@@ -234,21 +248,23 @@ mod tests {
             (11, "disk8s1"),
             (11, "disk42"),
             (11, "disk18s1"),
+            (11, "disk19s1"),
             (11, "disk0bogus"),
         ]
         .into_iter()
         .map(|(id, v)| (id, v.into()))
         .collect();
         let mounts = [
-            ("disk42", "/Volumes/Main"),
-            ("disk18s2", "/Volumes/Card B"),
-            ("disk18s1", "/Volumes/Card A"),
-            ("disk9", "/Volumes/Other"),
-            ("disk0", "/"),
-            ("disk0bogus", "/private"),
+            ("disk42", "/Volumes/Main", true),
+            ("disk18s2", "/Volumes/Card B", true),
+            ("disk18s1", "/Volumes/Card A", true),
+            ("disk19s1", "/Volumes/ReadOnly", false),
+            ("disk9", "/Volumes/Other", true),
+            ("disk0", "/", false),
+            ("disk0bogus", "/private", true),
         ]
         .into_iter()
-        .map(|(n, p)| (Path::new("/dev").join(n), PathBuf::from(p)))
+        .map(|(n, p, rw)| (Path::new("/dev").join(n), (PathBuf::from(p), rw)))
         .collect();
         let result = Mounts::from_entries(rows, &mounts);
         assert_eq!(
@@ -278,7 +294,7 @@ mod tests {
             ("smb://fileserver/disk7s1/share", "/Volumes/NetworkShare"),
         ]
         .into_iter()
-        .map(|(n, p)| (PathBuf::from(n), PathBuf::from(p)))
+        .map(|(n, p)| (PathBuf::from(n), (PathBuf::from(p), true)))
         .collect();
         let result = Mounts::from_entries(rows, &mounts);
         assert_eq!(
@@ -295,7 +311,7 @@ mod tests {
             mounted_filesystems()
                 .unwrap()
                 .values()
-                .any(|p| p == Path::new("/"))
+                .any(|(p, _)| p == Path::new("/"))
         );
         Mounts::scan().unwrap();
     }

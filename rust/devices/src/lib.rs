@@ -226,6 +226,9 @@ pub struct UsbReader {
 /// Determine whether a USB device's interface descriptors identify an MTP
 /// reader rather than a generic Still Image PTP camera.
 pub fn is_mtp_usb_device(vendor: u16, interfaces: &[(u8, u8, u8, Option<&str>)]) -> bool {
+    if vendor == 0x05ac {
+        return false;
+    }
     const KNOWN_MTP_VENDORS: &[u16] = &[
         0x04e8, // Samsung
         0x054c, // Sony
@@ -297,8 +300,9 @@ fn scan_usb(_allow_mount: bool) -> io::Result<Vec<UsbReader>> {
                 .interfaces()
                 .map(|i| (i.class(), i.subclass(), i.protocol(), i.interface_string()))
                 .collect();
+            let has_mass_storage = ifaces.iter().any(|i| i.0 == 8);
             let mtp = is_mtp_usb_device(d.vendor_id(), &ifaces)
-                || mtp::is_known_mtp_device(d.vendor_id(), d.product_id());
+                || (!has_mass_storage && mtp::is_known_mtp_device(d.vendor_id(), d.product_id()));
             if candidates.is_empty() && !mtp {
                 return None;
             }
@@ -314,7 +318,7 @@ fn scan_usb(_allow_mount: bool) -> io::Result<Vec<UsbReader>> {
                     d.sysfs_path(),
                     _allow_mount
                         && !mtp
-                        && ifaces.iter().any(|i| i.0 == 8)
+                        && has_mass_storage
                         && matches!(candidates.as_slice(), [d] if d.enabled && d.profile.is_some()),
                 ),
                 #[cfg(target_os = "macos")]

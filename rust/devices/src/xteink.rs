@@ -255,14 +255,14 @@ impl Session {
             .iter()
             .filter(|(key, _)| UniCase::new(key.as_str()) == UniCase::new(path.as_str()));
         let prior = matches.next().filter(|_| matches.next().is_none());
-        let (actual_name, size, sha256) = self.reader.upload_checked(
+        let (actual_dir, actual_name, size, sha256) = self.reader.upload_checked(
             dir,
             &leaf,
             &prepared.path,
             book.metadata["uuid"].as_str(),
             prior.map(|(_, row)| row),
         )?;
-        let actual_path = transport::join(&dir_path, &actual_name);
+        let actual_path = transport::join(&actual_dir, &actual_name);
         if let Some((key, _)) = prior {
             let key = key.clone();
             cache.remove(&key);

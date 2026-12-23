@@ -902,10 +902,10 @@ fn sync(
             continue;
         };
         let content_id = if sending {
-            let volume = if storage == Some(Storage::Main) {
-                "onboard"
-            } else {
-                "sd"
+            let volume = match storage {
+                Some(Storage::Main) => "onboard",
+                Some(Storage::CardA) => "sd",
+                _ => continue,
             };
             format!("file:///mnt/{volume}/{}", book.path)
         } else if let Some(id) = kobo_metadata::find_content_id(&tx, book, storage)? {

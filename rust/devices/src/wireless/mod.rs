@@ -91,6 +91,24 @@ impl Connection {
         rx.recv()
             .map_err(|_| io::Error::other("Wireless connection ended"))?
     }
+    fn try_eject(&self, timeout: Duration) -> io::Result<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.0
+            .send(Request {
+                operation: Operation::Eject,
+                reply: tx,
+            })
+            .map_err(|_| io::Error::other("Wireless service stopped"))?;
+        match rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "Eject timed out"))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(io::Error::other("Wireless connection ended"))
+            }
+        }
+    }
     /// Query total and free bytes on demand. Older clients may lack TOTAL_SPACE.
     pub fn storage(&self) -> io::Result<(u64, u64)> {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -129,9 +147,23 @@ pub struct Wireless {
     pub events: Receiver<Event>,
     pub connection: Connection,
     stop: Arc<AtomicBool>,
+    busy: Arc<AtomicBool>,
     active: Arc<Mutex<Option<TcpStream>>>,
     daemon: Option<(ServiceDaemon, String)>,
     worker: Option<thread::JoinHandle<()>>,
+}
+
+struct BusyGuard<'a>(&'a AtomicBool);
+impl<'a> BusyGuard<'a> {
+    fn acquire(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 fn mdns(host: &str, options: &Options, port: u16) -> io::Result<(ServiceDaemon, String)> {
@@ -254,20 +286,27 @@ impl Wireless {
             warnings.push("UDP discovery ports are in use".into());
         }
         let stop = Arc::new(AtomicBool::new(false));
+        let busy = Arc::new(AtomicBool::new(false));
         let active = Arc::new(Mutex::new(None));
         let (request, rx) = mpsc::channel();
         let (events, event_rx) = mpsc::channel();
         let stopped = stop.clone();
+        let in_flight = busy.clone();
         let socket = active.clone();
         let addresses = if options.bind.is_unspecified() {
-            if_addrs::get_if_addrs()
+            let mut ips: Vec<Ipv4Addr> = if_addrs::get_if_addrs()
                 .unwrap_or_default()
                 .iter()
                 .filter_map(|i| match i.ip() {
                     std::net::IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
                     _ => None,
                 })
-                .collect()
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            ips.retain(|ip| seen.insert(*ip));
+            // Prefer routable LAN addresses over link-local (169.254.x.x) APIPA addresses.
+            ips.sort_by_key(|ip| ip.is_link_local());
+            ips
         } else {
             vec![options.bind]
         };
@@ -279,7 +318,7 @@ impl Wireless {
                     format!("calibre wireless device client (on {host});{content_port},{port}");
                 thread::spawn(move || {
                     let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
-                    let mut packet = [0u8; 100];
+                    let mut packet = [0u8; 512];
                     while !stop.load(Ordering::Acquire) {
                         if let Ok((_, remote)) = s.recv_from(&mut packet) {
                             let _ = s.send_to(message.as_bytes(), remote);
@@ -321,6 +360,7 @@ impl Wireless {
                         if stopped.load(Ordering::Acquire) {
                             break;
                         }
+                        let _busy = BusyGuard::acquire(&in_flight);
                         match Peer::open(incoming, &options.library, &options.password) {
                             Ok(mut p) => {
                                 attempts.remove(&remote.ip());
@@ -361,6 +401,7 @@ impl Wireless {
                                 reply.send(Err(io::Error::other("No wireless reader connected")));
                             continue;
                         };
+                        let _busy = BusyGuard::acquire(&in_flight);
                         let mut eject = false;
                         let result = match operation {
                             Operation::Storage(tx) => p.storage().map(|space| {
@@ -450,6 +491,7 @@ impl Wireless {
                     && let Some(timeout_secs) = p.auto_disconnect_secs
                     && last_activity.elapsed() >= Duration::from_secs(timeout_secs)
                 {
+                    let _busy = BusyGuard::acquire(&in_flight);
                     p.eject();
                     if let Some(stream) = socket.lock().unwrap_or_else(|e| e.into_inner()).take() {
                         let _ = stream.shutdown(Shutdown::Both);
@@ -460,12 +502,13 @@ impl Wireless {
                     ));
                     heartbeat = Instant::now();
                 } else if heartbeat.elapsed() >= Duration::from_secs(5) {
-                    if let Some(p) = &mut peer
-                        && let Err(e) = p.keepalive()
-                    {
-                        socket.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        peer = None;
-                        report(Event::Disconnected(e.to_string()));
+                    if let Some(p) = &mut peer {
+                        let _busy = BusyGuard::acquire(&in_flight);
+                        if let Err(e) = p.keepalive() {
+                            socket.lock().unwrap_or_else(|e| e.into_inner()).take();
+                            peer = None;
+                            report(Event::Disconnected(e.to_string()));
+                        }
                     }
                     heartbeat = Instant::now();
                 }
@@ -483,6 +526,7 @@ impl Wireless {
             events: event_rx,
             connection: Connection(request),
             stop,
+            busy,
             active,
             daemon,
             worker: Some(worker),
@@ -492,7 +536,11 @@ impl Wireless {
 
 impl Drop for Wireless {
     fn drop(&mut self) {
-        let _ = self.connection.eject();
+        // Send a graceful eject only when the worker is idle (not blocked mid-frame
+        // on a stalled client), with a short cap so shutdown never stalls for 45s.
+        if !self.busy.load(Ordering::Acquire) {
+            let _ = self.connection.try_eject(Duration::from_millis(800));
+        }
         self.stop.store(true, Ordering::Release);
         if let Some(s) = self
             .active
@@ -557,5 +605,105 @@ mod tests {
         })
         .unwrap();
         assert_eq!(fallback, 42424);
+    }
+
+    #[test]
+    fn drop_does_not_stall_on_blocked_peer_and_gracefully_ejects_idle_peer() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        // 1. Stalled client mid-handshake (blocks Peer::open on 45s read timeout):
+        //    Wireless::drop must abort promptly instead of waiting 45s.
+        let service = Wireless::start(
+            Options {
+                bind: Ipv4Addr::LOCALHOST,
+                port: 0,
+                password: String::new(),
+                library: LibraryIdentity::default(),
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut stalled = TcpStream::connect((Ipv4Addr::LOCALHOST, service.port)).unwrap();
+        stalled
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // Wait until the worker accepts and writes GET_INITIALIZATION_INFO (now blocked reading reply).
+        let mut first = [0u8; 1];
+        stalled.read_exact(&mut first).unwrap();
+        let started = Instant::now();
+        drop(service);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "Wireless::drop stalled for {:?}",
+            started.elapsed()
+        );
+        drop(stalled);
+
+        // 2. Idle connected client: Wireless::drop sends graceful NOOP {"ejecting": true}.
+        let service = Wireless::start(
+            Options {
+                bind: Ipv4Addr::LOCALHOST,
+                port: 0,
+                password: String::new(),
+                library: LibraryIdentity::default(),
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let port = service.port;
+        let client_handle = thread::spawn(move || {
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let read_frame = |r: &mut BufReader<TcpStream>| -> (u8, serde_json::Value) {
+                let mut prefix = Vec::new();
+                loop {
+                    let b = r.fill_buf().unwrap()[0];
+                    if b == b'[' {
+                        break;
+                    }
+                    prefix.push(b);
+                    r.consume(1);
+                }
+                let len: usize = std::str::from_utf8(&prefix).unwrap().parse().unwrap();
+                let mut buf = vec![0u8; len];
+                r.read_exact(&mut buf).unwrap();
+                serde_json::from_slice(&buf).unwrap()
+            };
+            let write_ok = |s: &mut TcpStream, body: serde_json::Value| {
+                let bytes = serde_json::to_vec(&(0u8, body)).unwrap();
+                write!(s, "{}", bytes.len()).unwrap();
+                s.write_all(&bytes).unwrap();
+                s.flush().unwrap();
+            };
+            assert_eq!(read_frame(&mut reader).0, 9);
+            write_ok(
+                reader.get_mut(),
+                serde_json::json!({
+                    "versionOK": true, "canStreamBooks": true, "canStreamMetadata": true,
+                    "canReceiveBookBinary": true, "canDeleteMultipleBooks": true,
+                    "maxBookContentPacketLen": 4096, "deviceName": "Idle", "acceptedExtensions": ["epub"]
+                }),
+            );
+            assert_eq!(read_frame(&mut reader).0, 3);
+            write_ok(reader.get_mut(), serde_json::json!({"device_info": {}}));
+            assert_eq!(read_frame(&mut reader).0, 1);
+            write_ok(reader.get_mut(), serde_json::json!({}));
+            assert_eq!(read_frame(&mut reader).0, 6);
+            write_ok(reader.get_mut(), serde_json::json!({"count": 0}));
+            // Wait for graceful eject NOOP when Wireless drops.
+            let (op, body) = read_frame(&mut reader);
+            assert_eq!(op, 12);
+            assert_eq!(body["ejecting"], true);
+            write_ok(reader.get_mut(), serde_json::json!({}));
+        });
+        assert!(matches!(
+            service.events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::Connected { .. })
+        ));
+        drop(service);
+        client_handle.join().unwrap();
     }
 }

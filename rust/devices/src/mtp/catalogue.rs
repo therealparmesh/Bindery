@@ -60,10 +60,15 @@ pub(super) fn order_storages<T>(rows: &mut [T], info: impl Fn(&T) -> &StorageInf
         )
     };
     let is_preferred = |s: &StorageInfo| (!any_writable || s.is_writable) && !is_removable(s);
-    if rows.first().is_some_and(|r| !is_preferred(info(r)))
-        && let Some(index) = rows.iter().position(|r| is_preferred(info(r)))
-    {
-        rows.swap(0, index);
+    if rows.first().is_some_and(|r| !is_preferred(info(r))) {
+        if let Some(index) = rows.iter().position(|r| is_preferred(info(r))) {
+            rows.swap(0, index);
+        } else if any_writable
+            && rows.first().is_some_and(|r| !info(r).is_writable)
+            && let Some(index) = rows.iter().position(|r| info(r).is_writable)
+        {
+            rows.swap(0, index);
+        }
     }
 }
 fn stamp_identity(info: &mut Value, device: &DeviceInfo, storage: &StorageInfo) {
@@ -550,6 +555,18 @@ mod tests {
         let mut volumes = [card, main, card2];
         order_storages(&mut volumes, |v| v);
         assert_eq!(volumes.map(|v| v.id.0), [10, 5, 1]);
+
+        let mut ro_fixed = StorageInfo::default();
+        ro_fixed.id = StorageId(1);
+        ro_fixed.storage_type = StorageType::FixedRom;
+        ro_fixed.is_writable = false;
+        let mut rw_card = StorageInfo::default();
+        rw_card.id = StorageId(2);
+        rw_card.storage_type = StorageType::RemovableRam;
+        rw_card.is_writable = true;
+        let mut mixed = [ro_fixed, rw_card];
+        order_storages(&mut mixed, |v| v);
+        assert_eq!(mixed.map(|v| v.id.0), [2, 1]);
     }
 
     #[test]

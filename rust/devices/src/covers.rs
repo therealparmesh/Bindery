@@ -8,15 +8,23 @@ pub(crate) struct Thumbnail {
     pub jpeg: Vec<u8>,
 }
 
-pub(crate) fn resized_image(
+pub(crate) fn fit_image(
     book: &Path,
-    width: Option<u32>,
-    height: u32,
+    max_width: u32,
+    max_height: u32,
 ) -> io::Result<Option<DynamicImage>> {
     let Some(dir) = book.parent() else {
         return Ok(None);
     };
-    resized_from_dir(dir, width, height)
+    let max_width = max_width.clamp(1, 2048);
+    let max_height = max_height.clamp(1, 2048);
+    Ok(open_cover(dir)?.map(|img| {
+        if img.width() > max_width || img.height() > max_height {
+            img.resize(max_width, max_height, FilterType::Lanczos3)
+        } else {
+            img
+        }
+    }))
 }
 
 pub(crate) fn thumbnail(
@@ -31,11 +39,7 @@ pub(crate) fn thumbnail(
     thumbnail_from_dir(dir, width, height, quality)
 }
 
-fn resized_from_dir(
-    dir: &Path,
-    width: Option<u32>,
-    height: u32,
-) -> io::Result<Option<DynamicImage>> {
+fn open_cover(dir: &Path) -> io::Result<Option<DynamicImage>> {
     let cover = dir.join("cover.jpg");
     let attr = match fs::symlink_metadata(&cover) {
         Ok(v) => v,
@@ -45,11 +49,11 @@ fn resized_from_dir(
     if !attr.file_type().is_file() {
         return Ok(None);
     }
-    let img = ImageReader::open(cover)?
+    ImageReader::open(cover)?
         .with_guessed_format()?
         .decode()
-        .map_err(io::Error::other)?;
-    Ok(Some(resize_image(img, width, height)))
+        .map(Some)
+        .map_err(io::Error::other)
 }
 
 fn thumbnail_from_dir(
@@ -58,8 +62,8 @@ fn thumbnail_from_dir(
     height: u32,
     quality: u8,
 ) -> io::Result<Option<Thumbnail>> {
-    resized_from_dir(dir, width, height)?
-        .map(|img| encode_jpeg(img, quality))
+    open_cover(dir)?
+        .map(|img| encode_thumbnail(img, width, height, quality))
         .transpose()
 }
 

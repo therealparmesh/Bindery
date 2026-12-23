@@ -337,6 +337,14 @@ pub(crate) fn apply_device_plugboard(
     Ok(output)
 }
 
+struct LibraryBookBase {
+    directory: String,
+    metadata: Value,
+    plugboards: Value,
+    stored: bindery_catalogue::template::Stored,
+    template_fields: serde_json::Map<String, Value>,
+}
+
 impl TransferBook {
     pub(crate) fn template_metadata(&self) -> std::borrow::Cow<'_, Value> {
         if self.template_fields.is_empty() {
@@ -360,11 +368,8 @@ impl TransferBook {
     /// DeviceManager writes the library's current metadata into a disposable
     /// book before invoking any transport. The library format itself stays intact.
     pub(crate) fn prepared_for(&self, device: &str) -> io::Result<PreparedBook> {
-        self.prepared_for_format(device, &self.format)
-    }
-    fn prepared_for_format(&self, device: &str, format: &str) -> io::Result<PreparedBook> {
         let cover_path = self.file.with_file_name("cover.jpg");
-        self.prepared_for_format_with_cover(device, format, &cover_path)
+        self.prepared_for_format_with_cover(device, &self.format, &cover_path)
     }
     fn prepared_for_format_with_cover(
         &self,
@@ -499,16 +504,10 @@ impl TransferBook {
         Ok(book)
     }
 
-    /// Load library metadata for a metadata-only wireless sync even when the book
-    /// has no local format accepted by the reader.
-    pub fn from_wireless_metadata(root: &Path, id: i64) -> io::Result<Self> {
-        let root = root.canonicalize()?;
-        let mut db = open_sqlite(&root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(db_error)?;
-        let db = db.transaction().map_err(db_error)?;
-        let (directory, mut m) = read_library_book_metadata(&db, id)?
+    fn load_library_base(db: &Connection, root: &Path, id: i64) -> io::Result<LibraryBookBase> {
+        let (directory, mut metadata) = read_library_book_metadata(db, id)?
             .ok_or_else(|| io::Error::other(rusqlite::Error::QueryReturnedNoRows))?;
-        if let Some(obj) = m.as_object_mut() {
+        if let Some(obj) = metadata.as_object_mut() {
             for (k, v) in [
                 ("db_id", Value::Null),
                 ("book_producer", Value::Null),
@@ -523,17 +522,35 @@ impl TransferBook {
                 obj.insert(k.into(), v);
             }
         }
-        let plugboards = bindery_catalogue::plugboard::read(&db).map_err(io::Error::other)?;
+        let plugboards = bindery_catalogue::plugboard::read(db).map_err(io::Error::other)?;
+        let stored = bindery_catalogue::template::Stored::read(db).map_err(io::Error::other)?;
         let template_fields =
-            bindery_catalogue::custom::device_fields(&root, Some(id)).map_err(io::Error::other)?;
-        m["user_metadata"] = Value::Object(template_fields.clone());
-        let book_dir = verify_no_symlinks_within(&root, &root.join(&directory))?;
+            bindery_catalogue::custom::device_fields(root, Some(id)).map_err(io::Error::other)?;
+        Ok(LibraryBookBase {
+            directory,
+            metadata,
+            plugboards,
+            stored,
+            template_fields,
+        })
+    }
+
+    /// Load library metadata for a metadata-only wireless sync even when the book
+    /// has no local format accepted by the reader.
+    pub fn from_wireless_metadata(root: &Path, id: i64) -> io::Result<Self> {
+        let root = root.canonicalize()?;
+        let mut db = open_sqlite(&root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(db_error)?;
+        let db = db.transaction().map_err(db_error)?;
+        let mut base = Self::load_library_base(&db, &root, id)?;
+        base.metadata["user_metadata"] = Value::Object(base.template_fields.clone());
+        let book_dir = verify_no_symlinks_within(&root, &root.join(&base.directory))?;
         Ok(Self {
             file: book_dir.join("metadata.opf"),
-            plugboards,
-            stored: bindery_catalogue::template::Stored::read(&db).map_err(io::Error::other)?,
-            template_fields,
-            metadata: m,
+            plugboards: base.plugboards,
+            stored: base.stored,
+            template_fields: base.template_fields,
+            metadata: base.metadata,
             format: String::new(),
         })
     }
@@ -552,23 +569,7 @@ impl TransferBook {
         let mut db = open_sqlite(&root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(db_error)?;
         let db = db.transaction().map_err(db_error)?;
-        let (directory, mut m) = read_library_book_metadata(&db, id)?
-            .ok_or_else(|| io::Error::other(rusqlite::Error::QueryReturnedNoRows))?;
-        if let Some(obj) = m.as_object_mut() {
-            for (k, v) in [
-                ("db_id", Value::Null),
-                ("book_producer", Value::Null),
-                ("publication_type", Value::Null),
-                ("rights", Value::Null),
-                ("thumbnail", Value::Null),
-                ("cover", Value::Null),
-                ("user_metadata", json!({})),
-                ("user_categories", json!({})),
-                ("link_maps", json!({})),
-            ] {
-                obj.insert(k.into(), v);
-            }
-        }
+        let mut base = Self::load_library_base(&db, &root, id)?;
         let query = |sql: &str| -> io::Result<Vec<String>> {
             let mut stmt = db.prepare(sql).map_err(db_error)?;
             stmt.query_map([id], |r| r.get(0))
@@ -576,7 +577,7 @@ impl TransferBook {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)
         };
-        crate::kindle::read_page_columns(&db, id, opts, &mut m)?;
+        crate::kindle::read_page_columns(&db, id, opts, &mut base.metadata)?;
         let formats = query("SELECT format FROM data WHERE book=?")?;
         let format = preferred_format(accepted, &formats)
             .ok_or_else(|| io::Error::other("No book format accepted by this reader"))?
@@ -590,28 +591,25 @@ impl TransferBook {
             .map_err(db_error)?;
         let file = bindery_catalogue::library::format_file(
             &root,
-            Path::new(&directory),
-            m["title"].as_str().unwrap_or("Unknown"),
+            Path::new(&base.directory),
+            base.metadata["title"].as_str().unwrap_or("Unknown"),
             &bindery_catalogue::library::Format {
                 name: format.clone(),
                 stem,
             },
         )?;
-        m["size"] = json!(file.metadata()?.len());
-        m["mime"] = json!(
+        base.metadata["size"] = json!(file.metadata()?.len());
+        base.metadata["mime"] = json!(
             mime_guess::from_path(&file)
                 .first_or_octet_stream()
                 .essence_str()
         );
-        let plugboards = bindery_catalogue::plugboard::read(&db).map_err(io::Error::other)?;
-        let template_fields =
-            bindery_catalogue::custom::device_fields(&root, Some(id)).map_err(io::Error::other)?;
         Ok(Self {
             file,
-            plugboards,
-            stored: bindery_catalogue::template::Stored::read(&db).map_err(io::Error::other)?,
-            template_fields,
-            metadata: m,
+            plugboards: base.plugboards,
+            stored: base.stored,
+            template_fields: base.template_fields,
+            metadata: base.metadata,
             format,
         })
     }
@@ -2312,6 +2310,53 @@ fn undo_transfer(error: io::Error, backup: Option<NamedTempFile>, target: &Path)
     error
 }
 
+/// Create the `NOOK/<subdir>` directory inside `root` without following any symlinks.
+/// Mirrors Calibre's `NOOK_COLOR.post_open_callback` fallback to `"NOOK"` when the
+/// subdirectory cannot be created inside an existing non-symlink `NOOK` directory.
+fn ensure_nook_color_dir<'a>(root: &Path, directory: &'a str) -> io::Result<&'a str> {
+    let Some(sub) = directory.strip_prefix("NOOK/") else {
+        return Ok(directory);
+    };
+    let nook = root.join("NOOK");
+    match fs::symlink_metadata(&nook) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Refusing to follow symlink on reader",
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_dir() => return Ok(directory),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if fs::create_dir(&nook).is_err() {
+                return Ok(directory);
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    let safe_nook = verify_no_symlinks_within(root, &nook)?;
+    let target = safe_nook.join(sub);
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Refusing to follow symlink on reader",
+        )),
+        Ok(meta) if meta.file_type().is_dir() => {
+            verify_no_symlinks_within(root, &target)?;
+            Ok(directory)
+        }
+        Ok(_) => Ok("NOOK"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(&target) {
+            Ok(()) => {
+                verify_no_symlinks_within(root, &target)?;
+                Ok(directory)
+            }
+            Err(_) => Ok("NOOK"),
+        },
+        Err(_) => Ok("NOOK"),
+    }
+}
+
 pub fn send_mounted(
     root: &Path,
     library: &Path,
@@ -2351,11 +2396,8 @@ pub fn send_mounted(
         && storage == Storage::Main
         && profile.usb_product >= 0x0b
         && directory.starts_with("NOOK/")
-        && !root.join(directory).is_dir()
-        && fs::create_dir_all(root.join(directory)).is_err()
-        && root.join("NOOK").is_dir()
     {
-        directory = "NOOK";
+        directory = ensure_nook_color_dir(&root, directory)?;
     }
     let destination = if directory.is_empty() {
         root.clone()
@@ -2399,7 +2441,7 @@ pub fn send_mounted(
         }
         out_book.prepared_for_format_with_cover(pb_dev, pb_format, &library_cover)?
     } else {
-        let pb_format = if profile.config == "KOBOTOUCH"
+        let pb_format = if profile.kobo()
             && book.format.eq_ignore_ascii_case("kepub")
             && !has_format_plugboard(
                 &book.plugboards,
@@ -2490,8 +2532,16 @@ pub fn send_mounted(
     let mut file = NamedTempFile::new_in(&dest)?;
     let mut source = File::open(&prepared.path)?;
     let size = source.metadata()?.len();
+    let target = root.join(rel);
     let backup = if replace {
-        root.join(rel).metadata()?.len()
+        let meta = fs::symlink_metadata(&target)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Refusing to overwrite a symlink on the reader",
+            ));
+        }
+        meta.len()
     } else {
         0
     };
@@ -2544,7 +2594,6 @@ pub fn send_mounted(
     serde_json::to_writer_pretty(&mut cache, &records)?;
     cache.flush()?;
     cache.as_file().sync_all()?;
-    let target = root.join(rel);
     let previous = match fs::symlink_metadata(&target) {
         Ok(_) if !replace => {
             return Err(io::Error::new(
@@ -3340,5 +3389,61 @@ mod driver_prefs_tests {
         assert_eq!(updated, 1);
         let books = folder_books(&dev).unwrap();
         assert_eq!(books[0].title, "Dune Revised");
+    }
+
+    #[test]
+    fn nook_color_directory_setup_blocks_symlinks_and_falls_back_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Library");
+        bindery_catalogue::create(&lib).unwrap();
+        let src = tmp.path().join("dune.epub");
+        fs::write(
+            &src,
+            include_bytes!("../../formats/tests/fixtures/harbour.epub"),
+        )
+        .unwrap();
+        let id = bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut nook = crate::DRIVERS
+            .iter()
+            .filter_map(|d| d.profile.as_ref())
+            .find(|p| p.config == "NOOK_COLOR")
+            .unwrap()
+            .clone();
+        nook.apply_usb_revision(0x000e, 0x0100);
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("Outside");
+            fs::create_dir_all(&outside).unwrap();
+            let dev = tmp.path().join("SymlinkNook");
+            fs::create_dir_all(&dev).unwrap();
+            std::os::unix::fs::symlink(&outside, dev.join("NOOK")).unwrap();
+            let err = send_mounted(&dev, &lib, id, &nook, Storage::Main).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+            assert!(
+                !outside.join("Books").exists(),
+                "must never create subdirectories inside a symlinked NOOK target"
+            );
+        }
+
+        // When NOOK is a real directory but NOOK/Books is occupied by a file,
+        // fall back cleanly to NOOK/.
+        let fallback_dev = tmp.path().join("FallbackNook");
+        fs::create_dir_all(fallback_dev.join("NOOK")).unwrap();
+        fs::write(fallback_dev.join("NOOK/Books"), b"file").unwrap();
+        let sent = send_mounted(&fallback_dev, &lib, id, &nook, Storage::Main).unwrap();
+        assert!(sent.path.starts_with("NOOK/"), "got {}", sent.path);
+        assert!(!sent.path.starts_with("NOOK/Books/"), "got {}", sent.path);
+        assert!(fallback_dev.join(&sent.path).is_file());
     }
 }

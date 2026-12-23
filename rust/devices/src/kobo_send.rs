@@ -305,7 +305,7 @@ pub(super) fn after_send(
         .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
         .map_err(io::Error::other)?;
     let fw = crate::kobo_catalogue::firmware(&main);
-    if crate::kobo_catalogue::check_database(ver, &fw, config, false).is_err() {
+    if ver < 53 || crate::kobo_catalogue::check_database(ver, &fw, config, false).is_err() {
         return Ok(());
     }
     let id = format!(
@@ -563,6 +563,23 @@ mod tests {
             )
             .unwrap();
         assert_eq!(size, 100, "unsupported dbversion must not be mutated");
+        conn.execute("UPDATE dbversion SET version=52", []).unwrap();
+        after_send(
+            &dev,
+            Path::new("Dune.epub"),
+            &profile,
+            Storage::Main,
+            999,
+            &config,
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row("SELECT ___FileSize FROM content", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            100,
+            "dbversion < 53 must not be mutated"
+        );
         conn.execute("UPDATE dbversion SET version=200", [])
             .unwrap();
         fs::write(dev.join(".kobo/version"), "N418,1.0,6.1.0,1,1,389").unwrap();

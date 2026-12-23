@@ -409,7 +409,7 @@ impl Reader {
         let settings = self.settings()?;
         let formats: Vec<String> =
             serde_json::from_value(settings["format_map"].clone()).map_err(io::Error::other)?;
-        if !formats.iter().any(|s| s.eq_ignore_ascii_case(&book.format)) {
+        if crate::preferred_format(&formats, std::slice::from_ref(&book.format)).is_none() {
             return Err(io::Error::other(
                 "The reader does not accept this library format",
             ));
@@ -612,29 +612,15 @@ impl Reader {
                 .await
                 .map_err(io::Error::other)?;
             // Prune now-empty parent subdirectories created by send templates,
-            // stopping before storage roots and top-level device folders.
-            let protected_roots = [
-                "documents",
-                "kindle",
-                "books",
-                "nook",
-                "document",
-                "ebooks",
-                "my books",
-                ".notebooks",
-                "system",
-                "amazon-cover-bug",
-            ];
+            // stopping before storage roots, device/system folders, and configured destinations.
+            let settings = self.settings().unwrap_or(serde_json::Value::Null);
             for depth in (0..folders.len()).rev() {
-                let (folder_id, ref folder_name) = folders[depth];
-                if depth == 0
-                    && protected_roots
-                        .iter()
-                        .any(|r| folder_name.eq_ignore_ascii_case(r))
-                {
+                if is_protected_folder(&folders[..=depth], &settings) {
                     break;
                 }
-                let Ok(children) = storage.list_objects(Some(ObjectHandle(folder_id))).await else {
+                let folder_id = folders[depth].0;
+                let Ok(children) = complete_listing(&storage, Some(ObjectHandle(folder_id))).await
+                else {
                     break;
                 };
                 if !children.is_empty() {
@@ -763,6 +749,67 @@ impl Reader {
             (info.parent != ObjectHandle::ROOT).then_some(info.parent),
         ))
     }
+}
+
+fn is_protected_folder(path: &[(u64, String)], settings: &serde_json::Value) -> bool {
+    const PROTECTED_ROOTS: &[&str] = &[
+        "documents",
+        "document",
+        "kindle",
+        "books",
+        "ebooks",
+        "nook",
+        "android",
+        "sdcard",
+        "calibre_companion",
+        "wordplayer",
+        ".notebooks",
+        ".tolino",
+        "system",
+        "amazon-cover-bug",
+        ".bindery-cover-index",
+    ];
+    const PROTECTED_PATHS: &[&str] = &["NOOK/My Books", "NOOK/My Files"];
+
+    if path.is_empty() {
+        return true;
+    }
+    if path.len() == 1
+        && PROTECTED_ROOTS
+            .iter()
+            .any(|r| path[0].1.eq_ignore_ascii_case(r))
+    {
+        return true;
+    }
+    let current: Vec<String> = path
+        .iter()
+        .map(|(_, name)| name.to_ascii_lowercase())
+        .collect();
+    let is_prefix_of = |configured: &str| {
+        let parts: Vec<String> = configured
+            .replace('\\', "/")
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        parts.len() >= current.len() && parts[..current.len()] == current
+    };
+    if DEFAULT_PATHS.iter().any(|p| is_prefix_of(p))
+        || PROTECTED_PATHS.iter().any(|p| is_prefix_of(p))
+    {
+        return true;
+    }
+    if settings["send_to"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().filter_map(|v| v.as_str()).any(&is_prefix_of))
+    {
+        return true;
+    }
+    settings["rules"].as_array().is_some_and(|arr| {
+        arr.iter()
+            .filter_map(|r| r.get(1).and_then(|v| v.as_str()))
+            .any(is_prefix_of)
+    })
 }
 
 #[cfg(test)]
@@ -1521,5 +1568,131 @@ mod tests {
         reader
             .download(vol, &entry, Path::new("bare-book.txt"))
             .unwrap();
+    }
+
+    #[test]
+    fn remove_prunes_empty_template_dirs_without_deleting_protected_or_unreadable_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let nook_author = dir.path().join("NOOK/My Books/Author");
+        std::fs::create_dir_all(&nook_author).unwrap();
+        std::fs::write(nook_author.join("Book.epub"), b"book").unwrap();
+
+        let partial = dir.path().join("Books/Partial");
+        std::fs::create_dir_all(&partial).unwrap();
+        std::fs::write(partial.join("Visible.epub"), b"visible").unwrap();
+        std::fs::write(partial.join("Unreadable.epub"), b"hidden").unwrap();
+
+        let scribe = dir.path().join(".notebooks/uuid123");
+        std::fs::create_dir_all(&scribe).unwrap();
+        std::fs::write(scribe.join("nbk"), b"notebook").unwrap();
+
+        let device = block_on(MtpDevice::builder().open_virtual(VirtualDeviceConfig {
+            storages: vec![VirtualStorageConfig {
+                description: "Reader".into(),
+                capacity: 10_000_000,
+                backing_dir: dir.path().to_owned(),
+                read_only: false,
+            }],
+            undescribable_objects: vec!["Books/Partial/Unreadable.epub".into()],
+            event_poll_interval: std::time::Duration::ZERO,
+            watch_backing_dirs: false,
+            ..Default::default()
+        }))
+        .unwrap();
+        let dev = Reader {
+            device,
+            vendor: 0x2080,
+            product: 0x000f,
+            catalogue: Default::default(),
+            cover_warning: None,
+        };
+        let vol = dev.volumes().unwrap()[0].id;
+
+        // 1. Removing the last book under NOOK/My Books/Author prunes Author but keeps NOOK/My Books.
+        let nook = dev
+            .list(vol, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "NOOK")
+            .unwrap();
+        let my_books = dev
+            .list(vol, Some(nook.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "My Books")
+            .unwrap();
+        let author = dev
+            .list(vol, Some(my_books.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Author")
+            .unwrap();
+        let book = dev
+            .list(vol, Some(author.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Book.epub")
+            .unwrap();
+        let _ = dev.remove(
+            vol,
+            &[
+                (nook.id, "NOOK".into()),
+                (my_books.id, "My Books".into()),
+                (author.id, "Author".into()),
+            ],
+            &book,
+        );
+        assert!(!nook_author.exists());
+        assert!(dir.path().join("NOOK/My Books").is_dir());
+
+        // 2. Removing the only visible book in Books/Partial must NOT prune Partial because an unreadable sibling exists.
+        let books_dir = dev
+            .list(vol, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Books")
+            .unwrap();
+        let partial_dir = dev
+            .list(vol, Some(books_dir.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Partial")
+            .unwrap();
+        let visible = dev
+            .list(vol, Some(partial_dir.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Visible.epub")
+            .unwrap();
+        let _ = dev.remove(
+            vol,
+            &[
+                (books_dir.id, "Books".into()),
+                (partial_dir.id, "Partial".into()),
+            ],
+            &visible,
+        );
+        assert!(partial.is_dir());
+        assert!(partial.join("Unreadable.epub").is_file());
+
+        // 3. Protected folder check keeps .notebooks intact while allowing empty notebook subdir pruning.
+        let settings = serde_json::json!({"send_to": ["Custom/Sub"]});
+        assert!(is_protected_folder(&[(1, ".notebooks".into())], &settings));
+        assert!(!is_protected_folder(
+            &[(1, ".notebooks".into()), (2, "uuid123".into())],
+            &settings
+        ));
+        assert!(is_protected_folder(
+            &[(1, "Custom".into()), (2, "Sub".into())],
+            &settings
+        ));
+        assert!(!is_protected_folder(
+            &[
+                (1, "Custom".into()),
+                (2, "Sub".into()),
+                (3, "Author".into())
+            ],
+            &settings
+        ));
     }
 }

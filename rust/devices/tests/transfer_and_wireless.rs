@@ -3284,3 +3284,203 @@ fn wireless_on_connect_zero_count_and_resolve_new_books_update_device_collection
     assert!(books2["sideload.epub"].contains(&"AllBooks".to_string()));
     assert!(!books2["sideload.epub"].contains(&"StaleSide".to_string()));
 }
+
+#[test]
+fn wireless_metadata_only_bind_pref_and_xteink_nested_dir_casing() {
+    let child = "BINDERY_TRANSFER_REGRESSION_AUDIT_CHILD";
+    if std::env::var_os(child).is_none() {
+        let cfg = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wireless_metadata_only_bind_pref_and_xteink_nested_dir_casing",
+                "--nocapture",
+            ])
+            .env(child, "1")
+            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    bindery_catalogue::custom::create(&lib, "shelf", "Shelf", "text", false, json!({})).unwrap();
+
+    // 1. TransferBook::from_wireless_metadata works when no local format is present on disk.
+    let id = add_txt_book(
+        &lib,
+        dir.path(),
+        "book.txt",
+        "body",
+        BTreeMap::from([
+            ("title".into(), "Metadata Only".into()),
+            ("authors".into(), "Ada".into()),
+            ("#shelf".into(), "Reading".into()),
+        ]),
+    );
+    let meta = bindery_catalogue::metadata(&lib, id).unwrap();
+    let book_dir = lib.join(meta["path"].as_str().unwrap());
+    for entry in fs::read_dir(&book_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|s| s.to_str()) == Some("txt") {
+            fs::remove_file(p).unwrap();
+        }
+    }
+    assert!(TransferBook::from_wireless_library(&lib, id, &["epub".into()]).is_err());
+    let meta_only = TransferBook::from_wireless_metadata(&lib, id).unwrap();
+    assert_eq!(meta_only.metadata["title"], "Metadata Only");
+    assert_eq!(meta_only.metadata["uuid"], meta["uuid"]);
+    assert_eq!(
+        meta_only.metadata["user_metadata"]["#shelf"]["#value#"],
+        "Reading"
+    );
+    assert!(meta_only.format.is_empty());
+
+    // 2. wireless::preferences::save_connection normalizes "0.0.0.0" to "" on disk.
+    wireless::preferences::save_connection("secret", "9090", "0.0.0.0", false).unwrap();
+    let saved: Value =
+        serde_json::from_slice(&fs::read(cfg.join(wireless::preferences::FILE)).unwrap()).unwrap();
+    assert_eq!(saved["extra_customization"][11], "");
+
+    // 3. XTEINK nested directory check resolves FAT32 casing and rejects missing nested dirs.
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_files = files.clone();
+    let server_stop = stop.clone();
+    listener.set_nonblocking(true).unwrap();
+    let handle = thread::spawn(move || {
+        while !server_stop.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let parts: Vec<&str> = request_line.split_whitespace().collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let method = parts[0];
+            let target = parts[1];
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line == "\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            let respond = |s: &mut TcpStream, status: &str, payload: &[u8]| {
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = s.write_all(header.as_bytes());
+                let _ = s.write_all(payload);
+                let _ = s.flush();
+            };
+            if method == "GET" && target == "/status" {
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    br#"{"type":"x4","isOk":true,"id":"MOCK-X4-NESTED"}"#,
+                );
+            } else if method == "GET" && target.starts_with("/list") {
+                let dir_param = target
+                    .split_once("dir=")
+                    .map(|(_, d)| {
+                        percent_encoding::percent_decode_str(d)
+                            .decode_utf8_lossy()
+                            .into_owned()
+                    })
+                    .unwrap_or_else(|| "/".into());
+                let dir_norm = dir_param.trim_end_matches('/');
+                let list = if dir_norm.is_empty() {
+                    vec![json!({"name": "Books", "type": "dir"})]
+                } else if dir_norm.eq_ignore_ascii_case("/Books") {
+                    vec![json!({"name": "SciFi", "type": "dir"})]
+                } else if dir_norm.eq_ignore_ascii_case("/Books/SciFi") {
+                    server_files
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            k.strip_prefix("/Books/SciFi/")
+                                .map(|name| json!({"name": name, "type": "file", "size": v.len()}))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                respond(&mut stream, "200 OK", &serde_json::to_vec(&list).unwrap());
+            } else if method == "POST" && target == "/edit" {
+                let text = String::from_utf8_lossy(&body);
+                let fname_start = text.find("filename=\"").unwrap() + 10;
+                let fname_end = text[fname_start..].find('"').unwrap() + fname_start;
+                let remote_path = text[fname_start..fname_end].to_owned();
+                let data_start = text.find("\r\n\r\n").unwrap() + 4;
+                let data_end = text.rfind("\r\n--").unwrap();
+                server_files
+                    .lock()
+                    .unwrap()
+                    .insert(remote_path, body[data_start..data_end].to_vec());
+                respond(&mut stream, "200 OK", b"OK");
+            } else if method == "GET" {
+                let decoded = percent_encoding::percent_decode_str(target)
+                    .decode_utf8_lossy()
+                    .into_owned();
+                if let Some(data) = server_files.lock().unwrap().get(&decoded).cloned() {
+                    respond(&mut stream, "200 OK", &data);
+                } else {
+                    respond(&mut stream, "404 Not Found", b"");
+                }
+            }
+        }
+    });
+
+    let session = xteink::Session::open(&format!("http://{addr}")).unwrap();
+    let src = dir.path().join("dune.txt");
+    fs::write(&src, "Nested X4 prose").unwrap();
+    let book = TransferBook {
+        file: src,
+        metadata: json!({"title": "Dune", "authors": ["Frank"], "uuid": "uuid-nested"}),
+        format: "txt".into(),
+        plugboards: Value::Null,
+        stored: Default::default(),
+        template_fields: Default::default(),
+    };
+    assert!(session.send("/Books/Missing", &book).is_err());
+    let uploaded = session.send("/books/scifi", &book).unwrap();
+    assert_eq!(uploaded, "/Books/SciFi/Dune - Frank.txt");
+    assert_eq!(
+        files
+            .lock()
+            .unwrap()
+            .get("/Books/SciFi/Dune - Frank.txt")
+            .map(Vec::as_slice),
+        Some(&b"Nested X4 prose"[..])
+    );
+
+    stop.store(true, Ordering::Release);
+    handle.join().unwrap();
+}

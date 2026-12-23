@@ -410,7 +410,7 @@ impl Reader {
         cached: Option<&Value>,
     ) -> io::Result<(String, u64)> {
         self.upload_checked(directory, name, source, incoming, cached)
-            .map(|(name, size, _)| (name, size))
+            .map(|(_, name, size, _)| (name, size))
     }
 
     pub(super) fn upload_checked(
@@ -420,7 +420,7 @@ impl Reader {
         source: &Path,
         incoming: Option<&str>,
         cached: Option<&Value>,
-    ) -> io::Result<(String, u64, String)> {
+    ) -> io::Result<(String, String, u64, String)> {
         let dir = folder_path(directory)?;
         if !valid_name(name) || name.contains('"') {
             return Err(io::Error::other("Invalid destination filename."));
@@ -430,22 +430,20 @@ impl Reader {
         if size == 0 {
             return Err(io::Error::other("The library file is empty."));
         }
-        if dir != "/" {
+        let dir = if dir == "/" {
+            dir
+        } else {
             let mut cur = String::from("/");
             for part in dir[1..].split('/') {
-                if !self
-                    .lookup(&cur, part)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|e| e.folder)
-                {
+                let Some(found) = self.lookup(&cur, part)?.filter(|e| e.folder) else {
                     return Err(io::Error::other(format!(
                         "Destination folder does not exist on the reader: {dir}"
                     )));
-                }
-                cur = join(&cur, part);
+                };
+                cur = join(&cur, &found.name);
             }
-        }
+            cur
+        };
         let path = join(&dir, name);
         let existing = self.lookup(&dir, name)?;
         let mut appended = if let Some(ref existing) = existing {
@@ -501,7 +499,7 @@ impl Reader {
             return Err(io::Error::other("The book size changed during transfer."));
         }
         let digest: [u8; 32] = digest.finalize().into();
-        let verified = |name| (name, size, super::hex(&digest));
+        let verified = |name| (dir.clone(), name, size, super::hex(&digest));
         if original == Some(digest) && existing.as_ref().is_some_and(|e| e.name == name) {
             return Ok(verified(name.to_owned()));
         }

@@ -90,7 +90,7 @@ pub(crate) fn plan(
         actual.push(DeviceBook::from_metadata(meta)?);
     }
     let refresh_covers = incoming.is_none() && settings["extra_customization"][2] == true;
-    let db = if rules.auto {
+    let db = if rules.auto || incoming.is_some() {
         library
             .map(|p| {
                 crate::folder::open_sqlite(
@@ -163,8 +163,9 @@ pub(crate) fn plan(
         {
             m = meta.clone();
             refresh = true;
-        } else if let (Some(db), Some(lib), Some(uuid)) =
-            (&db, library, old["uuid"].as_str().filter(|s| !s.is_empty()))
+        } else if rules.auto
+            && let (Some(db), Some(lib), Some(uuid)) =
+                (&db, library, old["uuid"].as_str().filter(|s| !s.is_empty()))
         {
             use rusqlite::OptionalExtension;
             let id = db

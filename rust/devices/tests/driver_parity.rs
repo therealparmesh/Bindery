@@ -1218,6 +1218,8 @@ fn mtp_usb_detection_avoids_camera_false_positives_and_eject_validates_path() {
         0x1234,
         &[(0xFF, 0xFF, 0x00, Some("Android MTP Interface"))]
     ));
+    // Apple devices (0x05ac) are excluded even when exposing Still Image / MTP interfaces
+    assert!(!is_mtp_usb_device(0x05ac, &[(6, 1, 1, Some("MTP"))]));
     // Known MTP e-reader vendors with (6, 1, 1) -> true
     assert!(is_mtp_usb_device(0x1949, &[(6, 1, 1, None)]));
     assert!(is_mtp_usb_device(0x2080, &[(6, 1, 1, None)]));
@@ -2791,6 +2793,191 @@ fn every_mounted_format_is_discoverable_in_each_upload_directory() {
             }
             eprintln!("Checked {count} file paths");
             assert!(failures.is_empty(), "{}", failures.join("\n"));
+        },
+    );
+}
+
+#[test]
+fn kobo_pre_import_cover_cleanup_short_hex_composite_shelves_and_sony_manual_plugboard() {
+    run_in_isolated_config(
+        "kobo_pre_import_cover_cleanup_short_hex_composite_shelves_and_sony_manual_plugboard",
+        "BINDERY_REGRESSION_AUDIT_CHILD",
+        |cfg| {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = dir.path().join("Library");
+            bindery_catalogue::create(&lib).unwrap();
+            bindery_catalogue::custom::create(
+                &lib,
+                "myshelves",
+                "My Shelves",
+                "composite",
+                true,
+                json!({"composite_template": "Alpha, Beta"}),
+            )
+            .unwrap();
+
+            let src = dir.path().join("sample.epub");
+            create_minimal_epub(&src, "p { color: black; }");
+            let id = bindery_catalogue::add(
+                &lib,
+                &src,
+                &bindery_catalogue::Import {
+                    title: "Audit Novel".into(),
+                    authors: vec!["Ada North".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            // Wide blue cover so letterbox_fs_covers_color="#f00" fills top/bottom bars with pure red.
+            let cover_img = RgbImage::from_pixel(400, 100, Rgb([20, 40, 220]));
+            let mut cover_bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(cover_img)
+                .write_to(&mut cover_bytes, ImageFormat::Jpeg)
+                .unwrap();
+            bindery_catalogue::edit(
+                &lib,
+                id,
+                &BTreeMap::new(),
+                Some(Some(cover_bytes.get_ref())),
+            )
+            .unwrap();
+
+            // 1. Kobo 3-digit hex letterbox color (#f00 -> red) + pre-import cover cleanup on remove_mounted.
+            let kobo = dir.path().join("Kobo");
+            let kobo_db = create_kobo_db(&kobo, true);
+            fs::write(
+                cfg.join("global.py.json"),
+                serde_json::to_vec(&json!({"manage_device_metadata": "manual"})).unwrap(),
+            )
+            .unwrap();
+            fs::write(
+                cfg.join("device_drivers_KOBOTOUCH.py.json"),
+                serde_json::to_vec(&json!({
+                    "upload_covers": true,
+                    "upload_grayscale": false,
+                    "png_covers": true,
+                    "keep_cover_aspect": true,
+                    "letterbox_fs_covers": true,
+                    "letterbox_fs_covers_color": "#f00",
+                    "kepubify": false,
+                    "manage_collections": true,
+                    "use_collections_columns": true,
+                    "collections_columns": "#myshelves",
+                    "create_collections": true
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let kobo_prof = kobo_profile(0x4236);
+            let sent_kobo =
+                folder::send_mounted(&kobo, &lib, id, &kobo_prof, folder::Storage::Main).unwrap();
+            let mut kobo_covers = Vec::new();
+            let mut stack = vec![kobo.join(".kobo-images")];
+            while let Some(d) = stack.pop() {
+                if !d.is_dir() {
+                    continue;
+                }
+                for entry in fs::read_dir(d).unwrap() {
+                    let p = entry.unwrap().path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        kobo_covers.push(p);
+                    }
+                }
+            }
+            let full_cover = kobo_covers
+                .iter()
+                .find(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .ends_with("N3_FULL.parsed")
+                })
+                .expect("N3_FULL.parsed cover uploaded");
+            let decoded = image::load_from_memory(&fs::read(full_cover).unwrap())
+                .unwrap()
+                .to_rgb8();
+            let top_px = decoded.get_pixel(10, 10);
+            assert!(
+                top_px[0] > 230 && top_px[1] < 25 && top_px[2] < 25,
+                "expected red letterbox from #f00, got {top_px:?}"
+            );
+
+            // Composite multi-value custom column splits into two distinct Kobo shelves
+            // both on send_mounted (pre-import) and on sync_all (post-import).
+            let read_shelves = |db_path: &Path| -> Vec<String> {
+                let conn = Connection::open(db_path).unwrap();
+                let mut stmt = conn
+                    .prepare("SELECT ShelfName FROM ShelfContent WHERE _IsDeleted = 'false' ORDER BY ShelfName")
+                    .unwrap();
+                stmt.query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap()
+            };
+            assert_eq!(read_shelves(&kobo_db), vec!["Alpha", "Beta"]);
+            fs::write(
+                cfg.join("global.py.json"),
+                serde_json::to_vec(&json!({"manage_device_metadata": "on_connect"})).unwrap(),
+            )
+            .unwrap();
+            {
+                let conn = Connection::open(&kobo_db).unwrap();
+                conn.execute("DELETE FROM ShelfContent", []).unwrap();
+                let cid = format!("file:///mnt/onboard/{}", sent_kobo.path);
+                conn.execute(
+                    "INSERT INTO content (ContentID, BookID, Title, Attribution) VALUES (?, NULL, 'Audit Novel', 'Ada North')",
+                    [&cid],
+                )
+                .unwrap();
+            }
+            let shelf_changes =
+                kobo_shelves::sync_all(&kobo, &lib, std::slice::from_ref(&sent_kobo)).unwrap();
+            assert!(shelf_changes >= 2);
+            assert_eq!(read_shelves(&kobo_db), vec!["Alpha", "Beta"]);
+            {
+                let conn = Connection::open(&kobo_db).unwrap();
+                // Remove row from KoboReader.sqlite to simulate pre-import state before removal.
+                conn.execute("DELETE FROM content", []).unwrap();
+            }
+            folder::remove_mounted(&kobo, Some(&kobo_prof), folder::Storage::Main, &sent_kobo)
+                .unwrap();
+            assert!(
+                kobo_covers.iter().all(|p| !p.exists()),
+                "pre-import Kobo covers must be cleaned up on remove_mounted"
+            );
+
+            // 2. Sony PRST1 send_mounted in manual mode still applies device_db plugboard.
+            let sony = dir.path().join("SonyManual");
+            let sony_db = create_prst1_db(&sony);
+            fs::write(
+                cfg.join("global.py.json"),
+                serde_json::to_vec(&json!({"manage_device_metadata": "manual"})).unwrap(),
+            )
+            .unwrap();
+            Connection::open(lib.join("metadata.db"))
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO preferences(key,val) VALUES('plugboards',?)",
+                    [
+                        json!({"device_db": {"PRST1": [["ManualPB: {title}", "title"]]}})
+                            .to_string(),
+                    ],
+                )
+                .unwrap();
+            let sony_prof = DRIVERS
+                .iter()
+                .filter_map(|d| d.profile.as_ref())
+                .find(|p| p.config == "PRST1")
+                .unwrap();
+            folder::send_mounted(&sony, &lib, id, sony_prof, folder::Storage::Main).unwrap();
+            let title: String = Connection::open(&sony_db)
+                .unwrap()
+                .query_row("SELECT title FROM books", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(title, "ManualPB: Audit Novel");
         },
     );
 }

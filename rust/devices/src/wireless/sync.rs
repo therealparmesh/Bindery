@@ -85,128 +85,136 @@ impl Peer {
             now,
         )
         .map_err(io::Error::other)?;
-        for (index, (item, decision)) in inventory.iter_mut().zip(decisions).enumerate() {
-            let Some(id) = decision.id else { continue };
-            changed |= decision.changed;
-            if self.sync.read()
-                && self.sync.options["setTempMarkWhenReadInfoSynced"] == true
-                && decision.warnings.is_empty()
-            {
-                if !self.sync.initialized_marks {
-                    marks_changed = true;
-                    self.sync.initialized_marks = true;
+        let post_db = || -> io::Result<Option<String>> {
+            for (index, (item, decision)) in inventory.iter_mut().zip(decisions).enumerate() {
+                let Some(id) = decision.id else { continue };
+                changed |= decision.changed;
+                if self.sync.read()
+                    && self.sync.options["setTempMarkWhenReadInfoSynced"] == true
+                    && decision.warnings.is_empty()
+                {
+                    if !self.sync.initialized_marks {
+                        marks_changed = true;
+                        self.sync.initialized_marks = true;
+                    }
+                    if decision.marked && self.sync.marks.insert(id) {
+                        marks_changed = true;
+                    }
                 }
-                if decision.marked && self.sync.marks.insert(id) {
-                    marks_changed = true;
+                for msg in decision.warnings {
+                    if self.sync.seen_warnings.insert(msg.clone()) {
+                        self.display_toast(&msg)?;
+                    }
                 }
-            }
-            for msg in decision.warnings {
-                if self.sync.seen_warnings.insert(msg.clone()) {
-                    self.call(17, json!({"messageKind":3,"message":msg}))?;
+                if decision.future {
+                    future.push(item["title"].as_str().unwrap_or("Unknown").to_owned());
+                    let msg = "You have book formats in your library with dates in the future. See calibre for details";
+                    if self.sync.seen_warnings.insert(msg.into()) {
+                        self.display_toast(msg)?;
+                    }
                 }
-            }
-            if decision.future {
-                future.push(item["title"].as_str().unwrap_or("Unknown").to_owned());
-                let msg = "You have book formats in your library with dates in the future. See calibre for details";
-                if self.sync.seen_warnings.insert(msg.into()) {
-                    self.call(17, json!({"messageKind":3,"message":msg}))?;
+                let cover_changed = item["thumbnail"].as_array().is_some_and(|dims| {
+                    let width = dims.first().and_then(Value::as_u64);
+                    let height = dims.get(1).and_then(Value::as_u64);
+                    match self.cover_width {
+                        Some(w) => {
+                            width != Some(w.into()) || height != Some(self.cover_height.into())
+                        }
+                        None => width.max(height) != Some(self.cover_height.into()),
+                    }
+                });
+                if decision.format.is_none() && !decision.metadata_due && !cover_changed {
+                    continue;
                 }
-            }
-            let cover_changed = item["thumbnail"].as_array().is_some_and(|dims| {
-                let width = dims.first().and_then(Value::as_u64);
-                let height = dims.get(1).and_then(Value::as_u64);
-                match self.cover_width {
-                    Some(w) => width != Some(w.into()) || height != Some(self.cover_height.into()),
-                    None => width.max(height) != Some(self.cover_height.into()),
+                let path = item["lpath"].as_str().unwrap_or_default().to_owned();
+                let ext = Path::new(&path)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                let mut accepted = vec![ext.to_owned()];
+                if decision.format.is_none() {
+                    accepted.extend(self.formats.iter().cloned());
                 }
-            });
-            if decision.format.is_none() && !decision.metadata_due && !cover_changed {
-                continue;
-            }
-            let path = item["lpath"].as_str().unwrap_or_default().to_owned();
-            let ext = Path::new(&path)
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            let mut accepted = vec![ext.to_owned()];
-            if decision.format.is_none() {
-                accepted.extend(self.formats.iter().cloned());
-            }
-            let candidate = TransferBook::from_wireless_library(&root, id, &accepted);
-            let same_uuid = |a: &Value, b: &Value| {
-                a.as_str()
-                    .zip(b.as_str())
-                    .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y))
-            };
-            if candidate
-                .as_ref()
-                .is_ok_and(|b| !same_uuid(&b.metadata["uuid"], &item["uuid"]))
-            {
-                continue;
-            }
-            if decision.format.is_some() {
-                let mut book = candidate?;
-                if crate::require_same_book(
-                    &path,
-                    book.metadata["uuid"].as_str(),
-                    item["uuid"].as_str(),
-                )
-                .is_err()
+                let candidate = TransferBook::from_wireless_library(&root, id, &accepted);
+                let same_uuid = |a: &Value, b: &Value| {
+                    a.as_str()
+                        .zip(b.as_str())
+                        .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y))
+                };
+                if candidate
+                    .as_ref()
+                    .is_ok_and(|b| !same_uuid(&b.metadata["uuid"], &item["uuid"]))
                 {
                     continue;
                 }
-                self.sync.apply_read_state(&mut book.metadata);
-                files.push((index, path, book));
-            } else {
-                let fresh = match candidate {
-                    Ok(book) => self.metadata(&book),
-                    Err(_) => {
-                        // A reader can retain a book after its format was removed locally.
-                        let library =
-                            bindery_catalogue::metadata(&root, id).map_err(io::Error::other)?;
-                        if !same_uuid(&library["uuid"], &item["uuid"]) {
-                            continue;
+                if decision.format.is_some() {
+                    let mut book = candidate?;
+                    if crate::require_same_book(
+                        &path,
+                        book.metadata["uuid"].as_str(),
+                        item["uuid"].as_str(),
+                    )
+                    .is_err()
+                    {
+                        continue;
+                    }
+                    self.sync.apply_read_state(&mut book.metadata);
+                    files.push((index, path, book));
+                } else {
+                    let fresh = match candidate {
+                        Ok(book) => self.metadata(&book),
+                        Err(_) => {
+                            // A reader can retain a book after its format was removed locally.
+                            let library =
+                                bindery_catalogue::metadata(&root, id).map_err(io::Error::other)?;
+                            if !same_uuid(&library["uuid"], &item["uuid"]) {
+                                continue;
+                            }
+                            let mut m = json!({ "thumbnail": Value::Null });
+                            folder::apply_library_metadata(&mut m, &library, &root, id)?;
+                            let dir = library["path"].as_str().and_then(|rel_dir| {
+                                folder::verify_no_symlinks_within(&root, &root.join(rel_dir)).ok()
+                            });
+                            self.decorate_metadata(dir.as_deref(), &mut m);
+                            m
                         }
-                        let mut m = json!({ "thumbnail": Value::Null });
-                        folder::apply_library_metadata(&mut m, &library, &root, id)?;
-                        let dir = library["path"].as_str().and_then(|rel_dir| {
-                            folder::verify_no_symlinks_within(&root, &root.join(rel_dir)).ok()
-                        });
-                        self.decorate_metadata(dir.as_deref(), &mut m);
-                        m
+                    };
+                    if !decision.metadata_due && fresh.get("thumbnail") == item.get("thumbnail") {
+                        continue;
                     }
-                };
-                if !decision.metadata_due && fresh.get("thumbnail") == item.get("thumbnail") {
-                    continue;
-                }
-                for (key, value) in fresh.as_object().into_iter().flatten() {
-                    if !matches!(
-                        key.as_str(),
-                        "lpath" | "path" | "size" | "device_collections"
-                    ) {
-                        item[key] = value.clone();
+                    for (key, value) in fresh.as_object().into_iter().flatten() {
+                        if !matches!(
+                            key.as_str(),
+                            "lpath" | "path" | "size" | "device_collections"
+                        ) {
+                            item[key] = value.clone();
+                        }
                     }
+                    self.sync.apply_read_state(item);
+                    item.as_object_mut().unwrap().remove("_sync_type_");
+                    updates.push(item.clone());
                 }
-                self.sync.apply_read_state(item);
-                item.as_object_mut().unwrap().remove("_sync_type_");
-                updates.push(item.clone());
             }
-        }
-        // A zero-count SEND_BOOKLISTS still closes the inventory exchange
-        // and carries collections when every cached record is current.
-        if (!updates.is_empty() || !sent_sideloads)
-            && let Some(collections) = self.send_metadata(&updates, inventory.iter(), true)?
-        {
-            super::cache::remember_collections_in_slice(inventory, &collections);
-        }
-        let transfer_error = match self.refresh_formats(files, inventory) {
-            Ok(()) => None,
-            Err(e)
-                if e.get_ref()
-                    .is_some_and(|v| v.is::<super::peer::TransferRefused>()) =>
+            // A zero-count SEND_BOOKLISTS still closes the inventory exchange
+            // and carries collections when every cached record is current.
+            if (!updates.is_empty() || !sent_sideloads)
+                && let Some(collections) = self.send_metadata(&updates, inventory.iter(), true)?
             {
-                Some(e.to_string())
+                super::cache::remember_collections_in_slice(inventory, &collections);
             }
+            match self.refresh_formats(files, inventory) {
+                Ok(()) => Ok(None),
+                Err(e)
+                    if e.get_ref()
+                        .is_some_and(|v| v.is::<super::peer::TransferRefused>()) =>
+                {
+                    Ok(Some(e.to_string()))
+                }
+                Err(e) => Err(e),
+            }
+        };
+        let transfer_error = match post_db() {
+            Ok(err) => err,
             Err(e) => {
                 if changed || marks_changed || !future.is_empty() {
                     self.sync.event = Some(Event::Synchronized {

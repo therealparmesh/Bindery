@@ -63,10 +63,8 @@ fn last_input(root: &Path, id: i64) -> io::Result<Option<String>> {
 
 impl Offer {
     pub fn for_book(root: &Path, book: &Book, accepted: &[String]) -> io::Result<Option<Self>> {
-        if accepted
-            .iter()
-            .any(|a| book.formats.iter().any(|f| a.eq_ignore_ascii_case(&f.name)))
-        {
+        let available: Vec<String> = book.formats.iter().map(|f| f.name.clone()).collect();
+        if crate::preferred_format(accepted, &available).is_some() {
             return Ok(None);
         }
         let output = accepted
@@ -252,5 +250,18 @@ mod tests {
 
         // Only "oeb" accepted has no single-file conversion target.
         assert!(Offer::for_book(&lib, book, &["oeb".into()]).is_err());
+
+        // When the book already has the canonical format of an accepted alias
+        // (matching lib.rs::preferred_format), no conversion should be offered.
+        let typ = dir.path().join("note.typ");
+        std::fs::write(&typ, b"= Hello").unwrap();
+        bindery_catalogue::attach_format(&lib, book.id, &typ, false).unwrap();
+        let reloaded = bindery_catalogue::library::Library::open(&lib).unwrap();
+        let with_typ = &reloaded.books[0];
+        assert!(
+            Offer::for_book(&lib, with_typ, &["typst".into()])
+                .unwrap()
+                .is_none()
+        );
     }
 }

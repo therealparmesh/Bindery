@@ -79,7 +79,7 @@ impl UploadTargets {
         targets
     }
 
-    fn reserve(&mut self, path: &str, incoming: Option<&str>) -> io::Result<String> {
+    fn normalize(path: &str) -> io::Result<String> {
         let normalized = path.replace('\\', "/");
         let normalized = normalized.trim_start_matches('/');
         if normalized.is_empty()
@@ -92,12 +92,17 @@ impl UploadTargets {
                 "The reader returned an invalid book path.",
             ));
         }
-        let key = unicase::UniCase::new(normalized.to_owned());
+        Ok(normalized.to_owned())
+    }
+
+    fn reserve(&mut self, path: &str, incoming: Option<&str>) -> io::Result<String> {
+        let normalized = Self::normalize(path)?;
+        let key = unicase::UniCase::new(normalized.clone());
         if let Some(existing) = self.0.get(&key) {
-            crate::require_same_book(normalized, incoming, existing.as_deref())?;
+            crate::require_same_book(&normalized, incoming, existing.as_deref())?;
         }
         self.0.insert(key, incoming.map(str::to_owned));
-        Ok(normalized.to_owned())
+        Ok(normalized)
     }
 
     // Reservations are case-insensitive, but the inventory uses the reader's exact spelling.
@@ -336,6 +341,14 @@ impl Peer {
                 )
             })?;
             if hash != expected {
+                let _ = peer
+                    .input
+                    .get_ref()
+                    .set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = peer
+                    .input
+                    .get_ref()
+                    .set_read_timeout(Some(Duration::from_secs(2)));
                 let _ = peer.call(17,json!({"messageKind":1, "currentLibraryName":library.name,"currentLibraryUUID":library.uuid}));
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -516,17 +529,30 @@ impl Peer {
         self.write(code, body)?;
         self.receive()
     }
+    /// Send a DISPLAY_MESSAGE toast. A peer that rejects opcode 17 leaves the
+    /// stream synchronized, so only transport errors fail the session.
+    pub(super) fn display_toast(&mut self, message: &str) -> io::Result<()> {
+        match self.call(17, json!({"messageKind": 3, "message": message})) {
+            Ok(_) => Ok(()),
+            Err(e) if e.get_ref().is_some_and(|v| v.is::<PeerRejected>()) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
     pub(super) fn keepalive(&mut self) -> io::Result<()> {
         self.call(12, json!({}))?;
         Ok(())
     }
     pub(super) fn eject(&mut self) {
+        let _ = self
+            .input
+            .get_ref()
+            .set_write_timeout(Some(Duration::from_millis(250)));
+        let _ = self
+            .input
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(500)));
         if self.write(12, json!({"ejecting": true})).is_ok() && self.input.get_mut().flush().is_ok()
         {
-            let _ = self
-                .input
-                .get_ref()
-                .set_read_timeout(Some(Duration::from_millis(500)));
             let _ = self.receive();
         }
     }
@@ -635,7 +661,7 @@ impl Peer {
                     Path::new(path).extension().and_then(|s| s.to_str()),
                 ) {
                     by_ext
-                        .entry((uuid, ext))
+                        .entry((uuid.to_ascii_lowercase(), ext.to_ascii_lowercase()))
                         .and_modify(|v| *v = None)
                         .or_insert(Some(book));
                 }
@@ -650,13 +676,20 @@ impl Peer {
                         .zip(
                             index["extension"]
                                 .as_str()
-                                .map(|s| s.trim_start_matches('.')),
+                                .map(|s| s.trim_start_matches('.').to_ascii_lowercase()),
                         )
-                        .and_then(|key| by_ext.get(&key).copied().flatten()),
+                        .and_then(|(u, ext)| {
+                            by_ext
+                                .get(&(u.to_ascii_lowercase(), ext))
+                                .copied()
+                                .flatten()
+                        }),
                 };
                 if let Some(book) = known.filter(|book| {
-                    book["uuid"].as_str().is_some()
-                        && book["uuid"] == index["uuid"]
+                    book["uuid"]
+                        .as_str()
+                        .zip(index["uuid"].as_str())
+                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
                         && last_modified_matches(&book["last_modified"], &index["last_modified"])
                 }) {
                     let mut book = book.clone();
@@ -1154,15 +1187,12 @@ impl Peer {
             {
                 // A refusal here must end the connection. The peer expects
                 // raw bytes next and would treat any further frame as data.
-                let normalized =
-                    if unicase::UniCase::new(changed) != unicase::UniCase::new(path.as_str()) {
-                        targets.reserve(changed, metadata["uuid"].as_str())?
-                    } else {
-                        changed
-                            .replace('\\', "/")
-                            .trim_start_matches('/')
-                            .to_owned()
-                    };
+                let normalized = UploadTargets::normalize(changed)?;
+                if unicase::UniCase::new(normalized.as_str())
+                    != unicase::UniCase::new(path.as_str())
+                {
+                    targets.reserve(&normalized, metadata["uuid"].as_str())?;
+                }
                 path = normalized;
             }
         }
@@ -1497,5 +1527,20 @@ mod tests {
         assert_eq!(books.len(), 2);
         assert_eq!(books[0].uuid.as_deref(), Some("u1"));
         assert_eq!(books[1].uuid, None);
+    }
+
+    #[test]
+    fn upload_targets_normalizes_separators_and_rejects_traversal() {
+        assert_eq!(
+            UploadTargets::normalize(r"\Books\Sub\Novel.epub").unwrap(),
+            "Books/Sub/Novel.epub"
+        );
+        for bad in ["", "/", "/.", "/../escape.epub", "Books//Novel.epub"] {
+            assert_eq!(
+                UploadTargets::normalize(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "input={bad:?}"
+            );
+        }
     }
 }

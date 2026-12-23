@@ -275,14 +275,21 @@ impl Default for Devices {
 impl Devices {
     pub(crate) fn disconnect(&mut self) {
         if let Some(w) = self.wireless.take() {
+            let previous = self.stopping.take();
             self.stopping = std::thread::Builder::new()
                 .name("wireless-stop".into())
-                .spawn(move || drop(w))
+                .spawn(move || {
+                    if let Some(prev) = previous {
+                        let _ = prev.join();
+                    }
+                    drop(w);
+                })
                 .ok();
         }
         self.conversion = None;
         self.generation = self.generation.wrapping_add(1);
         self.sync_marks.clear();
+        self.accepted.clear();
         self.reader = None;
         self.remote.clear();
         self.wireless_filter = TextEdit::new("");
@@ -460,9 +467,9 @@ impl Devices {
         }
         self.xteink.connected_label()
     }
-    pub(crate) fn book_on_device(&self, book: &crate::Book) -> bool {
-        let matches_device_books = |list: &[DeviceBook]| {
-            list.iter().any(|db| {
+    fn book_on_wireless(&self, book: &crate::Book) -> bool {
+        self.reader.is_some()
+            && self.remote.iter().any(|db| {
                 matches_library_book(
                     book,
                     db.uuid.as_deref(),
@@ -471,9 +478,19 @@ impl Devices {
                     &db.authors,
                 )
             })
-        };
-        (self.reader.is_some() && matches_device_books(&self.remote))
-            || (self.folder.is_some() && matches_device_books(&self.books))
+    }
+    pub(crate) fn book_on_device(&self, book: &crate::Book) -> bool {
+        self.book_on_wireless(book)
+            || (self.folder.is_some()
+                && self.books.iter().any(|db| {
+                    matches_library_book(
+                        book,
+                        db.uuid.as_deref(),
+                        db.application_id,
+                        &db.title,
+                        &db.authors,
+                    )
+                }))
             || self.mtp.books().iter().any(|cb| {
                 matches_library_book(
                     book,
@@ -1529,42 +1546,51 @@ fn wireless_card(s: &State, p: Palette) -> El {
         )));
     if let Some(w) = &d.wireless {
         let mut active = col().key("wireless-active-body").w_full().gap(10.);
-        let addresses = w
-            .addresses
-            .iter()
-            .map(|ip| format!("{ip}:{}", w.port))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let primary_address = w
-            .addresses
-            .first()
-            .map(|ip| format!("{ip}:{}", w.port))
-            .unwrap_or_default();
-        let copy_addr = rune_kit::CopyButton::new(primary_address)
-            .bind(&d.wireless_copy, |s: &mut State| {
-                &mut s.devices.wireless_copy
-            })
-            .label("Copy wireless address")
-            .copied_label("Copied")
-            .help("Copy wireless address")
-            .copied_help("Address copied")
-            .build(kit)
-            .key("wireless-copy-address");
-        active = active.child(
-            crate::theme::inset_panel(p).padding(10.).child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(8.)
-                    .child(
-                        muted(format!("Connect from your reader to {addresses}"), p)
-                            .grow(1.)
-                            .min_w(0.)
-                            .wrap_anywhere(),
-                    )
-                    .child(copy_addr),
-            ),
-        );
+        let address_bar = if let Some(primary_address) =
+            w.addresses.first().map(|ip| format!("{ip}:{}", w.port))
+        {
+            let addresses = w
+                .addresses
+                .iter()
+                .map(|ip| format!("{ip}:{}", w.port))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let copy_addr = rune_kit::CopyButton::new(primary_address)
+                .bind(&d.wireless_copy, |s: &mut State| {
+                    &mut s.devices.wireless_copy
+                })
+                .label("Copy wireless address")
+                .copied_label("Copied")
+                .help("Copy wireless address")
+                .copied_help("Address copied")
+                .build(kit)
+                .key("wireless-copy-address");
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.)
+                .child(
+                    muted(format!("Connect from your reader to {addresses}"), p)
+                        .grow(1.)
+                        .min_w(0.)
+                        .wrap_anywhere(),
+                )
+                .child(copy_addr)
+        } else {
+            row().w_full().center_y().child(
+                muted(
+                    format!(
+                        "Listening on port {} (no active IPv4 network address found)",
+                        w.port
+                    ),
+                    p,
+                )
+                .grow(1.)
+                .min_w(0.)
+                .wrap_anywhere(),
+            )
+        };
+        active = active.child(crate::theme::inset_panel(p).padding(10.).child(address_bar));
         if d.password.text.is_empty() {
             active = active.child(
                 muted(
@@ -1615,7 +1641,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 ));
             }
             let can_sync_wireless =
-                can_send_book || (!s.busy && s.book().is_some_and(|b| d.book_on_device(b)));
+                can_send_book || (!s.busy && s.book().is_some_and(|b| d.book_on_wireless(b)));
             actions = actions
                 .child(tonal_button(
                     "wireless-update-metadata",
