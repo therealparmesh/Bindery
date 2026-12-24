@@ -350,31 +350,16 @@ pub fn preview_progress(
     stop: &AtomicBool,
     on_progress: impl FnMut(usize, usize),
 ) -> Result<Vec<Preview>, String> {
-    let (mut local, load_note) = match decision::LocalDecider::load_if_installed() {
-        Ok(model) => (model, None),
-        Err(e) => (
-            None,
-            Some(format!(
-                "Local decision model unavailable ({e}); used store precedence"
-            )),
-        ),
-    };
-    let decider = local.as_mut().map(|m| m as &mut dyn decision::Decider);
-    let mut results = preview_with_decider(
+    let mut local = decision::LazyLocalDecider::new();
+    preview_with_decider(
         root,
         ids,
         mode,
         stop,
         &mut Batch::default(),
-        decider,
+        Some(&mut local),
         on_progress,
-    )?;
-    if let Some(note) = load_note {
-        for p in &mut results {
-            p.notes.insert(0, note.clone());
-        }
-    }
-    Ok(results)
+    )
 }
 pub fn preview(
     root: &Path,

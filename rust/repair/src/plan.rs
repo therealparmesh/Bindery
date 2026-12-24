@@ -450,7 +450,7 @@ fn book_state(original: &Value, evidence: &Evidence) -> String {
         lines.push(format!("Existing library authors: {orig_authors}"));
     }
     let orig_publisher = previous(original, "publisher");
-    if !orig_publisher.is_empty() {
+    if known(&orig_publisher) {
         lines.push(format!("Existing library publisher: {orig_publisher}"));
     }
     if known(&evidence.title) {
@@ -463,32 +463,47 @@ fn book_state(original: &Value, evidence: &Evidence) -> String {
     lines.join("\n")
 }
 
-fn dedup_candidates<'a>(
+struct Candidate<'a> {
+    store: &'a str,
+    value: String,
+    store_count: usize,
+}
+
+fn collect_candidates<'a>(
     rows: &[Edition],
     stores: &[&'a str],
+    field: &str,
     val: impl Fn(&Edition) -> String,
-) -> Vec<(&'a str, String)> {
-    let mut out: Vec<(&'a str, String)> = Vec::new();
-    let mut seen = BTreeSet::new();
+) -> (Vec<Candidate<'a>>, Vec<String>) {
+    let mut out: Vec<Candidate<'a>> = Vec::new();
+    let mut conflict_notes = Vec::new();
     for &source in stores {
         let values: Vec<String> = rows
             .iter()
             .filter(|r| r.source == source)
             .map(&val)
-            .filter(|v| !v.is_empty())
+            .filter(|v| !v.trim().is_empty())
             .collect();
         let Some(first) = values.first() else {
             continue;
         };
         let key = norm(first);
         if values.iter().any(|v| norm(v) != key) {
+            conflict_notes.push(format!("{source} has conflicting {field} values"));
             continue;
         }
-        if seen.insert(key) {
-            out.push((source, first.clone()));
+        let trimmed = first.trim();
+        if let Some(existing) = out.iter_mut().find(|c| c.value.trim() == trimmed) {
+            existing.store_count += 1;
+        } else {
+            out.push(Candidate {
+                store: source,
+                value: first.clone(),
+                store_count: 1,
+            });
         }
     }
-    out
+    (out, conflict_notes)
 }
 
 fn resolve_with_decider(
@@ -496,7 +511,8 @@ fn resolve_with_decider(
     state: &str,
     field: &str,
     original: &Value,
-    candidates: &[(&str, String)],
+    wipe: bool,
+    candidates: &[Candidate<'_>],
     notes: &mut Vec<String>,
 ) -> Option<String> {
     if candidates.len() > 1 {
@@ -507,16 +523,16 @@ fn resolve_with_decider(
         };
         let options: Vec<(&str, &str)> = candidates
             .iter()
-            .map(|(store, value)| (*store, value.as_str()))
+            .map(|c| (c.store, c.value.as_str()))
             .collect();
         match decider.choose(state, question, &options) {
             Ok(Some((idx, prob))) if idx < candidates.len() && prob >= CONFIDENCE_THRESHOLD => {
                 let pct = (prob * 100.0).round() as u32;
                 notes.push(format!(
                     "Local decision model chose {field} from {} ({pct}%)",
-                    candidates[idx].0
+                    candidates[idx].store
                 ));
-                return Some(candidates[idx].1.clone());
+                return Some(candidates[idx].value.clone());
             }
             Ok(_) => {}
             Err(e) => {
@@ -529,14 +545,19 @@ fn resolve_with_decider(
     }
 
     if field == "title"
-        && let Some((store, value)) = candidates.first()
+        && !wipe
+        && let Some(cand) = candidates.first()
+        && cand.store_count == 1
     {
         let prev = previous(original, "title");
-        if known(&prev) && value.len() > prev.len() + 20 && norm(value) != norm(&prev) {
+        if known(&prev)
+            && cand.value.chars().count() > prev.chars().count() + 20
+            && norm(&cand.value) != norm(&prev)
+        {
             let question = "Should we keep the existing library title or replace it with the longer store title? Prefer a clean canonical bibliographic title and reject marketing blurbs or promotional subtitles.";
             let options = [
                 ("Keep existing title", prev.as_str()),
-                (*store, value.as_str()),
+                (cand.store, cand.value.as_str()),
             ];
             match decider.choose(state, question, &options) {
                 Ok(Some((0, prob))) if prob >= CONFIDENCE_THRESHOLD => {
@@ -549,9 +570,10 @@ fn resolve_with_decider(
                 Ok(Some((1, prob))) if prob >= CONFIDENCE_THRESHOLD => {
                     let pct = (prob * 100.0).round() as u32;
                     notes.push(format!(
-                        "Local decision model chose title from {store} ({pct}%)"
+                        "Local decision model chose title from {} ({pct}%)",
+                        cand.store
                     ));
-                    return Some(value.clone());
+                    return Some(cand.value.clone());
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -602,8 +624,12 @@ pub(crate) fn fields<S: Sources>(
         let decided = if matches!(name, "title" | "publisher")
             && let (Some(d), Some(st)) = (decider.as_deref_mut(), state.as_deref())
         {
-            let candidates = dedup_candidates(&rows, stores, extract);
-            resolve_with_decider(d, st, name, original, &candidates, notes)
+            let (candidates, conflict_notes) = collect_candidates(&rows, stores, name, extract);
+            let choice = resolve_with_decider(d, st, name, original, wipe, &candidates, notes);
+            if choice.is_some() {
+                notes.extend(conflict_notes);
+            }
+            choice
         } else {
             None
         };

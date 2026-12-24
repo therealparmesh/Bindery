@@ -29,7 +29,7 @@ pub(super) struct Settings {
 }
 
 fn bytes_to_mb(bytes: u64) -> u64 {
-    bytes.saturating_add(524_288) / 1_048_576
+    bytes.saturating_add(500_000) / 1_000_000
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum RepairScope {
@@ -68,6 +68,18 @@ impl Default for RepairTools {
     }
 }
 impl RepairTools {
+    pub(super) fn cancel_model_download(&self) -> bool {
+        if let Some(token) = self
+            .settings
+            .as_ref()
+            .and_then(|st| st.model_cancel.as_ref())
+        {
+            token.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
     pub(super) fn close_settings(&mut self) {
         if let Some(st) = self.settings.take()
             && let Some(t) = st.model_cancel
@@ -177,10 +189,15 @@ impl State {
         settings.model_cancel = Some(token.clone());
         settings.model_progress = Some((done.clone(), total));
         self.run("Downloading local decision model…", move || {
+            let mut last_mb: Option<u64> = None;
             let result = decision::download_model(&token, move |bytes_done, _| {
                 done.store(bytes_done, Ordering::Relaxed);
-                if let Some(w) = &waker {
-                    w();
+                let mb = bytes_to_mb(bytes_done);
+                if last_mb != Some(mb) {
+                    last_mb = Some(mb);
+                    if let Some(w) = &waker {
+                        w();
+                    }
                 }
             });
             let model_status = decision::model_status();
@@ -210,11 +227,13 @@ impl State {
             return;
         }
         let cancelled = token.is_none_or(|t| t.load(Ordering::Relaxed));
-        if cancelled {
-            self.set_info("Model download canceled.");
-            return;
-        }
         match result {
+            Ok(()) if matches!(model_status, ModelStatus::Installed { .. }) => {
+                self.set_success("Local decision model installed.");
+            }
+            _ if cancelled => {
+                self.set_info("Model download canceled.");
+            }
             Ok(()) => self.set_success("Local decision model installed."),
             Err(e) => self.set_error(e),
         }
@@ -464,7 +483,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 badge("Not installed", BadgeTone::Neutral, p),
             ),
         };
-        let mut model_actions = row().gap(10.).items_center();
+        let mut model_actions = row().gap(10.).items_center().flex_wrap();
         if let Some(token) = &settings.model_cancel {
             let canceling = token.load(Ordering::Relaxed);
             model_actions = model_actions.child(danger_button(
@@ -478,16 +497,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 !canceling,
                 false,
                 |s, _| {
-                    if let Some(token) = s
-                        .tools
-                        .repair
-                        .settings
-                        .as_ref()
-                        .and_then(|st| st.model_cancel.as_ref())
-                    {
-                        token.store(true, Ordering::Relaxed);
+                    if s.tools.repair.cancel_model_download() {
+                        s.set_info("Canceling model download…");
                     }
-                    s.set_info("Canceling model download…");
                 },
             ));
             if let Some((done, total)) = &settings.model_progress {
@@ -499,7 +511,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         } else {
             match settings.model_status {
                 ModelStatus::NotInstalled => {
-                    model_actions = model_actions.child(filled_button(
+                    model_actions = model_actions.child(tonal_button(
                         "repair-model-download",
                         "Download model",
                         p,
@@ -519,6 +531,48 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 }
             }
         }
+        let google_panel = crate::theme::inset_panel(p)
+            .key("repair-google-section")
+            .w_full()
+            .padding(12.)
+            .gap(8.)
+            .child(section("Google Books API key", p))
+            .child(muted(status, p))
+            .child(super::tool_field(
+                "tools-google-api-key",
+                "Google Books API key",
+                &settings.key,
+                ready,
+                |s| {
+                    if let Some(st) = s.tools.repair.settings.as_mut() {
+                        &mut st.key
+                    } else {
+                        &mut s.scratch_edit
+                    }
+                },
+                p,
+            ))
+            .child(
+                row()
+                    .gap(8.)
+                    .flex_wrap()
+                    .child(danger_button(
+                        "repair-key-clear",
+                        "Clear saved key",
+                        p,
+                        ready && settings.configured,
+                        false,
+                        |s, _| s.save_repair_key(true),
+                    ))
+                    .child(rune::el().grow(1.))
+                    .child(filled_button(
+                        "repair-key-save",
+                        "Save key",
+                        p,
+                        ready && !settings.key.text.trim().is_empty(),
+                        |s, _| s.save_repair_key(false),
+                    )),
+            );
         let model_panel = crate::theme::inset_panel(p)
             .key("repair-model-section")
             .w_full()
@@ -543,7 +597,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .child(model_badge),
             )
             .child(muted(
-                "Optional local model that resolves conflicting titles and publishers across stores. Deterministic rules are used when not installed.",
+                "Optional on-device model that resolves conflicting titles and publishers across stores and guards against promotional subtitles. Deterministic rules are used when not installed.",
                 p,
             ))
             .child(model_actions);
@@ -551,45 +605,21 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             .key("repair-settings-card")
             .padding(20.)
             .gap(12.)
-            .child(heading("Repair settings", 18., p))
-            .child(muted(status, p))
-            .child(super::tool_field(
-                "tools-google-api-key",
-                "Google Books API key",
-                &settings.key,
-                ready,
-                |s| {
-                    if let Some(st) = s.tools.repair.settings.as_mut() {
-                        &mut st.key
-                    } else {
-                        &mut s.scratch_edit
-                    }
-                },
-                p,
-            ))
             .child(
                 row()
+                    .w_full()
+                    .center_y()
                     .gap(8.)
-                    .child(danger_button(
-                        "repair-key-clear",
-                        "Clear saved key",
+                    .child(heading("Repair settings", 18., p).grow(1.))
+                    .child(button(
+                        "repair-key-cancel",
+                        "Back to repair",
                         p,
-                        ready && settings.configured,
-                        false,
-                        |s, _| s.save_repair_key(true),
-                    ))
-                    .child(rune::el().grow(1.))
-                    .child(button("repair-key-cancel", "Cancel", p, ready, |s, _| {
-                        s.tools.repair.close_settings()
-                    }))
-                    .child(filled_button(
-                        "repair-key-save",
-                        "Save key",
-                        p,
-                        ready && !settings.key.text.trim().is_empty(),
-                        |s, _| s.save_repair_key(false),
+                        ready,
+                        |s, _| s.tools.repair.close_settings(),
                     )),
             )
+            .child(google_panel)
             .child(model_panel);
     }
     let outer = card(p).key("repair-card").padding(20.).gap(12.);
@@ -1652,18 +1682,52 @@ mod tests {
         rt.state
             .on_repair_settings_loaded(false, ModelStatus::NotInstalled);
 
-        // Simulate active download with live AtomicU64 progress.
+        // Simulate active download with live decimal-MB AtomicU64 progress.
         let token = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicU64::new(128 * 1_048_576));
+        let done = Arc::new(AtomicU64::new(128 * 1_000_000));
         let total = decision::MODEL_TOTAL_BYTES;
         {
             let st = rt.state.tools.repair.settings.as_mut().unwrap();
+            st.configured = true;
+            st.key.text.push_str("draft-key");
             st.model_cancel = Some(token.clone());
             st.model_progress = Some((done, total));
         }
         rt.state.busy = true;
         rt.invalidate();
         rt.frame(1. / 60.);
+
+        // Busy guards must not clobber active download state.
+        rt.state.download_repair_model();
+        rt.state.remove_repair_model();
+        assert!(
+            Arc::ptr_eq(
+                rt.state
+                    .tools
+                    .repair
+                    .settings
+                    .as_ref()
+                    .unwrap()
+                    .model_cancel
+                    .as_ref()
+                    .unwrap(),
+                &token
+            ),
+            "download_repair_model while busy must not replace model_cancel"
+        );
+
+        // While downloading, API key buttons and Back button must be disabled.
+        for key in ["repair-key-save", "repair-key-clear", "repair-key-cancel"] {
+            assert!(
+                !rt.elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .expect(key)
+                    .focusable,
+                "{key} must be disabled while model download is in progress"
+            );
+        }
+
         assert!(rt.find("repair-model-download").is_none());
         assert!(
             rt.elements()
@@ -1673,6 +1737,7 @@ mod tests {
                 .focusable
         );
         let expected_progress = format!("Downloading… 128 / {} MB", bytes_to_mb(total));
+        assert_eq!(bytes_to_mb(total), 408);
         assert!(
             rt.elements()
                 .into_iter()
@@ -1708,6 +1773,7 @@ mod tests {
         rt.invalidate();
         rt.frame(1. / 60.);
         assert_eq!(rt.state.message, "Model download canceled.");
+        assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Info);
         assert!(rt.find("repair-model-download").is_some());
         assert!(
             rt.state
@@ -1720,22 +1786,74 @@ mod tests {
                 .is_none()
         );
 
-        // Closing settings via Escape signals any in-flight model_cancel token; closing Tools
-        // prevents late completion from overwriting the status banner.
-        let token2 = Arc::new(AtomicBool::new(false));
+        // Non-canceled download failure reports StatusLevel::Error with the error text.
         rt.state
             .tools
             .repair
             .settings
             .as_mut()
             .unwrap()
-            .model_cancel = Some(token2.clone());
+            .model_cancel = Some(Arc::new(AtomicBool::new(false)));
+        rt.state.on_repair_model_downloaded(
+            root_a_id.clone(),
+            Err("network timeout".into()),
+            ModelStatus::NotInstalled,
+        );
+        assert_eq!(rt.state.message, "network timeout");
+        assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
+
+        // Cancel-vs-completion race: if download finished Ok(()) + Installed right as Cancel was
+        // clicked, UI must report Installed (Success), not Canceled.
+        let race_token = Arc::new(AtomicBool::new(true));
+        rt.state
+            .tools
+            .repair
+            .settings
+            .as_mut()
+            .unwrap()
+            .model_cancel = Some(race_token);
+        rt.state.on_repair_model_downloaded(
+            root_a_id.clone(),
+            Ok(()),
+            ModelStatus::Installed {
+                bytes: decision::MODEL_TOTAL_BYTES,
+            },
+        );
+        rt.invalidate();
+        rt.frame(1. / 60.);
+        assert_eq!(rt.state.message, "Local decision model installed.");
+        assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Success);
+        assert!(rt.find("repair-model-remove").is_some());
+
+        // Escape while busy during an active download signals model_cancel without closing settings.
+        let token2 = Arc::new(AtomicBool::new(false));
+        {
+            let st = rt.state.tools.repair.settings.as_mut().unwrap();
+            st.model_status = ModelStatus::NotInstalled;
+            st.model_cancel = Some(token2.clone());
+        }
+        rt.state.busy = true;
+        rt.invalidate();
+        rt.frame(1. / 60.);
         rt.key(rune::Key::Escape.into());
         rt.frame(1. / 60.);
         assert!(
             token2.load(Ordering::Relaxed),
-            "Escape closing repair settings must signal model_cancel"
+            "Escape during active model download must signal model_cancel"
         );
+        assert!(
+            rt.state.tools.repair.settings.is_some(),
+            "Escape during active model download must keep settings open until download exits"
+        );
+        assert_eq!(rt.state.message, "Canceling model download…");
+        assert!(
+            rt.elements()
+                .into_iter()
+                .any(|e| e.text.as_deref() == Some("Canceling…"))
+        );
+
+        // Closing Tools prevents late completion from overwriting the status banner.
+        rt.state.busy = false;
         rt.state.close_tools();
         rt.state.set_success("Returned to library.");
         rt.state.on_repair_model_downloaded(

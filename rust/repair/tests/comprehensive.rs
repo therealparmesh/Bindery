@@ -1780,3 +1780,258 @@ fn decider_protects_clean_existing_title_from_single_store_marketing_blurb() {
         previews[0].notes
     );
 }
+
+#[test]
+fn decider_mode_wipe_skips_single_store_existing_title_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("wipe_blurb.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let long_title = "Draft Title: The #1 New York Times Bestselling Deluxe Collector's Edition";
+    let kindle = sample_edition("Amazon Kindle", isbn, long_title, "Draft Author");
+    let mut sources = MockSources {
+        editions: BTreeMap::from([(("Amazon Kindle".into(), isbn.into()), vec![kindle])]),
+        covers: BTreeMap::new(),
+    };
+
+    let mut decider = MockDecider {
+        pick: 0,
+        prob: 0.99,
+        calls: 0,
+    };
+    let previews = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Wipe,
+        &AtomicBool::new(false),
+        &mut sources,
+        Some(&mut decider),
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(decider.calls, 0);
+    assert_eq!(
+        previews[0].changes.get("title").map(String::as_str),
+        Some(long_title)
+    );
+}
+
+#[test]
+fn decider_does_not_override_unanimous_multi_store_long_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("unanimous.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let long_title = "Draft Title: A Legitimate Canonical Subtitle That Is Very Long";
+    let apple = sample_edition("Apple Books", isbn, long_title, "Draft Author");
+    let google = sample_edition("Google Books", isbn, long_title, "Draft Author");
+    let mut sources = MockSources {
+        editions: BTreeMap::from([
+            (("Apple Books".into(), isbn.into()), vec![apple]),
+            (("Google Books".into(), isbn.into()), vec![google]),
+        ]),
+        covers: BTreeMap::new(),
+    };
+
+    let mut decider = MockDecider {
+        pick: 0,
+        prob: 0.99,
+        calls: 0,
+    };
+    let previews = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+        Some(&mut decider),
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(decider.calls, 0);
+    assert_eq!(
+        previews[0].changes.get("title").map(String::as_str),
+        Some(long_title)
+    );
+}
+
+#[test]
+fn decider_long_subtitle_guard_uses_char_count_not_utf8_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("utf8.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // "+: 日本語の本完全版です" is 12 chars (<= 20) but 32 UTF-8 bytes (> 20).
+    let store_title = "Draft Title: 日本語の本完全版です";
+    assert!(store_title.len() > "Draft Title".len() + 20);
+    assert!(store_title.chars().count() <= "Draft Title".chars().count() + 20);
+    let kindle = sample_edition("Amazon Kindle", isbn, store_title, "Draft Author");
+    let mut sources = MockSources {
+        editions: BTreeMap::from([(("Amazon Kindle".into(), isbn.into()), vec![kindle])]),
+        covers: BTreeMap::new(),
+    };
+
+    let mut decider = MockDecider {
+        pick: 0,
+        prob: 0.99,
+        calls: 0,
+    };
+    let previews = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+        Some(&mut decider),
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(decider.calls, 0);
+    assert_eq!(
+        previews[0].changes.get("title").map(String::as_str),
+        Some(store_title)
+    );
+}
+
+#[test]
+fn decider_err_none_and_casing_differences_handled_cleanly() {
+    struct OutcomeDecider {
+        result: Result<Option<(usize, f32)>, String>,
+        calls: usize,
+    }
+    impl Decider for OutcomeDecider {
+        fn choose(
+            &mut self,
+            _state: &str,
+            _question: &str,
+            _options: &[(&str, &str)],
+        ) -> Result<Option<(usize, f32)>, String> {
+            self.calls += 1;
+            self.result.clone()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("fallback_err.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Casing-only difference ("DRAFT TITLE" vs "Draft Title") still reaches the decider.
+    let apple = sample_edition("Apple Books", isbn, "DRAFT TITLE", "Draft Author");
+    let google = sample_edition("Google Books", isbn, "Draft Title", "Draft Author");
+    let mut sources = MockSources {
+        editions: BTreeMap::from([
+            (("Apple Books".into(), isbn.into()), vec![apple]),
+            (("Google Books".into(), isbn.into()), vec![google]),
+        ]),
+        covers: BTreeMap::new(),
+    };
+
+    // Err(...) falls back to store precedence (Apple Books) and records a note.
+    let mut err_decider = OutcomeDecider {
+        result: Err("corrupted weights".into()),
+        calls: 0,
+    };
+    let previews = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+        Some(&mut err_decider),
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(err_decider.calls, 1);
+    assert_eq!(
+        previews[0].changes.get("title").map(String::as_str),
+        Some("DRAFT TITLE")
+    );
+    assert!(
+        previews[0].notes.iter().any(|n| n.contains(
+            "Local decision model failed on title (corrupted weights); used store precedence"
+        )),
+        "{:?}",
+        previews[0].notes
+    );
+
+    // Ok(None) falls back to store precedence silently.
+    let mut none_decider = OutcomeDecider {
+        result: Ok(None),
+        calls: 0,
+    };
+    let previews = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+        Some(&mut none_decider),
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(none_decider.calls, 1);
+    assert_eq!(
+        previews[0].changes.get("title").map(String::as_str),
+        Some("DRAFT TITLE")
+    );
+    assert!(
+        !previews[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("Local decision model")),
+        "{:?}",
+        previews[0].notes
+    );
+}
