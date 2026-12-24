@@ -116,6 +116,7 @@ impl<S: Sources> Verification<'_, S> {
         if authors.is_empty() {
             authors = orig_authors.clone();
         }
+        let has_local_authors = !author_tokens(&authors).is_empty();
         let mut matches = vec![];
         let mut complete = true;
         for &store in stores {
@@ -137,6 +138,7 @@ impl<S: Sources> Verification<'_, S> {
                     let n = rows.len();
                     rows.retain(|r| {
                         known(&r.title)
+                            && (!has_local_authors || !author_tokens(&r.authors).is_empty())
                             && (identity(&r.title, &r.authors, title, &authors)
                                 || (has_orig
                                     && identity(&r.title, &r.authors, orig_title, &orig_authors)))
@@ -318,7 +320,7 @@ impl<S: Sources> Verification<'_, S> {
         let complete = cand_complete
             && rows
                 .iter()
-                .all(|r| !r.publisher.is_empty() || !r.pubdate.is_empty());
+                .all(|r| !r.incomplete && (!r.publisher.is_empty() || !r.pubdate.is_empty()));
         Ok((k, v, rows, complete))
     }
 }

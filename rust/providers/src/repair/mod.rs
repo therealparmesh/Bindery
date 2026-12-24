@@ -26,6 +26,8 @@ pub struct Edition {
     pub covers: Vec<String>,
     pub needs_ebook_evidence: bool,
     pub listed_isbn: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 impl Edition {
@@ -238,7 +240,8 @@ impl Batch {
                 if code == 429
                     || (host == "www.googleapis.com" && matches!(code, 401 | 403))
                     || (host == "www.barnesandnoble.com" && code == 403)
-                    || (host == "itunes.apple.com" && matches!(code, 403 | 503))
+                    || ((host == "itunes.apple.com" || host_matches(&host, "books.apple.com"))
+                        && matches!(code, 403 | 503))
                     || (code == 503 && res.headers().contains_key("retry-after"))
                 {
                     self.paused.insert(host.clone(), code);

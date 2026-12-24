@@ -55,6 +55,7 @@ fn sample_edition(source: &str, isbn: &str, title: &str, author: &str) -> Editio
         covers: vec![],
         needs_ebook_evidence: false,
         listed_isbn: isbn.into(),
+        incomplete: false,
     }
 }
 
@@ -1115,6 +1116,7 @@ fn per_field_store_precedence_applies_independently_by_field() {
         covers: vec![],
         needs_ebook_evidence: false,
         listed_isbn: isbn.into(),
+        incomplete: false,
     };
     let google = Edition {
         source: "Google Books".into(),
@@ -1128,6 +1130,7 @@ fn per_field_store_precedence_applies_independently_by_field() {
         covers: vec![],
         needs_ebook_evidence: false,
         listed_isbn: isbn.into(),
+        incomplete: false,
     };
     let amazon = Edition {
         source: "Amazon Kindle".into(),
@@ -1141,6 +1144,7 @@ fn per_field_store_precedence_applies_independently_by_field() {
         covers: vec![],
         needs_ebook_evidence: false,
         listed_isbn: isbn.into(),
+        incomplete: false,
     };
     let bn = Edition {
         source: "Barnes & Noble".into(),
@@ -1154,6 +1158,7 @@ fn per_field_store_precedence_applies_independently_by_field() {
         covers: vec![],
         needs_ebook_evidence: false,
         listed_isbn: isbn.into(),
+        incomplete: false,
     };
 
     let mut sources = MockSources {
@@ -1376,5 +1381,166 @@ fn pubdate_picks_earliest_valid_full_date_and_handles_invalid_and_partial_dates(
             .any(|n| n.contains("Ebook publication day unresolved")),
         "{:?}",
         p.notes
+    );
+}
+
+#[test]
+fn mode_wipe_preserves_fields_when_winning_row_is_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("wipe_incomplete.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            fields: BTreeMap::from([
+                ("publisher".into(), "Existing Publisher".into()),
+                ("languages".into(), "eng".into()),
+                ("series".into(), "Existing Series".into()),
+                ("series_index".into(), "2".into()),
+                ("pubdate".into(), "2022-01-01T12:00:00+00:00".into()),
+            ]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let incomplete_apple = Edition {
+        source: "Apple Books".into(),
+        title: "Draft Title".into(),
+        authors: vec!["Draft Author".into()],
+        publisher: String::new(),
+        pubdate: "2024-03-15".into(),
+        language: String::new(),
+        series: String::new(),
+        number: None,
+        covers: vec![],
+        needs_ebook_evidence: true,
+        listed_isbn: String::new(),
+        incomplete: true,
+    };
+    let mut sources = MockSources {
+        editions: BTreeMap::from([(("Apple Books".into(), isbn.into()), vec![incomplete_apple])]),
+        covers: BTreeMap::new(),
+    };
+
+    let previews = preview_with(
+        &lib,
+        &[id],
+        Mode::Wipe,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    let p = &previews[0];
+    assert!(p.skipped.is_none(), "{p:?}");
+    assert!(!p.changes.contains_key("publisher"), "{:?}", p.changes);
+    assert!(!p.changes.contains_key("languages"), "{:?}", p.changes);
+    assert!(!p.changes.contains_key("series"), "{:?}", p.changes);
+    assert_eq!(
+        p.changes.get("pubdate").map(String::as_str),
+        Some("2024-03-15T12:00:00+00:00")
+    );
+}
+
+#[test]
+fn unverified_degraded_row_does_not_confirm_unlabelled_isbn() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("unlabelled.epub");
+    let isbn = "9780156030304";
+    // Plain "ISBN:" without an ebook label requires store ebook confirmation.
+    epub_with_copyright(&epub, &format!("ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let degraded = Edition {
+        source: "Apple Books".into(),
+        title: "Draft Title".into(),
+        authors: vec!["Draft Author".into()],
+        pubdate: "2024-03-15".into(),
+        needs_ebook_evidence: true,
+        listed_isbn: String::new(),
+        incomplete: true,
+        ..Default::default()
+    };
+    let mut sources = MockSources {
+        editions: BTreeMap::from([(("Apple Books".into(), isbn.into()), vec![degraded])]),
+        covers: BTreeMap::new(),
+    };
+
+    let previews = preview_with(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    assert_eq!(
+        previews[0].skipped.as_deref(),
+        Some("no verified ebook edition")
+    );
+}
+
+#[test]
+fn store_row_with_empty_authors_is_rejected_when_local_authors_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("empty_authors.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut no_authors = sample_edition("Apple Books", isbn, "Draft Title", "Draft Author");
+    no_authors.authors.clear();
+    let mut sources = MockSources {
+        editions: BTreeMap::from([(("Apple Books".into(), isbn.into()), vec![no_authors])]),
+        covers: BTreeMap::new(),
+    };
+
+    let previews = preview_with(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    assert_eq!(
+        previews[0].skipped.as_deref(),
+        Some("no verified ebook edition")
+    );
+    assert!(
+        previews[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("conflicts with the book title or authors")),
+        "{:?}",
+        previews[0].notes
     );
 }

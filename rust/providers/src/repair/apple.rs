@@ -60,11 +60,18 @@ fn is_book_schema(v: &Value) -> bool {
     }
 }
 
-fn isbn_matches(value: &Value, expected: &str) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum IsbnMatch {
+    Confirmed,
+    Mismatch,
+    Absent,
+}
+
+fn classify_isbn(value: &Value, expected: &str) -> IsbnMatch {
     let raw_values: Vec<&str> = match value {
         Value::String(s) => vec![s.as_str()],
         Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
-        _ => return true,
+        _ => return IsbnMatch::Absent,
     };
     let non_empty: Vec<&str> = raw_values
         .into_iter()
@@ -72,59 +79,189 @@ fn isbn_matches(value: &Value, expected: &str) -> bool {
         .filter(|s| !s.is_empty())
         .collect();
     if non_empty.is_empty() {
-        return true;
+        return IsbnMatch::Absent;
     }
     let target = normalize_isbn(expected).unwrap_or_else(|| expected.to_owned());
-    non_empty
+    if non_empty
         .into_iter()
         .all(|raw| normalize_isbn(raw).as_deref() == Some(target.as_str()))
+    {
+        IsbnMatch::Confirmed
+    } else {
+        IsbnMatch::Mismatch
+    }
 }
 
 fn extract_name(v: &Value) -> Option<&str> {
-    v.as_str()
-        .or_else(|| v["name"].as_str())
-        .or_else(|| {
-            v.as_array().and_then(|arr| {
-                arr.iter()
-                    .find_map(|item| item.as_str().or_else(|| item["name"].as_str()))
-            })
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    fn single(node: &Value) -> Option<&str> {
+        node.as_str()
+            .or_else(|| node["name"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    single(v).or_else(|| v.as_array().and_then(|arr| arr.iter().find_map(single)))
+}
+
+fn extract_authors(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_raw = |raw: &str| {
+        for author in parse_authors(raw) {
+            if !out.contains(&author) {
+                out.push(author);
+            }
+        }
+    };
+    match v {
+        Value::String(s) => push_raw(s),
+        Value::Object(_) => {
+            if let Some(name) = v["name"].as_str() {
+                push_raw(name);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(raw) = item.as_str().or_else(|| item["name"].as_str()) {
+                    push_raw(raw);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn collect_book_nodes<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+    match v {
+        Value::Array(arr) => {
+            for item in arr {
+                collect_book_nodes(item, out);
+            }
+        }
+        Value::Object(_) => {
+            if is_book_schema(v) {
+                out.push(v);
+            }
+            if let Some(graph) = v.get("@graph") {
+                collect_book_nodes(graph, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_single_value<I>(values: I) -> (String, bool)
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut chosen: Option<String> = None;
+    for value in values {
+        if value.is_empty() {
+            continue;
+        }
+        match &chosen {
+            None => chosen = Some(value),
+            Some(existing) if existing.eq_ignore_ascii_case(&value) => {}
+            Some(_) => return (String::new(), true),
+        }
+    }
+    (chosen.unwrap_or_default(), false)
 }
 
 struct BookDetail {
     publisher: String,
     language: String,
-    isbn_ok: bool,
+    authors: Vec<String>,
+    isbn: IsbnMatch,
+    incomplete: bool,
 }
 
 fn parse_book_detail(html: &[u8], expected_isbn: &str) -> Option<BookDetail> {
     let doc = Html::parse_document(&String::from_utf8_lossy(html));
-    for group in crate::nook::groups(&doc) {
-        let items = match group {
-            Value::Array(arr) => arr,
-            other => vec![other],
-        };
-        for item in items {
-            if !is_book_schema(&item) {
-                continue;
-            }
-            let isbn_ok = isbn_matches(&item["isbn"], expected_isbn);
-            let publisher = extract_name(&item["publisher"])
-                .unwrap_or_default()
-                .to_owned();
-            let lang = extract_name(&item["inLanguage"])
-                .map(language)
-                .unwrap_or_default();
-            return Some(BookDetail {
-                publisher,
-                language: lang,
-                isbn_ok,
-            });
+    let groups = crate::nook::groups(&doc);
+    let mut books = Vec::new();
+    for group in &groups {
+        collect_book_nodes(group, &mut books);
+    }
+    if books.is_empty() {
+        return None;
+    }
+
+    let mut confirmed = Vec::new();
+    let mut has_mismatch = false;
+    for node in &books {
+        match classify_isbn(&node["isbn"], expected_isbn) {
+            IsbnMatch::Confirmed => confirmed.push(*node),
+            IsbnMatch::Mismatch => has_mismatch = true,
+            IsbnMatch::Absent => {}
         }
     }
-    None
+
+    if !confirmed.is_empty() {
+        let (publisher, pub_conflict) = resolve_single_value(
+            confirmed
+                .iter()
+                .filter_map(|n| extract_name(&n["publisher"]).map(str::to_owned)),
+        );
+        let (lang, lang_conflict) = resolve_single_value(
+            confirmed
+                .iter()
+                .filter_map(|n| extract_name(&n["inLanguage"]).map(language)),
+        );
+        let mut authors: Option<Vec<String>> = None;
+        for node in &confirmed {
+            let list = extract_authors(&node["author"]);
+            if list.is_empty() {
+                continue;
+            }
+            match &authors {
+                None => authors = Some(list),
+                Some(existing) if *existing == list => {}
+                Some(_) => {
+                    authors = Some(Vec::new());
+                    break;
+                }
+            }
+        }
+        return Some(BookDetail {
+            publisher,
+            language: lang,
+            authors: authors.unwrap_or_default(),
+            isbn: IsbnMatch::Confirmed,
+            incomplete: pub_conflict || lang_conflict,
+        });
+    }
+
+    if has_mismatch {
+        return Some(BookDetail {
+            publisher: String::new(),
+            language: String::new(),
+            authors: Vec::new(),
+            isbn: IsbnMatch::Mismatch,
+            incomplete: false,
+        });
+    }
+
+    // All Book nodes lacked an ISBN.
+    let (publisher, lang) = if books.len() == 1 {
+        let node = books[0];
+        (
+            extract_name(&node["publisher"])
+                .unwrap_or_default()
+                .to_owned(),
+            extract_name(&node["inLanguage"])
+                .map(language)
+                .unwrap_or_default(),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    Some(BookDetail {
+        publisher,
+        language: lang,
+        authors: Vec::new(),
+        isbn: IsbnMatch::Absent,
+        incomplete: true,
+    })
 }
 
 impl Batch {
@@ -133,11 +270,15 @@ impl Batch {
         url.query_pairs_mut().append_pair("isbn", key);
         let bytes = self.fetch(url.as_str(), 7_000_000).map_err(|e| e.message)?;
         let body: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let ebooks: Vec<&Value> = body["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry["kind"].as_str() == Some("ebook"))
+            .collect();
+        let ambiguous = ebooks.len() > 1;
         let mut out = Vec::new();
-        for entry in body["results"].as_array().into_iter().flatten() {
-            if entry["kind"].as_str() != Some("ebook") {
-                continue;
-            }
+        for entry in ebooks {
             let mut edition = Edition {
                 source: "Apple Books".into(),
                 title: entry["trackName"].as_str().unwrap_or("").trim().to_owned(),
@@ -156,21 +297,42 @@ impl Batch {
                     .as_str()
                     .map(covers_from)
                     .unwrap_or_default(),
-                needs_ebook_evidence: false,
-                listed_isbn: key.to_owned(),
+                needs_ebook_evidence: true,
+                listed_isbn: String::new(),
                 ..Default::default()
             };
-            if let Some(view_url) = entry["trackViewUrl"].as_str().and_then(books_view_url)
-                && let Ok(html) = self.fetch(view_url.as_str(), 7_000_000)
-                && let Some(detail) = parse_book_detail(&html, key)
-            {
-                if !detail.isbn_ok {
-                    continue;
+            let detail = entry["trackViewUrl"]
+                .as_str()
+                .and_then(books_view_url)
+                .and_then(|view_url| self.fetch(view_url.as_str(), 7_000_000).ok())
+                .and_then(|html| parse_book_detail(&html, key));
+            match detail {
+                Some(detail) if detail.isbn == IsbnMatch::Mismatch => continue,
+                Some(detail) if detail.isbn == IsbnMatch::Confirmed => {
+                    edition.listed_isbn = key.to_owned();
+                    edition.needs_ebook_evidence = false;
+                    edition.publisher = detail.publisher;
+                    edition.language = detail.language;
+                    edition.incomplete = detail.incomplete;
+                    if edition.authors.is_empty() {
+                        edition.authors = detail.authors;
+                    }
+                    out.push(edition);
                 }
-                edition.publisher = detail.publisher;
-                edition.language = detail.language;
+                other => {
+                    if ambiguous {
+                        continue;
+                    }
+                    if let Some(detail) = other {
+                        edition.publisher = detail.publisher;
+                        edition.language = detail.language;
+                    }
+                    edition.listed_isbn.clear();
+                    edition.needs_ebook_evidence = true;
+                    edition.incomplete = true;
+                    out.push(edition);
+                }
             }
-            out.push(edition);
         }
         Ok(out)
     }
@@ -238,6 +400,7 @@ mod tests {
                 ],
                 needs_ebook_evidence: false,
                 listed_isbn: "9781634312035".into(),
+                incomplete: false,
             }
         );
         assert_eq!(
@@ -308,34 +471,27 @@ mod tests {
     }
 
     #[test]
-    fn apple_gracefully_falls_back_when_json_ld_fetch_fails_or_url_untrusted() {
-        let calls = Arc::new(Mutex::new(0usize));
+    fn apple_degrades_single_unverified_result_and_drops_ambiguous_ones() {
+        // 1. Single ebook with books.apple.com 503 -> degraded fallback + books.apple.com paused.
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let c = calls.clone();
-        let lookup_json = json!({
-            "results": [
-                {
-                    "kind": "ebook",
-                    "trackName": "Fallback Book",
-                    "artistName": "Jane Doe",
-                    "releaseDate": "2023-04-01T00:00:00Z",
-                    "artworkUrl100": "https://is2-ssl.mzstatic.com/img/100x100bb.jpg",
-                    "trackViewUrl": "https://books.apple.com/us/book/fallback/id99"
-                },
-                {
-                    "kind": "ebook",
-                    "trackName": "Untrusted View URL Book",
-                    "artistName": "John Doe",
-                    "trackViewUrl": "https://evil.example/us/book/id100"
-                }
-            ]
+        let single_lookup = json!({
+            "results": [{
+                "kind": "ebook",
+                "trackName": "Fallback Book",
+                "artistName": "Jane Doe",
+                "releaseDate": "2023-04-01T00:00:00Z",
+                "artworkUrl100": "https://is2-ssl.mzstatic.com/img/100x100bb.jpg",
+                "trackViewUrl": "https://books.apple.com/us/book/fallback/id99"
+            }]
         })
         .to_string();
 
         let mut batch = Batch::with_providers(None);
         batch.captured_http = Some(Box::new(move |url, _| {
-            *c.lock().unwrap() += 1;
+            c.lock().unwrap().push(url.to_string());
             if url.domain() == Some("itunes.apple.com") {
-                ureq::http::Response::new(ureq::Body::builder().data(lookup_json.clone()))
+                ureq::http::Response::new(ureq::Body::builder().data(single_lookup.clone()))
             } else {
                 ureq::http::Response::builder()
                     .status(503)
@@ -345,17 +501,233 @@ mod tests {
         }));
 
         let editions = batch.lookup("Apple Books", "9780743273565", true).unwrap();
-        assert_eq!(editions.len(), 2);
+        assert_eq!(editions.len(), 1);
         assert_eq!(editions[0].title, "Fallback Book");
         assert_eq!(editions[0].publisher, "");
         assert_eq!(editions[0].pubdate, "2023-04-01");
+        assert_eq!(editions[0].listed_isbn, "");
+        assert!(editions[0].needs_ebook_evidence);
+        assert!(editions[0].incomplete);
         assert_eq!(
             editions[0].covers[0],
             "https://is2-ssl.mzstatic.com/img/1400x1400bb.jpg"
         );
-        assert_eq!(editions[1].title, "Untrusted View URL Book");
-        // Only /lookup and books.apple.com were fetched; evil.example was skipped.
-        assert_eq!(*calls.lock().unwrap(), 2);
+        // Second ISBN lookup must not hit books.apple.com again (paused on 503).
+        let editions2 = batch.lookup("Apple Books", "9781634312035", true).unwrap();
+        assert_eq!(editions2.len(), 1);
+        assert!(editions2[0].incomplete);
+        assert!(editions2[0].needs_ebook_evidence);
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|u| u.contains("books.apple.com"))
+                .count(),
+            1
+        );
+
+        // 2. Single ebook with untrusted trackViewUrl -> degraded fallback, untrusted host skipped.
+        let untrusted_calls = Arc::new(Mutex::new(0usize));
+        let uc = untrusted_calls.clone();
+        let untrusted_lookup = json!({
+            "results": [{
+                "kind": "ebook",
+                "trackName": "Untrusted View URL Book",
+                "artistName": "John Doe",
+                "trackViewUrl": "https://evil.example/us/book/id100"
+            }]
+        })
+        .to_string();
+        let mut batch = Batch::with_providers(None);
+        batch.captured_http = Some(Box::new(move |_, _| {
+            *uc.lock().unwrap() += 1;
+            ureq::http::Response::new(ureq::Body::builder().data(untrusted_lookup.clone()))
+        }));
+        let editions = batch.lookup("Apple Books", "9780743273565", true).unwrap();
+        assert_eq!(editions.len(), 1);
+        assert_eq!(editions[0].listed_isbn, "");
+        assert!(editions[0].needs_ebook_evidence);
+        assert!(editions[0].incomplete);
+        assert_eq!(*untrusted_calls.lock().unwrap(), 1);
+
+        // 3. Ambiguous (>1 ebook results) with unverified/failed detail -> dropped completely.
+        let ambiguous_lookup = json!({
+            "results": [
+                {
+                    "kind": "ebook",
+                    "trackName": "Candidate A",
+                    "artistName": "Jane Doe",
+                    "trackViewUrl": "https://books.apple.com/us/book/a/id1"
+                },
+                {
+                    "kind": "ebook",
+                    "trackName": "Candidate B",
+                    "artistName": "John Doe",
+                    "trackViewUrl": "https://evil.example/us/book/id2"
+                }
+            ]
+        })
+        .to_string();
+        let mut batch = Batch::with_providers(None);
+        batch.captured_http = Some(Box::new(move |url, _| {
+            if url.domain() == Some("itunes.apple.com") {
+                ureq::http::Response::new(ureq::Body::builder().data(ambiguous_lookup.clone()))
+            } else {
+                ureq::http::Response::new(ureq::Body::builder().data(
+                    r#"<script type="application/ld+json">{"@type":"Book","name":"Candidate A","publisher":"Pub A"}</script>"#,
+                ))
+            }
+        }));
+        let editions = batch.lookup("Apple Books", "9780743273565", true).unwrap();
+        assert!(editions.is_empty());
+    }
+
+    #[test]
+    fn apple_handles_multiple_and_conflicting_json_ld_book_nodes() {
+        // 1. First Book node mismatches, second in @graph matches -> selects matching node.
+        let html = br#"<script type="application/ld+json">{"@graph":[
+            {"@type":"Book","isbn":"9780000000002","publisher":"Wrong Pub","inLanguage":"fr"},
+            {"@type":"Book","isbn":"9780743273565","publisher":"Scribner","inLanguage":"en-US"}
+        ]}</script>"#;
+        let detail = parse_book_detail(html, "9780743273565").unwrap();
+        assert_eq!(detail.isbn, IsbnMatch::Confirmed);
+        assert_eq!(detail.publisher, "Scribner");
+        assert_eq!(detail.language, "eng");
+        assert!(!detail.incomplete);
+
+        // 2. Two matching Book nodes disagree on publisher -> publisher cleared, incomplete = true.
+        let html = br#"<script type="application/ld+json">[
+            {"@type":"Book","isbn":"9780743273565","publisher":"Pub A","inLanguage":"en-US"},
+            {"@type":"Book","isbn":"0743273567","publisher":"Pub B","inLanguage":"English"}
+        ]</script>"#;
+        let detail = parse_book_detail(html, "9780743273565").unwrap();
+        assert_eq!(detail.isbn, IsbnMatch::Confirmed);
+        assert_eq!(detail.publisher, "");
+        assert_eq!(detail.language, "eng");
+        assert!(detail.incomplete);
+
+        // 3. No matching Book node and one has mismatched ISBN -> Mismatch.
+        let html = br#"<script type="application/ld+json">[
+            {"@type":"Book","publisher":"No ISBN Pub"},
+            {"@type":"Book","isbn":"9780000000002","publisher":"Wrong Pub"}
+        ]</script>"#;
+        let detail = parse_book_detail(html, "9780743273565").unwrap();
+        assert_eq!(detail.isbn, IsbnMatch::Mismatch);
+
+        // 4. Multiple Book nodes all lacking ISBN -> Absent, no arbitrary publisher/language picked.
+        let html = br#"<script type="application/ld+json">[
+            {"@type":"Book","publisher":"Pub A","inLanguage":"en"},
+            {"@type":"Book","publisher":"Pub B","inLanguage":"fr"}
+        ]</script>"#;
+        let detail = parse_book_detail(html, "9780743273565").unwrap();
+        assert_eq!(detail.isbn, IsbnMatch::Absent);
+        assert_eq!(detail.publisher, "");
+        assert_eq!(detail.language, "");
+        assert!(detail.incomplete);
+    }
+
+    #[test]
+    fn apple_falls_back_to_verified_json_ld_author_when_artist_name_empty() {
+        for (author_json, expected) in [
+            (r#""Helen Pluckrose""#, vec!["Helen Pluckrose"]),
+            (
+                r#"{"@type":"Person","name":"Helen Pluckrose"}"#,
+                vec!["Helen Pluckrose"],
+            ),
+            (
+                r#"[{"@type":"Person","name":"Helen Pluckrose"},"James Lindsay"]"#,
+                vec!["Helen Pluckrose", "James Lindsay"],
+            ),
+        ] {
+            let lookup_json = json!({
+                "results": [{
+                    "kind": "ebook",
+                    "trackName": "Cynical Theories",
+                    "artistName": "",
+                    "trackViewUrl": "https://books.apple.com/us/book/cynical/id1"
+                }]
+            })
+            .to_string();
+            let detail_html = format!(
+                r#"<script type="application/ld+json">{{"@type":"Book","isbn":"9781634312035","author":{author_json},"publisher":"Pitchstone"}}</script>"#
+            );
+            let mut batch = Batch::with_providers(None);
+            batch.captured_http = Some(Box::new(move |url, _| {
+                let body = if url.domain() == Some("itunes.apple.com") {
+                    lookup_json.clone()
+                } else {
+                    detail_html.clone()
+                };
+                ureq::http::Response::new(ureq::Body::builder().data(body))
+            }));
+            let editions = batch.lookup("Apple Books", "9781634312035", true).unwrap();
+            assert_eq!(editions.len(), 1);
+            assert_eq!(editions[0].authors, expected);
+            assert_eq!(editions[0].listed_isbn, "9781634312035");
+            assert!(!editions[0].needs_ebook_evidence);
+        }
+
+        // Unverified (Absent ISBN) JSON-LD author is NOT used as fallback.
+        let lookup_json = json!({
+            "results": [{
+                "kind": "ebook",
+                "trackName": "Cynical Theories",
+                "artistName": "",
+                "trackViewUrl": "https://books.apple.com/us/book/cynical/id1"
+            }]
+        })
+        .to_string();
+        let mut batch = Batch::with_providers(None);
+        batch.captured_http = Some(Box::new(move |url, _| {
+            let body = if url.domain() == Some("itunes.apple.com") {
+                lookup_json.clone()
+            } else {
+                r#"<script type="application/ld+json">{"@type":"Book","author":"Unverified Author"}</script>"#.into()
+            };
+            ureq::http::Response::new(ureq::Body::builder().data(body))
+        }));
+        let editions = batch.lookup("Apple Books", "9781634312035", true).unwrap();
+        assert_eq!(editions.len(), 1);
+        assert!(editions[0].authors.is_empty());
+        assert!(editions[0].incomplete);
+    }
+
+    #[test]
+    fn apple_pauses_books_apple_com_on_http_403_and_503() {
+        for status in [403u16, 503] {
+            let book_calls = Arc::new(Mutex::new(0usize));
+            let bc = book_calls.clone();
+            let lookup_json = json!({
+                "results": [{
+                    "kind": "ebook",
+                    "trackName": "Test Book",
+                    "artistName": "Jane Doe",
+                    "trackViewUrl": "https://books.apple.com/us/book/test/id1"
+                }]
+            })
+            .to_string();
+            let mut batch = Batch::with_providers(None);
+            batch.captured_http = Some(Box::new(move |url, _| {
+                if url.domain() == Some("itunes.apple.com") {
+                    ureq::http::Response::new(ureq::Body::builder().data(lookup_json.clone()))
+                } else {
+                    *bc.lock().unwrap() += 1;
+                    ureq::http::Response::builder()
+                        .status(status)
+                        .body(ureq::Body::builder().data(Vec::<u8>::new()))
+                        .unwrap()
+                }
+            }));
+
+            let _ = batch.lookup("Apple Books", "9780743273565", true).unwrap();
+            let _ = batch.lookup("Apple Books", "9781634312035", true).unwrap();
+            assert_eq!(
+                *book_calls.lock().unwrap(),
+                1,
+                "books.apple.com should pause after HTTP {status}"
+            );
+        }
     }
 
     #[test]
