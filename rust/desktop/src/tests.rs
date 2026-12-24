@@ -2911,7 +2911,7 @@ fn wave4_desktop_regression_guards() {
     // 4. PrefsState.metadata_dirty clears on save so unloaded tabs can reload.
     s.tools.prefs.loaded = false;
     s.tools.prefs.metadata_dirty = true;
-    s.apply_update(Ok(crate::Update::MetadataPrefsSaved), None);
+    s.apply_update(Ok(crate::Update::MetadataPrefsSaved(false)), None);
     assert!(!s.tools.prefs.metadata_dirty);
     assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
 
@@ -3060,7 +3060,11 @@ fn pass2_audit_regressions() {
     rt.state.tools.prefs.adding.add_formats_to_existing = true;
     rt.state.mark_adding_prefs_dirty();
     rt.state.apply_update(
-        Ok(crate::Update::ConversionPrefsSaved("AZW3".into(), true)),
+        Ok(crate::Update::ConversionPrefsSaved(
+            "AZW3".into(),
+            true,
+            false,
+        )),
         None,
     );
     let stale = crate::prefs_ui::LoadedPrefs::load(true);

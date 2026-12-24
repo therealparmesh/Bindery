@@ -2029,13 +2029,15 @@ fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool
         return false;
     }
     if s.busy {
-        if crate::ui::is_plain_escape(k)
-            && s.tools.tab == Tab::Repair
-            && s.library.is_some()
-            && s.tools.repair.cancel_model_download()
-        {
-            s.set_info("Canceling model download…");
-            return true;
+        if crate::ui::is_plain_escape(k) && s.tools.tab == Tab::Repair && s.library.is_some() {
+            if s.tools.repair.cancel_model_download() {
+                s.set_info("Canceling model download…");
+                return true;
+            }
+            if s.tools.repair.cancel_lookup() {
+                s.set_info("Canceling lookup…");
+                return true;
+            }
         }
         return false;
     }

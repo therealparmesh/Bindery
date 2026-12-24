@@ -62,14 +62,10 @@ fn sample_edition(source: &str, isbn: &str, title: &str, author: &str) -> Editio
 }
 
 #[test]
-fn isbn_normalizes_valid_isbn13_and_converts_valid_isbn10() {
+fn isbn_normalization_and_validation() {
     assert_eq!(edition::isbn("978-0-15-603030-4"), "9780156030304");
     assert_eq!(edition::isbn("0-15-603030-6"), "9780156030304");
     assert_eq!(edition::isbn("0-306-40615-2"), "9780306406157");
-}
-
-#[test]
-fn isbn_rejects_bad_checksums_and_non_book_prefixes() {
     assert_eq!(edition::isbn("9780156030300"), "");
     assert_eq!(edition::isbn("1234567890123"), "");
     assert_eq!(edition::isbn("not-an-isbn"), "");
@@ -94,21 +90,18 @@ fn norm_and_known_filter_placeholders() {
 }
 
 #[test]
-fn edition_read_extracts_ebook_isbn_from_epub_copyright_page() {
+fn edition_read_extracts_ebook_isbn_and_handles_missing_isbns() {
     let dir = tempfile::tempdir().unwrap();
     let epub = dir.path().join("book.epub");
     epub_with_copyright(&epub, "eBook ISBN: 978-0-15-603030-4");
     let ev = edition::read(&epub).unwrap();
     assert!(ev.labelled.contains("9780156030304"), "{ev:?}");
-}
 
-#[test]
-fn edition_read_handles_epub_without_isbns() {
-    let dir = tempfile::tempdir().unwrap();
-    let epub = dir.path().join("plain.epub");
-    epub_with_copyright(&epub, "All rights reserved.");
-    let ev = edition::read(&epub).unwrap();
+    let plain = dir.path().join("plain.epub");
+    epub_with_copyright(&plain, "All rights reserved.");
+    let ev = edition::read(&plain).unwrap();
     assert!(ev.isbns.is_empty());
+    assert!(ev.labelled.is_empty());
 }
 
 #[test]

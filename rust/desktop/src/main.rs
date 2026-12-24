@@ -80,10 +80,10 @@ enum Update {
     LibraryCheck(bindery_catalogue::check::Report),
     DeviceSendPrompt(Box<device::convert::Prompt>),
     DeviceConverted(Library, device::convert::AfterConversion, Option<String>),
-    AddingPrefsSaved,
-    ConversionPrefsSaved(String, bool),
-    MetadataPrefsSaved,
-    ExportPrefsSaved(String, bool),
+    AddingPrefsSaved(bool),
+    ConversionPrefsSaved(String, bool, bool),
+    MetadataPrefsSaved(bool),
+    ExportPrefsSaved(String, bool, bool),
     CalibreMigrated(bindery_catalogue::preferences::MigrationReport),
     DriverPrefsSaved,
     ReadingAppSaved(
@@ -1009,27 +1009,43 @@ impl State {
             Update::DeviceConverted(library, job, warning) => {
                 self.device_converted(library, job, warning)
             }
-            Update::AddingPrefsSaved => {
+            Update::AddingPrefsSaved(restored) => {
                 self.tools.prefs.adding_dirty = false;
-                self.set_success("Saved adding books preferences.");
+                self.set_success(if restored {
+                    "Restored default adding books preferences."
+                } else {
+                    "Saved adding books preferences."
+                });
             }
-            Update::ConversionPrefsSaved(fmt, auto_convert) => {
+            Update::ConversionPrefsSaved(fmt, auto_convert, restored) => {
                 self.tools.prefs.output_format = fmt;
                 self.tools.prefs.auto_convert = auto_convert;
                 self.devices.auto_convert = auto_convert;
                 self.tools.prefs.conversion_dirty = false;
-                self.set_success("Saved conversion preferences.");
+                self.set_success(if restored {
+                    "Restored default conversion preferences."
+                } else {
+                    "Saved conversion preferences."
+                });
             }
-            Update::MetadataPrefsSaved => {
+            Update::MetadataPrefsSaved(restored) => {
                 self.tools.prefs.metadata_dirty = false;
-                self.set_success("Saved metadata download preferences.");
+                self.set_success(if restored {
+                    "Restored default metadata download preferences."
+                } else {
+                    "Saved metadata download preferences."
+                });
             }
-            Update::ExportPrefsSaved(template, single_dir) => {
+            Update::ExportPrefsSaved(template, single_dir, restored) => {
                 self.tools.prefs.export_original_template = template;
                 self.tools.prefs.export_single_dir = single_dir;
                 self.tools.prefs.export_layout_dirty = false;
                 self.tools.prefs.export_dirty = false;
-                self.set_success("Saved export preferences.");
+                self.set_success(if restored {
+                    "Restored default export preferences."
+                } else {
+                    "Saved export preferences."
+                });
             }
             Update::CalibreMigrated(report) => self.calibre_migrated(report),
             Update::DriverPrefsSaved => {

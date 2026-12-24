@@ -160,6 +160,43 @@ fn default_metadata() -> MetadataSourcePrefs {
 }
 
 impl PrefsState {
+    fn is_adding_default(&self) -> bool {
+        self.adding == default_adding()
+    }
+
+    fn is_conversion_default(&self) -> bool {
+        !self.auto_convert
+            && self
+                .output_format
+                .eq_ignore_ascii_case(cat_prefs::DEFAULT_OUTPUT_FORMAT)
+            && !self.smarten_punctuation
+            && self.pdf_page_size == PdfPageSize::Letter
+    }
+
+    fn is_metadata_default(&self) -> bool {
+        self.metadata == default_metadata()
+    }
+
+    fn is_export_default(&self) -> bool {
+        let export = ExportOptions::default();
+        let (default_layout, _) = ExportLayout::from_options(&export);
+        let template_matches = if self.export_layout_dirty {
+            self.export_layout
+                .preset_template()
+                .unwrap_or_else(|| self.export_template.text.trim())
+                == export.template
+        } else {
+            self.export_original_template == export.template
+        };
+        self.export_layout == default_layout
+            && template_matches
+            && self.export_single_dir == export.single_dir
+            && self.export_all_formats
+            && self.export_formats.is_empty()
+            && self.export_update_metadata == export.update
+            && self.export_save_cover == export.cover
+    }
+
     fn reset_adding_defaults(&mut self) {
         self.adding = default_adding();
     }
@@ -293,21 +330,31 @@ impl State {
         });
     }
 
-    fn save_adding_prefs(&mut self, status: &'static str) {
+    fn save_adding_prefs(&mut self, restored: bool) {
         self.prefs_loader.cancel();
         let adding = self.tools.prefs.adding.clone();
+        let status = if restored {
+            "Restoring default adding books preferences…"
+        } else {
+            "Saving adding books preferences…"
+        };
         self.run(status, move || {
             adding.save().map_err(|e| e.to_string())?;
-            Ok(Update::AddingPrefsSaved)
+            Ok(Update::AddingPrefsSaved(restored))
         });
     }
 
-    fn save_conversion_prefs(&mut self, status: &'static str) {
+    fn save_conversion_prefs(&mut self, restored: bool) {
         self.prefs_loader.cancel();
         let ext = self.tools.prefs.output_format.clone();
         let auto_convert = self.tools.prefs.auto_convert;
         let smarten = self.tools.prefs.smarten_punctuation;
         let pdf_size = self.tools.prefs.pdf_page_size;
+        let status = if restored {
+            "Restoring default conversion preferences…"
+        } else {
+            "Saving conversion preferences…"
+        };
         self.run(status, move || {
             cat_prefs::set_output_format(&ext).map_err(|e| e.to_string())?;
             bindery_devices::conversion::set_auto_confirm(auto_convert)
@@ -316,21 +363,27 @@ impl State {
             Ok(Update::ConversionPrefsSaved(
                 cat_prefs::output_format(),
                 auto_convert,
+                restored,
             ))
         });
     }
 
-    fn save_metadata_prefs(&mut self, status: &'static str) {
+    fn save_metadata_prefs(&mut self, restored: bool) {
         self.prefs_loader.cancel();
         let metadata = self.tools.prefs.metadata.clone();
+        let status = if restored {
+            "Restoring default metadata download preferences…"
+        } else {
+            "Saving metadata download preferences…"
+        };
         self.run(status, move || {
             let providers = bindery_providers::Providers::new()?;
             metadata.save(&providers)?;
-            Ok(Update::MetadataPrefsSaved)
+            Ok(Update::MetadataPrefsSaved(restored))
         });
     }
 
-    fn save_export_prefs(&mut self, status: &'static str) {
+    fn save_export_prefs(&mut self, restored: bool) {
         let (template, single_dir) = if self.tools.prefs.export_layout_dirty {
             let tpl = self
                 .tools
@@ -375,9 +428,14 @@ impl State {
             cover: self.tools.prefs.export_save_cover,
             ..Default::default()
         };
+        let status = if restored {
+            "Restoring default export preferences…"
+        } else {
+            "Saving export preferences…"
+        };
         self.run(status, move || {
             opts.save_desktop().map_err(|e| e.to_string())?;
-            Ok(Update::ExportPrefsSaved(template, single_dir))
+            Ok(Update::ExportPrefsSaved(template, single_dir, restored))
         });
     }
 
@@ -435,6 +493,35 @@ impl State {
         }
         prefs.loaded = true;
     }
+}
+
+fn prefs_action_row(
+    section: &'static str,
+    ready: bool,
+    is_default: bool,
+    p: Palette,
+    on_save: impl Fn(&mut State) + 'static,
+    on_reset: impl Fn(&mut State) + 'static,
+) -> El {
+    row()
+        .key(format!("pref-save-{section}-row"))
+        .pt(4.)
+        .gap(8.)
+        .flex_wrap()
+        .child(filled_button(
+            &format!("pref-save-{section}"),
+            "Save preferences",
+            p,
+            ready,
+            move |s, _| on_save(s),
+        ))
+        .child(tonal_button(
+            &format!("pref-reset-{section}"),
+            "Restore defaults",
+            p,
+            ready && !is_default,
+            move |s, _| on_reset(s),
+        ))
 }
 
 pub(crate) fn adding_view(s: &State, p: Palette) -> El {
@@ -497,31 +584,18 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
     } else {
         card_el
     };
-    let adding_card = card_el.child(
-        row()
-            .key("pref-save-adding-row")
-            .pt(4.)
-            .gap(8.)
-            .flex_wrap()
-            .child(filled_button(
-                "pref-save-adding",
-                "Save preferences",
-                p,
-                ready,
-                |s, _| s.save_adding_prefs("Saving preferences…"),
-            ))
-            .child(tonal_button(
-                "pref-reset-adding",
-                "Restore defaults",
-                p,
-                ready,
-                |s, _| {
-                    s.mark_adding_prefs_dirty();
-                    s.tools.prefs.reset_adding_defaults();
-                    s.save_adding_prefs("Restoring default adding preferences…");
-                },
-            )),
-    );
+    let adding_card = card_el.child(prefs_action_row(
+        "adding",
+        ready,
+        st.is_adding_default(),
+        p,
+        |s| s.save_adding_prefs(false),
+        |s| {
+            s.mark_adding_prefs_dirty();
+            s.tools.prefs.reset_adding_defaults();
+            s.save_adding_prefs(true);
+        },
+    ));
 
     let mut migrate_actions = row().w_full().gap(8.).flex_wrap();
     if let (Some(src), Some(dst)) = (st.calibre_dir.clone(), st.bindery_dir.clone()) {
@@ -763,31 +837,18 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
                 .build(kit)
                 .key("pref-pdf-page-size-box"),
         )
-        .child(
-            row()
-                .key("pref-save-conversion-row")
-                .pt(4.)
-                .gap(8.)
-                .flex_wrap()
-                .child(filled_button(
-                    "pref-save-conversion",
-                    "Save preferences",
-                    p,
-                    ready,
-                    |s, _| s.save_conversion_prefs("Saving conversion preferences…"),
-                ))
-                .child(tonal_button(
-                    "pref-reset-conversion",
-                    "Restore defaults",
-                    p,
-                    ready,
-                    |s, _| {
-                        s.mark_conversion_prefs_dirty();
-                        s.tools.prefs.reset_conversion_defaults();
-                        s.save_conversion_prefs("Restoring default conversion preferences…");
-                    },
-                )),
-        )
+        .child(prefs_action_row(
+            "conversion",
+            ready,
+            st.is_conversion_default(),
+            p,
+            |s| s.save_conversion_prefs(false),
+            |s| {
+                s.mark_conversion_prefs_dirty();
+                s.tools.prefs.reset_conversion_defaults();
+                s.save_conversion_prefs(true);
+            },
+        ))
 }
 
 pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
@@ -854,31 +915,18 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
         .child(Divider::horizontal().build(kit).opacity(0.5))
         .child(section("Amazon store region", p))
         .child(row().child(region_select))
-        .child(
-            row()
-                .key("pref-save-metadata-row")
-                .pt(4.)
-                .gap(8.)
-                .flex_wrap()
-                .child(filled_button(
-                    "pref-save-metadata",
-                    "Save preferences",
-                    p,
-                    ready,
-                    |s, _| s.save_metadata_prefs("Saving metadata download preferences…"),
-                ))
-                .child(tonal_button(
-                    "pref-reset-metadata",
-                    "Restore defaults",
-                    p,
-                    ready,
-                    |s, _| {
-                        s.mark_metadata_prefs_dirty();
-                        s.tools.prefs.reset_metadata_defaults();
-                        s.save_metadata_prefs("Restoring default metadata preferences…");
-                    },
-                )),
-        )
+        .child(prefs_action_row(
+            "metadata",
+            ready,
+            s.tools.prefs.is_metadata_default(),
+            p,
+            |s| s.save_metadata_prefs(false),
+            |s| {
+                s.mark_metadata_prefs_dirty();
+                s.tools.prefs.reset_metadata_defaults();
+                s.save_metadata_prefs(true);
+            },
+        ))
 }
 
 pub(crate) fn export_view(s: &State, p: Palette) -> El {
@@ -1054,31 +1102,18 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
                     },
                 )),
         )
-        .child(
-            row()
-                .key("pref-save-export-row")
-                .pt(4.)
-                .gap(8.)
-                .flex_wrap()
-                .child(filled_button(
-                    "pref-save-export",
-                    "Save preferences",
-                    p,
-                    ready,
-                    |s, _| s.save_export_prefs("Saving export preferences…"),
-                ))
-                .child(tonal_button(
-                    "pref-reset-export",
-                    "Restore defaults",
-                    p,
-                    ready,
-                    |s, _| {
-                        s.mark_export_prefs_dirty();
-                        s.tools.prefs.reset_export_defaults();
-                        s.save_export_prefs("Restoring default export preferences…");
-                    },
-                )),
-        )
+        .child(prefs_action_row(
+            "export",
+            ready,
+            st.is_export_default(),
+            p,
+            |s| s.save_export_prefs(false),
+            |s| {
+                s.mark_export_prefs_dirty();
+                s.tools.prefs.reset_export_defaults();
+                s.save_export_prefs(true);
+            },
+        ))
 }
 
 #[cfg(test)]
@@ -1131,12 +1166,25 @@ mod tests {
         );
         click(&mut rt, "primary-nav/segments/#0/segment2");
 
-        // 1. Adding books: modify -> save -> restore defaults -> verify state & disk.
+        let is_focusable = |rt: &mut Runtime<State>, key: &str| {
+            rt.invalidate();
+            rt.frame(1. / 60.);
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .expect(key)
+                .focusable
+        };
+
+        // 1. Adding books: disabled at default -> modify -> save -> restore defaults -> verify state & disk.
         click(&mut rt, "prefs-adding");
+        assert!(!is_focusable(&mut rt, "pref-reset-adding"));
         click(&mut rt, "pref-automerge-toggle");
+        assert!(is_focusable(&mut rt, "pref-reset-adding"));
         click(&mut rt, "pref-automerge-mode/segment1");
         click(&mut rt, "pref-save-adding");
         drain_job(&mut rt.state);
+        assert_eq!(rt.state.message, "Saved adding books preferences.");
         assert_eq!(
             cat_prefs::AddingBooks::load(),
             cat_prefs::AddingBooks {
@@ -1152,12 +1200,18 @@ mod tests {
 
         click(&mut rt, "pref-reset-adding");
         drain_job(&mut rt.state);
+        assert_eq!(
+            rt.state.message,
+            "Restored default adding books preferences."
+        );
         assert_eq!(rt.state.tools.prefs.adding, default_adding());
         assert!(!rt.state.tools.prefs.adding_dirty);
         assert_eq!(cat_prefs::AddingBooks::load(), default_adding());
+        assert!(!is_focusable(&mut rt, "pref-reset-adding"));
 
         // 2. Conversion: modify -> save -> restore defaults -> verify state & disk.
         click(&mut rt, "prefs-conversion");
+        assert!(!is_focusable(&mut rt, "pref-reset-conversion"));
         click(&mut rt, "pref-output-format-trigger");
         click(&mut rt, "pref-output-format-option-azw3");
         click(&mut rt, "pref-auto-convert-send");
@@ -1165,6 +1219,7 @@ mod tests {
         click(&mut rt, "pref-pdf-page-size/segment1");
         click(&mut rt, "pref-save-conversion");
         drain_job(&mut rt.state);
+        assert_eq!(rt.state.message, "Saved conversion preferences.");
         assert_eq!(cat_prefs::output_format(), "AZW3");
         assert!(bindery_devices::conversion::auto_confirm().unwrap());
         assert_eq!(
@@ -1174,6 +1229,7 @@ mod tests {
 
         click(&mut rt, "pref-reset-conversion");
         drain_job(&mut rt.state);
+        assert_eq!(rt.state.message, "Restored default conversion preferences.");
         assert_eq!(
             rt.state.tools.prefs.output_format,
             cat_prefs::DEFAULT_OUTPUT_FORMAT
@@ -1189,15 +1245,18 @@ mod tests {
             ConversionDefaults::load_preferences(),
             (false, PdfPageSize::Letter)
         );
+        assert!(!is_focusable(&mut rt, "pref-reset-conversion"));
 
         // 3. Metadata & cover download: modify -> save -> restore defaults -> verify state & disk.
         click(&mut rt, "prefs-metadata");
+        assert!(!is_focusable(&mut rt, "pref-reset-metadata"));
         click(&mut rt, "pref-source-Edelweiss");
         click(&mut rt, "pref-source-Google");
         click(&mut rt, "pref-amazon-domain-trigger");
         click(&mut rt, "pref-amazon-domain-option-uk");
         click(&mut rt, "pref-save-metadata");
         drain_job(&mut rt.state);
+        assert_eq!(rt.state.message, "Saved metadata download preferences.");
         let providers = bindery_providers::Providers::new().unwrap();
         let saved_meta = MetadataSourcePrefs::load(&providers);
         assert_eq!(saved_meta.sources.get("Edelweiss"), Some(&true));
@@ -1206,18 +1265,25 @@ mod tests {
 
         click(&mut rt, "pref-reset-metadata");
         drain_job(&mut rt.state);
+        assert_eq!(
+            rt.state.message,
+            "Restored default metadata download preferences."
+        );
         assert_eq!(rt.state.tools.prefs.metadata, default_metadata());
         assert!(!rt.state.tools.prefs.metadata_dirty);
         assert_eq!(MetadataSourcePrefs::load(&providers), default_metadata());
+        assert!(!is_focusable(&mut rt, "pref-reset-metadata"));
 
         // 4. Export to folder: modify -> save -> restore defaults -> verify state & disk.
         click(&mut rt, "prefs-export");
+        assert!(!is_focusable(&mut rt, "pref-reset-export"));
         click(&mut rt, "pref-export-layout/segment2");
         click(&mut rt, "pref-export-formats-mode/segment1");
         click(&mut rt, "pref-export-update");
         click(&mut rt, "pref-export-cover");
         click(&mut rt, "pref-save-export");
         drain_job(&mut rt.state);
+        assert_eq!(rt.state.message, "Saved export preferences.");
         let saved_export = ExportOptions::desktop();
         assert_eq!(saved_export.template, EXPORT_LAYOUT_PRESETS[2]);
         assert_ne!(saved_export.formats, "all");
@@ -1226,6 +1292,7 @@ mod tests {
 
         click(&mut rt, "pref-reset-export");
         drain_job(&mut rt.state);
+        assert_eq!(rt.state.message, "Restored default export preferences.");
         let default_export = ExportOptions::default();
         assert_eq!(
             rt.state.tools.prefs.export_layout,
@@ -1254,5 +1321,6 @@ mod tests {
         assert_eq!(restored_export.formats, default_export.formats);
         assert_eq!(restored_export.update, default_export.update);
         assert_eq!(restored_export.cover, default_export.cover);
+        assert!(!is_focusable(&mut rt, "pref-reset-export"));
     }
 }

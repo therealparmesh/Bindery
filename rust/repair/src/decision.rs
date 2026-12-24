@@ -96,7 +96,40 @@ pub fn model_dir() -> Result<PathBuf, String> {
     Ok(cache_base_dir()?.join(MODEL_SUBDIR))
 }
 
+fn part_file_pid(name: &str) -> Option<u32> {
+    let stem = name.strip_prefix('.')?.strip_suffix(".part")?;
+    let (before_seq, _seq) = stem.rsplit_once('.')?;
+    let (_asset, pid_str) = before_seq.rsplit_once('.')?;
+    pid_str.parse::<u32>().ok()
+}
+
+fn cleanup_orphaned_part_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let current_pid = std::process::id();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.ends_with(".part") || part_file_pid(name) == Some(current_pid) {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn prune_empty_parent(dir: &Path) {
+    if let Some(parent) = dir.parent() {
+        let _ = fs::remove_dir(parent);
+    }
+}
+
 fn status_in(dir: &Path) -> ModelStatus {
+    cleanup_orphaned_part_files(dir);
     for asset in &ASSETS {
         let Ok(meta) = fs::metadata(dir.join(asset.name)) else {
             return ModelStatus::NotInstalled;
@@ -118,10 +151,12 @@ pub fn model_status() -> ModelStatus {
 
 fn remove_in(dir: &Path) -> Result<(), String> {
     match fs::remove_dir_all(dir) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.to_string()),
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
     }
+    prune_empty_parent(dir);
+    Ok(())
 }
 
 pub fn remove_model() -> Result<(), String> {
@@ -290,8 +325,12 @@ pub fn download_model(
     stop: &AtomicBool,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<(), String> {
+    if stop.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
     let dir = model_dir()?;
     fs::create_dir_all(&dir).map_err(err)?;
+    cleanup_orphaned_part_files(&dir);
     let config = ureq::Agent::config_builder()
         .max_redirects(0)
         .http_status_as_error(false)
@@ -301,34 +340,40 @@ pub fn download_model(
         .build();
     let agent = ureq::Agent::new_with_config(config);
 
-    let mut done = 0u64;
-    on_progress(0, MODEL_TOTAL_BYTES);
-    for asset in &ASSETS {
-        if stop.load(Ordering::Relaxed) {
-            return Err("Cancelled".into());
-        }
-        let dest = dir.join(asset.name);
-        if verify_file_sha256(&dest, asset.bytes, asset.sha256)? {
+    let result = (|| -> Result<(), String> {
+        let mut done = 0u64;
+        on_progress(0, MODEL_TOTAL_BYTES);
+        for asset in &ASSETS {
+            if stop.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+            let dest = dir.join(asset.name);
+            if verify_file_sha256(&dest, asset.bytes, asset.sha256)? {
+                done += asset.bytes;
+                on_progress(done, MODEL_TOTAL_BYTES);
+                continue;
+            }
+            let mut body = https_get(&agent, asset.url, stop)?;
+            stream_verified(
+                body.as_reader(),
+                &dest,
+                &StreamCheck {
+                    expected_bytes: asset.bytes,
+                    expected_sha256: asset.sha256,
+                    base_done: done,
+                    total_bytes: MODEL_TOTAL_BYTES,
+                },
+                stop,
+                &mut on_progress,
+            )?;
             done += asset.bytes;
-            on_progress(done, MODEL_TOTAL_BYTES);
-            continue;
         }
-        let mut body = https_get(&agent, asset.url, stop)?;
-        stream_verified(
-            body.as_reader(),
-            &dest,
-            &StreamCheck {
-                expected_bytes: asset.bytes,
-                expected_sha256: asset.sha256,
-                base_done: done,
-                total_bytes: MODEL_TOTAL_BYTES,
-            },
-            stop,
-            &mut on_progress,
-        )?;
-        done += asset.bytes;
+        Ok(())
+    })();
+    if result.is_err() && fs::remove_dir(&dir).is_ok() {
+        prune_empty_parent(&dir);
     }
-    Ok(())
+    result
 }
 
 pub trait Decider {
@@ -581,19 +626,47 @@ Answer:";
     }
 
     #[test]
-    fn status_and_remove_in_dir_check_exact_sizes() {
+    fn status_and_remove_in_dir_check_exact_sizes_prune_empty_parent_and_clean_orphaned_parts() {
         let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join(MODEL_SUBDIR);
+        let models = dir.path().join("models");
+        let sub = models.join(MODEL_SUBDIR);
         assert_eq!(status_in(&sub), ModelStatus::NotInstalled);
 
         fs::create_dir_all(&sub).unwrap();
         fs::write(sub.join(TOKENIZER_FILE), b"short").unwrap();
-        assert_eq!(status_in(&sub), ModelStatus::NotInstalled);
 
+        // Orphaned .part files (other PID or stray) are cleaned by status_in; active PID is kept.
+        let other_pid = std::process::id().wrapping_add(1).max(1);
+        let orphan_pid = sub.join(format!(".{GGUF_FILE}.{other_pid}.0.part"));
+        let orphan_stray = sub.join("stray.part");
+        let active_part = sub.join(format!(".{GGUF_FILE}.{}.0.part", std::process::id()));
+        fs::write(&orphan_pid, b"stale").unwrap();
+        fs::write(&orphan_stray, b"stale").unwrap();
+        fs::write(&active_part, b"in-progress").unwrap();
+
+        assert_eq!(status_in(&sub), ModelStatus::NotInstalled);
+        assert!(!orphan_pid.exists());
+        assert!(!orphan_stray.exists());
+        assert!(active_part.exists());
+
+        // Removing the model deletes the entire subfolder (including any .part files)
+        // and prunes the now-empty parent models/ directory.
         remove_in(&sub).unwrap();
         assert!(!sub.exists());
-        // Removing an already-absent directory succeeds cleanly.
+        assert!(!models.exists());
+
+        // Removing an already-absent directory and parent succeeds cleanly.
         remove_in(&sub).unwrap();
+
+        // When models/ contains another entry, remove_in keeps models/ intact without error.
+        let sibling = models.join("other-model");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(sub.join("leftover.part"), b"data").unwrap();
+        remove_in(&sub).unwrap();
+        assert!(!sub.exists());
+        assert!(models.exists());
+        assert!(sibling.exists());
     }
 
     #[test]

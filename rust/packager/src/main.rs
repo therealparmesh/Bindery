@@ -17,6 +17,8 @@ const LINUX_README: &str = "\
 Extract the archive for your CPU and launch `./bindery`. Choose **Open library** to select a folder containing `metadata.db`, or **Create library** to start fresh.
 
 Requires an X11 or Wayland session, a graphics driver, D-Bus, and standard desktop runtime libraries.
+
+If you downloaded the optional local repair model, you can remove it from **Repair settings…** or delete `~/.cache/bindery/models` (or `$XDG_CACHE_HOME/bindery/models`) when uninstalling.
 ";
 
 const LINUX_DESKTOP_ENTRY: &str = "\
@@ -38,6 +40,9 @@ Bindery for Windows {arch}
 
 Extract the archive and open bindery.exe. Choose Open library to use an
 existing library, or Create library to start a new collection.
+
+If you downloaded the optional local repair model, you can remove it from
+Repair settings or delete %LOCALAPPDATA%\\bindery\\models when uninstalling.
 "
     )
 }

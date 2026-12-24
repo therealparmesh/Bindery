@@ -80,6 +80,14 @@ impl RepairTools {
             false
         }
     }
+    pub(super) fn cancel_lookup(&self) -> bool {
+        if let Some(token) = self.cancel.as_ref() {
+            token.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
     pub(super) fn close_settings(&mut self) {
         if let Some(st) = self.settings.take()
             && let Some(t) = st.model_cancel
@@ -260,7 +268,19 @@ impl State {
         result: crate::Result<()>,
         model_status: ModelStatus,
     ) {
+        let prev_bytes = self
+            .tools
+            .repair
+            .settings
+            .as_ref()
+            .map(|st| match st.model_status {
+                ModelStatus::Installed { bytes } => bytes,
+                ModelStatus::NotInstalled => 0,
+            })
+            .unwrap_or(0);
         if let Some(st) = self.tools.repair.settings.as_mut() {
+            st.model_cancel = None;
+            st.model_progress = None;
             st.model_status = model_status;
         }
         if self.root() != Some(path) {
@@ -270,6 +290,10 @@ impl State {
             return;
         }
         match result {
+            Ok(()) if prev_bytes > 0 => self.set_info(format!(
+                "Local decision model removed (~{} MB cached files deleted).",
+                bytes_to_mb(prev_bytes)
+            )),
             Ok(()) => self.set_info("Local decision model removed."),
             Err(e) => self.set_error(e),
         }
@@ -464,79 +488,139 @@ impl State {
         })
     }
 }
+fn progress_bar(key: &'static str, done: u64, total: u64, p: Palette) -> El {
+    let ratio = if total == 0 {
+        0.0
+    } else {
+        (done as f32 / total as f32).clamp(0.0, 1.0)
+    };
+    let mut track = row()
+        .key(key)
+        .w_full()
+        .h(6.)
+        .radius(3.)
+        .fill(p.surface_container_highest)
+        .clip_x();
+    if ratio > 0.0 {
+        track = track.child(el().h_full().radius(3.).grow(ratio).fill(p.primary));
+    }
+    if ratio < 1.0 {
+        track = track.child(el().h_full().grow(1.0 - ratio));
+    }
+    track
+}
+
 pub(super) fn view(s: &State, p: Palette) -> El {
     let pane = &s.tools.repair;
     let ready = !s.busy;
     if let Some(settings) = &pane.settings {
-        let status = if settings.configured {
-            "A Google Books API key is saved. Enter a new key below to replace it."
+        let (google_badge, status) = if settings.configured {
+            (
+                badge("Saved", BadgeTone::Success, p),
+                "Key saved. Enter a new key below to replace it.",
+            )
         } else {
-            "Optional. Google Books works without a key, though an API key helps avoid rate limits."
+            (
+                badge("Optional", BadgeTone::Neutral, p),
+                "Optional. Helps avoid Google Books rate limits during large repairs.",
+            )
         };
-        let (model_mb, model_badge) = match settings.model_status {
-            ModelStatus::Installed { bytes } => (
-                bytes_to_mb(bytes),
-                badge("Installed", BadgeTone::Success, p),
-            ),
-            ModelStatus::NotInstalled => (
-                bytes_to_mb(decision::MODEL_TOTAL_BYTES),
-                badge("Not installed", BadgeTone::Neutral, p),
-            ),
+        let model_mb = match settings.model_status {
+            ModelStatus::Installed { bytes } => bytes_to_mb(bytes),
+            ModelStatus::NotInstalled => bytes_to_mb(decision::MODEL_TOTAL_BYTES),
         };
-        let mut model_actions = row().gap(10.).items_center().flex_wrap();
-        if let Some(token) = &settings.model_cancel {
-            let canceling = token.load(Ordering::Relaxed);
-            model_actions = model_actions.child(danger_button(
-                "repair-model-cancel",
-                if canceling {
-                    "Canceling…"
-                } else {
-                    "Cancel download"
-                },
-                p,
-                !canceling,
-                false,
-                |s, _| {
-                    if s.tools.repair.cancel_model_download() {
-                        s.set_info("Canceling model download…");
-                    }
-                },
-            ));
-            if let Some((done, total)) = &settings.model_progress {
-                let total_mb = bytes_to_mb(*total);
-                let done_mb = bytes_to_mb(done.load(Ordering::Relaxed)).min(total_mb);
-                model_actions = model_actions
-                    .child(muted(format!("Downloading… {done_mb} / {total_mb} MB"), p));
+        let model_badge = if let Some(token) = &settings.model_cancel {
+            if token.load(Ordering::Relaxed) {
+                badge("Canceling…", BadgeTone::Neutral, p)
+            } else {
+                badge("Downloading", BadgeTone::Primary, p)
             }
         } else {
             match settings.model_status {
-                ModelStatus::NotInstalled => {
-                    model_actions = model_actions.child(tonal_button(
-                        "repair-model-download",
-                        "Download model",
-                        p,
-                        ready,
-                        |s, _| s.download_repair_model(),
-                    ));
-                }
-                ModelStatus::Installed { .. } => {
-                    model_actions = model_actions.child(danger_button(
-                        "repair-model-remove",
-                        "Remove model",
-                        p,
-                        ready,
-                        false,
-                        |s, _| s.remove_repair_model(),
-                    ));
-                }
+                ModelStatus::Installed { .. } => badge("Installed", BadgeTone::Success, p),
+                ModelStatus::NotInstalled => badge("Not installed", BadgeTone::Neutral, p),
             }
+        };
+        let model_desc = if settings.model_cancel.is_none()
+            && matches!(settings.model_status, ModelStatus::Installed { .. })
+        {
+            format!(
+                "Active on-device for resolving conflicting store metadata and filtering promotional subtitles. Removing deletes the ~{model_mb} MB cached files."
+            )
+        } else {
+            "Optional on-device model that resolves conflicting store metadata and filters promotional subtitles. Built-in rules are used when not installed.".to_owned()
+        };
+        let mut model_controls = col().w_full().gap(8.);
+        if let Some(token) = &settings.model_cancel {
+            let canceling = token.load(Ordering::Relaxed);
+            let mut action_row = row()
+                .gap(10.)
+                .items_center()
+                .flex_wrap()
+                .child(danger_button(
+                    "repair-model-cancel",
+                    if canceling {
+                        "Canceling…"
+                    } else {
+                        "Cancel download"
+                    },
+                    p,
+                    !canceling,
+                    false,
+                    |s, _| {
+                        if s.tools.repair.cancel_model_download() {
+                            s.set_info("Canceling model download…");
+                        }
+                    },
+                ));
+            if let Some((done, total)) = &settings.model_progress {
+                let done_bytes = done.load(Ordering::Relaxed).min(*total);
+                let total_mb = bytes_to_mb(*total);
+                let done_mb = bytes_to_mb(done_bytes).min(total_mb);
+                model_controls = model_controls.child(progress_bar(
+                    "repair-model-progress-bar",
+                    done_bytes,
+                    *total,
+                    p,
+                ));
+                action_row =
+                    action_row.child(muted(format!("Downloading… {done_mb} / {total_mb} MB"), p));
+            }
+            model_controls = model_controls.child(action_row);
+        } else {
+            let action = match settings.model_status {
+                ModelStatus::NotInstalled => tonal_button(
+                    "repair-model-download",
+                    "Download model",
+                    p,
+                    ready,
+                    |s, _| s.download_repair_model(),
+                ),
+                ModelStatus::Installed { .. } => danger_button(
+                    "repair-model-remove",
+                    "Remove model",
+                    p,
+                    ready,
+                    false,
+                    |s, _| s.remove_repair_model(),
+                ),
+            };
+            model_controls =
+                model_controls.child(row().gap(10.).items_center().flex_wrap().child(action));
         }
         let google_panel = crate::theme::inset_panel(p)
             .key("repair-google-section")
-            .w_full()
-            .padding(12.)
-            .gap(8.)
-            .child(section("Google Books API key", p))
+            .padding(14.)
+            .gap(10.)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(section("Google Books API key", p))
+                    .child(el().grow(1.))
+                    .child(google_badge),
+            )
             .child(muted(status, p))
             .child(super::tool_field(
                 "tools-google-api-key",
@@ -564,7 +648,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         false,
                         |s, _| s.save_repair_key(true),
                     ))
-                    .child(rune::el().grow(1.))
+                    .child(el().grow(1.))
                     .child(filled_button(
                         "repair-key-save",
                         "Save key",
@@ -575,36 +659,32 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             );
         let model_panel = crate::theme::inset_panel(p)
             .key("repair-model-section")
-            .w_full()
-            .padding(12.)
-            .gap(8.)
-            .child(section("Local decision model", p))
+            .padding(14.)
+            .gap(10.)
             .child(
                 row()
                     .w_full()
                     .center_y()
                     .gap(8.)
-                    .child(
-                        heading(
-                            format!("{} (~{} MB)", decision::MODEL_LABEL, model_mb),
-                            14.,
-                            p,
-                        )
-                        .wrap()
-                        .min_w(0.)
-                        .grow(1.),
-                    )
+                    .child(section("Local decision model", p))
+                    .child(el().grow(1.))
                     .child(model_badge),
             )
-            .child(muted(
-                "Optional on-device model that resolves conflicting titles and publishers across stores and guards against promotional subtitles. Deterministic rules are used when not installed.",
-                p,
-            ))
-            .child(model_actions);
+            .child(
+                heading(
+                    format!("{} (~{} MB)", decision::MODEL_LABEL, model_mb),
+                    14.,
+                    p,
+                )
+                .wrap()
+                .min_w(0.),
+            )
+            .child(muted(model_desc, p))
+            .child(model_controls);
         return card(p)
             .key("repair-settings-card")
             .padding(20.)
-            .gap(12.)
+            .gap(14.)
             .child(
                 row()
                     .w_full()
@@ -729,9 +809,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             .key("repair-setup")
             .w_full()
             .gap(10.)
-            .child(muted(scope, p).min_w(0.).wrap_anywhere())
             .child(section("Scope", p))
             .child(selection)
+            .child(muted(scope, p).min_w(0.).wrap_anywhere())
             .child(section("Mode", p))
             .child(mode)
             .child(muted(help, p))
@@ -739,45 +819,58 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 row()
                     .gap(8.)
                     .pt(4.)
-                    .child(tonal_button(
-                        "repair-settings",
-                        "Repair settings…",
-                        p,
-                        ready,
-                        |s, _| s.open_repair_settings(),
-                    ))
+                    .flex_wrap()
                     .child(filled_button(
                         "repair-preview",
                         "Preview repairs",
                         p,
                         ready && scope_has_books,
                         |s, _| s.preview_repair(),
+                    ))
+                    .child(tonal_button(
+                        "repair-settings",
+                        "Repair settings…",
+                        p,
+                        ready,
+                        |s, _| s.open_repair_settings(),
                     )),
             );
         if let Some(token) = &pane.cancel {
             let canceling = token.load(Ordering::Relaxed);
-            let mut progress_row = row().gap(10.).items_center().child(danger_button(
-                "repair-stop",
-                if canceling {
-                    "Canceling…"
-                } else {
-                    "Cancel lookup"
-                },
-                p,
-                !canceling,
-                false,
-                |s, _| {
-                    if let Some(token) = &s.tools.repair.cancel {
-                        token.store(true, Ordering::Relaxed);
-                    }
-                    s.set_info("Canceling lookup…");
-                },
-            ));
+            let mut progress_col = col().w_full().gap(8.);
+            let mut progress_row = row()
+                .gap(10.)
+                .items_center()
+                .flex_wrap()
+                .child(danger_button(
+                    "repair-stop",
+                    if canceling {
+                        "Canceling…"
+                    } else {
+                        "Cancel lookup"
+                    },
+                    p,
+                    !canceling,
+                    false,
+                    |s, _| {
+                        if s.tools.repair.cancel_lookup() {
+                            s.set_info("Canceling lookup…");
+                        }
+                    },
+                ));
             if let Some((done, total)) = &pane.progress {
-                let n = done.load(Ordering::Relaxed);
+                let n = done.load(Ordering::Relaxed).min(*total);
+                if *total > 1 {
+                    progress_col = progress_col.child(progress_bar(
+                        "repair-lookup-progress-bar",
+                        n as u64,
+                        *total as u64,
+                        p,
+                    ));
+                }
                 progress_row = progress_row.child(muted(format!("Checked {n} of {total}…"), p));
             }
-            setup = setup.child(progress_row);
+            setup = setup.child(progress_col.child(progress_row));
         }
         panel = panel.child(setup);
     } else {
@@ -834,31 +927,32 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 )
                 .child(badge(
                     format!("{count} ready to update"),
-                    BadgeTone::Primary,
+                    if count > 0 {
+                        BadgeTone::Primary
+                    } else {
+                        BadgeTone::Neutral
+                    },
                     p,
                 )),
         );
         if pane.mode == Mode::Wipe {
             results = results.child(
-                row()
+                rune_kit::Callout::danger()
+                    .title("Wipe and rebuild")
+                    .description(
+                        "Saving replaces verified book details and clears personal notes, ratings, and tags.",
+                    )
+                    .description_color(p.on_error_container)
+                    .wrap_anywhere()
+                    .build(crate::theme::kit_ref(p))
                     .key("repair-wipe-warning")
-                    .w_full()
-                    .center_y()
-                    .gap(8.)
-                    .child(badge("Wipe and rebuild", BadgeTone::Error, p))
-                    .child(
-                        muted(
-                            "Saving replaces verified book details and clears personal notes, ratings, and tags.",
-                            p,
-                        )
-                        .min_w(0.)
-                        .wrap_anywhere()
-                        .grow(1.),
-                    ),
+                    .min_w(0.),
             );
         }
         let mut actions = row()
+            .w_full()
             .gap(8.)
+            .items_center()
             .flex_wrap()
             .child(button(
                 "repair-previous",
@@ -892,6 +986,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             ));
         }
         actions = actions
+            .child(el().grow(1.))
             .child(button(
                 "repair-discard",
                 "Discard preview",
@@ -912,8 +1007,20 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .child(muted(reason, p).min_w(0.).wrap_anywhere().grow(1.)),
             );
         } else if !preview.actionable() {
-            results =
-                results.child(badge("Up to date", BadgeTone::Success, p).key("repair-up-to-date"));
+            results = results.child(
+                row()
+                    .key("repair-up-to-date")
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(badge("Up to date", BadgeTone::Success, p))
+                    .child(
+                        muted("No changes needed for this book.", p)
+                            .min_w(0.)
+                            .wrap_anywhere()
+                            .grow(1.),
+                    ),
+            );
         } else if is_excluded {
             results = results.child(
                 row()
@@ -922,16 +1029,29 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .center_y()
                     .gap(8.)
                     .child(badge("Excluded", BadgeTone::Neutral, p))
-                    .child(muted("This book will not be modified when saving.", p)),
+                    .child(
+                        muted("This book will not be modified when saving.", p)
+                            .min_w(0.)
+                            .wrap_anywhere()
+                            .grow(1.),
+                    ),
             );
         }
-        for (i, description) in preview.descriptions().into_iter().enumerate() {
-            results = results.child(
-                muted(description, p)
-                    .key(format!("repair-desc-{i}"))
-                    .min_w(0.)
-                    .wrap_anywhere(),
-            );
+        let descriptions = preview.descriptions();
+        if !descriptions.is_empty() {
+            let mut changes = crate::theme::inset_panel(p)
+                .key("repair-changes")
+                .padding(12.)
+                .gap(6.);
+            for (i, description) in descriptions.into_iter().enumerate() {
+                changes = changes.child(
+                    muted(description, p)
+                        .key(format!("repair-desc-{i}"))
+                        .min_w(0.)
+                        .wrap_anywhere(),
+                );
+            }
+            results = results.child(changes);
         }
         if let Some((old, new)) = &pane.artwork {
             let picture = |i: &Image, key: &'static str| {
@@ -964,6 +1084,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 row()
                     .key("repair-artwork")
                     .gap(16.)
+                    .flex_wrap()
                     .child(
                         crate::theme::inset_panel(p)
                             .w(130.)
@@ -1320,6 +1441,22 @@ mod tests {
         assert!(rt.state.tools.repair.previews.is_empty());
         assert_eq!(rt.state.message, "Lookup canceled.");
 
+        // Escape during an active lookup also signals cancellation.
+        let esc_token = Arc::new(AtomicBool::new(false));
+        rt.state.tools.repair.cancel = Some(esc_token.clone());
+        rt.state.busy = true;
+        rt.invalidate();
+        rt.frame(1. / 60.);
+        rt.key(rune::Key::Escape.into());
+        rt.frame(1. / 60.);
+        assert!(
+            esc_token.load(Ordering::Relaxed),
+            "Escape during active lookup must signal repair cancel token"
+        );
+        assert_eq!(rt.state.message, "Canceling lookup…");
+        rt.state.busy = false;
+        rt.state.tools.repair.cancel = None;
+
         // Switching library signals any in-flight cancel token and stale callbacks do not clobber status.
         let token2 = Arc::new(AtomicBool::new(false));
         rt.state.tools.repair.cancel = Some(token2.clone());
@@ -1647,10 +1784,13 @@ mod tests {
                 .any(|e| e.text.as_deref() == Some("Installed"))
         );
 
-        // 3. Remove model cleans up files and switches UI back to Not installed.
+        // 3. Remove model cleans up files, reports freed MB, and switches UI back to Not installed.
         click(&mut rt, "repair-model-remove");
         wait(&mut rt);
-        assert_eq!(rt.state.message, "Local decision model removed.");
+        assert_eq!(
+            rt.state.message,
+            "Local decision model removed (~408 MB cached files deleted)."
+        );
         assert_eq!(decision::model_status(), ModelStatus::NotInstalled);
         assert!(rt.find("repair-model-download").is_some());
         assert!(rt.find("repair-model-remove").is_none());
@@ -1729,6 +1869,12 @@ mod tests {
         }
 
         assert!(rt.find("repair-model-download").is_none());
+        assert!(rt.find("repair-model-progress-bar").is_some());
+        assert!(
+            rt.elements()
+                .into_iter()
+                .any(|e| e.text.as_deref() == Some("Downloading"))
+        );
         assert!(
             rt.elements()
                 .into_iter()
