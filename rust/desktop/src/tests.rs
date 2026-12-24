@@ -7804,3 +7804,47 @@ fn audit_regressions_tools_repair_selection_and_duplicates() {
         "pending duplicate review summary must not claim 'Added 0 books.': {summary}"
     );
 }
+
+#[test]
+fn top_bar_respects_titlebar_inset_before_chrome_insets_sync() {
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1180., 760.),
+        rune::Env::default(),
+    );
+    let brand_left = |rt: &rune::Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("header-brand"))
+            .expect("header-brand")
+            .rect[0]
+    };
+    rt.frame(0.0);
+    assert!(
+        (brand_left(&rt) - 20.0).abs() < 0.5,
+        "without chrome insets, header-brand should start at default 20pt padding, got {}",
+        brand_left(&rt)
+    );
+
+    // Simulate macOS initial launch: rune-host sets titlebar_inset() during window creation
+    // before sync_chrome_core() populates chrome_insets().
+    rt.core_mut().set_titlebar_inset(74.0);
+    rt.frame(1.0);
+    rt.frame(1.0);
+    assert!(
+        (brand_left(&rt) - 86.0).abs() < 0.5,
+        "header-brand left edge must be at 74 + 12 = 86pt, got {}",
+        brand_left(&rt)
+    );
+
+    // Entering full screen clears the inset back to 0.
+    rt.core_mut().set_titlebar_inset(0.0);
+    rt.frame(1.0);
+    rt.frame(1.0);
+    assert!(
+        (brand_left(&rt) - 20.0).abs() < 0.5,
+        "full-screen header-brand should return to 20pt padding, got {}",
+        brand_left(&rt)
+    );
+}

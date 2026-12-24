@@ -47,12 +47,26 @@ fn mount_overlays(
     rune_kit::root(base, overlays)
 }
 
+fn effective_chrome_insets(cx: &Cx<State>) -> rune::ChromeInsets {
+    let mut insets = cx.chrome_insets();
+    // On macOS, rune-host populates `titlebar_inset()` during window creation
+    // before the first resize/fullscreen `sync_chrome_core()` populates `chrome_insets()`.
+    if insets.leading == 0.0 && insets.trailing == 0.0 {
+        let leading = cx.titlebar_inset();
+        if leading > 0.0 {
+            insets.leading = leading;
+        }
+    }
+    insets
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = theme::palette_with_contrast(
         s.theme_override.unwrap_or_else(|| cx.system_dark()),
         cx.system_increased_contrast(),
     );
-    let insets = cx.chrome_insets();
+    cx.caption_color(p.on_surface);
+    let insets = effective_chrome_insets(cx);
     let mut overlays = Vec::new();
     let in_library = !s.tools_visible && !s.devices.visible;
     let (base, allow_preview) = if let Some(pane) = &s.full_text {
