@@ -430,7 +430,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     let panel = &s.devices.mtp;
     let mut section_ui = card(p)
         .key("device-card-mtp")
-        .child(heading("USB e-readers", 17., p))
+        .child(heading("USB e-readers", 18., p))
         .child(muted(
             "Scan for connected Kindle, Kobo, Sony, NOOK, and Android e-readers.",
             p,

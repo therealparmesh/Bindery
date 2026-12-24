@@ -72,12 +72,12 @@ pub fn view(s: &State, pane: &Pane, insets: rune::ChromeInsets, p: Palette) -> E
     let mut content = col()
         .w_full()
         .min_w(0.)
-        .max_w(920.)
+        .max_w(960.)
         .h_full()
         .min_h(0.)
-        .gap(14.)
+        .gap(16.)
         .child(
-            card(p).key("full-text-search-card").padding(16.).child(
+            card(p).key("full-text-search-card").child(
                 row()
                     .w_full()
                     .center_y()
@@ -194,8 +194,8 @@ pub fn view(s: &State, pane: &Pane, insets: rune::ChromeInsets, p: Palette) -> E
                     })
                     .build(theme::kit_ref(p))
                     .description(snippet)
-                    .padding(14.)
-                    .radius(12.)
+                    .padding(16.)
+                    .radius(14.)
                     .fill(p.surface_container_low)
                     .border(1., p.outline_variant),
             );
@@ -211,8 +211,9 @@ pub fn view(s: &State, pane: &Pane, insets: rune::ChromeInsets, p: Palette) -> E
                     .key("full-text-no-hits")
                     .w_full()
                     .center()
-                    .py(36.)
-                    .gap(6.)
+                    .py(32.)
+                    .px(20.)
+                    .gap(8.)
                     .child(title_sm("No passages matched your search", p))
                     .child(muted(empty_hint, p).align(rune::Align::Center)),
             );
@@ -267,8 +268,9 @@ pub fn view(s: &State, pane: &Pane, insets: rune::ChromeInsets, p: Palette) -> E
                 .w_full()
                 .grow(1.)
                 .center()
-                .py(36.)
-                .gap(6.)
+                .py(32.)
+                .px(20.)
+                .gap(8.)
                 .child(title_sm("Search across your entire library’s text", p))
                 .child(
                     muted(

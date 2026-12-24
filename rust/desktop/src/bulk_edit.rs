@@ -4,7 +4,7 @@ use crate::{
     metadata::{apply_completion_value, apply_completion_value_with_sep, completion_suggestions},
     theme::{self, Palette},
     ui::{
-        BadgeTone, badge, button, card, field_label, filled_button, heading, muted, section,
+        BadgeTone, badge, button, field_label, filled_button, heading, muted, section,
         segmented_control, segmented_tabs, text_field, title_sm, tonal_button,
     },
 };
@@ -882,7 +882,7 @@ fn basic_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         .child(
             row()
                 .w_full()
-                .gap(14.)
+                .gap(12.)
                 .flex_wrap()
                 .child(theme::switch_control(
                     "bulk-autonumber-series",
@@ -1200,6 +1200,7 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         let k_clear = key.clone();
         let mut hdr = row()
             .w_full()
+            .min_h(theme::ACTION_HEIGHT)
             .center_y()
             .gap(8.)
             .child(field_label(&col_info.name, p).grow(1.).min_w(0.).truncate())
@@ -1225,26 +1226,24 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             );
         if col_info.kind == "datetime" && !clearing {
             let k_today = key.clone();
-            hdr = hdr.child(
-                rune_kit::Button::new("Today")
-                    .variant(rune_kit::ButtonVariant::Outline)
-                    .control_size(rune_kit::ControlSize::Large)
-                    .disabled(!ready)
-                    .on_press(move |s: &mut State| {
-                        let today = bindery_catalogue::local_today();
-                        let parsed = theme::parse_date_value(&today);
-                        s.tools
-                            .bulk
-                            .custom_values
-                            .insert(k_today.clone(), TextEdit::new(today));
-                        s.tools
-                            .bulk
-                            .custom_dates
-                            .insert(k_today.clone(), DateFieldState::new(parsed));
-                    })
-                    .build(kit)
-                    .key(format!("bulk-custom-today-{key}")),
-            );
+            hdr = hdr.child(button(
+                &format!("bulk-custom-today-{key}"),
+                "Today",
+                p,
+                ready,
+                move |s, _| {
+                    let today = bindery_catalogue::local_today();
+                    let parsed = theme::parse_date_value(&today);
+                    s.tools
+                        .bulk
+                        .custom_values
+                        .insert(k_today.clone(), TextEdit::new(today));
+                    s.tools
+                        .bulk
+                        .custom_dates
+                        .insert(k_today.clone(), DateFieldState::new(parsed));
+                },
+            ));
         }
         let mut col_box = col()
             .key(format!("bulk-custom-row-{key}"))
@@ -1555,7 +1554,7 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
         .child(
             row()
                 .w_full()
-                .gap(14.)
+                .gap(12.)
                 .center_y()
                 .flex_wrap()
                 .child(theme::switch_control(
@@ -1703,10 +1702,8 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             .build(kit, overlays);
     }
 
-    card(p)
+    theme::page_card(p)
         .key("bulk-editor-card")
-        .padding(20.)
-        .gap(12.)
         .child(
             row()
                 .w_full()
@@ -1723,7 +1720,7 @@ pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         .child(
             row()
                 .gap(8.)
-                .pt(2.)
+                .pt(4.)
                 .child(button("reset-bulk", "Clear fields", p, ready, |s, _| {
                     s.tools.bulk.reset_fields();
                     if let Some(lib) = &s.library {

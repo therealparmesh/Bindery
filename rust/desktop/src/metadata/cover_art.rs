@@ -5,7 +5,7 @@ use crate::{
     actions::{self, Result},
     cover, dialog,
     theme::{self, Palette},
-    ui::{BadgeTone, badge, button, card, danger_button, muted, section, text_field, tonal_button},
+    ui::{BadgeTone, badge, button, danger_button, muted, section, text_field, tonal_button},
 };
 use rune::{El, Tx, col, el, row};
 use rune_kit::{Collapsible, Divider, Field};
@@ -163,12 +163,10 @@ fn pair(left: El, right: El) -> El {
 }
 
 pub(super) fn card_view(editor: &Editor, p: Palette, ready: bool) -> El {
-    let mut art = card(p)
+    let mut art = theme::page_card(p)
         .key("cover-drop-target")
         .w_full()
         .shrink_by(0.)
-        .padding(18.)
-        .gap(12.)
         .accepts_extensions(&["jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff"])
         .on_drop_hover(|s: &mut State, over, _| {
             if let Some(ed) = s.editor.as_mut() {
@@ -220,13 +218,8 @@ pub(super) fn card_view(editor: &Editor, p: Palette, ready: bool) -> El {
 
 fn preview(editor: &Editor, p: Palette) -> El {
     if let Some(img) = &editor.preview {
-        let mut preview_box = col()
+        let mut preview_box = theme::inset_panel(p)
             .key("cover-preview-box")
-            .w_full()
-            .py(14.)
-            .gap(8.)
-            .radius(12.)
-            .fill(p.surface_container)
             .center()
             .child(
                 col()
@@ -246,12 +239,9 @@ fn preview(editor: &Editor, p: Palette) -> El {
         }
         preview_box
     } else {
-        col()
+        theme::inset_panel(p)
             .key("cover-empty-box")
-            .w_full()
             .h(140.)
-            .radius(12.)
-            .fill(p.surface_container)
             .center()
             .child(muted("No cover image", p))
     }
@@ -263,7 +253,7 @@ fn editions(mut art: El, editor: &Editor, p: Palette, ready: bool) -> El {
         let mut list = col()
             .key("metadata-editions")
             .w_full()
-            .gap(6.)
+            .gap(8.)
             .child(Divider::horizontal().build(kit).opacity(0.5))
             .child(section("Matching editions", p));
         for (index, edition) in editions.iter().enumerate() {
@@ -297,7 +287,7 @@ fn editions(mut art: El, editor: &Editor, p: Palette, ready: bool) -> El {
         let mut list = col()
             .key("metadata-kindle-editions")
             .w_full()
-            .gap(6.)
+            .gap(8.)
             .child(Divider::horizontal().build(kit).opacity(0.5))
             .child(section("Kindle editions", p));
         for (i, edition) in editor.kindle_editions.iter().enumerate() {
@@ -375,7 +365,7 @@ fn cover_tools(editor: &Editor, p: Palette, ready: bool) -> El {
                     .control(
                         row()
                             .w_full()
-                            .gap(6.)
+                            .gap(8.)
                             .center_y()
                             .child(
                                 text_field(
@@ -459,7 +449,7 @@ fn downloads(p: Palette, ready: bool) -> El {
     col()
         .key("metadata-download-section")
         .w_full()
-        .gap(12.)
+        .gap(8.)
         .child(Divider::horizontal().build(kit).opacity(0.5))
         .child(section("Download metadata", p))
         .child(muted(

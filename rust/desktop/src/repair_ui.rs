@@ -2,7 +2,7 @@ use super::{State, Tab, Update};
 use crate::{
     theme::Palette,
     ui::{
-        BadgeTone, badge, button, card, danger_button, filled_button, heading, muted, section,
+        BadgeTone, badge, button, danger_button, filled_button, heading, muted, section,
         segmented_control, tonal_button,
     },
 };
@@ -522,12 +522,12 @@ fn progress_bar(key: &'static str, done: u64, total: u64, p: Palette) -> El {
     let mut track = row()
         .key(key)
         .w_full()
-        .h(6.)
-        .radius(3.)
+        .h(8.)
+        .radius(4.)
         .fill(p.surface_container_highest)
         .clip_x();
     if ratio > 0.0 {
-        track = track.child(el().h_full().radius(3.).grow(ratio).fill(p.primary));
+        track = track.child(el().h_full().radius(4.).grow(ratio).fill(p.primary));
     }
     if ratio < 1.0 {
         track = track.child(el().h_full().grow(1.0 - ratio));
@@ -579,7 +579,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         if let Some(token) = &settings.model_cancel {
             let canceling = token.load(Ordering::Relaxed);
             let mut action_row = row()
-                .gap(10.)
+                .gap(8.)
                 .items_center()
                 .flex_wrap()
                 .child(danger_button(
@@ -631,12 +631,10 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 ),
             };
             model_controls =
-                model_controls.child(row().gap(10.).items_center().flex_wrap().child(action));
+                model_controls.child(row().gap(8.).items_center().flex_wrap().child(action));
         }
         let google_panel = crate::theme::inset_panel(p)
             .key("repair-google-section")
-            .padding(14.)
-            .gap(10.)
             .child(
                 row()
                     .w_full()
@@ -684,8 +682,6 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             );
         let model_panel = crate::theme::inset_panel(p)
             .key("repair-model-section")
-            .padding(14.)
-            .gap(10.)
             .child(
                 row()
                     .w_full()
@@ -696,20 +692,14 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .child(model_badge),
             )
             .child(
-                heading(
-                    format!("{} (~{} MB)", decision::MODEL_LABEL, model_mb),
-                    14.,
-                    p,
-                )
-                .wrap()
-                .min_w(0.),
+                crate::theme::title_sm(format!("{} (~{} MB)", decision::MODEL_LABEL, model_mb), p)
+                    .wrap()
+                    .min_w(0.),
             )
             .child(muted(model_desc, p))
             .child(model_controls);
-        return card(p)
+        return crate::theme::page_card(p)
             .key("repair-settings-card")
-            .padding(20.)
-            .gap(14.)
             .child(
                 row()
                     .w_full()
@@ -727,8 +717,8 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             .child(google_panel)
             .child(model_panel);
     }
-    let outer = card(p).key("repair-card").padding(20.).gap(12.);
-    let mut panel = col().w_full().gap(10.).shrink_by(0.).child(
+    let outer = crate::theme::page_card(p).key("repair-card");
+    let mut panel = col().w_full().gap(12.).shrink_by(0.).child(
         row()
             .w_full()
             .center_y()
@@ -856,16 +846,31 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         let mut setup = col()
             .key("repair-setup")
             .w_full()
-            .gap(10.)
-            .child(section("Scope", p))
-            .child(selection)
-            .child(muted(scope, p).min_w(0.).wrap_anywhere())
-            .child(section("Mode", p))
-            .child(mode)
-            .child(muted(help, p))
-            .child(section("Conflict resolution", p))
-            .child(resolver)
-            .child(muted(resolver_help, p))
+            .gap(12.)
+            .child(
+                col()
+                    .w_full()
+                    .gap(4.)
+                    .child(section("Scope", p))
+                    .child(selection)
+                    .child(muted(scope, p).min_w(0.).wrap_anywhere()),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(4.)
+                    .child(section("Mode", p))
+                    .child(mode)
+                    .child(muted(help, p)),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(4.)
+                    .child(section("Conflict resolution", p))
+                    .child(resolver)
+                    .child(muted(resolver_help, p)),
+            )
             .child(
                 row()
                     .gap(8.)
@@ -890,7 +895,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             let canceling = token.load(Ordering::Relaxed);
             let mut progress_col = col().w_full().gap(8.);
             let mut progress_row = row()
-                .gap(10.)
+                .gap(8.)
                 .items_center()
                 .flex_wrap()
                 .child(danger_button(
@@ -1090,10 +1095,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         }
         let descriptions = preview.descriptions();
         if !descriptions.is_empty() {
-            let mut changes = crate::theme::inset_panel(p)
-                .key("repair-changes")
-                .padding(12.)
-                .gap(6.);
+            let mut changes = crate::theme::inset_panel(p).key("repair-changes");
             for (i, description) in descriptions.into_iter().enumerate() {
                 changes = changes.child(
                     muted(description, p)
@@ -1107,8 +1109,8 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         if let Some((old, new)) = &pane.artwork {
             let picture = |i: &Image, key: &'static str| {
                 el().key(key)
-                    .w(110.)
-                    .h(128.)
+                    .w(96.)
+                    .h(144.)
                     .radius(6.)
                     .fill(p.surface_container_highest)
                     .pixels_fit(i.pixels(), SurfaceFit::Fit)
@@ -1124,8 +1126,8 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 .unwrap_or_else(|| {
                     col()
                         .key("repair-cover-empty")
-                        .w(110.)
-                        .h(128.)
+                        .w(96.)
+                        .h(144.)
                         .radius(6.)
                         .fill(p.surface_container_high)
                         .center()
@@ -1138,17 +1140,13 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .flex_wrap()
                     .child(
                         crate::theme::inset_panel(p)
-                            .w(130.)
-                            .padding(10.)
-                            .gap(6.)
+                            .w(120.)
                             .child(section("Library cover", p))
                             .child(library),
                     )
                     .child(
                         crate::theme::inset_panel(p)
-                            .w(130.)
-                            .padding(10.)
-                            .gap(6.)
+                            .w(120.)
                             .child(section("Proposed cover", p))
                             .child(picture(new, "repair-cover-proposed")),
                     ),

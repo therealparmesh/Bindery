@@ -697,10 +697,8 @@ fn add_annotation_card(pane: &Pane, book: &crate::Book, ready: bool, p: Palette)
     }
     card(p)
         .key("ann-add-card")
-        .padding(16.)
-        .gap(8.)
         .child(
-            heading(format!("Add annotation to “{}”", book.title), 15., p)
+            heading(format!("Add annotation to “{}”", book.title), 16., p)
                 .wrap()
                 .min_w(0.)
                 .wrap_anywhere(),
@@ -798,11 +796,11 @@ fn display_annot_type(raw: &str) -> &str {
 
 fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) -> El {
     let id = ann.id;
-    let mut item_card = card(p).key(format!("ann-item-{id}")).padding(14.).gap(6.);
+    let mut item_card = card(p).key(format!("ann-item-{id}")).gap(8.);
     let hdr = row()
         .w_full()
         .center_y()
-        .gap(6.)
+        .gap(8.)
         .child(
             title_sm(ann.book_title.clone(), p)
                 .grow(1.)
@@ -837,9 +835,9 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
             col()
                 .key(format!("ann-quote-{id}"))
                 .w_full()
-                .px(10.)
-                .py(6.)
-                .radius(6.)
+                .px(12.)
+                .py(8.)
+                .radius(10.)
                 .fill(p.surface_container_high)
                 .child(muted(format!("“{quote}”"), p).min_w(0.).wrap_anywhere()),
         );
@@ -976,7 +974,7 @@ pub fn view(s: &State, pane: &Pane, insets: rune::ChromeInsets, p: Palette) -> E
         .min_w(0.)
         .shrink()
         .center_y()
-        .gap(10.)
+        .gap(8.)
         .child(headline("Annotations", p));
     if !pane.scope_all
         && let Some(b) = active_book
@@ -1009,7 +1007,7 @@ pub fn view(s: &State, pane: &Pane, insets: rune::ChromeInsets, p: Palette) -> E
         let mut empty_card = card(p)
             .key("ann-empty")
             .center()
-            .py(28.)
+            .py(32.)
             .px(20.)
             .gap(8.)
             .child(title_sm(
@@ -1094,7 +1092,7 @@ pub fn view(s: &State, pane: &Pane, insets: rune::ChromeInsets, p: Palette) -> E
             960.,
             p,
         ));
-    if let Some(footer) = crate::ui::status_banner_footer(s, "annotations-status", 16., p) {
+    if let Some(footer) = crate::ui::status_banner_footer(s, "annotations-status", 20., p) {
         root = root.child(footer);
     }
     root

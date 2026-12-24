@@ -93,15 +93,12 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         .min_w(0.)
         .min_h(0.)
         .padding(16.)
-        .gap(10.)
-        .radius(12.)
-        .fill(p.surface_container_low)
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
     let mut el = rune::col()
         .w_full()
-        .gap(10.)
+        .gap(12.)
         .shrink_by(0.)
         .child(
             row()
@@ -123,9 +120,9 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
         el = el.child(
             crate::theme::inset_panel(p)
                 .key("data-empty")
-                .py(18.)
+                .py(20.)
                 .px(12.)
-                .gap(4.)
+                .gap(8.)
                 .center()
                 .child(title_sm("No attached files yet", p))
                 .child(

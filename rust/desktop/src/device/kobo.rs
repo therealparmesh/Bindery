@@ -145,6 +145,7 @@ pub(super) fn view(
     Some(
         col()
             .key("kobo-panel")
+            .w_full()
             .gap(8.)
             .child(
                 row()
@@ -174,6 +175,7 @@ pub(super) fn view(
             )
             .child(
                 row()
+                    .w_full()
                     .gap(8.)
                     .flex_wrap()
                     .child(button(

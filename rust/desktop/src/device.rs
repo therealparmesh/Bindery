@@ -1533,7 +1533,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 .w_full()
                 .center_y()
                 .gap(8.)
-                .child(heading("Wireless reader", 17., p).grow(1.))
+                .child(heading("Wireless reader", 18., p).grow(1.))
                 .child(badge(wireless_status, wireless_tone, p)),
         )
         .child(row().child(crate::theme::switch_control(
@@ -1590,7 +1590,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
                 .wrap_anywhere(),
             )
         };
-        active = active.child(crate::theme::inset_panel(p).padding(10.).child(address_bar));
+        active = active.child(crate::theme::inset_panel(p).child(address_bar));
         if d.password.text.is_empty() {
             active = active.child(
                 muted(
@@ -1612,7 +1612,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
                     .center_y()
                     .flex_wrap()
                     .gap(8.)
-                    .child(heading(name, 16., p).min_w(0.).truncate())
+                    .child(crate::theme::title_sm(name, p).min_w(0.).truncate())
                     .child(badge(
                         crate::theme::plural(d.remote.len(), "book", "books"),
                         BadgeTone::Neutral,
@@ -1842,11 +1842,12 @@ fn wireless_card(s: &State, p: Palette) -> El {
         )));
         card_el = card_el.child(active);
     } else {
-        let network_fields = col().w_full().pt(6.).gap(10.).child(
+        let network_fields = col().w_full().pt(8.).gap(12.).child(
             row()
                 .w_full()
-                .gap(10.)
+                .gap(8.)
                 .items_start()
+                .flex_wrap()
                 .child(
                     Field::new()
                         .label("Listen address")
@@ -1861,7 +1862,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
                         ))
                         .build(kit)
                         .grow(2.)
-                        .min_w(0.),
+                        .min_w(160.),
                 )
                 .child(
                     Field::new()
@@ -2015,7 +2016,7 @@ fn folder_driver_settings(s: &State, p: Palette) -> El {
 
     let mut box_el = crate::theme::inset_panel(p)
         .key("device-driver-editor")
-        .child(heading(format!("Transfer settings ({driver_name})"), 15., p).wrap())
+        .child(crate::theme::title_sm(format!("Transfer settings ({driver_name})"), p).wrap())
         .child(
             Field::new()
                 .label("Accepted formats")
@@ -2065,7 +2066,7 @@ fn folder_driver_settings(s: &State, p: Palette) -> El {
     }
 
     if let Some(kobo) = ed.kobo {
-        let mut kobo_row = row().w_full().gap(14.).flex_wrap();
+        let mut kobo_row = row().w_full().gap(12.).flex_wrap();
         if let Some(kepubify) = kobo.kepubify {
             kobo_row = kobo_row.child(crate::theme::switch_control(
                 "driver-kobo-kepubify",
@@ -2160,7 +2161,7 @@ fn folder_card(s: &State, p: Palette) -> El {
     let d = &s.devices;
     let mut card_el = card(p)
         .key("device-card-folder")
-        .child(heading("USB e-reader drive or local folder", 17., p))
+        .child(heading("USB e-reader drive or local folder", 18., p))
         .child(muted(
             "Connect a USB e-reader drive or local folder to send, import, or manage shelves.",
             p,
@@ -2190,7 +2191,7 @@ fn folder_card(s: &State, p: Palette) -> El {
                 .center_y()
                 .flex_wrap()
                 .gap(8.)
-                .child(heading(destination, 15., p).min_w(0.).truncate())
+                .child(crate::theme::title_sm(destination, p).min_w(0.).truncate())
                 .child(badge(count, BadgeTone::Neutral, p)),
         )
         .child(
@@ -2500,7 +2501,7 @@ fn folder_card(s: &State, p: Palette) -> El {
 fn reading_app_presets(s: &State, p: Palette) -> El {
     use bindery_devices::presets::{ReadingApp, Transport, apply};
     let mut panel = crate::theme::inset_panel(p)
-        .child(heading("Android reading apps", 15., p))
+        .child(crate::theme::title_sm("Android reading apps", p))
         .child(muted(
             "Choose default book formats for Android devices. Individual device settings take priority.",
             p,
@@ -2611,7 +2612,7 @@ pub(crate) fn format_driver_name(driver: &Driver) -> String {
 fn advanced_device_settings_card(s: &State, p: Palette) -> El {
     let kit = crate::theme::kit_ref(p);
     let d = &s.devices;
-    let mut list = col().w_full().pt(6.).gap(4.);
+    let mut list = col().w_full().pt(8.).gap(4.);
     for (i, driver) in d.drivers.iter().enumerate() {
         list = list.child(
             rune_kit::ListRow::new(format_driver_name(driver))
@@ -2651,7 +2652,7 @@ fn advanced_device_settings_card(s: &State, p: Palette) -> El {
                     .w_full()
                     .center_y()
                     .gap(8.)
-                    .child(heading("Transfer debug log", 14., p))
+                    .child(crate::theme::title_sm("Transfer debug log", p))
                     .child(badge(log_badge, BadgeTone::Neutral, p)),
             )
             .child(muted(
@@ -2697,7 +2698,7 @@ fn advanced_device_settings_card(s: &State, p: Palette) -> El {
         .child(debug_log_section);
     card(p).child(
         Collapsible::new("Advanced device settings", d.advanced_open)
-            .title_with(move |_, _| heading("Advanced device settings", 17., p))
+            .title_with(move |_, _| heading("Advanced device settings", 18., p))
             .arrow_always()
             .arrow_end()
             .on_toggle(|s: &mut State| s.devices.advanced_open = !s.devices.advanced_open)

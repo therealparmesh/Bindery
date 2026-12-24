@@ -537,9 +537,9 @@ fn recover_confirmation(path: &std::path::Path, ready: bool, p: Palette) -> El {
 
 fn empty_library_view(s: &State, ready: bool, p: Palette) -> El {
     let kit = theme::kit_ref(p);
-    let mut recovery_card = card(p)
-        .w_full().max_w(680.)
-        .padding(20.)
+    let mut recovery_card = theme::page_card(p)
+        .w_full()
+        .max_w(720.)
         .child(heading("Library management", 18., p))
         .child(muted(
             "Create a new library or rebuild an existing library database from book metadata backups.",
@@ -579,7 +579,7 @@ fn empty_library_view(s: &State, ready: bool, p: Palette) -> El {
         .child(
             col()
                 .w_full()
-                .gap(14.)
+                .gap(16.)
                 .shrink_by(0.)
                 .child(headline("Library tools", p))
                 .child(recovery_card),
@@ -604,18 +604,17 @@ fn tools_sidebar(s: &State, ready: bool, p: Palette) -> El {
         };
     let has_lib = s.library.is_some();
     col()
-        .w(212.)
+        .w(216.)
         .h_full()
         .shrink_by(0.)
         .min_h(0.)
-        .padding(4.)
         .radius(14.)
         .fill(p.surface_container_low)
         .border(1., p.outline_variant)
         .child(
             Sidebar::new()
                 .label("Library tools")
-                .inset(6.0)
+                .inset(8.0)
                 .row_gap(1.0)
                 .section(
                     SidebarSection::new("Organize & edit")
@@ -979,10 +978,7 @@ fn duplicate_groups(
     ready: bool,
     p: Palette,
 ) -> El {
-    let mut dup_box = theme::inset_panel(p)
-        .key("duplicate-groups-box")
-        .padding(14.)
-        .gap(8.);
+    let mut dup_box = theme::inset_panel(p).key("duplicate-groups-box");
     if groups.is_empty() {
         dup_box = dup_box.child(row().child(badge(
             "No duplicate books found in this library.",
@@ -1052,10 +1048,7 @@ fn duplicate_groups(
 
 fn check_report(report: &bindery_catalogue::check::Report, ready: bool, p: Palette) -> El {
     let total: usize = report.values().map(Vec::len).sum();
-    let mut report_box = theme::inset_panel(p)
-        .key("check-report-box")
-        .padding(14.)
-        .gap(6.);
+    let mut report_box = theme::inset_panel(p).key("check-report-box");
     if total == 0 {
         report_box = report_box.child(row().key("check-report-ok").child(badge(
             "No problems found in library files.",
@@ -1258,20 +1251,17 @@ impl State {
 
 fn trash_card(s: &State, ready: bool, p: Palette) -> El {
     if s.tools.removed_formats.is_empty() && s.tools.removed.is_empty() {
-        return card(p)
+        return theme::page_card(p)
             .key("library-trash-empty")
-            .padding(20.)
-            .gap(6.)
-            .child(heading("Library trash is empty", 17., p))
+            .gap(8.)
+            .child(heading("Library trash is empty", 18., p))
             .child(muted(
                 "Removed books and formats appear here so you can restore or permanently delete them later.",
                 p,
             ));
     }
-    let mut trash = card(p)
+    let mut trash = theme::page_card(p)
         .key("library-trash-card")
-        .padding(20.)
-        .gap(10.)
         .child(heading("Library trash", 18., p))
         .child(muted(
             "Recently removed books and formats can be restored or permanently deleted.",
@@ -1437,10 +1427,9 @@ fn saved_searches_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
     if let Some(lib) = &s.library {
         if lib.saved_searches.is_empty() {
             cards.push(
-                card(p)
+                theme::page_card(p)
                     .key("saved-searches-empty")
-                    .padding(20.)
-                    .gap(6.)
+                    .gap(8.)
                     .child(section("Saved queries", p))
                     .child(muted(
                         "No saved searches yet. Name a search query above to save it for quick filtering.",
@@ -1448,9 +1437,8 @@ fn saved_searches_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                     )),
             );
         } else {
-            let mut list = card(p)
+            let mut list = theme::page_card(p)
                 .key("saved-searches-list")
-                .padding(20.)
                 .child(section("Saved queries", p));
             for (idx, (name, query)) in lib.saved_searches.iter().enumerate() {
                 let (label, value) = (name.clone(), query.clone());
@@ -1534,7 +1522,7 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
         .current(Some(current_kind))
         .appearance(rune_kit::SelectAppearance::Field)
         .control_size(rune_kit::ControlSize::Large)
-        .width(176.)
+        .width(180.)
         .open_state(&s.tools.kind_select, |s: &mut State| {
             &mut s.tools.kind_select
         })
@@ -1591,7 +1579,7 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
                         .label("Type")
                         .control(type_select)
                         .build(kit)
-                        .w(176.),
+                        .w(180.),
                 ),
         );
     if current_kind == "enumeration" {
@@ -1641,10 +1629,9 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
     if let Some(lib) = &s.library {
         if lib.custom_columns.is_empty() {
             cards.push(
-                card(p)
+                theme::page_card(p)
                     .key("existing-custom-columns-empty")
-                    .padding(20.)
-                    .gap(6.)
+                    .gap(8.)
                     .child(section("Existing custom columns", p))
                     .child(muted(
                         "No custom columns yet. Create one above to track extra fields like reading status, shelf location, or word count.",
@@ -1652,10 +1639,8 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
                     )),
             );
         } else {
-            let mut existing = card(p)
+            let mut existing = theme::page_card(p)
                 .key("existing-custom-columns")
-                .padding(20.)
-                .gap(10.)
                 .child(section("Existing custom columns", p));
             for col_info in &lib.custom_columns {
                 let key_del = col_info.key.clone();
@@ -1840,15 +1825,14 @@ fn manage_categories_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
     };
     if items.is_empty() {
         cards.push(
-            card(p)
+            theme::page_card(p)
                 .key("manage-categories-empty")
-                .padding(20.)
-                .gap(6.)
+                .gap(8.)
                 .child(section("Existing values", p))
                 .child(muted("No values found for this category yet.", p)),
         );
     } else {
-        let mut chips = row().w_full().gap(6.).flex_wrap();
+        let mut chips = row().w_full().gap(8.).flex_wrap();
         for (i, (val, count)) in items.iter().take(60).enumerate() {
             let picked = val.clone();
             let active = s.tools.cat_old.text.trim().eq_ignore_ascii_case(val);
@@ -1870,10 +1854,8 @@ fn manage_categories_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                     .key(format!("cat-val-{i}")),
             );
         }
-        let mut list_card = card(p)
+        let mut list_card = theme::page_card(p)
             .key("manage-categories-list")
-            .padding(20.)
-            .gap(8.)
             .child(section("Existing values", p))
             .child(chips);
         if items.len() > 60 {
@@ -1959,10 +1941,9 @@ fn virtual_libraries_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
     if let Some(lib) = &s.library {
         if lib.virtual_libraries.is_empty() {
             cards.push(
-                card(p)
+                theme::page_card(p)
                     .key("virtual-libraries-empty")
-                    .padding(20.)
-                    .gap(6.)
+                    .gap(8.)
                     .child(section("Saved virtual libraries", p))
                     .child(muted(
                         "No virtual libraries yet. Save one above to switch between focused subsets of your books.",
@@ -1970,9 +1951,8 @@ fn virtual_libraries_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
                     )),
             );
         } else {
-            let mut list = card(p)
+            let mut list = theme::page_card(p)
                 .key("virtual-libraries-list")
-                .padding(20.)
                 .child(section("Saved virtual libraries", p));
             for (idx, (name, query)) in lib.virtual_libraries.iter().enumerate() {
                 let (label, value) = (name.clone(), query.clone());
@@ -2114,7 +2094,7 @@ pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             .w_full()
             .min_w(0.)
             .min_h(0.)
-            .gap(14.);
+            .gap(16.);
 
         match s.tools.tab {
             Tab::Catalogue => panel = panel.child(catalogue_tab_view(s, ready, p, overlays)),

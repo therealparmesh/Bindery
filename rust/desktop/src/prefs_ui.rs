@@ -710,7 +710,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
     col()
         .key("prefs-adding-panel")
         .w_full()
-        .gap(14.)
+        .gap(16.)
         .child(adding_card)
         .child(migrate_card)
 }
@@ -856,7 +856,7 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
     let m = &s.tools.prefs.metadata;
     let kit = theme::kit_ref(p);
 
-    let mut source_switches = row().w_full().gap(14.).flex_wrap();
+    let mut source_switches = row().w_full().gap(12.).flex_wrap();
     for &name in SOURCES {
         let on = m.sources.get(name).copied().unwrap_or(false);
         source_switches = source_switches.child(theme::switch_control(
@@ -901,10 +901,8 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
         })
         .build(kit, overlays);
 
-    card(p)
+    theme::page_card(p)
         .key("prefs-metadata-card")
-        .padding(20.)
-        .gap(12.)
         .child(heading("Metadata & cover download", 18., p))
         .child(muted(
             "Choose which online catalogs to search when downloading book details and covers.",
@@ -913,8 +911,12 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
         .child(section("Active metadata & cover sources", p))
         .child(source_switches)
         .child(Divider::horizontal().build(kit).opacity(0.5))
-        .child(section("Amazon store region", p))
-        .child(row().child(region_select))
+        .child(
+            Field::new()
+                .label("Amazon store region")
+                .control(row().child(region_select))
+                .build(kit),
+        )
         .child(prefs_action_row(
             "metadata",
             ready,
@@ -1046,7 +1048,7 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
         let mut fmt_switches = row()
             .key("pref-export-formats-list")
             .w_full()
-            .gap(14.)
+            .gap(12.)
             .flex_wrap();
         for ext in &st.export_available_formats {
             let on = st.export_formats.contains(ext);
@@ -1076,7 +1078,7 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
             row()
                 .key("pref-export-options-row")
                 .w_full()
-                .gap(14.)
+                .gap(12.)
                 .flex_wrap()
                 .child(theme::switch_control(
                     "pref-export-update",

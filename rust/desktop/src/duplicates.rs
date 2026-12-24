@@ -299,10 +299,9 @@ pub fn view(s: &State, batch: &Batch, insets: rune::ChromeInsets, p: Palette) ->
         elevated_card(p)
             .key("duplicate-incoming-card")
             .w_full()
-            .padding(20.)
-            .gap(6.)
+            .gap(8.)
             .child(
-                heading(&input.title, 19., p)
+                heading(&input.title, 20., p)
                     .wrap()
                     .min_w(0.)
                     .wrap_anywhere(),
@@ -318,7 +317,7 @@ pub fn view(s: &State, batch: &Batch, insets: rune::ChromeInsets, p: Palette) ->
             .child(
                 row()
                     .gap(8.)
-                    .pt(6.)
+                    .pt(8.)
                     .child(button(
                         "duplicate-skip",
                         "Skip this file",
@@ -350,9 +349,7 @@ pub fn view(s: &State, batch: &Batch, insets: rune::ChromeInsets, p: Palette) ->
         let kit = theme::kit_ref(p);
         let mut existing = card(p)
             .key("duplicate-existing-card")
-            .padding(18.)
-            .gap(10.)
-            .child(heading("Update an existing edition", 17., p))
+            .child(heading("Update an existing edition", 18., p))
             .child(muted(
                 "Updating keeps existing library metadata and fills in a missing cover. Replaced files move to the library trash.",
                 p,
@@ -453,10 +450,10 @@ pub fn view(s: &State, batch: &Batch, insets: rune::ChromeInsets, p: Palette) ->
         .child(crate::theme::scroll_page(
             "duplicates-scroll",
             content,
-            880.,
+            960.,
             p,
         ));
-    if let Some(footer) = crate::ui::status_banner_footer(s, "duplicates-status", 16., p) {
+    if let Some(footer) = crate::ui::status_banner_footer(s, "duplicates-status", 20., p) {
         root = root.child(footer);
     }
     root

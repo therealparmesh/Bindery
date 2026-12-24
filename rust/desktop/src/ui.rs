@@ -306,7 +306,7 @@ fn library_controls(mut bar: El, s: &State, p: Palette, compact: bool, stacked: 
                 bar = bar.child(
                     Divider::vertical()
                         .build(kit)
-                        .h(18.)
+                        .h(20.)
                         .key("header-actions-divider"),
                 );
             }
@@ -440,7 +440,7 @@ fn library_pane(
         .grow(1.)
         .min_h(0.)
         .padding(16.)
-        .gap(10.)
+        .gap(12.)
         .fill(p.surface)
         .on_drop_hover(|s: &mut State, over, _| s.drop_hover_library = over)
         .on_drop_files(|s: &mut State, files, _| {
@@ -472,8 +472,8 @@ fn welcome(s: &State, p: Palette) -> El {
     let mut card_body = elevated_card(p)
         .w(500.)
         .center()
-        .padding(36.)
-        .gap(14.)
+        .padding(32.)
+        .gap(16.)
         .child(
             el().w(52.)
                 .h(52.)
@@ -803,7 +803,7 @@ fn mount_shortcuts_dialog(p: Palette, kit: &rune_kit::Kit, overlays: &mut Vec<El
             ],
         ),
     ];
-    let mut rows = col().w_full().gap(6.).shrink_by(0.);
+    let mut rows = col().w_full().gap(8.).shrink_by(0.);
     for (gi, (group_title, entries)) in groups.iter().enumerate() {
         if gi > 0 {
             rows = rows.child(Divider::horizontal().build(kit).opacity(0.45));
@@ -1101,7 +1101,7 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
         .key("tb-header")
         .w_full()
         .center_y()
-        .gap(6.)
+        .gap(8.)
         .child(section("Tag browser", p).grow(1.).min_w(0.).truncate());
     if !s.tag_filters.is_empty() {
         header = header.child(
@@ -1121,7 +1121,7 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
     let controls = row()
         .key("tb-controls")
         .w_full()
-        .gap(6.)
+        .gap(8.)
         .flex_wrap()
         .child(segmented_control(
             "tb-sort",
@@ -1234,7 +1234,7 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
         .grow(1.)
         .min_w(0.)
         .min_h(0.)
-        .pr(6.)
+        .pr(8.)
         .child(
             col()
                 .key("tag-browser")
@@ -1243,7 +1243,7 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
                 .grow(1.)
                 .min_w(0.)
                 .min_h(0.)
-                .padding(6.)
+                .padding(8.)
                 .radius(14.)
                 .fill(p.surface_container_low)
                 .border(1., p.outline_variant)
@@ -1501,7 +1501,7 @@ fn book_grid_card(s: &State, i: usize, p: Palette) -> El {
             .w(120.)
             .h(168.)
             .radius(8.)
-            .padding(10.)
+            .padding(12.)
             .fill(p.surface_container_high)
             .center()
             .clip_rounded(8.)
@@ -1520,7 +1520,7 @@ fn book_grid_card(s: &State, i: usize, p: Palette) -> El {
         .w_full()
         .h_full()
         .justify_start()
-        .gap(6.)
+        .gap(4.)
         .child(cover_el)
         .child(
             text(&book.title)
@@ -1571,7 +1571,7 @@ fn book_grid_card(s: &State, i: usize, p: Palette) -> El {
         .items_start()
         .w(140.)
         .h(256.)
-        .padding(10.)
+        .padding(12.)
         .radius(12.)
         .fill(if chosen {
             p.primary_container
@@ -1610,7 +1610,7 @@ fn catalogue_grid(s: &State, page_items: &[usize], p: Palette) -> El {
             col()
                 .key("books-grid-virtual")
                 .w_full()
-                .padding(14.)
+                .padding(16.)
                 .gap(12.)
                 .virtual_grid(
                     page_items.len(),
@@ -1759,7 +1759,7 @@ fn book_cell(s: &State, i: usize, col_id: &str, p: Palette) -> rune_kit::Cell {
 fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
     let kit = theme::kit_ref(p);
     let (series_w, rating_w, format_w) = if s.tag_browser_open {
-        (110., 92., 88.)
+        (112., 92., 88.)
     } else {
         (152., 92., 96.)
     };
@@ -1799,7 +1799,7 @@ fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
     .fit_on_double_click(true)
     .keyboard_resize(true)
     .style(rune_kit::TableStyle {
-        row_height: 62.0,
+        row_height: 60.0,
         header_height: 34.0,
         selected: p.primary_container,
         ..rune_kit::TableStyle::from_kit(kit)
@@ -1944,7 +1944,7 @@ fn catalogue_sort(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         .current(Some(s.order.names().0))
         .appearance(rune_kit::SelectAppearance::Field)
         .control_size(rune_kit::ControlSize::Large)
-        .width(130.)
+        .width(132.)
         .open_state(&s.sort_select, |s: &mut State| &mut s.sort_select)
         .disabled(s.busy)
         .on_choose(|s: &mut State, picked: &str, _| {
@@ -2003,8 +2003,8 @@ fn catalogue_filter_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &
         .w_full()
         .center_y()
         .flex_wrap()
-        .px(14.)
-        .py(10.)
+        .px(16.)
+        .py(12.)
         .gap(8.)
         .fill(p.surface_container_low)
         .child(toggle(
@@ -2115,10 +2115,10 @@ fn catalogue_bulk_bar(
     let mut bulk_bar = col()
         .key("bulk-actions-bar")
         .w_full()
-        .px(14.)
+        .px(16.)
         .py(8.)
         .gap(8.)
-        .radius(12.)
+        .radius(14.)
         .fill(p.secondary_container.alpha(0.55))
         .border(1., p.outline_variant);
     let active_panel = match s.bulk_panel {
@@ -2421,7 +2421,7 @@ fn empty_catalogue(s: &State, empty_library: bool, p: Palette) -> El {
         .grow(1.)
         .min_h(0.)
         .center()
-        .padding(36.)
+        .padding(32.)
         .gap(8.)
         .child(title_sm(title, p))
         .child(muted(help, p).align(rune::Align::Center))
@@ -2456,7 +2456,7 @@ fn catalogue_footer(s: &State, lib: &crate::Library, p: Palette) -> El {
         .key("catalogue-footer")
         .w_full()
         .center_y()
-        .px(14.)
+        .px(16.)
         .py(8.)
         .gap(8.)
         .flex_wrap()
@@ -2511,9 +2511,9 @@ fn saved_searches(s: &State, lib: &crate::Library, p: Palette) -> El {
         .key("saved-searches-bar")
         .w_full()
         .center_y()
-        .px(14.)
-        .py(6.)
-        .gap(6.)
+        .px(16.)
+        .py(8.)
+        .gap(8.)
         .flex_wrap()
         .fill(p.surface_container_low)
         .child(muted("Saved searches:", p));
@@ -2556,8 +2556,8 @@ fn virtual_libraries(s: &State, lib: &crate::Library, p: Palette) -> El {
         .key("vl-bar")
         .w_full()
         .center_y()
-        .px(14.)
-        .py(6.)
+        .px(16.)
+        .py(8.)
         .gap(8.)
         .flex_wrap()
         .fill(p.surface_container_low)
@@ -2689,9 +2689,7 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
         .items_start()
         .gap(4.)
         .child(
-            text(&book.title)
-                .font(TextStyle::new(17.5, 650.))
-                .color(p.on_surface)
+            heading(&book.title, 18., p)
                 .wrap()
                 .min_w(0.)
                 .wrap_anywhere(),
@@ -2705,7 +2703,7 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
     if book.authors.is_empty() {
         meta_links = meta_links.child(muted("Unknown author", p).key("detail-author-empty"));
     } else {
-        let mut authors_row = row().key("detail-authors-row").w_full().gap(6.).flex_wrap();
+        let mut authors_row = row().key("detail-authors-row").w_full().gap(8.).flex_wrap();
         for (i, author) in book.authors.iter().enumerate() {
             let a = author.clone();
             authors_row = authors_row.child(
@@ -2787,7 +2785,7 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
             .key("detail-tags-row")
             .w_full()
             .gap(4.)
-            .pt(3.)
+            .pt(4.)
             .flex_wrap();
         let limit = if s.details_tags_expanded {
             book.tags.len()
@@ -2825,7 +2823,7 @@ fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
         hero_meta = hero_meta.child(tags);
     }
 
-    row().w_full().gap(14.).child(cover_thumb).child(hero_meta)
+    row().w_full().gap(12.).child(cover_thumb).child(hero_meta)
 }
 
 fn details_metadata_section(
@@ -2890,7 +2888,7 @@ fn details_metadata_section(
     let mut meta_box = col()
         .key("detail-extra-meta")
         .w_full()
-        .gap(6.)
+        .gap(8.)
         .child(Divider::horizontal().build(kit).opacity(0.5))
         .child(section("Book details", p));
     if !info_rows.is_empty() {
@@ -3254,7 +3252,7 @@ fn details(s: &State, lib: &crate::Library, p: Palette, overlays: &mut Vec<El>) 
             .grow(1.)
             .min_w(0.)
             .min_h(0.)
-            .pl(6.)
+            .pl(8.)
             .child(
                 col()
                     .w_full()

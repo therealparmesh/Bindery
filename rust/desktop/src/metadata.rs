@@ -5,7 +5,7 @@ use crate::{
     cover,
     theme::{self, Palette},
     ui::{
-        button, card, danger_button, field_label, filled_button, headline, muted, section,
+        button, danger_button, field_label, filled_button, headline, muted, section,
         segmented_control, text_field, title_sm,
     },
 };
@@ -1585,7 +1585,6 @@ fn suggestion_tray(editor: &Editor, key: &str, p: Palette, ready: bool) -> Optio
         theme::inset_panel(p)
             .key(format!("suggest-{key}"))
             .padding(8.)
-            .gap(6.)
             .child(muted(
                 if key == "series" {
                     "From your library (choosing sets next number)"
@@ -1642,7 +1641,7 @@ fn value_picker_combobox(
         .label(format!("Pick existing {label}"))
         .current((!current_val.is_empty()).then_some(current_val.as_str()))
         .search_placeholder(format!("Filter {label}…"))
-        .width(260.)
+        .width(240.)
         .trigger(trigger)
         .disabled(!ready)
         .on_choose(move |s: &mut State, picked: &str, _| {
@@ -1834,7 +1833,7 @@ fn metadata_header(
 
 fn tag_manager(editor: &Editor, p: Palette, ready: bool) -> El {
     let kit = theme::kit_ref(p);
-    let mut tag_chips = row().w_full().gap(5.).flex_wrap();
+    let mut tag_chips = row().w_full().gap(8.).flex_wrap();
     for (idx, (tag, count)) in editor.catalog.tags.iter().enumerate() {
         let tag = tag.clone();
         tag_chips = tag_chips.child(
@@ -1852,8 +1851,6 @@ fn tag_manager(editor: &Editor, p: Palette, ready: bool) -> El {
     }
     let drawer = theme::inset_panel(p)
         .key("tag-manager-drawer")
-        .padding(10.)
-        .gap(6.)
         .child(muted("Select tags for this book:", p))
         .child(tag_chips);
     Collapsible::new("Manage tags", editor.tag_manager_open)
@@ -1919,7 +1916,7 @@ fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
                     }
                 },
             )
-            .w(74.),
+            .w(72.),
         );
     }
     Field::new()
@@ -1934,24 +1931,20 @@ fn lookup_diff_card(editor: &Editor, p: Palette, ready: bool) -> Option<El> {
     if editor.lookup_diff.is_empty() && editor.lookup_prev_cover.is_none() {
         return None;
     }
-    let mut diff_panel = theme::inset_panel(p)
-        .key("lookup-diff-box")
-        .padding(14.)
-        .gap(8.)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.)
-                .child(title_sm("Downloaded metadata changes", p).grow(1.))
-                .child(button("lookup-diff-dismiss", "Done", p, ready, |s, _| {
-                    if let Some(ed) = s.editor.as_mut() {
-                        ed.lookup_diff.clear();
-                        ed.lookup_prev_cover = None;
-                        ed.lookup_downloaded_cover = None;
-                    }
-                })),
-        );
+    let mut diff_panel = theme::inset_panel(p).key("lookup-diff-box").child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.)
+            .child(title_sm("Downloaded metadata changes", p).grow(1.))
+            .child(button("lookup-diff-dismiss", "Done", p, ready, |s, _| {
+                if let Some(ed) = s.editor.as_mut() {
+                    ed.lookup_diff.clear();
+                    ed.lookup_prev_cover = None;
+                    ed.lookup_downloaded_cover = None;
+                }
+            })),
+    );
     for (i, (key, label, before, after)) in editor.lookup_diff.iter().enumerate() {
         let current = editor.value(key);
         let using_new = current == after;
@@ -2029,12 +2022,7 @@ fn lookup_diff_card(editor: &Editor, p: Palette, ready: bool) -> Option<El> {
 
 fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut Vec<El>) -> El {
     let kit = theme::kit_ref(p);
-    let mut fields = card(p)
-        .w_full()
-        .min_w(0.)
-        .shrink_by(0.)
-        .padding(20.)
-        .gap(12.);
+    let mut fields = theme::page_card(p).w_full().min_w(0.).shrink_by(0.);
     if let Some(diff_box) = lookup_diff_card(editor, p, ready) {
         fields = fields.child(diff_box);
     }
@@ -2072,7 +2060,7 @@ fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut
                 .child(
                     labeled_field(editor, 11, p, ready, overlays)
                         .grow(2.)
-                        .min_w(244.),
+                        .min_w(240.),
                 ),
         )
         .child(
@@ -2089,7 +2077,7 @@ fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut
                 .child(
                     labeled_field(editor, 12, p, ready, overlays)
                         .grow(2.)
-                        .min_w(244.),
+                        .min_w(240.),
                 ),
         )
         .child(
@@ -2103,7 +2091,7 @@ fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut
                         .grow(3.)
                         .min_w(200.),
                 )
-                .child(labeled_field(editor, 3, p, ready, overlays).w(130.)),
+                .child(labeled_field(editor, 3, p, ready, overlays).w(128.)),
         )
         .child(
             row()
@@ -2119,7 +2107,7 @@ fn metadata_fields_card(editor: &Editor, p: Palette, ready: bool, overlays: &mut
                 .child(
                     labeled_field(editor, 10, p, ready, overlays)
                         .grow(2.)
-                        .min_w(244.),
+                        .min_w(240.),
                 ),
         )
         .child(

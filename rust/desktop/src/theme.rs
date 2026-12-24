@@ -213,7 +213,7 @@ fn build_kit(dark: bool, high_contrast: bool) -> Kit {
     base.metrics.button = Some(BySize {
         mini: bm(24.0, 8.0, 6.0, 12.0),
         small: bm(28.0, 10.0, 8.0, 14.0),
-        regular: bm(32.0, 11.0, 8.0, 16.0),
+        regular: bm(32.0, 12.0, 8.0, 16.0),
         large: bm(ACTION_HEIGHT, 12.0, 10.0, 16.0),
         extra_large: bm(36.0, 16.0, 18.0, 16.0),
     });
@@ -226,12 +226,12 @@ fn build_kit(dark: bool, high_contrast: bool) -> Kit {
         extra_large: ibm(40.0, 12.0, 20.0),
     });
     base.metrics.badge = Some(rune_kit::BadgeMetrics {
-        radius: 9.0,
+        radius: 10.0,
         ..rune_kit::BadgeMetrics::kit(&base)
     });
     base.metrics.dialog = Some(rune_kit::DialogMetrics {
         radius: 16.0,
-        padding: 18.0,
+        padding: 20.0,
         border_width: 1.0,
         border_color: Some(p.outline_variant),
         close_button_size: Some(ControlSize::Small),
@@ -264,12 +264,12 @@ fn build_kit(dark: bool, high_contrast: bool) -> Kit {
         ..SegmentedLook::kit(&base)
     });
     base.metrics.callout = Some(CalloutMetrics {
-        padding_x: 14.0,
-        padding_y: 9.0,
+        padding_x: 16.0,
+        padding_y: 12.0,
         radius: 10.0,
         ..CalloutMetrics::kit(&base)
     });
-    base.metrics.disclosure_header_height = Some(30.0);
+    base.metrics.disclosure_header_height = Some(32.0);
     base = base.with_fill_fields(true);
 
     if high_contrast {
@@ -477,7 +477,7 @@ pub(crate) fn metadata_list(rows: Vec<(String, String)>, p: Palette) -> El {
         .control_size(ControlSize::Small)
         .label_width(92.)
         .column_gap(8.)
-        .row_gap(6.);
+        .row_gap(8.);
     for (label, value) in rows {
         list = list.item_el(
             format!("{label}:"),
@@ -516,18 +516,23 @@ pub fn card(p: Palette) -> El {
     col()
         .w_full()
         .padding(16.)
-        .gap(10.)
+        .gap(12.)
         .radius(14.)
         .fill(p.surface_container_low)
         .border(1., p.outline_variant)
+}
+
+/// Full-width page/tool card with generous 20pt padding and standard 12pt section rhythm.
+pub fn page_card(p: Palette) -> El {
+    card(p).padding(20.)
 }
 
 pub fn elevated_card(p: Palette) -> El {
     let k = kit_ref(p);
     k.elevate(
         col()
-            .padding(18.)
-            .gap(10.)
+            .padding(20.)
+            .gap(12.)
             .radius(16.)
             .fill(p.surface_container)
             .border(1., p.outline_variant),
@@ -983,7 +988,7 @@ pub fn status_banner(message: &str, level: StatusLevel, busy: bool, p: Palette) 
         }
     };
     if busy {
-        banner = banner.leading(Loader::new().size(15.).color(fg).build(k));
+        banner = banner.leading(Loader::new().size(16.).color(fg).build(k));
     } else {
         banner = banner
             .hide_icon()
