@@ -601,3 +601,49 @@ fn google_feed_accepts_delisted_volume_without_buylink_as_needs_ebook_evidence()
     assert_eq!(editions[0].pubdate, "2021-04-27");
     assert!(editions[0].needs_ebook_evidence);
 }
+
+#[test]
+fn google_strips_orm_distributor_suffix_in_keyed_and_feed_detail() {
+    let mut keyed_batch = Batch {
+        google_key: "fixture".into(),
+        ..Batch::with_providers(None)
+    };
+    let payload = json!({
+        "items": [{
+            "id": "orm123",
+            "saleInfo": { "isEbook": true },
+            "volumeInfo": {
+                "title": "Rust in Action",
+                "authors": ["Tim McNamara"],
+                "publisher": "  O'Reilly Media + ORM  ",
+                "industryIdentifiers": [{ "type": "ISBN_13", "identifier": "9780743273565" }]
+            }
+        }]
+    })
+    .to_string();
+    keyed_batch.captured_http = Some(Box::new(move |_, _| {
+        ureq::http::Response::new(ureq::Body::builder().data(payload.clone()))
+    }));
+    let keyed_editions = keyed_batch
+        .lookup("Google Books", "9780743273565", true)
+        .unwrap();
+    assert_eq!(keyed_editions.len(), 1);
+    assert_eq!(keyed_editions[0].publisher, "O'Reilly Media");
+
+    let search = br#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://www.google.com/books/feeds/volumes/orm456</id></entry></feed>"#;
+    let detail = "<entry xmlns=\"http://www.w3.org/2005/Atom\" xmlns:dc=\"http://purl.org/dc/terms\"><title>Le Livre</title><dc:creator>A. Author</dc:creator><dc:publisher> Éditions du Seuil + orm </dc:publisher><dc:identifier>ISBN:9781953295248</dc:identifier></entry>".as_bytes();
+    let mut feed_batch = Batch::with_providers(None);
+    feed_batch.captured_http = Some(Box::new(move |url, _| {
+        let body: &[u8] = if url.path().ends_with("/orm456") {
+            detail
+        } else {
+            search
+        };
+        ureq::http::Response::new(ureq::Body::builder().data(body.to_vec()))
+    }));
+    let feed_editions = feed_batch
+        .lookup("Google Books", "9781953295248", true)
+        .unwrap();
+    assert_eq!(feed_editions.len(), 1);
+    assert_eq!(feed_editions[0].publisher, "Éditions du Seuil");
+}

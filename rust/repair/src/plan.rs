@@ -65,6 +65,13 @@ fn author_tokens(ns: &[String]) -> BTreeSet<String> {
         })
         .collect()
 }
+fn is_author_publisher(publisher: &str, book_authors: &BTreeSet<String>) -> bool {
+    if book_authors.is_empty() || !known(publisher) {
+        return false;
+    }
+    let tokens = author_tokens(&[publisher.to_owned()]);
+    !tokens.is_empty() && tokens.is_subset(book_authors)
+}
 pub(crate) fn identity(
     title: &str,
     authors: &[String],
@@ -517,8 +524,7 @@ fn resolve_with_decider(
     decider: &mut dyn Decider,
     state: &str,
     field: &str,
-    original: &Value,
-    wipe: bool,
+    existing: Option<&str>,
     candidates: &[Candidate<'_>],
     notes: &mut Vec<String>,
 ) -> Option<String> {
@@ -528,22 +534,37 @@ fn resolve_with_decider(
         } else {
             "Which candidate is the actual book publisher or imprint (preferring the real imprint over parent conglomerates, generic labels, or distributor tags like '+ ORM')?"
         };
-        let options: Vec<(&str, &str)> = candidates
+        let mut options: Vec<(&str, &str)> = candidates
             .iter()
             .map(|c| (c.store, c.value.as_str()))
             .collect();
+        let prev_publisher = (field == "publisher")
+            .then_some(existing)
+            .flatten()
+            .filter(|prev| !candidates.iter().any(|c| c.value.trim() == prev.trim()));
+        if let Some(prev) = prev_publisher {
+            options.push(("Keep existing publisher", prev));
+        }
         match decider.choose(state, question, &options) {
             Ok(Some((idx, prob)))
-                if idx < candidates.len()
+                if idx < options.len()
                     && prob.is_finite()
                     && (CONFIDENCE_THRESHOLD..=1.0).contains(&prob) =>
             {
                 let pct = (prob * 100.0).round() as u32;
-                notes.push(format!(
-                    "Local decision model chose {field} from {} ({pct}%)",
-                    candidates[idx].store
-                ));
-                return Some(candidates[idx].value.clone());
+                if idx < candidates.len() {
+                    notes.push(format!(
+                        "Local decision model chose {field} from {} ({pct}%)",
+                        candidates[idx].store
+                    ));
+                    return Some(candidates[idx].value.clone());
+                }
+                if let Some(prev) = prev_publisher {
+                    notes.push(format!(
+                        "Local decision model kept existing publisher ({pct}%)"
+                    ));
+                    return Some(prev.to_owned());
+                }
             }
             Ok(_) => {}
             Err(e) => {
@@ -556,46 +577,42 @@ fn resolve_with_decider(
     }
 
     if field == "title"
-        && !wipe
+        && let Some(prev) = existing
         && let Some(cand) = candidates.first()
         && cand.store_count == 1
+        && cand.value.chars().count() > prev.chars().count() + 20
+        && norm(&cand.value) != norm(prev)
     {
-        let prev = previous(original, "title");
-        if known(&prev)
-            && cand.value.chars().count() > prev.chars().count() + 20
-            && norm(&cand.value) != norm(&prev)
-        {
-            let question = "Should we keep the existing library title or replace it with the longer store title? Prefer a clean canonical bibliographic title and reject marketing blurbs or promotional subtitles.";
-            let options = [
-                ("Keep existing title", prev.as_str()),
-                (cand.store, cand.value.as_str()),
-            ];
-            match decider.choose(state, question, &options) {
-                Ok(Some((0, prob)))
-                    if prob.is_finite() && (CONFIDENCE_THRESHOLD..=1.0).contains(&prob) =>
-                {
-                    let pct = (prob * 100.0).round() as u32;
-                    notes.push(format!(
-                        "Local decision model chose existing title ({pct}%)"
-                    ));
-                    return Some(prev);
-                }
-                Ok(Some((1, prob)))
-                    if prob.is_finite() && (CONFIDENCE_THRESHOLD..=1.0).contains(&prob) =>
-                {
-                    let pct = (prob * 100.0).round() as u32;
-                    notes.push(format!(
-                        "Local decision model chose title from {} ({pct}%)",
-                        cand.store
-                    ));
-                    return Some(cand.value.clone());
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    notes.push(format!(
-                        "Local decision model failed on title ({e}); used store precedence"
-                    ));
-                }
+        let question = "Should we keep the existing library title or replace it with the longer store title? Prefer a clean canonical bibliographic title and reject marketing blurbs or promotional subtitles.";
+        let options = [
+            ("Keep existing title", prev),
+            (cand.store, cand.value.as_str()),
+        ];
+        match decider.choose(state, question, &options) {
+            Ok(Some((0, prob)))
+                if prob.is_finite() && (CONFIDENCE_THRESHOLD..=1.0).contains(&prob) =>
+            {
+                let pct = (prob * 100.0).round() as u32;
+                notes.push(format!(
+                    "Local decision model chose existing title ({pct}%)"
+                ));
+                return Some(prev.to_owned());
+            }
+            Ok(Some((1, prob)))
+                if prob.is_finite() && (CONFIDENCE_THRESHOLD..=1.0).contains(&prob) =>
+            {
+                let pct = (prob * 100.0).round() as u32;
+                notes.push(format!(
+                    "Local decision model chose title from {} ({pct}%)",
+                    cand.store
+                ));
+                return Some(cand.value.clone());
+            }
+            Ok(_) => {}
+            Err(e) => {
+                notes.push(format!(
+                    "Local decision model failed on title ({e}); used store precedence"
+                ));
             }
         }
     }
@@ -629,10 +646,33 @@ pub(crate) fn fields<S: Sources>(
         ("languages", "language", &STORES[..]),
         ("series", "series", &SERIES_STORES[..]),
     ] {
+        let book_authors = if name == "publisher" {
+            let mut all_authors = strings(&original["authors"]);
+            all_authors.extend(e.authors.iter().cloned());
+            for r in &rows {
+                all_authors.extend(r.authors.iter().cloned());
+            }
+            if let Some(verified) = out.get("authors") {
+                all_authors.push(verified.clone());
+            }
+            author_tokens(&all_authors)
+        } else {
+            BTreeSet::new()
+        };
+        let filter_author_pub = name == "publisher"
+            && rows
+                .iter()
+                .any(|r| known(&r.publisher) && !is_author_publisher(&r.publisher, &book_authors));
         let extract = |r: &Edition| match name {
             "title" => r.title.clone(),
             "authors" => bindery_formats::join_authors(&r.authors),
-            "publisher" => r.publisher.clone(),
+            "publisher" => {
+                if filter_author_pub && is_author_publisher(&r.publisher, &book_authors) {
+                    String::new()
+                } else {
+                    r.publisher.clone()
+                }
+            }
             "language" => r.language.clone(),
             _ => r.series.clone(),
         };
@@ -643,7 +683,10 @@ pub(crate) fn fields<S: Sources>(
                 return Err("Cancelled".into());
             }
             let (candidates, conflict_notes) = collect_candidates(&rows, stores, name, extract);
-            let choice = resolve_with_decider(d, st, name, original, wipe, &candidates, notes);
+            let existing = (!wipe).then(|| previous(original, column)).filter(|prev| {
+                known(prev) && (name != "publisher" || !is_author_publisher(prev, &book_authors))
+            });
+            let choice = resolve_with_decider(d, st, name, existing.as_deref(), &candidates, notes);
             if choice.is_some() {
                 notes.extend(conflict_notes);
             }
@@ -660,6 +703,16 @@ pub(crate) fn fields<S: Sources>(
             out.insert(column.into(), v);
         } else if wipe && complete && !conflict && !matches!(column, "title" | "authors") {
             out.insert(column.into(), String::new());
+        }
+    }
+    if !wipe && let Some(new_title) = out.get("title") {
+        let prev = previous(original, "title");
+        if known(&prev)
+            && norm(new_title) == norm(&prev)
+            && prev.chars().any(char::is_uppercase)
+            && prev.chars().any(char::is_lowercase)
+        {
+            out.remove("title");
         }
     }
     if let Some(series) = out.get("series").cloned() {

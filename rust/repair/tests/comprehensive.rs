@@ -1953,7 +1953,7 @@ fn decider_err_none_and_casing_differences_handled_cleanly() {
         &lib,
         &epub,
         &bindery_catalogue::Import {
-            title: "Draft Title".into(),
+            title: "draft title".into(),
             authors: vec!["Draft Author".into()],
             ..Default::default()
         },
@@ -2211,4 +2211,280 @@ fn decider_skips_cpu_inference_when_cancelled() {
         "decider should not run after cancellation"
     );
     assert_eq!(previews[0].skipped.as_deref(), Some("Cancelled"));
+}
+
+#[test]
+fn author_as_publisher_is_deprioritized_with_self_published_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("author_pub.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Scott Horton".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Apple Books (higher publisher precedence) lists the author as publisher;
+    // Google Books lists the real publisher. The author-matching publisher is excluded
+    // from both preferred() and Jev candidates.
+    let mut apple = sample_edition("Apple Books", isbn, "Draft Title", "Scott Horton");
+    apple.publisher = "Scott Horton".into();
+    let mut google = sample_edition("Google Books", isbn, "Draft Title", "Scott Horton");
+    google.publisher = "The Libertarian Institute".into();
+
+    let mut sources = MockSources {
+        editions: BTreeMap::from([
+            (("Apple Books".into(), isbn.into()), vec![apple.clone()]),
+            (("Google Books".into(), isbn.into()), vec![google]),
+        ]),
+        covers: BTreeMap::new(),
+    };
+    let mut decider = MockDecider {
+        pick: 0,
+        prob: 0.99,
+        calls: 0,
+    };
+    let previews = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+        Some(&mut decider),
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(decider.calls, 0);
+    assert_eq!(
+        previews[0].changes.get("publisher").map(String::as_str),
+        Some("The Libertarian Institute")
+    );
+
+    // Self-published fallback: if only author-matching publishers exist, keep them.
+    let mut self_pub_sources = MockSources {
+        editions: BTreeMap::from([(("Apple Books".into(), isbn.into()), vec![apple])]),
+        covers: BTreeMap::new(),
+    };
+    let previews = preview_with(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut self_pub_sources,
+    )
+    .unwrap();
+    assert_eq!(
+        previews[0].changes.get("publisher").map(String::as_str),
+        Some("Scott Horton")
+    );
+}
+
+#[test]
+fn merge_mode_avoids_punctuation_and_casing_only_title_churn() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("title_churn.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+
+    let add_book = |title: &str| {
+        bindery_catalogue::add(
+            &lib,
+            &epub,
+            &bindery_catalogue::Import {
+                title: title.into(),
+                authors: vec!["Draft Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+
+    let mixed_id = add_book("Draft Title: A Guide");
+    let upper_id = add_book("DRAFT TITLE: A GUIDE");
+    let lower_id = add_book("draft title: a guide");
+
+    let mut sources = MockSources {
+        editions: BTreeMap::from([(
+            ("Google Books".into(), isbn.into()),
+            vec![sample_edition(
+                "Google Books",
+                isbn,
+                "Draft Title A Guide",
+                "Draft Author",
+            )],
+        )]),
+        covers: BTreeMap::new(),
+    };
+
+    // Merge mode keeps existing mixed-case title, but fixes ALL-CAPS and all-lowercase.
+    let merge = preview_with(
+        &lib,
+        &[mixed_id, upper_id, lower_id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    assert!(
+        !merge[0].changes.contains_key("title"),
+        "{:?}",
+        merge[0].changes
+    );
+    assert_eq!(
+        merge[1].changes.get("title").map(String::as_str),
+        Some("Draft Title A Guide")
+    );
+    assert_eq!(
+        merge[2].changes.get("title").map(String::as_str),
+        Some("Draft Title A Guide")
+    );
+
+    // Wipe mode still updates the mixed-case title to the store value.
+    let wipe = preview_with(
+        &lib,
+        &[mixed_id],
+        Mode::Wipe,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    assert_eq!(
+        wipe[0].changes.get("title").map(String::as_str),
+        Some("Draft Title A Guide")
+    );
+}
+
+#[test]
+fn decider_offers_keep_existing_publisher_in_merge_mode_disagreements() {
+    struct OptionCapturingDecider {
+        pick: usize,
+        prob: f32,
+        seen_options: Vec<Vec<(String, String)>>,
+    }
+    impl Decider for OptionCapturingDecider {
+        fn choose(
+            &mut self,
+            _state: &str,
+            _question: &str,
+            options: &[(&str, &str)],
+        ) -> Result<Option<(usize, f32)>, String> {
+            self.seen_options.push(
+                options
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            );
+            Ok(Some((self.pick, self.prob)))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("keep_pub.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+
+    let add_with_pub = |pub_name: &str| {
+        bindery_catalogue::add(
+            &lib,
+            &epub,
+            &bindery_catalogue::Import {
+                title: "Draft Title".into(),
+                authors: vec!["Draft Author".into()],
+                fields: BTreeMap::from([("publisher".into(), pub_name.into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+
+    let real_existing = add_with_pub("The Libertarian Institute");
+    let author_existing = add_with_pub("Draft Author");
+    let dup_existing = add_with_pub("Apple Press");
+
+    let mut apple = sample_edition("Apple Books", isbn, "Draft Title", "Draft Author");
+    apple.publisher = "Apple Press".into();
+    let mut google = sample_edition("Google Books", isbn, "Draft Title", "Draft Author");
+    google.publisher = "Google Press".into();
+    let mut sources = MockSources {
+        editions: BTreeMap::from([
+            (("Apple Books".into(), isbn.into()), vec![apple]),
+            (("Google Books".into(), isbn.into()), vec![google]),
+        ]),
+        covers: BTreeMap::new(),
+    };
+
+    // 1. Merge mode offers "Keep existing publisher" and keeps it when picked confidently.
+    let mut decider = OptionCapturingDecider {
+        pick: 2,
+        prob: 0.92,
+        seen_options: Vec::new(),
+    };
+    let previews = preview_with_decider(
+        &lib,
+        &[real_existing],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+        Some(&mut decider),
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(decider.seen_options.len(), 1);
+    assert_eq!(
+        decider.seen_options[0],
+        vec![
+            ("Apple Books".into(), "Apple Press".into()),
+            ("Google Books".into(), "Google Press".into()),
+            (
+                "Keep existing publisher".into(),
+                "The Libertarian Institute".into(),
+            ),
+        ]
+    );
+    assert!(!previews[0].changes.contains_key("publisher"));
+    assert!(
+        previews[0]
+            .notes
+            .iter()
+            .any(|n| n == "Local decision model kept existing publisher (92%)"),
+        "{:?}",
+        previews[0].notes
+    );
+
+    // 2. Wipe mode, author-name existing publisher, and duplicate existing publisher do NOT offer it.
+    for (id, mode) in [
+        (real_existing, Mode::Wipe),
+        (author_existing, Mode::Merge),
+        (dup_existing, Mode::Merge),
+    ] {
+        let mut d = OptionCapturingDecider {
+            pick: 0,
+            prob: 0.95,
+            seen_options: Vec::new(),
+        };
+        let _ = preview_with_decider(
+            &lib,
+            &[id],
+            mode,
+            &AtomicBool::new(false),
+            &mut sources,
+            Some(&mut d),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(d.seen_options.len(), 1);
+        assert_eq!(d.seen_options[0].len(), 2, "{:?}", d.seen_options[0]);
+    }
 }

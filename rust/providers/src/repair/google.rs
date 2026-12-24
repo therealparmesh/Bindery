@@ -17,6 +17,15 @@ fn only(ids: impl Iterator<Item = String>, key: &str) -> bool {
 fn strings(n: &Value) -> impl Iterator<Item = &str> {
     n.as_array().into_iter().flatten().filter_map(Value::as_str)
 }
+fn clean_publisher(s: &str) -> String {
+    let trimmed = s.trim();
+    if let Some(prefix) = trimmed.len().checked_sub(6)
+        && trimmed.as_bytes()[prefix..].eq_ignore_ascii_case(b" + orm")
+    {
+        return trimmed[..prefix].trim_end().to_owned();
+    }
+    trimmed.to_owned()
+}
 fn keyed(bytes: &[u8], key: &str) -> Result<Vec<Edition>, String> {
     let j: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
@@ -52,7 +61,7 @@ fn keyed(bytes: &[u8], key: &str) -> Result<Vec<Edition>, String> {
             source: "Google Books".into(),
             title: field("title"),
             authors: strings(&info["authors"]).map(str::to_owned).collect(),
-            publisher: field("publisher"),
+            publisher: clean_publisher(&field("publisher")),
             pubdate: field("publishedDate"),
             language: language(&field("language")),
             covers,
@@ -100,7 +109,7 @@ fn feed_detail(bytes: &[u8], gid: &str, key: &str) -> Result<Option<Edition>, St
         authors: children(root, "creator")
             .filter_map(|n| n.text().map(str::to_string))
             .collect(),
-        publisher: field("publisher"),
+        publisher: clean_publisher(&field("publisher")),
         pubdate: field("date"),
         language: language(&field("language")),
         covers: if links.contains_key("thumbnail") {
