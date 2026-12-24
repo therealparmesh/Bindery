@@ -1,6 +1,7 @@
 //! Edition verification, source precedence, publication precision, and destructive-field rules.
 use crate::{
     Edition, Sources,
+    decision::{CONFIDENCE_THRESHOLD, Decider},
     edition::{Evidence, kindle_key, known, norm},
 };
 use chrono::NaiveDate;
@@ -438,6 +439,132 @@ fn day(rows: &[Edition], notes: &mut Vec<String>) -> Option<String> {
     notes.push("Ebook publication day unresolved".into());
     None
 }
+fn book_state(original: &Value, evidence: &Evidence) -> String {
+    let mut lines = Vec::new();
+    let orig_title = previous(original, "title");
+    if known(&orig_title) {
+        lines.push(format!("Existing library title: {orig_title}"));
+    }
+    let orig_authors = previous(original, "authors");
+    if known(&orig_authors) {
+        lines.push(format!("Existing library authors: {orig_authors}"));
+    }
+    let orig_publisher = previous(original, "publisher");
+    if !orig_publisher.is_empty() {
+        lines.push(format!("Existing library publisher: {orig_publisher}"));
+    }
+    if known(&evidence.title) {
+        lines.push(format!("Ebook file title: {}", evidence.title));
+    }
+    let file_authors = bindery_formats::join_authors(&evidence.authors);
+    if known(&file_authors) {
+        lines.push(format!("Ebook file authors: {file_authors}"));
+    }
+    lines.join("\n")
+}
+
+fn dedup_candidates<'a>(
+    rows: &[Edition],
+    stores: &[&'a str],
+    val: impl Fn(&Edition) -> String,
+) -> Vec<(&'a str, String)> {
+    let mut out: Vec<(&'a str, String)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for &source in stores {
+        let values: Vec<String> = rows
+            .iter()
+            .filter(|r| r.source == source)
+            .map(&val)
+            .filter(|v| !v.is_empty())
+            .collect();
+        let Some(first) = values.first() else {
+            continue;
+        };
+        let key = norm(first);
+        if values.iter().any(|v| norm(v) != key) {
+            continue;
+        }
+        if seen.insert(key) {
+            out.push((source, first.clone()));
+        }
+    }
+    out
+}
+
+fn resolve_with_decider(
+    decider: &mut dyn Decider,
+    state: &str,
+    field: &str,
+    original: &Value,
+    candidates: &[(&str, String)],
+    notes: &mut Vec<String>,
+) -> Option<String> {
+    if candidates.len() > 1 {
+        let question = if field == "title" {
+            "Which candidate is the cleanest canonical bibliographic book title (without marketing blurbs, promotional subtitles, edition tags, or corrupted characters)?"
+        } else {
+            "Which candidate is the actual book publisher or imprint (preferring the real imprint over parent conglomerates, generic labels, or distributor tags like '+ ORM')?"
+        };
+        let options: Vec<(&str, &str)> = candidates
+            .iter()
+            .map(|(store, value)| (*store, value.as_str()))
+            .collect();
+        match decider.choose(state, question, &options) {
+            Ok(Some((idx, prob))) if idx < candidates.len() && prob >= CONFIDENCE_THRESHOLD => {
+                let pct = (prob * 100.0).round() as u32;
+                notes.push(format!(
+                    "Local decision model chose {field} from {} ({pct}%)",
+                    candidates[idx].0
+                ));
+                return Some(candidates[idx].1.clone());
+            }
+            Ok(_) => {}
+            Err(e) => {
+                notes.push(format!(
+                    "Local decision model failed on {field} ({e}); used store precedence"
+                ));
+            }
+        }
+        return None;
+    }
+
+    if field == "title"
+        && let Some((store, value)) = candidates.first()
+    {
+        let prev = previous(original, "title");
+        if known(&prev) && value.len() > prev.len() + 20 && norm(value) != norm(&prev) {
+            let question = "Should we keep the existing library title or replace it with the longer store title? Prefer a clean canonical bibliographic title and reject marketing blurbs or promotional subtitles.";
+            let options = [
+                ("Keep existing title", prev.as_str()),
+                (*store, value.as_str()),
+            ];
+            match decider.choose(state, question, &options) {
+                Ok(Some((0, prob))) if prob >= CONFIDENCE_THRESHOLD => {
+                    let pct = (prob * 100.0).round() as u32;
+                    notes.push(format!(
+                        "Local decision model chose existing title ({pct}%)"
+                    ));
+                    return Some(prev);
+                }
+                Ok(Some((1, prob))) if prob >= CONFIDENCE_THRESHOLD => {
+                    let pct = (prob * 100.0).round() as u32;
+                    notes.push(format!(
+                        "Local decision model chose title from {store} ({pct}%)"
+                    ));
+                    return Some(value.clone());
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    notes.push(format!(
+                        "Local decision model failed on title ({e}); used store precedence"
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn fields<S: Sources>(
     original: &Value,
     e: &Evidence,
@@ -445,6 +572,7 @@ pub(crate) fn fields<S: Sources>(
     stop: &AtomicBool,
     notes: &mut Vec<String>,
     sources: &mut S,
+    mut decider: Option<&mut (dyn Decider + '_)>,
 ) -> Result<(Fields, Vec<Edition>), String> {
     let (id, key, rows, complete) = Verification {
         original,
@@ -455,6 +583,7 @@ pub(crate) fn fields<S: Sources>(
         isbn_store_error: false,
     }
     .resolve()?;
+    let state = decider.as_ref().map(|_| book_state(original, e));
     let mut out = Fields::new();
     for (column, name, stores) in [
         ("title", "title", &STORES[..]),
@@ -463,19 +592,26 @@ pub(crate) fn fields<S: Sources>(
         ("languages", "language", &STORES[..]),
         ("series", "series", &SERIES_STORES[..]),
     ] {
-        let (value, conflict) = preferred(
-            &rows,
-            stores,
-            name,
-            |r| match name {
-                "title" => r.title.clone(),
-                "authors" => bindery_formats::join_authors(&r.authors),
-                "publisher" => r.publisher.clone(),
-                "language" => r.language.clone(),
-                _ => r.series.clone(),
-            },
-            notes,
-        );
+        let extract = |r: &Edition| match name {
+            "title" => r.title.clone(),
+            "authors" => bindery_formats::join_authors(&r.authors),
+            "publisher" => r.publisher.clone(),
+            "language" => r.language.clone(),
+            _ => r.series.clone(),
+        };
+        let decided = if matches!(name, "title" | "publisher")
+            && let (Some(d), Some(st)) = (decider.as_deref_mut(), state.as_deref())
+        {
+            let candidates = dedup_candidates(&rows, stores, extract);
+            resolve_with_decider(d, st, name, original, &candidates, notes)
+        } else {
+            None
+        };
+        if let Some(v) = decided {
+            out.insert(column.into(), v);
+            continue;
+        }
+        let (value, conflict) = preferred(&rows, stores, name, extract, notes);
         if let Some(v) = value {
             out.insert(column.into(), v);
         } else if wipe && complete && !conflict && !matches!(column, "title" | "authors") {

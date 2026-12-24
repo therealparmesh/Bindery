@@ -1,4 +1,6 @@
-use bindery_repair::{Edition, Mode, Sources, edition, preview_with};
+use bindery_repair::{
+    Edition, Mode, Sources, decision::Decider, edition, preview_with, preview_with_decider,
+};
 use std::{collections::BTreeMap, fs, io::Write, sync::atomic::AtomicBool};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -1540,6 +1542,240 @@ fn store_row_with_empty_authors_is_rejected_when_local_authors_known() {
             .notes
             .iter()
             .any(|n| n.contains("conflicts with the book title or authors")),
+        "{:?}",
+        previews[0].notes
+    );
+}
+
+struct MockDecider {
+    pick: usize,
+    prob: f32,
+    calls: usize,
+}
+
+impl Decider for MockDecider {
+    fn choose(
+        &mut self,
+        _state: &str,
+        _question: &str,
+        options: &[(&str, &str)],
+    ) -> Result<Option<(usize, f32)>, String> {
+        self.calls += 1;
+        Ok((self.pick < options.len()).then_some((self.pick, self.prob)))
+    }
+}
+
+#[test]
+fn decider_resolves_title_and_publisher_conflicts_above_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("conflict.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut apple = sample_edition(
+        "Apple Books",
+        isbn,
+        "Draft Title: A Bestselling Promo Edition",
+        "Draft Author",
+    );
+    apple.publisher = "BigCorp + ORM".into();
+    let mut google = sample_edition("Google Books", isbn, "Draft Title", "Draft Author");
+    google.publisher = "O'Reilly Media".into();
+
+    let mut sources = MockSources {
+        editions: BTreeMap::from([
+            (("Apple Books".into(), isbn.into()), vec![apple]),
+            (("Google Books".into(), isbn.into()), vec![google]),
+        ]),
+        covers: BTreeMap::new(),
+    };
+
+    // High confidence picks option 1 (Google Books) over higher-precedence Apple Books.
+    let mut decider = MockDecider {
+        pick: 1,
+        prob: 0.91,
+        calls: 0,
+    };
+    let previews = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+        Some(&mut decider),
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(decider.calls, 2);
+    // Title stayed "Draft Title" (so no title change needed).
+    assert!(
+        !previews[0].changes.contains_key("title"),
+        "{:?}",
+        previews[0].changes
+    );
+    assert_eq!(
+        previews[0].changes.get("publisher").map(String::as_str),
+        Some("O'Reilly Media")
+    );
+    assert!(
+        previews[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("Local decision model chose title from Google Books (91%)")),
+        "{:?}",
+        previews[0].notes
+    );
+    assert!(
+        previews[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("Local decision model chose publisher from Google Books (91%)")),
+        "{:?}",
+        previews[0].notes
+    );
+}
+
+#[test]
+fn decider_falls_back_to_store_precedence_below_confidence_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("fallback.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut apple = sample_edition(
+        "Apple Books",
+        isbn,
+        "Draft Title: Apple Subtitle",
+        "Draft Author",
+    );
+    apple.publisher = "Apple Imprint".into();
+    let mut google = sample_edition("Google Books", isbn, "Draft Title", "Draft Author");
+    google.publisher = "Google Imprint".into();
+
+    let mut sources = MockSources {
+        editions: BTreeMap::from([
+            (("Apple Books".into(), isbn.into()), vec![apple]),
+            (("Google Books".into(), isbn.into()), vec![google]),
+        ]),
+        covers: BTreeMap::new(),
+    };
+
+    // Confidence 0.79 is below CONFIDENCE_THRESHOLD (0.80) -> deterministic Apple Books wins.
+    let mut decider = MockDecider {
+        pick: 1,
+        prob: 0.79,
+        calls: 0,
+    };
+    let previews = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+        Some(&mut decider),
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(decider.calls, 2);
+    assert_eq!(
+        previews[0].changes.get("title").map(String::as_str),
+        Some("Draft Title: Apple Subtitle")
+    );
+    assert_eq!(
+        previews[0].changes.get("publisher").map(String::as_str),
+        Some("Apple Imprint")
+    );
+    assert!(
+        !previews[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("Local decision model chose")),
+        "{:?}",
+        previews[0].notes
+    );
+}
+
+#[test]
+fn decider_protects_clean_existing_title_from_single_store_marketing_blurb() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("blurb.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let kindle = sample_edition(
+        "Amazon Kindle",
+        isbn,
+        "Draft Title: The #1 New York Times Bestselling Deluxe Collector's Edition",
+        "Draft Author",
+    );
+    let mut sources = MockSources {
+        editions: BTreeMap::from([(("Amazon Kindle".into(), isbn.into()), vec![kindle])]),
+        covers: BTreeMap::new(),
+    };
+
+    // Option 0 is "Keep existing title".
+    let mut decider = MockDecider {
+        pick: 0,
+        prob: 0.94,
+        calls: 0,
+    };
+    let previews = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+        Some(&mut decider),
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(decider.calls, 1);
+    assert!(
+        !previews[0].changes.contains_key("title"),
+        "expected existing title to be preserved, got {:?}",
+        previews[0].changes
+    );
+    assert!(
+        previews[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("Local decision model chose existing title (94%)")),
         "{:?}",
         previews[0].notes
     );

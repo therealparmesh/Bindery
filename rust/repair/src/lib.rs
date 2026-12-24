@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod casefold;
 mod covers;
+pub mod decision;
 pub mod edition;
 mod plan;
 use bindery_providers::repair::Batch;
@@ -165,6 +166,7 @@ fn prepare(
     mode: Mode,
     stop: &AtomicBool,
     sources: &mut impl Sources,
+    decider: Option<&mut (dyn decision::Decider + '_)>,
 ) -> Result<(), String> {
     let fields = bindery_catalogue::metadata(root, book.id).map_err(err)?;
     let folder = book.directory.clone();
@@ -241,6 +243,7 @@ fn prepare(
         stop,
         &mut preview.notes,
         sources,
+        decider,
     )?;
     let authors = changes
         .get("authors")
@@ -266,12 +269,13 @@ fn prepare(
     preview.replacement = artwork;
     Ok(())
 }
-pub fn preview_with_progress(
+pub fn preview_with_decider(
     root: &Path,
     ids: &[i64],
     mode: Mode,
     stop: &AtomicBool,
     sources: &mut impl Sources,
+    mut decider: Option<&mut dyn decision::Decider>,
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<Vec<Preview>, String> {
     let root = root.canonicalize().map_err(err)?;
@@ -299,7 +303,19 @@ pub fn preview_with_progress(
         };
         if let Err(e) = book
             .ok_or_else(|| "book was removed".to_owned())
-            .and_then(|b| prepare(&root, b, &mut p, mode, stop, sources))
+            .and_then(|b| {
+                prepare(
+                    &root,
+                    b,
+                    &mut p,
+                    mode,
+                    stop,
+                    sources,
+                    decider
+                        .as_mut()
+                        .map(|d| &mut **d as &mut dyn decision::Decider),
+                )
+            })
         {
             p.skipped = Some(e);
         }
@@ -307,6 +323,16 @@ pub fn preview_with_progress(
         on_progress(idx + 1, total);
     }
     Ok(results)
+}
+pub fn preview_with_progress(
+    root: &Path,
+    ids: &[i64],
+    mode: Mode,
+    stop: &AtomicBool,
+    sources: &mut impl Sources,
+    on_progress: impl FnMut(usize, usize),
+) -> Result<Vec<Preview>, String> {
+    preview_with_decider(root, ids, mode, stop, sources, None, on_progress)
 }
 pub fn preview_with(
     root: &Path,
@@ -324,7 +350,31 @@ pub fn preview_progress(
     stop: &AtomicBool,
     on_progress: impl FnMut(usize, usize),
 ) -> Result<Vec<Preview>, String> {
-    preview_with_progress(root, ids, mode, stop, &mut Batch::default(), on_progress)
+    let (mut local, load_note) = match decision::LocalDecider::load_if_installed() {
+        Ok(model) => (model, None),
+        Err(e) => (
+            None,
+            Some(format!(
+                "Local decision model unavailable ({e}); used store precedence"
+            )),
+        ),
+    };
+    let decider = local.as_mut().map(|m| m as &mut dyn decision::Decider);
+    let mut results = preview_with_decider(
+        root,
+        ids,
+        mode,
+        stop,
+        &mut Batch::default(),
+        decider,
+        on_progress,
+    )?;
+    if let Some(note) = load_note {
+        for p in &mut results {
+            p.notes.insert(0, note.clone());
+        }
+    }
+    Ok(results)
 }
 pub fn preview(
     root: &Path,
@@ -332,5 +382,5 @@ pub fn preview(
     mode: Mode,
     stop: &AtomicBool,
 ) -> Result<Vec<Preview>, String> {
-    preview_with(root, ids, mode, stop, &mut Batch::default())
+    preview_progress(root, ids, mode, stop, |_, _| {})
 }

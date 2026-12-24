@@ -4103,7 +4103,8 @@ fn round4_tools_set_tab_clears_confirmations_and_escape_dismisses_sub_editors() 
     // 3. On Repair, Escape dismisses repair settings before closing Tools.
     click(&mut rt, "library-settings");
     click(&mut rt, "edition-repair");
-    rt.state.on_repair_settings_loaded(false);
+    rt.state
+        .on_repair_settings_loaded(false, bindery_repair::decision::ModelStatus::NotInstalled);
     rt.invalidate();
     rt.frame(0.5);
     assert!(rt.find("repair-key-cancel").is_some());

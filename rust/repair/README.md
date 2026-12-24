@@ -20,6 +20,7 @@
 - **Cover selection:** Keeps high-quality matching covers. Among verified candidates with matching artwork, Bindery compares quality, pixel count, and edge detail before using store preference to break ties. Different artwork requires corroboration before suggesting a replacement.
 - **Non-destructive and concurrency-safe:** Original ebook files on disk are never altered. Before saving, Bindery checks that the book has not been modified since the preview was generated and asks for a fresh preview if it changed.
 - **Google Books API key:** Optional. Use **Repair settings…** to save, replace, or clear a key (masked during entry and shared with the original plugin's settings file).
+- **Local decision model:** Optional. Bindery can download a small pure-Rust local decision model (`OnePass Qwen3 0.6B (Q4_K_M)`, ~408 MB, SHA-256 verified) to break ties when verified stores disagree on `title` or `publisher`, or to reject promotional store subtitles appended to an existing clean title. Its pick is applied only when confidence is at least 80%; otherwise Bindery falls back to deterministic per-field store precedence. When not installed, repair runs purely deterministically with no model download.
 
 ## Testing
 

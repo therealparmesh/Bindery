@@ -121,7 +121,7 @@ impl Tools {
         self.confirm_delete_category = None;
         self.recover_folder = None;
         self.bulk.confirm = None;
-        self.repair.settings = None;
+        self.repair.close_settings();
     }
     pub(super) fn set_tab(&mut self, tab: Tab) {
         self.close_popovers();
@@ -2072,7 +2072,7 @@ fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool
                 }
             }
             Tab::Repair if s.library.is_some() && s.tools.repair.settings.is_some() => {
-                s.tools.repair.settings = None;
+                s.tools.repair.close_settings();
                 s.focused_inputs.clear();
                 return true;
             }

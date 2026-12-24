@@ -59,8 +59,10 @@ enum Update {
     ),
     Duplicates(Library, duplicates::Batch),
     Repair(PathBuf, Result<Vec<bindery_repair::Preview>>),
-    RepairSettingsLoaded(bool),
+    RepairSettingsLoaded(bool, bindery_repair::decision::ModelStatus),
     RepairKeySaved(bool),
+    RepairModelDownloaded(PathBuf, Result<()>, bindery_repair::decision::ModelStatus),
+    RepairModelRemoved(PathBuf, Result<()>, bindery_repair::decision::ModelStatus),
     Xteink(device::xteink::Response),
     XteinkSaved(bindery_devices::xteink::Settings),
     Mtp(device::mtp::Response),
@@ -1115,8 +1117,16 @@ impl State {
             }
             Update::AuthorSortComputed(book_id, sort) => self.apply_author_sort(book_id, sort),
             Update::Repair(path, result) => self.received_repair(path, result),
-            Update::RepairSettingsLoaded(configured) => self.on_repair_settings_loaded(configured),
+            Update::RepairSettingsLoaded(configured, model_status) => {
+                self.on_repair_settings_loaded(configured, model_status)
+            }
             Update::RepairKeySaved(cleared) => self.on_repair_key_saved(cleared),
+            Update::RepairModelDownloaded(path, result, model_status) => {
+                self.on_repair_model_downloaded(path, result, model_status)
+            }
+            Update::RepairModelRemoved(path, result, model_status) => {
+                self.on_repair_model_removed(path, result, model_status)
+            }
             Update::Attachments(root, id, entries, notice) => {
                 self.attachment_result(&root, id, entries, notice)
             }

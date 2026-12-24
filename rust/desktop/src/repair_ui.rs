@@ -6,20 +6,30 @@ use crate::{
         segmented_control, tonal_button,
     },
 };
-use bindery_repair::{Mode, Preview};
+use bindery_repair::{
+    Mode, Preview,
+    decision::{self, ModelStatus},
+};
 use rune::{El, Image, SurfaceFit, TextEdit, col, el, row};
 use std::{
     collections::BTreeSet,
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
 pub(super) struct Settings {
     configured: bool,
     key: TextEdit,
+    model_status: ModelStatus,
+    model_cancel: Option<Arc<AtomicBool>>,
+    model_progress: Option<(Arc<AtomicU64>, u64)>,
+}
+
+fn bytes_to_mb(bytes: u64) -> u64 {
+    bytes.saturating_add(524_288) / 1_048_576
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum RepairScope {
@@ -58,10 +68,18 @@ impl Default for RepairTools {
     }
 }
 impl RepairTools {
+    pub(super) fn close_settings(&mut self) {
+        if let Some(st) = self.settings.take()
+            && let Some(t) = st.model_cancel
+        {
+            t.store(true, Ordering::Relaxed);
+        }
+    }
     pub(super) fn reset(&mut self, has_checked: bool) {
         if let Some(t) = self.cancel.take() {
             t.store(true, Ordering::Relaxed);
         }
+        self.close_settings();
         *self = Default::default();
         if has_checked {
             self.scope = RepairScope::Checked;
@@ -94,13 +112,21 @@ impl State {
     fn open_repair_settings(&mut self) {
         self.run("Loading repair settings…", || {
             let configured = bindery_providers::repair::google_key_configured()?;
-            Ok(Update::RepairSettingsLoaded(configured))
+            let model_status = decision::model_status();
+            Ok(Update::RepairSettingsLoaded(configured, model_status))
         });
     }
-    pub(crate) fn on_repair_settings_loaded(&mut self, configured: bool) {
+    pub(crate) fn on_repair_settings_loaded(
+        &mut self,
+        configured: bool,
+        model_status: ModelStatus,
+    ) {
         self.tools.repair.settings = Some(Settings {
             configured,
             key: TextEdit::new("").secure(),
+            model_status,
+            model_cancel: None,
+            model_progress: None,
         });
         self.clear_message();
     }
@@ -127,11 +153,106 @@ impl State {
         });
     }
     pub(crate) fn on_repair_key_saved(&mut self, cleared: bool) {
-        self.tools.repair.settings = None;
+        self.tools.repair.close_settings();
         if cleared {
             self.set_info("Google Books API key cleared.");
         } else {
             self.set_success("Google Books API key saved.");
+        }
+    }
+    fn download_repair_model(&mut self) {
+        if self.busy {
+            return;
+        }
+        let Some(path) = self.root() else {
+            return;
+        };
+        let Some(settings) = self.tools.repair.settings.as_mut() else {
+            return;
+        };
+        let token = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicU64::new(0));
+        let total = decision::MODEL_TOTAL_BYTES;
+        let waker = self.devices.waker.clone();
+        settings.model_cancel = Some(token.clone());
+        settings.model_progress = Some((done.clone(), total));
+        self.run("Downloading local decision model…", move || {
+            let result = decision::download_model(&token, move |bytes_done, _| {
+                done.store(bytes_done, Ordering::Relaxed);
+                if let Some(w) = &waker {
+                    w();
+                }
+            });
+            let model_status = decision::model_status();
+            Ok(Update::RepairModelDownloaded(path, result, model_status))
+        });
+    }
+    pub(crate) fn on_repair_model_downloaded(
+        &mut self,
+        path: PathBuf,
+        result: crate::Result<()>,
+        model_status: ModelStatus,
+    ) {
+        let token = self
+            .tools
+            .repair
+            .settings
+            .as_mut()
+            .and_then(|st| st.model_cancel.take());
+        if let Some(st) = self.tools.repair.settings.as_mut() {
+            st.model_progress = None;
+            st.model_status = model_status;
+        }
+        if self.root() != Some(path) {
+            return;
+        }
+        if !self.tools_visible || self.tools.tab != Tab::Repair {
+            return;
+        }
+        let cancelled = token.is_none_or(|t| t.load(Ordering::Relaxed));
+        if cancelled {
+            self.set_info("Model download canceled.");
+            return;
+        }
+        match result {
+            Ok(()) => self.set_success("Local decision model installed."),
+            Err(e) => self.set_error(e),
+        }
+    }
+    fn remove_repair_model(&mut self) {
+        if self.busy {
+            return;
+        }
+        let Some(path) = self.root() else {
+            return;
+        };
+        if self.tools.repair.settings.is_none() {
+            return;
+        }
+        self.run("Removing local decision model…", move || {
+            let result = decision::remove_model();
+            let model_status = decision::model_status();
+            Ok(Update::RepairModelRemoved(path, result, model_status))
+        });
+    }
+    pub(crate) fn on_repair_model_removed(
+        &mut self,
+        path: PathBuf,
+        result: crate::Result<()>,
+        model_status: ModelStatus,
+    ) {
+        if let Some(st) = self.tools.repair.settings.as_mut() {
+            st.model_status = model_status;
+        }
+        if self.root() != Some(path) {
+            return;
+        }
+        if !self.tools_visible || self.tools.tab != Tab::Repair {
+            return;
+        }
+        match result {
+            Ok(()) => self.set_info("Local decision model removed."),
+            Err(e) => self.set_error(e),
         }
     }
     fn preview_repair(&mut self) {
@@ -333,6 +454,99 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         } else {
             "Optional. Google Books works without a key, though an API key helps avoid rate limits."
         };
+        let (model_mb, model_badge) = match settings.model_status {
+            ModelStatus::Installed { bytes } => (
+                bytes_to_mb(bytes),
+                badge("Installed", BadgeTone::Success, p),
+            ),
+            ModelStatus::NotInstalled => (
+                bytes_to_mb(decision::MODEL_TOTAL_BYTES),
+                badge("Not installed", BadgeTone::Neutral, p),
+            ),
+        };
+        let mut model_actions = row().gap(10.).items_center();
+        if let Some(token) = &settings.model_cancel {
+            let canceling = token.load(Ordering::Relaxed);
+            model_actions = model_actions.child(danger_button(
+                "repair-model-cancel",
+                if canceling {
+                    "Canceling…"
+                } else {
+                    "Cancel download"
+                },
+                p,
+                !canceling,
+                false,
+                |s, _| {
+                    if let Some(token) = s
+                        .tools
+                        .repair
+                        .settings
+                        .as_ref()
+                        .and_then(|st| st.model_cancel.as_ref())
+                    {
+                        token.store(true, Ordering::Relaxed);
+                    }
+                    s.set_info("Canceling model download…");
+                },
+            ));
+            if let Some((done, total)) = &settings.model_progress {
+                let total_mb = bytes_to_mb(*total);
+                let done_mb = bytes_to_mb(done.load(Ordering::Relaxed)).min(total_mb);
+                model_actions = model_actions
+                    .child(muted(format!("Downloading… {done_mb} / {total_mb} MB"), p));
+            }
+        } else {
+            match settings.model_status {
+                ModelStatus::NotInstalled => {
+                    model_actions = model_actions.child(filled_button(
+                        "repair-model-download",
+                        "Download model",
+                        p,
+                        ready,
+                        |s, _| s.download_repair_model(),
+                    ));
+                }
+                ModelStatus::Installed { .. } => {
+                    model_actions = model_actions.child(danger_button(
+                        "repair-model-remove",
+                        "Remove model",
+                        p,
+                        ready,
+                        false,
+                        |s, _| s.remove_repair_model(),
+                    ));
+                }
+            }
+        }
+        let model_panel = crate::theme::inset_panel(p)
+            .key("repair-model-section")
+            .w_full()
+            .padding(12.)
+            .gap(8.)
+            .child(section("Local decision model", p))
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(
+                        heading(
+                            format!("{} (~{} MB)", decision::MODEL_LABEL, model_mb),
+                            14.,
+                            p,
+                        )
+                        .wrap()
+                        .min_w(0.)
+                        .grow(1.),
+                    )
+                    .child(model_badge),
+            )
+            .child(muted(
+                "Optional local model that resolves conflicting titles and publishers across stores. Deterministic rules are used when not installed.",
+                p,
+            ))
+            .child(model_actions);
         return card(p)
             .key("repair-settings-card")
             .padding(20.)
@@ -366,7 +580,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     ))
                     .child(rune::el().grow(1.))
                     .child(button("repair-key-cancel", "Cancel", p, ready, |s, _| {
-                        s.tools.repair.settings = None
+                        s.tools.repair.close_settings()
                     }))
                     .child(filled_button(
                         "repair-key-save",
@@ -375,7 +589,8 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         ready && !settings.key.text.trim().is_empty(),
                         |s, _| s.save_repair_key(false),
                     )),
-            );
+            )
+            .child(model_panel);
     }
     let outer = card(p).key("repair-card").padding(20.).gap(12.);
     let mut panel = col().w_full().gap(10.).shrink_by(0.).child(
@@ -1297,5 +1512,274 @@ mod tests {
         }
         let meta = bindery_catalogue::metadata(&root, 1).unwrap();
         assert_eq!(meta["publisher"], "");
+    }
+
+    #[test]
+    fn local_decision_model_settings_not_installed_and_remove() {
+        const CHILD: &str = "BINDERY_TEST_ISOLATED_REPAIR_MODEL";
+        if std::env::var_os(CHILD).is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tools::repair_ui::tests::local_decision_model_settings_not_installed_and_remove",
+                ])
+                .env(CHILD, "yes")
+                .env("BINDERY_CONFIG_DIRECTORY", temp.path().join("cfg"))
+                .env("BINDERY_MODEL_DIR", temp.path().join("models"))
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr),
+            );
+            return;
+        }
+        let work = tempfile::tempdir().unwrap();
+        let root = make_book_library(work.path(), "ModelLib", 1);
+        let mut state = State::default();
+        state.set_library(Library::open(&root).unwrap());
+        let mut rt = Runtime::new(
+            state,
+            ui::view,
+            (1100., 780.),
+            Env {
+                system_dark: false,
+                scale: 1.,
+            },
+        );
+        click(&mut rt, "primary-nav/segments/#0/segment2");
+        click(&mut rt, "edition-repair");
+        let wait = |rt: &mut Runtime<State>| {
+            let mut tx = crate::Tx::default();
+            for _ in 0..200 {
+                if rt.state.poll_job(&mut tx) {
+                    rt.invalidate();
+                    rt.frame(1. / 60.);
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("Repair settings job did not finish");
+        };
+
+        // 1. Not installed state on opening Repair settings.
+        click(&mut rt, "repair-settings");
+        wait(&mut rt);
+        assert!(rt.find("repair-model-section").is_some());
+        assert!(rt.find("repair-model-download").is_some());
+        assert!(rt.find("repair-model-remove").is_none());
+        let expected_summary = format!(
+            "{} (~{} MB)",
+            decision::MODEL_LABEL,
+            bytes_to_mb(decision::MODEL_TOTAL_BYTES)
+        );
+        assert!(
+            rt.elements()
+                .into_iter()
+                .any(|e| e.text.as_deref() == Some("Local decision model"))
+        );
+        assert!(
+            rt.elements()
+                .into_iter()
+                .any(|e| e.text.as_deref() == Some("Not installed"))
+        );
+        assert!(
+            rt.elements()
+                .into_iter()
+                .any(|e| e.text.as_deref() == Some(expected_summary.as_str()))
+        );
+
+        // 2. Populate exact-size sparse files in isolated BINDERY_MODEL_DIR and reload settings.
+        let model_dir = decision::model_dir().unwrap();
+        fs::create_dir_all(&model_dir).unwrap();
+        let gguf = fs::File::create(model_dir.join("onepass-qwen3-0.6b-Q4_K_M.gguf")).unwrap();
+        gguf.set_len(396_704_608).unwrap();
+        let tok = fs::File::create(model_dir.join("tokenizer.json")).unwrap();
+        tok.set_len(11_422_650).unwrap();
+        assert_eq!(
+            decision::model_status(),
+            ModelStatus::Installed {
+                bytes: decision::MODEL_TOTAL_BYTES
+            }
+        );
+
+        click(&mut rt, "repair-key-cancel");
+        click(&mut rt, "repair-settings");
+        wait(&mut rt);
+        assert!(rt.find("repair-model-remove").is_some());
+        assert!(rt.find("repair-model-download").is_none());
+        assert!(
+            rt.elements()
+                .into_iter()
+                .any(|e| e.text.as_deref() == Some("Installed"))
+        );
+
+        // 3. Remove model cleans up files and switches UI back to Not installed.
+        click(&mut rt, "repair-model-remove");
+        wait(&mut rt);
+        assert_eq!(rt.state.message, "Local decision model removed.");
+        assert_eq!(decision::model_status(), ModelStatus::NotInstalled);
+        assert!(rt.find("repair-model-download").is_some());
+        assert!(rt.find("repair-model-remove").is_none());
+        assert!(
+            rt.elements()
+                .into_iter()
+                .any(|e| e.text.as_deref() == Some("Not installed"))
+        );
+    }
+
+    #[test]
+    fn local_decision_model_cancel_download_and_stale_guards() {
+        let work = tempfile::tempdir().unwrap();
+        let root_a = make_book_library(work.path(), "ModelLibA", 1);
+        let root_b = make_book_library(work.path(), "ModelLibB", 1);
+        let mut state = State::default();
+        state.set_library(Library::open(&root_a).unwrap());
+        let mut rt = Runtime::new(
+            state,
+            ui::view,
+            (1100., 780.),
+            Env {
+                system_dark: false,
+                scale: 1.,
+            },
+        );
+        click(&mut rt, "primary-nav/segments/#0/segment2");
+        click(&mut rt, "edition-repair");
+        rt.state
+            .on_repair_settings_loaded(false, ModelStatus::NotInstalled);
+
+        // Simulate active download with live AtomicU64 progress.
+        let token = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicU64::new(128 * 1_048_576));
+        let total = decision::MODEL_TOTAL_BYTES;
+        {
+            let st = rt.state.tools.repair.settings.as_mut().unwrap();
+            st.model_cancel = Some(token.clone());
+            st.model_progress = Some((done, total));
+        }
+        rt.state.busy = true;
+        rt.invalidate();
+        rt.frame(1. / 60.);
+        assert!(rt.find("repair-model-download").is_none());
+        assert!(
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("repair-model-cancel"))
+                .expect("repair-model-cancel button")
+                .focusable
+        );
+        let expected_progress = format!("Downloading… 128 / {} MB", bytes_to_mb(total));
+        assert!(
+            rt.elements()
+                .into_iter()
+                .any(|e| e.text.as_deref() == Some(expected_progress.as_str()))
+        );
+
+        // Clicking Cancel download signals token, disables button, and relabels to Canceling…
+        click(&mut rt, "repair-model-cancel");
+        assert!(token.load(Ordering::Relaxed));
+        assert_eq!(rt.state.message, "Canceling model download…");
+        assert!(
+            !rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("repair-model-cancel"))
+                .expect("repair-model-cancel button")
+                .focusable,
+            "repair-model-cancel must be disabled once canceling"
+        );
+        assert!(
+            rt.elements()
+                .into_iter()
+                .any(|e| e.text.as_deref() == Some("Canceling…"))
+        );
+
+        // Completion clears progress/token and reports cancellation.
+        let root_a_id = rt.state.root().unwrap();
+        rt.state.busy = false;
+        rt.state.on_repair_model_downloaded(
+            root_a_id.clone(),
+            Err("download canceled".into()),
+            ModelStatus::NotInstalled,
+        );
+        rt.invalidate();
+        rt.frame(1. / 60.);
+        assert_eq!(rt.state.message, "Model download canceled.");
+        assert!(rt.find("repair-model-download").is_some());
+        assert!(
+            rt.state
+                .tools
+                .repair
+                .settings
+                .as_ref()
+                .unwrap()
+                .model_progress
+                .is_none()
+        );
+
+        // Closing settings via Escape signals any in-flight model_cancel token; closing Tools
+        // prevents late completion from overwriting the status banner.
+        let token2 = Arc::new(AtomicBool::new(false));
+        rt.state
+            .tools
+            .repair
+            .settings
+            .as_mut()
+            .unwrap()
+            .model_cancel = Some(token2.clone());
+        rt.key(rune::Key::Escape.into());
+        rt.frame(1. / 60.);
+        assert!(
+            token2.load(Ordering::Relaxed),
+            "Escape closing repair settings must signal model_cancel"
+        );
+        rt.state.close_tools();
+        rt.state.set_success("Returned to library.");
+        rt.state.on_repair_model_downloaded(
+            root_a_id.clone(),
+            Ok(()),
+            ModelStatus::Installed {
+                bytes: decision::MODEL_TOTAL_BYTES,
+            },
+        );
+        assert_eq!(
+            rt.state.message, "Returned to library.",
+            "late model completion must not overwrite status banner after Tools closed"
+        );
+
+        // Switching library signals in-flight model_cancel and stale callbacks do not clobber status.
+        rt.state.open_tools();
+        rt.state
+            .on_repair_settings_loaded(false, ModelStatus::NotInstalled);
+        let token3 = Arc::new(AtomicBool::new(false));
+        rt.state
+            .tools
+            .repair
+            .settings
+            .as_mut()
+            .unwrap()
+            .model_cancel = Some(token3.clone());
+        rt.state.set_library(Library::open(&root_b).unwrap());
+        assert!(
+            token3.load(Ordering::Relaxed),
+            "library switch must signal in-flight model_cancel token"
+        );
+        rt.state.set_success("Switched to ModelLibB.");
+        rt.state.on_repair_model_downloaded(
+            root_a_id.clone(),
+            Ok(()),
+            ModelStatus::Installed {
+                bytes: decision::MODEL_TOTAL_BYTES,
+            },
+        );
+        rt.state
+            .on_repair_model_removed(root_a_id, Ok(()), ModelStatus::NotInstalled);
+        assert_eq!(
+            rt.state.message, "Switched to ModelLibB.",
+            "stale model callbacks from previous library must not overwrite status"
+        );
     }
 }
