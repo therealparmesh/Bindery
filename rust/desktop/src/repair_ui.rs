@@ -43,6 +43,8 @@ pub(super) struct RepairTools {
     pub(super) settings: Option<Settings>,
     scope: RepairScope,
     mode: Mode,
+    model_installed: bool,
+    use_local_model: bool,
     previews: Vec<Preview>,
     excluded: BTreeSet<i64>,
     page: usize,
@@ -57,6 +59,8 @@ impl Default for RepairTools {
             settings: None,
             scope: RepairScope::Selected,
             mode: Mode::Merge,
+            model_installed: false,
+            use_local_model: false,
             previews: vec![],
             excluded: BTreeSet::new(),
             page: 0,
@@ -95,6 +99,15 @@ impl RepairTools {
             t.store(true, Ordering::Relaxed);
         }
     }
+    fn sync_model_status(&mut self, status: ModelStatus) {
+        let installed = matches!(status, ModelStatus::Installed { .. });
+        if installed && !self.model_installed {
+            self.use_local_model = true;
+        } else if !installed {
+            self.use_local_model = false;
+        }
+        self.model_installed = installed;
+    }
     pub(super) fn reset(&mut self, has_checked: bool) {
         if let Some(t) = self.cancel.take() {
             t.store(true, Ordering::Relaxed);
@@ -104,6 +117,7 @@ impl RepairTools {
         if has_checked {
             self.scope = RepairScope::Checked;
         }
+        self.sync_model_status(decision::model_status());
     }
     fn effective_scope(&self, has_checked: bool) -> RepairScope {
         if self.scope == RepairScope::Checked && !has_checked {
@@ -141,6 +155,7 @@ impl State {
         configured: bool,
         model_status: ModelStatus,
     ) {
+        self.tools.repair.sync_model_status(model_status);
         self.tools.repair.settings = Some(Settings {
             configured,
             key: TextEdit::new("").secure(),
@@ -228,6 +243,7 @@ impl State {
             st.model_progress = None;
             st.model_status = model_status;
         }
+        self.tools.repair.sync_model_status(model_status);
         if self.root() != Some(path) {
             return;
         }
@@ -283,6 +299,7 @@ impl State {
             st.model_progress = None;
             st.model_status = model_status;
         }
+        self.tools.repair.sync_model_status(model_status);
         if self.root() != Some(path) {
             return;
         }
@@ -307,6 +324,7 @@ impl State {
         };
         let pane = &mut self.tools.repair;
         let mode = pane.mode;
+        let use_local_model = pane.use_local_model && pane.model_installed;
         let effective_scope = pane.effective_scope(!self.selected_books.is_empty());
         let ids: Vec<i64> = match effective_scope {
             RepairScope::Matching => self.matches.iter().map(|&i| library.books[i].id).collect(),
@@ -340,12 +358,19 @@ impl State {
         self.run(&label, move || {
             Ok(Update::Repair(
                 path.clone(),
-                bindery_repair::preview_progress(&path, &ids, mode, &token, move |n, _| {
-                    done.store(n, Ordering::Relaxed);
-                    if let Some(w) = &waker {
-                        w();
-                    }
-                }),
+                bindery_repair::preview_progress_with_model(
+                    &path,
+                    &ids,
+                    mode,
+                    use_local_model,
+                    &token,
+                    move |n, _| {
+                        done.store(n, Ordering::Relaxed);
+                        if let Some(w) = &waker {
+                            w();
+                        }
+                    },
+                ),
             ))
         });
     }
@@ -805,6 +830,29 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 s.tools.repair.mode = if idx == 0 { Mode::Merge } else { Mode::Wipe };
             },
         ));
+        let resolver_selected = if pane.use_local_model && pane.model_installed {
+            1
+        } else {
+            0
+        };
+        let resolver = row().child(segmented_control(
+            "repair-resolver",
+            "Conflict resolution",
+            &["Deterministic rules", "Local model"],
+            resolver_selected,
+            p,
+            ready && pane.model_installed,
+            |s, idx, _| {
+                s.tools.repair.use_local_model = idx == 1;
+            },
+        ));
+        let resolver_help = if !pane.model_installed {
+            "Using deterministic 4-store rules. Download the optional local model in Repair settings… to enable on-device tie-breaking."
+        } else if pane.use_local_model {
+            "Uses the local model (~408 MB) to resolve conflicting titles, publishers, and promotional subtitles; falls back to deterministic rules below 80% confidence."
+        } else {
+            "Uses deterministic 4-store per-field rules without loading the local model."
+        };
         let mut setup = col()
             .key("repair-setup")
             .w_full()
@@ -815,6 +863,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             .child(section("Mode", p))
             .child(mode)
             .child(muted(help, p))
+            .child(section("Conflict resolution", p))
+            .child(resolver)
+            .child(muted(resolver_help, p))
             .child(
                 row()
                     .gap(8.)
@@ -2045,5 +2096,138 @@ mod tests {
             rt.state.message, "Switched to ModelLibB.",
             "stale model callbacks from previous library must not overwrite status"
         );
+    }
+
+    #[test]
+    fn conflict_resolution_toggle_tracks_model_install_and_remove() {
+        const CHILD: &str = "BINDERY_TEST_ISOLATED_RESOLVER_TOGGLE";
+        if std::env::var_os(CHILD).is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tools::repair_ui::tests::conflict_resolution_toggle_tracks_model_install_and_remove",
+                ])
+                .env(CHILD, "yes")
+                .env("BINDERY_CONFIG_DIRECTORY", temp.path().join("cfg"))
+                .env("BINDERY_MODEL_DIR", temp.path().join("models"))
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr),
+            );
+            return;
+        }
+        let work = tempfile::tempdir().unwrap();
+        let root = make_book_library(work.path(), "ResolverLib", 1);
+        let mut state = State::default();
+        state.set_library(Library::open(&root).unwrap());
+        let mut rt = Runtime::new(
+            state,
+            ui::view,
+            (1100., 780.),
+            Env {
+                system_dark: false,
+                scale: 1.,
+            },
+        );
+        click(&mut rt, "primary-nav/segments/#0/segment2");
+        click(&mut rt, "edition-repair");
+        let wait = |rt: &mut Runtime<State>| {
+            let mut tx = crate::Tx::default();
+            for _ in 0..200 {
+                if rt.state.poll_job(&mut tx) {
+                    rt.invalidate();
+                    rt.frame(1. / 60.);
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("Repair job did not finish");
+        };
+
+        // 1. Not installed: disabled at "Deterministic rules" (clicking "Local model" is a no-op).
+        assert!(!rt.state.tools.repair.model_installed);
+        assert!(!rt.state.tools.repair.use_local_model);
+        click(&mut rt, "repair-resolver/segment1");
+        assert!(
+            !rt.state.tools.repair.use_local_model,
+            "Conflict resolution toggle must be disabled when model is not installed"
+        );
+        assert!(rt.elements().into_iter().any(|e| {
+            e.text.as_deref()
+                == Some(
+                    "Using deterministic 4-store rules. Download the optional local model in Repair settings… to enable on-device tie-breaking.",
+                )
+        }));
+
+        // 2. Install model files into isolated BINDERY_MODEL_DIR and complete download.
+        let model_dir = decision::model_dir().unwrap();
+        fs::create_dir_all(&model_dir).unwrap();
+        let gguf = fs::File::create(model_dir.join("onepass-qwen3-0.6b-Q4_K_M.gguf")).unwrap();
+        gguf.set_len(396_704_608).unwrap();
+        let tok = fs::File::create(model_dir.join("tokenizer.json")).unwrap();
+        tok.set_len(11_422_650).unwrap();
+        let root_id = rt.state.root().unwrap();
+        rt.state.on_repair_model_downloaded(
+            root_id,
+            Ok(()),
+            ModelStatus::Installed {
+                bytes: decision::MODEL_TOTAL_BYTES,
+            },
+        );
+        rt.invalidate();
+        rt.frame(1. / 60.);
+
+        assert!(rt.state.tools.repair.model_installed);
+        assert!(rt.state.tools.repair.use_local_model);
+        assert!(rt.elements().into_iter().any(|e| {
+            e.text.as_deref()
+                == Some(
+                    "Uses the local model (~408 MB) to resolve conflicting titles, publishers, and promotional subtitles; falls back to deterministic rules below 80% confidence.",
+                )
+        }));
+
+        // 3. Toggle to "Deterministic rules" and back to "Local model".
+        click(&mut rt, "repair-resolver/segment0");
+        assert!(!rt.state.tools.repair.use_local_model);
+        assert!(rt.elements().into_iter().any(|e| {
+            e.text.as_deref()
+                == Some(
+                    "Uses deterministic 4-store per-field rules without loading the local model.",
+                )
+        }));
+
+        click(&mut rt, "repair-resolver/segment1");
+        assert!(rt.state.tools.repair.use_local_model);
+        assert!(rt.elements().into_iter().any(|e| {
+            e.text.as_deref()
+                == Some(
+                    "Uses the local model (~408 MB) to resolve conflicting titles, publishers, and promotional subtitles; falls back to deterministic rules below 80% confidence.",
+                )
+        }));
+
+        // 4. Remove model via Repair settings resets toggle back to disabled "Deterministic rules".
+        click(&mut rt, "repair-settings");
+        wait(&mut rt);
+        click(&mut rt, "repair-model-remove");
+        wait(&mut rt);
+        click(&mut rt, "repair-key-cancel");
+        assert!(!rt.state.tools.repair.model_installed);
+        assert!(!rt.state.tools.repair.use_local_model);
+        click(&mut rt, "repair-resolver/segment1");
+        assert!(
+            !rt.state.tools.repair.use_local_model,
+            "Conflict resolution toggle must disable again after removing model"
+        );
+        assert!(rt.elements().into_iter().any(|e| {
+            e.text.as_deref()
+                == Some(
+                    "Using deterministic 4-store rules. Download the optional local model in Repair settings… to enable on-device tie-breaking.",
+                )
+        }));
     }
 }

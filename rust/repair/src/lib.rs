@@ -343,6 +343,25 @@ pub fn preview_with(
 ) -> Result<Vec<Preview>, String> {
     preview_with_progress(root, ids, mode, stop, sources, |_, _| {})
 }
+pub fn preview_progress_with_model(
+    root: &Path,
+    ids: &[i64],
+    mode: Mode,
+    use_local_model: bool,
+    stop: &AtomicBool,
+    on_progress: impl FnMut(usize, usize),
+) -> Result<Vec<Preview>, String> {
+    let mut local = use_local_model.then(decision::LazyLocalDecider::new);
+    preview_with_decider(
+        root,
+        ids,
+        mode,
+        stop,
+        &mut Batch::default(),
+        local.as_mut().map(|d| d as &mut dyn decision::Decider),
+        on_progress,
+    )
+}
 pub fn preview_progress(
     root: &Path,
     ids: &[i64],
@@ -350,16 +369,7 @@ pub fn preview_progress(
     stop: &AtomicBool,
     on_progress: impl FnMut(usize, usize),
 ) -> Result<Vec<Preview>, String> {
-    let mut local = decision::LazyLocalDecider::new();
-    preview_with_decider(
-        root,
-        ids,
-        mode,
-        stop,
-        &mut Batch::default(),
-        Some(&mut local),
-        on_progress,
-    )
+    preview_progress_with_model(root, ids, mode, true, stop, on_progress)
 }
 pub fn preview(
     root: &Path,
