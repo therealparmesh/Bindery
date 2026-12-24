@@ -91,8 +91,33 @@ impl AuthorOrder {
                 _ => {}
             }
         }
-        let words: Vec<_> = stripped.split_whitespace().collect();
-        if self.method == "comma" && stripped.contains(',') || words.len() < 2 {
+        let listed = |word: &str, choices: &HashSet<String>| {
+            choices.contains(word)
+                || word
+                    .strip_suffix('.')
+                    .is_some_and(|base| choices.contains(base))
+        };
+        let normalized = if self.method == "comma" && stripped.contains(',') {
+            let suffix_comma = stripped.split_once(',').and_then(|(left, right)| {
+                if left.contains(',') || left.split_whitespace().count() < 2 {
+                    return None;
+                }
+                let tail: Vec<_> = right.split_whitespace().collect();
+                (!tail.is_empty()
+                    && tail
+                        .iter()
+                        .all(|w| listed(&w.to_lowercase(), &self.suffixes)))
+                .then(|| format!("{} {}", left.trim(), tail.join(" ")))
+            });
+            match suffix_comma {
+                Some(clean) => clean,
+                None => return name.to_owned(),
+            }
+        } else {
+            stripped
+        };
+        let words: Vec<_> = normalized.split_whitespace().collect();
+        if words.len() < 2 {
             return name.to_owned();
         }
 
@@ -102,12 +127,6 @@ impl AuthorOrder {
         {
             return name.to_owned();
         }
-        let listed = |word: &str, choices: &HashSet<String>| {
-            choices.contains(word)
-                || word
-                    .strip_suffix('.')
-                    .is_some_and(|base| choices.contains(base))
-        };
         let Some(first) = lower.iter().position(|s| !listed(s, &self.prefixes)) else {
             return name.to_owned();
         };
@@ -128,5 +147,35 @@ impl AuthorOrder {
         }
         pieces.extend(words[last + 1..].iter().map(|s| (*s).to_owned()));
         pieces.join(" ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comma_before_suffix_still_sorts_by_surname() {
+        let rules = AuthorOrder {
+            method: "comma".into(),
+            copy_words: HashSet::new(),
+            prefixes: HashSet::from(["dr".into()]),
+            suffixes: HashSet::from(["jr".into(), "sr".into(), "iii".into()]),
+            surname_prefixes: HashSet::new(),
+        };
+        assert_eq!(
+            rules.sort("Robert L. Woodson, Sr."),
+            "Woodson, Robert L. Sr."
+        );
+        assert_eq!(
+            rules.sort("Martin Luther King, Jr."),
+            "King, Martin Luther Jr."
+        );
+        assert_eq!(rules.sort("Zeta, Ada"), "Zeta, Ada");
+        assert_eq!(
+            rules.sort("Woodson, Robert L., Sr."),
+            "Woodson, Robert L., Sr."
+        );
+        assert_eq!(rules.sort("Smith, Jr."), "Smith, Jr.");
     }
 }

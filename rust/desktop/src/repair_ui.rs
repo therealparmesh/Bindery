@@ -9,6 +9,7 @@ use crate::{
 use bindery_repair::{Mode, Preview};
 use rune::{El, Image, SurfaceFit, TextEdit, col, el, row};
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     sync::{
         Arc,
@@ -33,6 +34,7 @@ pub(super) struct RepairTools {
     scope: RepairScope,
     mode: Mode,
     previews: Vec<Preview>,
+    excluded: BTreeSet<i64>,
     page: usize,
     artwork: Option<(Option<Image>, Image)>,
     cover_loading: bool,
@@ -46,6 +48,7 @@ impl Default for RepairTools {
             scope: RepairScope::Selected,
             mode: Mode::Merge,
             previews: vec![],
+            excluded: BTreeSet::new(),
             page: 0,
             artwork: None,
             cover_loading: false,
@@ -163,6 +166,7 @@ impl State {
         pane.cancel = Some(token.clone());
         pane.progress = Some((done.clone(), total));
         pane.previews.clear();
+        pane.excluded.clear();
         pane.artwork = None;
         pane.page = 0;
         let label = format!(
@@ -203,6 +207,7 @@ impl State {
                     crate::theme::plural(rows.len(), "book", "books")
                 ));
                 self.tools.repair.previews = rows;
+                self.tools.repair.excluded.clear();
                 self.repair_page(0);
             }
             Err(e) => self.set_error(e),
@@ -265,7 +270,11 @@ impl State {
         }
         let Some(root) = self.root() else { return };
         let rows = std::mem::take(&mut self.tools.repair.previews);
-        let actionable = rows.iter().filter(|p| p.actionable()).count();
+        let excluded = std::mem::take(&mut self.tools.repair.excluded);
+        let actionable = rows
+            .iter()
+            .filter(|p| p.actionable() && !excluded.contains(&p.id))
+            .count();
         self.tools.repair.page = 0;
         self.tools.repair.artwork = None;
         self.tools.repair.cover_loading = false;
@@ -278,7 +287,7 @@ impl State {
             let mut count = 0;
             let mut errors = vec![];
             for p in rows {
-                if p.actionable() {
+                if p.actionable() && !excluded.contains(&p.id) {
                     match p.apply(&root) {
                         Ok(true) => count += 1,
                         Ok(false) => {}
@@ -529,7 +538,13 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     } else {
         let page = pane.page.min(pane.previews.len() - 1);
         let preview = &pane.previews[page];
-        let count = pane.previews.iter().filter(|x| x.actionable()).count();
+        let preview_id = preview.id;
+        let is_excluded = pane.excluded.contains(&preview_id);
+        let count = pane
+            .previews
+            .iter()
+            .filter(|x| x.actionable() && !pane.excluded.contains(&x.id))
+            .count();
         let apply_btn = if pane.mode == Mode::Wipe {
             danger_button(
                 "repair-apply",
@@ -597,33 +612,50 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     ),
             );
         }
-        results = results.child(
-            row()
-                .gap(8.)
-                .flex_wrap()
-                .child(button(
-                    "repair-previous",
-                    "Previous book",
-                    p,
-                    ready && page > 0,
-                    |s, _| s.repair_page(s.tools.repair.page.saturating_sub(1)),
-                ))
-                .child(button(
-                    "repair-next",
-                    "Next book",
-                    p,
-                    ready && page + 1 < pane.previews.len(),
-                    |s, _| s.repair_page(s.tools.repair.page + 1),
-                ))
-                .child(button(
-                    "repair-discard",
-                    "Discard preview",
-                    p,
-                    ready,
-                    |s, _| s.reset_repair(),
-                ))
-                .child(apply_btn),
-        );
+        let mut actions = row()
+            .gap(8.)
+            .flex_wrap()
+            .child(button(
+                "repair-previous",
+                "Previous book",
+                p,
+                ready && page > 0,
+                |s, _| s.repair_page(s.tools.repair.page.saturating_sub(1)),
+            ))
+            .child(button(
+                "repair-next",
+                "Next book",
+                p,
+                ready && page + 1 < pane.previews.len(),
+                |s, _| s.repair_page(s.tools.repair.page + 1),
+            ));
+        if preview.actionable() {
+            actions = actions.child(tonal_button(
+                "repair-toggle-include",
+                if is_excluded {
+                    "Include this book"
+                } else {
+                    "Skip this book"
+                },
+                p,
+                ready,
+                move |s, _| {
+                    if !s.tools.repair.excluded.remove(&preview_id) {
+                        s.tools.repair.excluded.insert(preview_id);
+                    }
+                },
+            ));
+        }
+        actions = actions
+            .child(button(
+                "repair-discard",
+                "Discard preview",
+                p,
+                ready,
+                |s, _| s.reset_repair(),
+            ))
+            .child(apply_btn);
+        results = results.child(actions);
         if let Some(reason) = &preview.skipped {
             results = results.child(
                 row()
@@ -637,6 +669,16 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         } else if !preview.actionable() {
             results =
                 results.child(badge("Up to date", BadgeTone::Success, p).key("repair-up-to-date"));
+        } else if is_excluded {
+            results = results.child(
+                row()
+                    .key("repair-excluded")
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(badge("Excluded", BadgeTone::Neutral, p))
+                    .child(muted("This book will not be modified when saving.", p)),
+            );
         }
         for (i, description) in preview.descriptions().into_iter().enumerate() {
             results = results.child(
@@ -1200,5 +1242,60 @@ mod tests {
         rt.state.selected_books.insert(1);
         rt.state.open_tools();
         assert_eq!(rt.state.tools.repair.scope, RepairScope::Checked);
+    }
+
+    #[test]
+    fn per_book_exclude_skips_book_on_apply() {
+        let work = tempfile::tempdir().unwrap();
+        let root = make_book_library(work.path(), "ExcludeLib", 1);
+        let mut state = State::default();
+        state.set_library(Library::open(&root).unwrap());
+        let mut rt = Runtime::new(
+            state,
+            ui::view,
+            (1100., 780.),
+            Env {
+                system_dark: false,
+                scale: 1.,
+            },
+        );
+        click(&mut rt, "primary-nav/segments/#0/segment2");
+        click(&mut rt, "edition-repair");
+
+        let mut source = Recorded(vec![]);
+        let rows = bindery_repair::preview_with(
+            &root,
+            &[1],
+            Mode::Merge,
+            &AtomicBool::new(false),
+            &mut source,
+        )
+        .unwrap();
+        rt.state.tools.repair.cancel = Some(Arc::new(AtomicBool::new(false)));
+        let root_id = rt.state.root().unwrap();
+        rt.state.received_repair(root_id, Ok(rows));
+        rt.invalidate();
+        rt.frame(1. / 60.);
+        assert!(rt.find("repair-toggle-include").is_some());
+
+        // Excluding the only actionable book drops the save count to 0 and shows the Excluded badge.
+        click(&mut rt, "repair-toggle-include");
+        assert!(rt.find("repair-excluded").is_some());
+        assert!(
+            rt.elements()
+                .into_iter()
+                .any(|e| e.text.as_deref() == Some("Save 0 repairs"))
+        );
+
+        // Committing while excluded leaves the book untouched.
+        rt.state.test_commit_repair();
+        let mut tx = crate::Tx::default();
+        let until = Instant::now() + Duration::from_secs(15);
+        while !rt.state.poll_job(&mut tx) {
+            assert!(Instant::now() < until, "Timed out applying excluded repair");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let meta = bindery_catalogue::metadata(&root, 1).unwrap();
+        assert_eq!(meta["publisher"], "");
     }
 }
