@@ -2028,3 +2028,187 @@ fn decider_err_none_and_casing_differences_handled_cleanly() {
         previews[0].notes
     );
 }
+
+#[test]
+fn decider_mode_wipe_omits_existing_library_context_from_state() {
+    struct CapturingDecider {
+        states: Vec<String>,
+    }
+    impl Decider for CapturingDecider {
+        fn choose(
+            &mut self,
+            state: &str,
+            _question: &str,
+            _options: &[(&str, &str)],
+        ) -> Result<Option<(usize, f32)>, String> {
+            self.states.push(state.to_owned());
+            Ok(Some((1, 0.95)))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("wipe_state.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            fields: BTreeMap::from([("publisher".into(), "Stale Library Press".into())]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut apple = sample_edition(
+        "Apple Books",
+        isbn,
+        "Draft Title: Apple Subtitle",
+        "Draft Author",
+    );
+    apple.publisher = "Apple Press".into();
+    let mut google = sample_edition("Google Books", isbn, "Draft Title", "Draft Author");
+    google.publisher = "Google Press".into();
+
+    let mut sources = MockSources {
+        editions: BTreeMap::from([
+            (("Apple Books".into(), isbn.into()), vec![apple]),
+            (("Google Books".into(), isbn.into()), vec![google]),
+        ]),
+        covers: BTreeMap::new(),
+    };
+
+    let mut wipe_decider = CapturingDecider { states: Vec::new() };
+    let _ = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Wipe,
+        &AtomicBool::new(false),
+        &mut sources,
+        Some(&mut wipe_decider),
+        |_, _| {},
+    )
+    .unwrap();
+    assert!(!wipe_decider.states.is_empty());
+    for st in &wipe_decider.states {
+        assert!(
+            !st.contains("Existing library"),
+            "leaked library context in Wipe: {st}"
+        );
+        assert!(st.contains("Ebook file title: Draft Title"), "{st}");
+        assert!(st.contains("Ebook file authors: Draft Author"), "{st}");
+    }
+
+    let mut merge_decider = CapturingDecider { states: Vec::new() };
+    let _ = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+        Some(&mut merge_decider),
+        |_, _| {},
+    )
+    .unwrap();
+    assert!(!merge_decider.states.is_empty());
+    for st in &merge_decider.states {
+        assert!(st.contains("Existing library title: Draft Title"), "{st}");
+        assert!(
+            st.contains("Existing library publisher: Stale Library Press"),
+            "{st}"
+        );
+    }
+}
+
+#[test]
+fn decider_skips_cpu_inference_when_cancelled() {
+    use std::sync::{Arc, atomic::Ordering};
+
+    struct CancellingSources {
+        inner: MockSources,
+        stop: Arc<AtomicBool>,
+        cancel_on_store: &'static str,
+    }
+    impl Sources for CancellingSources {
+        fn lookup(
+            &mut self,
+            store: &str,
+            key: &str,
+            by_isbn: bool,
+        ) -> Result<Vec<Edition>, String> {
+            let res = self.inner.lookup(store, key, by_isbn);
+            if store == self.cancel_on_store {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+            res
+        }
+        fn download(&mut self, url: &str, limit: usize) -> Result<Vec<u8>, String> {
+            self.inner.download(url, limit)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("cancel_decider.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut apple = sample_edition(
+        "Apple Books",
+        isbn,
+        "Draft Title: Apple Subtitle",
+        "Draft Author",
+    );
+    apple.publisher = "Apple Press".into();
+    let mut google = sample_edition("Google Books", isbn, "Draft Title", "Draft Author");
+    google.publisher = "Google Press".into();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut sources = CancellingSources {
+        inner: MockSources {
+            editions: BTreeMap::from([
+                (("Apple Books".into(), isbn.into()), vec![apple]),
+                (("Google Books".into(), isbn.into()), vec![google]),
+            ]),
+            covers: BTreeMap::new(),
+        },
+        stop: Arc::clone(&stop),
+        cancel_on_store: "Barnes & Noble",
+    };
+
+    let mut decider = MockDecider {
+        pick: 1,
+        prob: 0.95,
+        calls: 0,
+    };
+    let previews = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &stop,
+        &mut sources,
+        Some(&mut decider),
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(
+        decider.calls, 0,
+        "decider should not run after cancellation"
+    );
+    assert_eq!(previews[0].skipped.as_deref(), Some("Cancelled"));
+}

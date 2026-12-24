@@ -439,24 +439,31 @@ fn day(rows: &[Edition], notes: &mut Vec<String>) -> Option<String> {
     notes.push("Ebook publication day unresolved".into());
     None
 }
-fn book_state(original: &Value, evidence: &Evidence) -> String {
+fn flatten_inline(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn book_state(original: &Value, evidence: &Evidence, wipe: bool) -> String {
     let mut lines = Vec::new();
-    let orig_title = previous(original, "title");
-    if known(&orig_title) {
-        lines.push(format!("Existing library title: {orig_title}"));
+    if !wipe {
+        let orig_title = flatten_inline(&previous(original, "title"));
+        if known(&orig_title) {
+            lines.push(format!("Existing library title: {orig_title}"));
+        }
+        let orig_authors = flatten_inline(&previous(original, "authors"));
+        if known(&orig_authors) {
+            lines.push(format!("Existing library authors: {orig_authors}"));
+        }
+        let orig_publisher = flatten_inline(&previous(original, "publisher"));
+        if known(&orig_publisher) {
+            lines.push(format!("Existing library publisher: {orig_publisher}"));
+        }
     }
-    let orig_authors = previous(original, "authors");
-    if known(&orig_authors) {
-        lines.push(format!("Existing library authors: {orig_authors}"));
+    let file_title = flatten_inline(&evidence.title);
+    if known(&file_title) {
+        lines.push(format!("Ebook file title: {file_title}"));
     }
-    let orig_publisher = previous(original, "publisher");
-    if known(&orig_publisher) {
-        lines.push(format!("Existing library publisher: {orig_publisher}"));
-    }
-    if known(&evidence.title) {
-        lines.push(format!("Ebook file title: {}", evidence.title));
-    }
-    let file_authors = bindery_formats::join_authors(&evidence.authors);
+    let file_authors = flatten_inline(&bindery_formats::join_authors(&evidence.authors));
     if known(&file_authors) {
         lines.push(format!("Ebook file authors: {file_authors}"));
     }
@@ -526,7 +533,11 @@ fn resolve_with_decider(
             .map(|c| (c.store, c.value.as_str()))
             .collect();
         match decider.choose(state, question, &options) {
-            Ok(Some((idx, prob))) if idx < candidates.len() && prob >= CONFIDENCE_THRESHOLD => {
+            Ok(Some((idx, prob)))
+                if idx < candidates.len()
+                    && prob.is_finite()
+                    && (CONFIDENCE_THRESHOLD..=1.0).contains(&prob) =>
+            {
                 let pct = (prob * 100.0).round() as u32;
                 notes.push(format!(
                     "Local decision model chose {field} from {} ({pct}%)",
@@ -560,14 +571,18 @@ fn resolve_with_decider(
                 (cand.store, cand.value.as_str()),
             ];
             match decider.choose(state, question, &options) {
-                Ok(Some((0, prob))) if prob >= CONFIDENCE_THRESHOLD => {
+                Ok(Some((0, prob)))
+                    if prob.is_finite() && (CONFIDENCE_THRESHOLD..=1.0).contains(&prob) =>
+                {
                     let pct = (prob * 100.0).round() as u32;
                     notes.push(format!(
                         "Local decision model chose existing title ({pct}%)"
                     ));
                     return Some(prev);
                 }
-                Ok(Some((1, prob))) if prob >= CONFIDENCE_THRESHOLD => {
+                Ok(Some((1, prob)))
+                    if prob.is_finite() && (CONFIDENCE_THRESHOLD..=1.0).contains(&prob) =>
+                {
                     let pct = (prob * 100.0).round() as u32;
                     notes.push(format!(
                         "Local decision model chose title from {} ({pct}%)",
@@ -605,7 +620,7 @@ pub(crate) fn fields<S: Sources>(
         isbn_store_error: false,
     }
     .resolve()?;
-    let state = decider.as_ref().map(|_| book_state(original, e));
+    let state = decider.as_ref().map(|_| book_state(original, e, wipe));
     let mut out = Fields::new();
     for (column, name, stores) in [
         ("title", "title", &STORES[..]),
@@ -624,6 +639,9 @@ pub(crate) fn fields<S: Sources>(
         let decided = if matches!(name, "title" | "publisher")
             && let (Some(d), Some(st)) = (decider.as_deref_mut(), state.as_deref())
         {
+            if stop.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
             let (candidates, conflict_notes) = collect_candidates(&rows, stores, name, extract);
             let choice = resolve_with_decider(d, st, name, original, wipe, &candidates, notes);
             if choice.is_some() {
