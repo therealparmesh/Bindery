@@ -1,4 +1,5 @@
 //! Edition-specific lookups used by Ebook Metadata Repair.
+mod apple;
 mod google;
 mod retailers;
 mod settings;
@@ -73,6 +74,9 @@ fn trusted(url: &Url) -> bool {
         "media-amazon.com",
         "images-amazon.com",
         "ssl-images-amazon.com",
+        "itunes.apple.com",
+        "books.apple.com",
+        "mzstatic.com",
     ];
     url.scheme() == "https"
         && url.port().is_none()
@@ -234,6 +238,7 @@ impl Batch {
                 if code == 429
                     || (host == "www.googleapis.com" && matches!(code, 401 | 403))
                     || (host == "www.barnesandnoble.com" && code == 403)
+                    || (host == "itunes.apple.com" && matches!(code, 403 | 503))
                     || (code == 503 && res.headers().contains_key("retry-after"))
                 {
                     self.paused.insert(host.clone(), code);
@@ -331,6 +336,13 @@ impl Batch {
                     return Err(msg.clone());
                 }
                 self.kindle(key, by_isbn)?
+            }
+            "Apple Books" => {
+                if by_isbn {
+                    self.apple(key)?
+                } else {
+                    vec![]
+                }
             }
             _ => return Err(format!("Unknown edition source {source}")),
         };

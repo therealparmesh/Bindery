@@ -316,7 +316,7 @@ fn repair_reads_edition_ids_from_additional_formats_without_changing_files() {
         .unwrap();
         let preview = &previews[0];
         assert!(preview.actionable(), "{ext}: {preview:?}");
-        assert_eq!(retailers.keys, [DIGITAL; 3], "{ext}");
+        assert_eq!(retailers.keys, [DIGITAL; 4], "{ext}");
         assert_eq!(preview.changes["publisher"], "The Bitcoin Layer");
         assert!(preview.apply(&root).unwrap());
         let lib = Library::open(&root).unwrap();

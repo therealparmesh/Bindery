@@ -10,7 +10,24 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-pub(crate) const STORES: [&str; 3] = ["Google Books", "Amazon Kindle", "Barnes & Noble"];
+pub(crate) const STORES: [&str; 4] = [
+    "Apple Books",
+    "Google Books",
+    "Amazon Kindle",
+    "Barnes & Noble",
+];
+const PUBLISHER_STORES: [&str; 4] = [
+    "Apple Books",
+    "Amazon Kindle",
+    "Barnes & Noble",
+    "Google Books",
+];
+const SERIES_STORES: [&str; 4] = [
+    "Amazon Kindle",
+    "Barnes & Noble",
+    "Google Books",
+    "Apple Books",
+];
 pub(crate) type Fields = BTreeMap<String, String>;
 pub(crate) fn strings(v: &Value) -> Vec<String> {
     v.as_array()
@@ -237,7 +254,7 @@ impl<S: Sources> Verification<'_, S> {
         //    store lookup failed with an error), test candidate ASINs on Amazon Kindle.
         if found.is_empty() && (queried_isbns.is_empty() || !self.isbn_store_error) {
             for key in e.asins.iter().take(MAX_ASINS) {
-                let (mut rows, mut cand_complete) = self.query(key, &[STORES[1]], false)?;
+                let (mut rows, mut cand_complete) = self.query(key, &["Amazon Kindle"], false)?;
                 if !e.labelled.is_empty() {
                     rows.retain(|r| {
                         r.listed_isbn.is_empty() || e.labelled.contains(&r.listed_isbn)
@@ -258,8 +275,11 @@ impl<S: Sources> Verification<'_, S> {
                             name = "isbn";
                             value = number.clone();
                         } else if !queried_isbns.contains(number) {
-                            let (confirm, confirm_complete) =
-                                self.query(number, &[STORES[0], STORES[2]], true)?;
+                            let (confirm, confirm_complete) = self.query(
+                                number,
+                                &["Apple Books", "Google Books", "Barnes & Noble"],
+                                true,
+                            )?;
                             if confirm.iter().any(|r| !r.needs_ebook_evidence) {
                                 name = "isbn";
                                 value = number.clone();
@@ -289,7 +309,12 @@ impl<S: Sources> Verification<'_, S> {
                 "Multiple ebook editions matched; selected closest match ({k}:{v})"
             ));
         }
-        rows.sort_by_key(|r| STORES.iter().position(|s| *s == r.source).unwrap_or(3));
+        rows.sort_by_key(|r| {
+            STORES
+                .iter()
+                .position(|s| *s == r.source)
+                .unwrap_or(STORES.len())
+        });
         let complete = cand_complete
             && rows
                 .iter()
@@ -304,6 +329,7 @@ fn series_key(s: &str) -> String {
 
 fn preferred(
     rows: &[Edition],
+    stores: &[&str],
     field: &str,
     val: impl Fn(&Edition) -> String,
     notes: &mut Vec<String>,
@@ -327,7 +353,7 @@ fn preferred(
         .map(|r| (r.source.as_str(), val(r)))
         .filter(|(_, v)| !v.is_empty())
         .collect::<Vec<_>>();
-    for source in STORES {
+    for &source in stores {
         let values = all
             .iter()
             .filter(|(s, _)| *s == source)
@@ -348,7 +374,7 @@ fn preferred(
     (None, !all.is_empty())
 }
 fn day(rows: &[Edition], notes: &mut Vec<String>) -> Option<String> {
-    let mut prefix = String::new();
+    let mut valid = Vec::new();
     for source in STORES {
         let dates = rows
             .iter()
@@ -380,6 +406,22 @@ fn day(rows: &[Edition], notes: &mut Vec<String>) -> Option<String> {
             notes.push(format!("{source} has conflicting ebook publication dates"));
             continue;
         }
+        valid.push((source, date));
+    }
+    if let Some(&(source, date)) = valid
+        .iter()
+        .filter(|(_, d)| d.len() == 10)
+        .min_by_key(|(_, d)| *d)
+    {
+        if valid.iter().any(|(_, d)| !date.starts_with(d)) {
+            notes.push(format!(
+                "Store publication dates differ; used earliest from {source} ({date})"
+            ));
+        }
+        return Some(date.into());
+    }
+    let mut prefix = String::new();
+    for (source, date) in valid {
         if prefix.starts_with(date) {
             continue;
         }
@@ -388,17 +430,6 @@ fn day(rows: &[Edition], notes: &mut Vec<String>) -> Option<String> {
                 "{source} date disagrees with the higher-ranked listing"
             ));
             continue;
-        }
-        if date.len() == 10 {
-            if rows
-                .iter()
-                .any(|r| !r.pubdate.is_empty() && !date.starts_with(&r.pubdate))
-            {
-                notes.push(format!(
-                    "Store publication dates differ; used {source} ({date})"
-                ));
-            }
-            return Some(date.into());
         }
         prefix = date.into();
     }
@@ -423,15 +454,16 @@ pub(crate) fn fields<S: Sources>(
     }
     .resolve()?;
     let mut out = Fields::new();
-    for (column, name) in [
-        ("title", "title"),
-        ("authors", "authors"),
-        ("publisher", "publisher"),
-        ("languages", "language"),
-        ("series", "series"),
+    for (column, name, stores) in [
+        ("title", "title", &STORES[..]),
+        ("authors", "authors", &STORES[..]),
+        ("publisher", "publisher", &PUBLISHER_STORES[..]),
+        ("languages", "language", &STORES[..]),
+        ("series", "series", &SERIES_STORES[..]),
     ] {
         let (value, conflict) = preferred(
             &rows,
+            stores,
             name,
             |r| match name {
                 "title" => r.title.clone(),
@@ -460,6 +492,7 @@ pub(crate) fn fields<S: Sources>(
                 .collect::<Vec<_>>();
             let (num, _) = preferred(
                 &same,
+                &SERIES_STORES,
                 "number",
                 |r| r.number.map(|n| n.to_string()).unwrap_or_default(),
                 notes,

@@ -1081,3 +1081,300 @@ fn merge_preserves_custom_identifier_with_comma_colon_and_reports_progress() {
     assert_eq!(updated["identifiers"]["custom"], custom_val);
     assert_eq!(updated["identifiers"]["isbn"], "9780156030304");
 }
+
+#[test]
+fn per_field_store_precedence_applies_independently_by_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("precedence.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Case 1: Apple Books wins title/authors/language; Amazon Kindle wins series/number;
+    // when Apple Books has no publisher, Amazon Kindle / B&N beats Google Books ("Macmillan + ORM").
+    let apple = Edition {
+        source: "Apple Books".into(),
+        title: "Draft Title: Apple Subtitle".into(),
+        authors: vec!["Draft Author".into(), "Co Author".into()],
+        publisher: String::new(),
+        pubdate: "2024-03-15".into(),
+        language: "fra".into(),
+        series: "Apple Series".into(),
+        number: Some(9.0),
+        covers: vec![],
+        needs_ebook_evidence: false,
+        listed_isbn: isbn.into(),
+    };
+    let google = Edition {
+        source: "Google Books".into(),
+        title: "Draft Title: Google Subtitle".into(),
+        authors: vec!["Draft Author".into()],
+        publisher: "Macmillan + ORM".into(),
+        pubdate: "2024-03-15".into(),
+        language: "eng".into(),
+        series: "Google Series".into(),
+        number: Some(4.0),
+        covers: vec![],
+        needs_ebook_evidence: false,
+        listed_isbn: isbn.into(),
+    };
+    let amazon = Edition {
+        source: "Amazon Kindle".into(),
+        title: "Draft Title: Kindle Subtitle".into(),
+        authors: vec!["Draft Author".into()],
+        publisher: "Macmillan".into(),
+        pubdate: "2024-03-15".into(),
+        language: "eng".into(),
+        series: "Kindle Series".into(),
+        number: Some(2.0),
+        covers: vec![],
+        needs_ebook_evidence: false,
+        listed_isbn: isbn.into(),
+    };
+    let bn = Edition {
+        source: "Barnes & Noble".into(),
+        title: "Draft Title: BN Subtitle".into(),
+        authors: vec!["Draft Author".into()],
+        publisher: "Tor Books".into(),
+        pubdate: "2024-03-15".into(),
+        language: "eng".into(),
+        series: "BN Series".into(),
+        number: Some(3.0),
+        covers: vec![],
+        needs_ebook_evidence: false,
+        listed_isbn: isbn.into(),
+    };
+
+    let mut sources = MockSources {
+        editions: BTreeMap::from([
+            (("Apple Books".into(), isbn.into()), vec![apple]),
+            (("Google Books".into(), isbn.into()), vec![google]),
+            (("Amazon Kindle".into(), isbn.into()), vec![amazon]),
+            (("Barnes & Noble".into(), isbn.into()), vec![bn]),
+        ]),
+        covers: BTreeMap::new(),
+    };
+
+    let previews = preview_with(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    let p = &previews[0];
+    assert!(p.actionable(), "{p:?}");
+    assert_eq!(
+        p.changes.get("title").map(String::as_str),
+        Some("Draft Title: Apple Subtitle")
+    );
+    assert_eq!(
+        p.changes.get("authors").map(String::as_str),
+        Some("Draft Author & Co Author")
+    );
+    assert_eq!(p.changes.get("languages").map(String::as_str), Some("fra"));
+    assert_eq!(
+        p.changes.get("publisher").map(String::as_str),
+        Some("Macmillan")
+    );
+    assert_eq!(
+        p.changes.get("series").map(String::as_str),
+        Some("Kindle Series")
+    );
+    assert_eq!(p.changes.get("series_index").map(String::as_str), Some("2"));
+
+    // Case 2: Without Amazon publisher, Barnes & Noble still beats Google Books ("Macmillan + ORM").
+    sources
+        .editions
+        .get_mut(&("Amazon Kindle".into(), isbn.into()))
+        .unwrap()[0]
+        .publisher
+        .clear();
+    let previews = preview_with(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    assert_eq!(
+        previews[0].changes.get("publisher").map(String::as_str),
+        Some("Tor Books")
+    );
+
+    // Case 3: When Apple Books supplies a publisher, Apple Books wins publisher.
+    sources
+        .editions
+        .get_mut(&("Apple Books".into(), isbn.into()))
+        .unwrap()[0]
+        .publisher = "Apple Press".into();
+    let previews = preview_with(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    assert_eq!(
+        previews[0].changes.get("publisher").map(String::as_str),
+        Some("Apple Press")
+    );
+}
+
+#[test]
+fn pubdate_picks_earliest_valid_full_date_and_handles_invalid_and_partial_dates() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("dates.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Case 1: Apple Books has a later reissue date, Google Books has an invalid earlier date,
+    // Amazon Kindle has conflicting intra-store dates, and Barnes & Noble has the earliest valid full date.
+    let mut apple = sample_edition("Apple Books", isbn, "Draft Title", "Draft Author");
+    apple.pubdate = "2025-06-01".into();
+
+    let mut google_invalid = sample_edition("Google Books", isbn, "Draft Title", "Draft Author");
+    google_invalid.pubdate = "2020-02-30".into();
+
+    let mut amazon_a = sample_edition("Amazon Kindle", isbn, "Draft Title", "Draft Author");
+    amazon_a.pubdate = "2021-01-10".into();
+    let mut amazon_b = sample_edition("Amazon Kindle", isbn, "Draft Title", "Draft Author");
+    amazon_b.pubdate = "2022-05-20".into();
+
+    let mut bn = sample_edition("Barnes & Noble", isbn, "Draft Title", "Draft Author");
+    bn.pubdate = "2023-04-12".into();
+
+    let mut sources = MockSources {
+        editions: BTreeMap::from([
+            (("Apple Books".into(), isbn.into()), vec![apple]),
+            (("Google Books".into(), isbn.into()), vec![google_invalid]),
+            (
+                ("Amazon Kindle".into(), isbn.into()),
+                vec![amazon_a, amazon_b],
+            ),
+            (("Barnes & Noble".into(), isbn.into()), vec![bn]),
+        ]),
+        covers: BTreeMap::new(),
+    };
+    let previews = preview_with(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    let p = &previews[0];
+    assert!(p.actionable(), "{p:?}");
+    assert_eq!(
+        p.changes.get("pubdate").map(String::as_str),
+        Some("2023-04-12T12:00:00+00:00")
+    );
+    assert!(
+        p.notes
+            .iter()
+            .any(|n| n.contains("Store publication dates differ") && n.contains("2023-04-12")),
+        "{:?}",
+        p.notes
+    );
+    assert!(
+        p.notes
+            .iter()
+            .any(|n| n.contains("Google Books supplied an invalid")),
+        "{:?}",
+        p.notes
+    );
+    assert!(
+        p.notes
+            .iter()
+            .any(|n| n.contains("Amazon Kindle has conflicting")),
+        "{:?}",
+        p.notes
+    );
+
+    // Case 2: Tie on earliest valid full date breaks by STORES order (Google Books before Barnes & Noble).
+    let mut google_tie = sample_edition("Google Books", isbn, "Draft Title", "Draft Author");
+    google_tie.pubdate = "2023-04-12".into();
+    sources
+        .editions
+        .insert(("Google Books".into(), isbn.into()), vec![google_tie]);
+    sources
+        .editions
+        .remove(&("Amazon Kindle".into(), isbn.into()));
+    let previews = preview_with(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+    )
+    .unwrap();
+    let p = &previews[0];
+    assert_eq!(
+        p.changes.get("pubdate").map(String::as_str),
+        Some("2023-04-12T12:00:00+00:00")
+    );
+    assert!(
+        p.notes
+            .iter()
+            .any(|n| n.contains("Google Books (2023-04-12)")),
+        "{:?}",
+        p.notes
+    );
+
+    // Case 3: Partial dates only -> falls back to partial-date refinement and leaves pubdate unresolved.
+    let mut apple_partial = sample_edition("Apple Books", isbn, "Draft Title", "Draft Author");
+    apple_partial.pubdate = "2023".into();
+    let mut google_partial = sample_edition("Google Books", isbn, "Draft Title", "Draft Author");
+    google_partial.pubdate = "2024-05".into();
+    let mut partial_sources = MockSources {
+        editions: BTreeMap::from([
+            (("Apple Books".into(), isbn.into()), vec![apple_partial]),
+            (("Google Books".into(), isbn.into()), vec![google_partial]),
+        ]),
+        covers: BTreeMap::new(),
+    };
+    let previews = preview_with(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut partial_sources,
+    )
+    .unwrap();
+    let p = &previews[0];
+    assert!(!p.changes.contains_key("pubdate"), "{:?}", p.changes);
+    assert!(
+        p.notes
+            .iter()
+            .any(|n| n.contains("Ebook publication day unresolved")),
+        "{:?}",
+        p.notes
+    );
+}

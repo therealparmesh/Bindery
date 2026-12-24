@@ -199,7 +199,7 @@ pub(crate) fn choose<S: Sources>(
                 p.good(),
                 u64::from(p.width) * u64::from(p.height),
                 p.edges.to_bits(),
-                std::cmp::Reverse(STORES.iter().position(|v| s == v).unwrap_or(3)),
+                std::cmp::Reverse(STORES.iter().position(|v| s == v).unwrap_or(STORES.len())),
             )
         })
         .map(|(_, p)| p.data)

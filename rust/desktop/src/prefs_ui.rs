@@ -142,27 +142,69 @@ pub(crate) struct PrefsState {
     pub(crate) export_dirty: bool,
 }
 
+fn default_adding() -> cat_prefs::AddingBooks {
+    cat_prefs::AddingBooks {
+        add_formats_to_existing: false,
+        automerge: "ignore".into(),
+    }
+}
+
+fn default_metadata() -> MetadataSourcePrefs {
+    MetadataSourcePrefs {
+        sources: SOURCES
+            .iter()
+            .map(|&s| (s.to_owned(), !matches!(s, "Google Images" | "Edelweiss")))
+            .collect(),
+        amazon_domain: "com".into(),
+    }
+}
+
+impl PrefsState {
+    fn reset_adding_defaults(&mut self) {
+        self.adding = default_adding();
+    }
+
+    fn reset_conversion_defaults(&mut self) {
+        self.auto_convert = false;
+        self.output_format = cat_prefs::DEFAULT_OUTPUT_FORMAT.into();
+        self.output_format_combo = rune_kit::ComboboxState::default();
+        self.smarten_punctuation = false;
+        self.pdf_page_size = PdfPageSize::Letter;
+    }
+
+    fn reset_metadata_defaults(&mut self) {
+        self.metadata = default_metadata();
+        self.amazon_domain_select = rune_kit::SelectState::new();
+    }
+
+    fn reset_export_defaults(&mut self) {
+        let export = ExportOptions::default();
+        let (export_layout, export_tpl) = ExportLayout::from_options(&export);
+        self.export_layout = export_layout;
+        self.export_layout_dirty = false;
+        self.export_original_template = export.template;
+        self.export_single_dir = export.single_dir;
+        self.export_template = TextEdit::new(&export_tpl);
+        self.export_all_formats = true;
+        self.export_available_formats = build_available_export_formats(&BTreeSet::new());
+        self.export_formats = BTreeSet::new();
+        self.export_update_metadata = export.update;
+        self.export_save_cover = export.cover;
+    }
+}
+
 impl Default for PrefsState {
     fn default() -> Self {
         let export = ExportOptions::default();
         let (export_layout, export_tpl) = ExportLayout::from_options(&export);
         Self {
-            adding: cat_prefs::AddingBooks {
-                add_formats_to_existing: false,
-                automerge: "ignore".into(),
-            },
+            adding: default_adding(),
             auto_convert: false,
             output_format: cat_prefs::DEFAULT_OUTPUT_FORMAT.into(),
             output_format_combo: rune_kit::ComboboxState::default(),
             smarten_punctuation: false,
             pdf_page_size: PdfPageSize::Letter,
-            metadata: MetadataSourcePrefs {
-                sources: SOURCES
-                    .iter()
-                    .map(|&s| (s.to_owned(), !matches!(s, "Google Images" | "Edelweiss")))
-                    .collect(),
-                amazon_domain: "com".into(),
-            },
+            metadata: default_metadata(),
             amazon_domain_select: rune_kit::SelectState::new(),
             export_layout,
             export_layout_dirty: false,
@@ -248,6 +290,94 @@ impl State {
             cat_prefs::migrate_calibre_preferences(&src, &dst)
                 .map(Update::CalibreMigrated)
                 .map_err(|e| e.to_string())
+        });
+    }
+
+    fn save_adding_prefs(&mut self, status: &'static str) {
+        self.prefs_loader.cancel();
+        let adding = self.tools.prefs.adding.clone();
+        self.run(status, move || {
+            adding.save().map_err(|e| e.to_string())?;
+            Ok(Update::AddingPrefsSaved)
+        });
+    }
+
+    fn save_conversion_prefs(&mut self, status: &'static str) {
+        self.prefs_loader.cancel();
+        let ext = self.tools.prefs.output_format.clone();
+        let auto_convert = self.tools.prefs.auto_convert;
+        let smarten = self.tools.prefs.smarten_punctuation;
+        let pdf_size = self.tools.prefs.pdf_page_size;
+        self.run(status, move || {
+            cat_prefs::set_output_format(&ext).map_err(|e| e.to_string())?;
+            bindery_devices::conversion::set_auto_confirm(auto_convert)
+                .map_err(|e| e.to_string())?;
+            ConversionDefaults::save_preferences(smarten, pdf_size).map_err(|e| e.to_string())?;
+            Ok(Update::ConversionPrefsSaved(
+                cat_prefs::output_format(),
+                auto_convert,
+            ))
+        });
+    }
+
+    fn save_metadata_prefs(&mut self, status: &'static str) {
+        self.prefs_loader.cancel();
+        let metadata = self.tools.prefs.metadata.clone();
+        self.run(status, move || {
+            let providers = bindery_providers::Providers::new()?;
+            metadata.save(&providers)?;
+            Ok(Update::MetadataPrefsSaved)
+        });
+    }
+
+    fn save_export_prefs(&mut self, status: &'static str) {
+        let (template, single_dir) = if self.tools.prefs.export_layout_dirty {
+            let tpl = self
+                .tools
+                .prefs
+                .export_layout
+                .preset_template()
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.tools.prefs.export_template.text.trim().to_owned());
+            let single = !tpl.contains('/') && self.tools.prefs.export_single_dir;
+            (tpl, single)
+        } else {
+            (
+                self.tools.prefs.export_original_template.clone(),
+                self.tools.prefs.export_single_dir,
+            )
+        };
+        if template.is_empty() {
+            self.set_error("Filename template cannot be empty.");
+            return;
+        }
+        let formats = if self.tools.prefs.export_all_formats {
+            "all".to_owned()
+        } else {
+            if self.tools.prefs.export_formats.is_empty() {
+                self.set_error("Choose at least one format to export.");
+                return;
+            }
+            self.tools
+                .prefs
+                .export_formats
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        self.prefs_loader.cancel();
+        let opts = ExportOptions {
+            template: template.clone(),
+            formats,
+            single_dir,
+            update: self.tools.prefs.export_update_metadata,
+            cover: self.tools.prefs.export_save_cover,
+            ..Default::default()
+        };
+        self.run(status, move || {
+            opts.save_desktop().map_err(|e| e.to_string())?;
+            Ok(Update::ExportPrefsSaved(template, single_dir))
         });
     }
 
@@ -371,18 +501,24 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         row()
             .key("pref-save-adding-row")
             .pt(4.)
+            .gap(8.)
+            .flex_wrap()
             .child(filled_button(
                 "pref-save-adding",
                 "Save preferences",
                 p,
                 ready,
+                |s, _| s.save_adding_prefs("Saving preferences…"),
+            ))
+            .child(tonal_button(
+                "pref-reset-adding",
+                "Restore defaults",
+                p,
+                ready,
                 |s, _| {
-                    s.prefs_loader.cancel();
-                    let adding = s.tools.prefs.adding.clone();
-                    s.run("Saving preferences…", move || {
-                        adding.save().map_err(|e| e.to_string())?;
-                        Ok(Update::AddingPrefsSaved)
-                    });
+                    s.mark_adding_prefs_dirty();
+                    s.tools.prefs.reset_adding_defaults();
+                    s.save_adding_prefs("Restoring default adding preferences…");
                 },
             )),
     );
@@ -627,30 +763,31 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
                 .build(kit)
                 .key("pref-pdf-page-size-box"),
         )
-        .child(row().pt(4.).child(filled_button(
-            "pref-save-conversion",
-            "Save preferences",
-            p,
-            ready,
-            |s, _| {
-                s.prefs_loader.cancel();
-                let ext = s.tools.prefs.output_format.clone();
-                let auto_convert = s.tools.prefs.auto_convert;
-                let smarten = s.tools.prefs.smarten_punctuation;
-                let pdf_size = s.tools.prefs.pdf_page_size;
-                s.run("Saving conversion preferences…", move || {
-                    cat_prefs::set_output_format(&ext).map_err(|e| e.to_string())?;
-                    bindery_devices::conversion::set_auto_confirm(auto_convert)
-                        .map_err(|e| e.to_string())?;
-                    ConversionDefaults::save_preferences(smarten, pdf_size)
-                        .map_err(|e| e.to_string())?;
-                    Ok(Update::ConversionPrefsSaved(
-                        cat_prefs::output_format(),
-                        auto_convert,
-                    ))
-                });
-            },
-        )))
+        .child(
+            row()
+                .key("pref-save-conversion-row")
+                .pt(4.)
+                .gap(8.)
+                .flex_wrap()
+                .child(filled_button(
+                    "pref-save-conversion",
+                    "Save preferences",
+                    p,
+                    ready,
+                    |s, _| s.save_conversion_prefs("Saving conversion preferences…"),
+                ))
+                .child(tonal_button(
+                    "pref-reset-conversion",
+                    "Restore defaults",
+                    p,
+                    ready,
+                    |s, _| {
+                        s.mark_conversion_prefs_dirty();
+                        s.tools.prefs.reset_conversion_defaults();
+                        s.save_conversion_prefs("Restoring default conversion preferences…");
+                    },
+                )),
+        )
 }
 
 pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
@@ -717,21 +854,31 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
         .child(Divider::horizontal().build(kit).opacity(0.5))
         .child(section("Amazon store region", p))
         .child(row().child(region_select))
-        .child(row().pt(4.).child(filled_button(
-            "pref-save-metadata",
-            "Save preferences",
-            p,
-            ready,
-            |s, _| {
-                s.prefs_loader.cancel();
-                let metadata = s.tools.prefs.metadata.clone();
-                s.run("Saving metadata download preferences…", move || {
-                    let providers = bindery_providers::Providers::new()?;
-                    metadata.save(&providers)?;
-                    Ok(Update::MetadataPrefsSaved)
-                });
-            },
-        )))
+        .child(
+            row()
+                .key("pref-save-metadata-row")
+                .pt(4.)
+                .gap(8.)
+                .flex_wrap()
+                .child(filled_button(
+                    "pref-save-metadata",
+                    "Save preferences",
+                    p,
+                    ready,
+                    |s, _| s.save_metadata_prefs("Saving metadata download preferences…"),
+                ))
+                .child(tonal_button(
+                    "pref-reset-metadata",
+                    "Restore defaults",
+                    p,
+                    ready,
+                    |s, _| {
+                        s.mark_metadata_prefs_dirty();
+                        s.tools.prefs.reset_metadata_defaults();
+                        s.save_metadata_prefs("Restoring default metadata preferences…");
+                    },
+                )),
+        )
 }
 
 pub(crate) fn export_view(s: &State, p: Palette) -> El {
@@ -911,63 +1058,201 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
             row()
                 .key("pref-save-export-row")
                 .pt(4.)
+                .gap(8.)
+                .flex_wrap()
                 .child(filled_button(
                     "pref-save-export",
                     "Save preferences",
                     p,
                     ready,
+                    |s, _| s.save_export_prefs("Saving export preferences…"),
+                ))
+                .child(tonal_button(
+                    "pref-reset-export",
+                    "Restore defaults",
+                    p,
+                    ready,
                     |s, _| {
-                        let (template, single_dir) = if s.tools.prefs.export_layout_dirty {
-                            let tpl = s
-                                .tools
-                                .prefs
-                                .export_layout
-                                .preset_template()
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| {
-                                    s.tools.prefs.export_template.text.trim().to_owned()
-                                });
-                            let single = !tpl.contains('/') && s.tools.prefs.export_single_dir;
-                            (tpl, single)
-                        } else {
-                            (
-                                s.tools.prefs.export_original_template.clone(),
-                                s.tools.prefs.export_single_dir,
-                            )
-                        };
-                        if template.is_empty() {
-                            s.set_error("Filename template cannot be empty.");
-                            return;
-                        }
-                        let formats = if s.tools.prefs.export_all_formats {
-                            "all".to_owned()
-                        } else {
-                            if s.tools.prefs.export_formats.is_empty() {
-                                s.set_error("Choose at least one format to export.");
-                                return;
-                            }
-                            s.tools
-                                .prefs
-                                .export_formats
-                                .iter()
-                                .cloned()
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        };
-                        s.prefs_loader.cancel();
-                        let opts = ExportOptions {
-                            template: template.clone(),
-                            formats,
-                            single_dir,
-                            update: s.tools.prefs.export_update_metadata,
-                            cover: s.tools.prefs.export_save_cover,
-                            ..Default::default()
-                        };
-                        s.run("Saving export preferences…", move || {
-                            opts.save_desktop().map_err(|e| e.to_string())?;
-                            Ok(Update::ExportPrefsSaved(template, single_dir))
-                        });
+                        s.mark_export_prefs_dirty();
+                        s.tools.prefs.reset_export_defaults();
+                        s.save_export_prefs("Restoring default export preferences…");
                     },
                 )),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Library,
+        tests::{click, drain_job},
+        ui,
+    };
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn restore_defaults_resets_and_persists_all_prefs_sections() {
+        const CHILD: &str = "BINDERY_TEST_ISOLATED_PREFS_DEFAULTS";
+        if std::env::var_os(CHILD).is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "prefs_ui::tests::restore_defaults_resets_and_persists_all_prefs_sections",
+                ])
+                .env(CHILD, "yes")
+                .env("BINDERY_CONFIG_DIRECTORY", temp.path())
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr),
+            );
+            return;
+        }
+
+        let config = PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+        let root = config.join("Empty library");
+        bindery_catalogue::create(&root).unwrap();
+        let mut state = State::default();
+        state.set_library(Library::open(&root).unwrap());
+        state.apply_loaded_prefs(LoadedPrefs::load(true));
+        let mut rt = Runtime::new(
+            state,
+            ui::view,
+            (1100., 780.),
+            Env {
+                system_dark: false,
+                scale: 1.,
+            },
+        );
+        click(&mut rt, "primary-nav/segments/#0/segment2");
+
+        // 1. Adding books: modify -> save -> restore defaults -> verify state & disk.
+        click(&mut rt, "prefs-adding");
+        click(&mut rt, "pref-automerge-toggle");
+        click(&mut rt, "pref-automerge-mode/segment1");
+        click(&mut rt, "pref-save-adding");
+        drain_job(&mut rt.state);
+        assert_eq!(
+            cat_prefs::AddingBooks::load(),
+            cat_prefs::AddingBooks {
+                add_formats_to_existing: true,
+                automerge: "overwrite".into(),
+            }
+        );
+        // Busy gate: clicking Restore defaults while busy must be a no-op.
+        rt.state.busy = true;
+        click(&mut rt, "pref-reset-adding");
+        assert!(rt.state.tools.prefs.adding.add_formats_to_existing);
+        rt.state.busy = false;
+
+        click(&mut rt, "pref-reset-adding");
+        drain_job(&mut rt.state);
+        assert_eq!(rt.state.tools.prefs.adding, default_adding());
+        assert!(!rt.state.tools.prefs.adding_dirty);
+        assert_eq!(cat_prefs::AddingBooks::load(), default_adding());
+
+        // 2. Conversion: modify -> save -> restore defaults -> verify state & disk.
+        click(&mut rt, "prefs-conversion");
+        click(&mut rt, "pref-output-format-trigger");
+        click(&mut rt, "pref-output-format-option-azw3");
+        click(&mut rt, "pref-auto-convert-send");
+        click(&mut rt, "pref-smarten-punctuation");
+        click(&mut rt, "pref-pdf-page-size/segment1");
+        click(&mut rt, "pref-save-conversion");
+        drain_job(&mut rt.state);
+        assert_eq!(cat_prefs::output_format(), "AZW3");
+        assert!(bindery_devices::conversion::auto_confirm().unwrap());
+        assert_eq!(
+            ConversionDefaults::load_preferences(),
+            (true, PdfPageSize::A4)
+        );
+
+        click(&mut rt, "pref-reset-conversion");
+        drain_job(&mut rt.state);
+        assert_eq!(
+            rt.state.tools.prefs.output_format,
+            cat_prefs::DEFAULT_OUTPUT_FORMAT
+        );
+        assert!(!rt.state.tools.prefs.auto_convert);
+        assert!(!rt.state.devices.auto_convert);
+        assert!(!rt.state.tools.prefs.smarten_punctuation);
+        assert_eq!(rt.state.tools.prefs.pdf_page_size, PdfPageSize::Letter);
+        assert!(!rt.state.tools.prefs.conversion_dirty);
+        assert_eq!(cat_prefs::output_format(), cat_prefs::DEFAULT_OUTPUT_FORMAT);
+        assert!(!bindery_devices::conversion::auto_confirm().unwrap());
+        assert_eq!(
+            ConversionDefaults::load_preferences(),
+            (false, PdfPageSize::Letter)
+        );
+
+        // 3. Metadata & cover download: modify -> save -> restore defaults -> verify state & disk.
+        click(&mut rt, "prefs-metadata");
+        click(&mut rt, "pref-source-Edelweiss");
+        click(&mut rt, "pref-source-Google");
+        click(&mut rt, "pref-amazon-domain-trigger");
+        click(&mut rt, "pref-amazon-domain-option-uk");
+        click(&mut rt, "pref-save-metadata");
+        drain_job(&mut rt.state);
+        let providers = bindery_providers::Providers::new().unwrap();
+        let saved_meta = MetadataSourcePrefs::load(&providers);
+        assert_eq!(saved_meta.sources.get("Edelweiss"), Some(&true));
+        assert_eq!(saved_meta.sources.get("Google"), Some(&false));
+        assert_eq!(saved_meta.amazon_domain, "uk");
+
+        click(&mut rt, "pref-reset-metadata");
+        drain_job(&mut rt.state);
+        assert_eq!(rt.state.tools.prefs.metadata, default_metadata());
+        assert!(!rt.state.tools.prefs.metadata_dirty);
+        assert_eq!(MetadataSourcePrefs::load(&providers), default_metadata());
+
+        // 4. Export to folder: modify -> save -> restore defaults -> verify state & disk.
+        click(&mut rt, "prefs-export");
+        click(&mut rt, "pref-export-layout/segment2");
+        click(&mut rt, "pref-export-formats-mode/segment1");
+        click(&mut rt, "pref-export-update");
+        click(&mut rt, "pref-export-cover");
+        click(&mut rt, "pref-save-export");
+        drain_job(&mut rt.state);
+        let saved_export = ExportOptions::desktop();
+        assert_eq!(saved_export.template, EXPORT_LAYOUT_PRESETS[2]);
+        assert_ne!(saved_export.formats, "all");
+        assert!(!saved_export.update);
+        assert!(!saved_export.cover);
+
+        click(&mut rt, "pref-reset-export");
+        drain_job(&mut rt.state);
+        let default_export = ExportOptions::default();
+        assert_eq!(
+            rt.state.tools.prefs.export_layout,
+            ExportLayout::AuthorTitle
+        );
+        assert_eq!(
+            rt.state.tools.prefs.export_original_template,
+            default_export.template
+        );
+        assert_eq!(
+            rt.state.tools.prefs.export_single_dir,
+            default_export.single_dir
+        );
+        assert!(rt.state.tools.prefs.export_all_formats);
+        assert!(rt.state.tools.prefs.export_formats.is_empty());
+        assert_eq!(
+            rt.state.tools.prefs.export_update_metadata,
+            default_export.update
+        );
+        assert_eq!(rt.state.tools.prefs.export_save_cover, default_export.cover);
+        assert!(!rt.state.tools.prefs.export_dirty);
+        assert!(!rt.state.tools.prefs.export_layout_dirty);
+        let restored_export = ExportOptions::desktop();
+        assert_eq!(restored_export.template, default_export.template);
+        assert_eq!(restored_export.single_dir, default_export.single_dir);
+        assert_eq!(restored_export.formats, default_export.formats);
+        assert_eq!(restored_export.update, default_export.update);
+        assert_eq!(restored_export.cover, default_export.cover);
+    }
 }
