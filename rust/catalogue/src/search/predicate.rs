@@ -309,6 +309,7 @@ pub(super) struct Text {
     query: String,
     sensitive: bool,
     primary: bool,
+    strip_punct: bool,
 }
 fn ignored_punctuation(c: char) -> bool {
     static IGNORED: std::sync::LazyLock<Regex> =
@@ -342,6 +343,7 @@ impl Text {
             mode: Mode::Exact,
             sensitive,
             primary: false,
+            strip_punct: false,
         }
     }
     pub(super) fn new(raw: &str, sensitive: bool, primary: bool) -> Result<Self, String> {
@@ -369,15 +371,27 @@ impl Text {
         } else {
             (Mode::Contains, raw)
         };
-        let primary = (primary && !sensitive && matches!(mode, Mode::Contains))
+        let mut primary = (primary && !sensitive && matches!(mode, Mode::Contains))
             || matches!(mode, Mode::Accent);
         let sensitive = sensitive && !matches!(mode, Mode::Accent);
-        let query = folded(value, sensitive, primary, matches!(mode, Mode::Contains));
+        let mut strip_punct = matches!(mode, Mode::Contains);
+        let mut query = folded(value, sensitive, primary, strip_punct);
+        if query.is_empty() && !value.is_empty() {
+            if strip_punct {
+                strip_punct = false;
+                query = folded(value, sensitive, primary, false);
+            }
+            if query.is_empty() && primary {
+                primary = false;
+                query = folded(value, sensitive, false, false);
+            }
+        }
         Ok(Self {
             query,
             mode,
             sensitive,
             primary,
+            strip_punct,
         })
     }
     pub(super) fn test(&self, value: &str) -> bool {
@@ -387,12 +401,7 @@ impl Text {
         if value.is_empty() {
             return false;
         }
-        let value = folded(
-            value,
-            self.sensitive,
-            self.primary,
-            matches!(self.mode, Mode::Contains),
-        );
+        let value = folded(value, self.sensitive, self.primary, self.strip_punct);
         let q = &self.query;
         match self.mode {
             Mode::Contains | Mode::Accent => value.contains(q),

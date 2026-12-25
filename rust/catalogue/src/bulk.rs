@@ -1111,7 +1111,10 @@ fn copy_extras(
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if managed.contains(&path) {
+        if managed
+            .iter()
+            .any(|m| m == &path || same_file::is_same_file(m, &path).unwrap_or(false))
+        {
             continue;
         }
         let name = entry.file_name();
@@ -2227,11 +2230,11 @@ mod tests {
         )
         .unwrap();
 
-        let target_dir = src_lib.join(
-            metadata(&src_lib, target_id).unwrap()["path"]
-                .as_str()
-                .unwrap(),
-        );
+        let target_rel = metadata(&src_lib, target_id).unwrap()["path"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let target_dir = src_lib.join(&target_rel);
         let source_dir = src_lib.join(
             metadata(&src_lib, source_id).unwrap()["path"]
                 .as_str()
@@ -2240,6 +2243,11 @@ mod tests {
         std::fs::rename(
             source_dir.join("metadata.opf"),
             source_dir.join("Metadata.opf"),
+        )
+        .unwrap();
+        std::fs::rename(
+            source_dir.join("Source - Author.txt"),
+            source_dir.join("Source - Author.TXT"),
         )
         .unwrap();
         std::fs::write(source_dir.join("COVER.JPG"), &jpeg).unwrap();
@@ -2263,8 +2271,8 @@ mod tests {
         assert!(
             !dst_names
                 .iter()
-                .any(|n| n == "COVER.JPG" || n == "Metadata.opf"),
-            "unexpected mixed-case sidecars in copied book: {dst_names:?}"
+                .any(|n| n == "COVER.JPG" || n == "Metadata.opf" || n == "Source - Author.TXT"),
+            "unexpected mixed-case sidecars or duplicate format in copied book: {dst_names:?}"
         );
         assert_eq!(
             std::fs::read(dst_dir.join("data/cover.jpg")).unwrap(),
@@ -2286,8 +2294,8 @@ mod tests {
         assert!(
             !target_names
                 .iter()
-                .any(|n| n == "COVER.JPG" || n == "Metadata.opf"),
-            "unexpected mixed-case sidecars in merged target: {target_names:?}"
+                .any(|n| n == "COVER.JPG" || n == "Metadata.opf" || n == "Source - Author.TXT"),
+            "unexpected mixed-case sidecars or duplicate format in merged target: {target_names:?}"
         );
         assert_eq!(
             std::fs::read(target_dir.join("data/cover.jpg")).unwrap(),
@@ -2297,5 +2305,18 @@ mod tests {
             std::fs::read(target_dir.join("data/metadata.opf")).unwrap(),
             b"nested-opf"
         );
+        let src_report = crate::check::library(&src_lib).unwrap();
+        let target_label = format!("Target ({target_id})");
+        let target_issues: Vec<_> = src_report
+            .iter()
+            .flat_map(|(kind, rows)| {
+                rows.iter()
+                    .filter(|(label, path)| {
+                        label == &target_label || Path::new(path).starts_with(&target_rel)
+                    })
+                    .map(move |row| (kind, row))
+            })
+            .collect();
+        assert!(target_issues.is_empty(), "{target_issues:?}");
     }
 }

@@ -2341,7 +2341,14 @@ fn folder_card(s: &State, p: Palette) -> El {
             ("Description", "Description"),
         ] {
             if let Some(v) = info.metadata.get(key).filter(|s| !s.is_empty()) {
-                rows.push((label.to_owned(), v.clone()));
+                let value = match key {
+                    "Description" => crate::ui::strip_html_description(v),
+                    "DateCreated" => bindery_catalogue::display_date(v),
+                    _ => v.clone(),
+                };
+                if !value.is_empty() {
+                    rows.push((label.to_owned(), value));
+                }
             }
         }
         if !rows.is_empty() {
@@ -2954,6 +2961,66 @@ mod reading_app_and_kobo_tests {
         click(&mut ui, "device-debug-log-clear");
         assert_eq!(ui.state.message, "Cleared transfer debug log.");
         assert!(!bindery_devices::diag::dump().contains(sentinel));
+    }
+
+    #[test]
+    fn kobo_metadata_panel_strips_html_description_and_formats_date_created() {
+        let mut state = State::default();
+        state.devices.folder = Some(PathBuf::from("/tmp/kobo"));
+        state.devices.mounted_selected = Some(0);
+        state.devices.books = vec![DeviceBook {
+            title: "Dune Messiah".into(),
+            authors: vec!["Frank Herbert".into()],
+            path: "Herbert/Dune Messiah.kepub.epub".into(),
+            uuid: None,
+            application_id: None,
+            collections: vec![],
+            kobo: Some(Box::new(bindery_devices::kobo_catalogue::KoboBook {
+                content_id: "file:///mnt/onboard/Herbert/Dune Messiah.kepub.epub".into(),
+                available_file: true,
+                sideloaded: true,
+                allows_shelves: true,
+                metadata: std::collections::BTreeMap::from([
+                    (
+                        "Description".into(),
+                        "<p class=\"description\">A &amp; B<br />C &lt; 10</p>".into(),
+                    ),
+                    ("DateCreated".into(), "1969-10-15T00:00:00Z".into()),
+                ]),
+            })),
+        }];
+        let mut ui = Runtime::new(
+            state,
+            |s, cx| {
+                rune_kit::root(
+                    folder_card(s, crate::theme::palette(cx.system_dark())),
+                    Vec::new(),
+                )
+            },
+            (960., 680.),
+            Env {
+                scale: 1.,
+                system_dark: false,
+            },
+        );
+        ui.frame(1. / 60.);
+        let texts: Vec<String> = ui.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.iter().any(|t| t == "A & B\nC < 10"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "1969-10-15"), "{texts:?}");
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("<p") || t.contains("T00:00:00Z")),
+            "{texts:?}"
+        );
+
+        // Empty-after-strip HTML description and undefined Calibre sentinel date omit the metadata list.
+        let meta = &mut ui.state.devices.books[0].kobo.as_mut().unwrap().metadata;
+        meta.insert("Description".into(), "<p></p>".into());
+        meta.insert("DateCreated".into(), "0101-01-01T00:00:00Z".into());
+        ui.invalidate();
+        ui.frame(1. / 60.);
+        assert!(ui.find("mounted-kobo-meta").is_none());
     }
 }
 

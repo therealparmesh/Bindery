@@ -96,6 +96,7 @@ fn add_edit_preserves_uuid_and_moves_book_directory_cleanly() {
     );
     let before = metadata(&lib, id).unwrap();
     let uuid = before["uuid"].as_str().unwrap().to_owned();
+    let old_path = before["path"].as_str().unwrap().to_owned();
 
     edit(
         &lib,
@@ -125,6 +126,10 @@ fn add_edit_preserves_uuid_and_moves_book_directory_cleanly() {
     assert_eq!(after["series_index"], 3.5);
     assert_eq!(after["rating"], 4.0);
     assert!(after["identifiers"]["isbn"] == "9780156030304");
+    assert_ne!(after["path"].as_str().unwrap(), old_path);
+    assert!(!lib.join(&old_path).exists());
+    assert!(!lib.join("Jane Doe").exists());
+    assert!(bindery_catalogue::check::library(&lib).unwrap().is_empty());
 
     let opened = Library::open(&lib).unwrap();
     let book = &opened.books[0];
@@ -172,16 +177,32 @@ fn duplicate_detection_and_update_duplicate_modes() {
     .unwrap();
     assert_ne!(id1, id2);
 
-    // Attach missing format and update duplicate without clobbering existing TXT.
+    // Attach missing format and test conflicting-format replace=false vs replace=true.
     let uuid1 = metadata(&lib, id1).unwrap()["uuid"]
         .as_str()
         .unwrap()
         .to_owned();
-    update_duplicate_with_status(&lib, id1, &uuid1, &html, false, None).unwrap();
+    assert!(update_duplicate_with_status(&lib, id1, &uuid1, &html, false, None).unwrap());
+    let txt2 = dir.path().join("b.txt");
+    fs::write(&txt2, "Second version").unwrap();
+    assert!(!update_duplicate_with_status(&lib, id1, &uuid1, &txt2, false, None).unwrap());
     let opened = Library::open(&lib).unwrap();
     let b1 = opened.books.iter().find(|b| b.id == id1).unwrap();
     let fmts: BTreeSet<_> = b1.formats.iter().map(|f| f.name.as_str()).collect();
     assert!(fmts.contains("TXT") && fmts.contains("HTML"));
+    let txt_fmt = b1.formats.iter().find(|f| f.name == "TXT").unwrap();
+    assert_eq!(
+        fs::read_to_string(b1.file(&lib, txt_fmt).unwrap()).unwrap(),
+        "First version"
+    );
+    assert!(update_duplicate_with_status(&lib, id1, &uuid1, &txt2, true, None).unwrap());
+    let opened = Library::open(&lib).unwrap();
+    let b1 = opened.books.iter().find(|b| b.id == id1).unwrap();
+    let txt_fmt = b1.formats.iter().find(|f| f.name == "TXT").unwrap();
+    assert_eq!(
+        fs::read_to_string(b1.file(&lib, txt_fmt).unwrap()).unwrap(),
+        "Second version"
+    );
 }
 
 #[test]
@@ -232,6 +253,18 @@ fn book_remove_and_restore_preserves_metadata_and_payload() {
     let opened = Library::open(&lib).unwrap();
     assert_eq!(opened.books.len(), 1);
     assert_eq!(opened.books[0].title, "Deleted Novel");
+    assert_eq!(opened.books[0].authors, vec!["M. Shelley"]);
+    assert_eq!(opened.books[0].tags, vec!["Classic"]);
+    assert_eq!(opened.books[0].formats.len(), 1);
+    assert_eq!(
+        fs::read_to_string(
+            opened.books[0]
+                .file(&lib, &opened.books[0].formats[0])
+                .unwrap()
+        )
+        .unwrap(),
+        "Keep every byte."
+    );
     assert_eq!(
         metadata(&lib, opened.books[0].id).unwrap()["uuid"]
             .as_str()
@@ -1611,7 +1644,19 @@ fn bulk_edit_supports_tags_series_autonumber_title_case_cover_and_search_replace
     };
     let r2 = bindery_catalogue::bulk::apply(&lib, &[id1], &remove_cover).unwrap();
     assert_eq!(r2.updated, 1);
-    assert_eq!(metadata(&lib, id1).unwrap()["tags"], json!([]));
+    let m1_after = metadata(&lib, id1).unwrap();
+    assert_eq!(m1_after["tags"], json!([]));
+    assert_eq!(m1_after["has_cover"], false);
+    assert!(
+        Library::open(&lib)
+            .unwrap()
+            .books
+            .iter()
+            .find(|b| b.id == id1)
+            .unwrap()
+            .cover(&lib)
+            .is_none()
+    );
 }
 
 #[test]

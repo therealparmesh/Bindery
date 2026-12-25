@@ -1247,5 +1247,23 @@ mod tests {
         assert!(!Search::parse(r#"template:"program: 'True'#@#:b:blank""#).matches(&book));
         assert!(!Search::parse(r#"template:"program: 'False'#@#:b:true""#).matches(&book));
         assert!(!Search::parse(r#"template:"program: 'False'#@#:b:blank""#).matches(&book));
+
+        // Punctuation-, whitespace-, and combining-mark-only queries must not fold to empty and match everything.
+        for q in [
+            r#"title:"-""#,
+            r#"title:"?""#,
+            r#"title:" ""#,
+            r#"tags:".""#,
+            r#""-""#,
+            "title:\"^\u{0301}\"",
+        ] {
+            assert!(!Search::parse(q).matches(&book), "{q}");
+        }
+        book.title = "Catch-22".into();
+        assert!(Search::parse(r#"title:"-""#).matches(&book));
+        assert!(Search::parse(r#""-""#).matches(&book));
+        assert!(!Search::parse(r#"title:"?""#).matches(&book));
+        book.title = "Cafe\u{0301}".into();
+        assert!(Search::parse("title:\"^\u{0301}\"").matches(&book));
     }
 }

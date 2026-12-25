@@ -186,8 +186,29 @@ fn named<'a>(n: Node<'a, 'a>, key: &str) -> Vec<String> {
 }
 fn google_entry(n: Node<'_, '_>) -> (BookMetadata, String, bool) {
     let mut m = BookMetadata::default();
+    let dc_titles: Vec<&str> = n
+        .children()
+        .filter(|x| {
+            x.is_element()
+                && x.tag_name().name() == "title"
+                && x.tag_name().namespace().is_some_and(|ns| {
+                    matches!(
+                        ns.trim_end_matches('/'),
+                        "http://purl.org/dc/terms" | "http://purl.org/dc/elements/1.1"
+                    )
+                })
+        })
+        .filter_map(|x| x.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let title = if !dc_titles.is_empty() {
+        dc_titles.join(": ")
+    } else {
+        named(n, "title").into_iter().next().unwrap_or_default()
+    };
+    m.insert("title", title);
     for (field, key) in [
-        ("title", "title"),
         ("publisher", "publisher"),
         ("comments", "description"),
         ("pubdate", "date"),
@@ -1051,5 +1072,34 @@ mod tests {
             query,
             "intitle:Night intitle:Harbor+inauthor:Barnes inauthor:& inauthor:Noble"
         );
+    }
+
+    #[test]
+    fn google_entry_prefers_dc_titles_without_doubling_atom_title() {
+        let single =
+            br#"<entry xmlns="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/terms">
+            <title type="text">Night Harbor</title>
+            <dc:title>Night Harbor</dc:title>
+        </entry>"#;
+        let parsed = google_entries(single).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0.values["title"], "Night Harbor");
+
+        let with_subtitle =
+            br#"<entry xmlns="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/terms/">
+            <title type="text">Night Harbor</title>
+            <dc:title>Night Harbor</dc:title>
+            <dc:title>A Novel</dc:title>
+        </entry>"#;
+        let parsed = google_entries(with_subtitle).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0.values["title"], "Night Harbor: A Novel");
+
+        let atom_only = br#"<entry xmlns="http://www.w3.org/2005/Atom">
+            <title type="text">Night Harbor</title>
+        </entry>"#;
+        let parsed = google_entries(atom_only).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0.values["title"], "Night Harbor");
     }
 }

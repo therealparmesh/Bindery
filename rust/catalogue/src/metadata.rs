@@ -1088,6 +1088,7 @@ pub fn restore_book(root: &Path, id: i64) -> Result<()> {
             return Ok(((), Some(old), dest));
         };
         let valid = tables_for_book(db)?;
+        let mut restored_custom = std::collections::HashSet::new();
         for t in snapshot {
             // These dictionary row IDs can be reclaimed by calibre while the book
             // is in the bin. Recreate the links by name after restoring the book row.
@@ -1110,6 +1111,9 @@ pub fn restore_book(root: &Path, id: i64) -> Result<()> {
                 return Err(
                     format!("Library schema changed while book was in Trash: {}", t.name).into(),
                 );
+            }
+            if t.name.starts_with("custom_column_") {
+                restored_custom.insert(t.name.clone());
             }
             if t.name == "books_pages_link" {
                 db.execute("DELETE FROM books_pages_link WHERE book=?", [id])?;
@@ -1161,7 +1165,7 @@ pub fn restore_book(root: &Path, id: i64) -> Result<()> {
                 }
             }
         }
-        crate::recovery::restore_trash_links(root, db, &old, id)?;
+        crate::recovery::restore_trash_links(root, db, &old, id, &restored_custom)?;
         Ok(((), Some(old), PathBuf::from(dest)))
     })
 }

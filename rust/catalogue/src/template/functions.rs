@@ -93,6 +93,24 @@ fn eval_group_template(ctx: &Context<'_>, template: &str, value: &str) -> Result
     }
     Ok(template.to_owned())
 }
+const MAX_SUBSTITUTION_LEN: usize = 1024 * 1024;
+
+fn push_bounded(out: &mut String, text: &str) -> Result<()> {
+    if out.len().saturating_add(text.len()) > MAX_SUBSTITUTION_LEN {
+        return Err("Template substitution is too long".into());
+    }
+    out.push_str(text);
+    Ok(())
+}
+
+fn push_char_bounded(out: &mut String, ch: char) -> Result<()> {
+    if out.len().saturating_add(ch.len_utf8()) > MAX_SUBSTITUTION_LEN {
+        return Err("Template substitution is too long".into());
+    }
+    out.push(ch);
+    Ok(())
+}
+
 fn apply_re_group(
     ctx: &Context<'_>,
     val: &str,
@@ -105,25 +123,22 @@ fn apply_re_group(
     for capture in re.captures_iter(val) {
         let cap = capture?;
         let whole = cap.get(0).ok_or("Missing regex match")?;
-        out.push_str(&val[end..whole.start()]);
+        push_bounded(&mut out, &val[end..whole.start()])?;
         for idx in 1..cap.len() {
             if let Some(m) = cap.get(idx) {
                 let gv = m.as_str();
                 if let Some(tmpl) = templates.get(idx - 1)
                     && !tmpl.is_empty()
                 {
-                    out.push_str(&eval_group_template(ctx, tmpl, gv)?);
+                    push_bounded(&mut out, &eval_group_template(ctx, tmpl, gv)?)?;
                 } else {
-                    out.push_str(gv);
+                    push_bounded(&mut out, gv)?;
                 }
             }
         }
         end = whole.end();
-        if out.len() > 1024 * 1024 {
-            return Err("Template substitution is too long".into());
-        }
     }
-    out.push_str(&val[end..]);
+    push_bounded(&mut out, &val[end..])?;
     Ok(out)
 }
 fn language_display_name(code: &str) -> String {
@@ -242,11 +257,11 @@ fn substitute(value: &str, pattern: &str, repl: &str) -> Result<String> {
     for capture in re.captures_iter(value) {
         let cap = capture?;
         let whole = cap.get(0).ok_or("Missing regex match")?;
-        result.push_str(&value[end..whole.start()]);
+        push_bounded(&mut result, &value[end..whole.start()])?;
         let mut chars = repl.chars().peekable();
         while let Some(c) = chars.next() {
             if c != '\\' {
-                result.push(c);
+                push_char_bounded(&mut result, c)?;
                 continue;
             }
             match chars.next().ok_or("Trailing backslash in replacement")? {
@@ -260,7 +275,7 @@ fn substitute(value: &str, pattern: &str, repl: &str) -> Result<String> {
                         return Err("Unknown capture group".into());
                     }
                     if let Some(m) = cap.get(n) {
-                        result.push_str(m.as_str())
+                        push_bounded(&mut result, m.as_str())?;
                     }
                 }
                 'g' if chars.next() == Some('<') => {
@@ -277,26 +292,23 @@ fn substitute(value: &str, pattern: &str, repl: &str) -> Result<String> {
                         Err(_) => cap.name(&name),
                     };
                     if let Some(m) = m {
-                        result.push_str(m.as_str())
+                        push_bounded(&mut result, m.as_str())?;
                     }
                 }
-                '\\' => result.push('\\'),
-                'n' => result.push('\n'),
-                't' => result.push('\t'),
-                'r' => result.push('\r'),
+                '\\' => push_char_bounded(&mut result, '\\')?,
+                'n' => push_char_bounded(&mut result, '\n')?,
+                't' => push_char_bounded(&mut result, '\t')?,
+                'r' => push_char_bounded(&mut result, '\r')?,
                 c if !c.is_ascii_alphabetic() => {
-                    result.push('\\');
-                    result.push(c)
+                    push_char_bounded(&mut result, '\\')?;
+                    push_char_bounded(&mut result, c)?;
                 }
                 c => return Err(format!("Invalid regex replacement escape: {c}").into()),
             }
         }
         end = whole.end();
-        if result.len() > 1024 * 1024 {
-            return Err("Template substitution is too long".into());
-        }
     }
-    result.push_str(&value[end..]);
+    push_bounded(&mut result, &value[end..])?;
     Ok(result)
 }
 

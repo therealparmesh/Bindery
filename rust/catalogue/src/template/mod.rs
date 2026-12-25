@@ -1736,5 +1736,34 @@ mod tests {
                 .unwrap(),
             "2.5"
         );
+
+        // Single-match regex substitution amplification is bounded inside the inner loops.
+        let err_re = ctx
+            .program(
+                r"a='aaaaaaaaaa'; for i in range(16): a=a&a rof; r='\0\0\0\0'; for i in range(12): r=r&r rof; re(a, '.+', r)",
+                "",
+            )
+            .unwrap_err();
+        assert!(err_re.to_string().contains("too long"), "{err_re}");
+        let err_re_named = ctx
+            .program(
+                r"a='aaaaaaaaaa'; for i in range(16): a=a&a rof; r='\g<0>\g<0>'; for i in range(12): r=r&r rof; re(a, '.+', r)",
+                "",
+            )
+            .unwrap_err();
+        assert!(
+            err_re_named.to_string().contains("too long"),
+            "{err_re_named}"
+        );
+        let err_re_group = ctx
+            .program(
+                r"a='aaaaaaaaaa'; for i in range(16): a=a&a rof; re_group(a, '(((.+)))', '', '', '')",
+                "",
+            )
+            .unwrap_err();
+        assert!(
+            err_re_group.to_string().contains("too long"),
+            "{err_re_group}"
+        );
     }
 }

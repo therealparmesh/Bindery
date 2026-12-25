@@ -208,7 +208,13 @@ fn is_format(path: &Path) -> Option<String> {
         ))
     .then_some(ext)
 }
-pub(crate) fn restore_trash_links(root: &Path, db: &Connection, dir: &Path, id: i64) -> Result<()> {
+pub(crate) fn restore_trash_links(
+    root: &Path,
+    db: &Connection,
+    dir: &Path,
+    id: i64,
+    restored_custom: &std::collections::HashSet<String>,
+) -> Result<()> {
     let mut book = read_sidecar(root, dir.to_owned(), id)?;
     book.fields.retain(|key, _| {
         matches!(
@@ -225,7 +231,7 @@ pub(crate) fn restore_trash_links(root: &Path, db: &Connection, dir: &Path, id: 
     metadata::apply(db, id, &book.fields)?;
     let columns = custom::columns(db)?;
     for col in &columns {
-        if col.normalized
+        if (col.normalized || !restored_custom.contains(&format!("custom_column_{}", col.id)))
             && let Some(v) = book.custom.get(&col.key)
             && v["datatype"].as_str() == Some(col.kind.as_str())
         {
@@ -701,6 +707,8 @@ mod tests {
         crate::create(&root).unwrap();
         custom::create(&root, "genre", "Genre", "text", true, json!({})).unwrap();
         custom::create(&root, "code", "Code", "text", false, json!({})).unwrap();
+        custom::create(&root, "notes", "Notes", "comments", false, json!({})).unwrap();
+        custom::create(&root, "count", "Count", "int", false, json!({})).unwrap();
         let src = dir.path().join("book.txt");
         fs::write(&src, b"body").unwrap();
         let id = crate::add(
@@ -712,6 +720,8 @@ mod tests {
                 fields: BTreeMap::from([
                     ("#genre".into(), "Fantasy, Sci-Fi".into()),
                     ("#code".into(), "ABC".into()),
+                    ("#notes".into(), "Important note".into()),
+                    ("#count".into(), "42".into()),
                 ]),
                 ..Default::default()
             },
@@ -723,11 +733,17 @@ mod tests {
         custom::create(&root, "genre", "Genre", "text", false, json!({})).unwrap();
         custom::delete(&root, "code").unwrap();
         custom::create(&root, "code", "Code", "rating", false, json!({})).unwrap();
+        custom::delete(&root, "notes").unwrap();
+        custom::create(&root, "notes", "Notes", "comments", false, json!({})).unwrap();
+        custom::delete(&root, "count").unwrap();
+        custom::create(&root, "count", "Count", "int", false, json!({})).unwrap();
 
         crate::restore_book(&root, id).unwrap();
         let meta = crate::metadata(&root, id).unwrap();
         assert_eq!(meta["#genre"], "Fantasy, Sci-Fi");
         assert!(meta["#code"].is_null());
+        assert_eq!(meta["#notes"], "Important note");
+        assert_eq!(meta["#count"], 42);
         {
             let db = crate::connect_read(&root).unwrap();
             let genre_id: i64 = db
@@ -755,6 +771,8 @@ mod tests {
         let recovered = crate::metadata(&root, id).unwrap();
         assert_eq!(recovered["#genre"], "Fantasy, Sci-Fi");
         assert!(recovered["#code"].is_null());
+        assert_eq!(recovered["#notes"], "Important note");
+        assert_eq!(recovered["#count"], 42);
     }
 
     #[test]
