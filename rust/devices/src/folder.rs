@@ -1390,13 +1390,24 @@ pub(crate) fn metadata_cache_for(root: &Path, profile: &Profile) -> io::Result<V
     )
 }
 
-fn has_format_plugboard(boards: &Value, format: &str, device: &str) -> bool {
+pub(crate) fn has_format_plugboard(boards: &Value, format: &str, device: &str) -> bool {
     let devices = &boards[format.to_ascii_lowercase()];
     devices
         .get(device)
         .or_else(|| devices.get("any device"))
         .and_then(Value::as_array)
         .is_some_and(|v| !v.is_empty())
+}
+
+pub(crate) fn is_ignored_system_dir(name: &str) -> bool {
+    name.starts_with(".bindery-")
+        || name.starts_with(".Trash-")
+        || matches!(
+            name,
+            ".Trashes" | ".Trash" | ".Spotlight-V100" | ".fseventsd" | ".git"
+        )
+        || name.eq_ignore_ascii_case("$RECYCLE.BIN")
+        || name.eq_ignore_ascii_case("System Volume Information")
 }
 
 /// Verify `path` lies inside `base` with no symlinks along any relative component.
@@ -1615,12 +1626,7 @@ fn scan_mounted(
             let filename = entry.file_name();
             let filename = filename.to_string_lossy();
             if filename.starts_with("._")
-                || filename.starts_with(".bindery-")
-                || filename.starts_with(".Trash-")
-                || matches!(
-                    &*filename,
-                    ".Trashes" | ".Trash" | ".Spotlight-V100" | ".fseventsd" | ".git"
-                )
+                || is_ignored_system_dir(&filename)
                 || (filename.starts_with('.')
                     && (profile.kobo() || profile.config.starts_with("KINDLE")))
             {
@@ -3939,6 +3945,51 @@ mod driver_prefs_tests {
             let cache_empty: Vec<Value> =
                 serde_json::from_slice(&fs::read(nfd_dev.join(cache_name)).unwrap()).unwrap();
             assert!(cache_empty.is_empty());
+        }
+    }
+
+    #[test]
+    fn scan_mounted_skips_windows_system_and_recycle_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = tmp.path().join("Reader");
+        fs::create_dir_all(dev.join("$RECYCLE.BIN/S-1-5-21")).unwrap();
+        fs::create_dir_all(dev.join("$Recycle.Bin")).unwrap();
+        fs::create_dir_all(dev.join("System Volume Information")).unwrap();
+        fs::write(dev.join("$RECYCLE.BIN/S-1-5-21/deleted.txt"), "trash").unwrap();
+        fs::write(dev.join("$Recycle.Bin/deleted2.txt"), "trash").unwrap();
+        fs::write(
+            dev.join("System Volume Information/IndexerVolumeGuid.txt"),
+            "system",
+        )
+        .unwrap();
+        fs::write(dev.join("Live.txt"), "live book").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(
+                dev.join("System Volume Information"),
+                fs::Permissions::from_mode(0o000),
+            );
+        }
+
+        let kobo = crate::DRIVERS
+            .iter()
+            .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
+            .unwrap();
+        for profile in [Profile::folder(), kobo.clone()] {
+            let books = mounted_books(&dev, &profile, Storage::Main).unwrap();
+            assert_eq!(books.len(), 1, "driver={}", profile.config);
+            assert_eq!(books[0].path, "Live.txt", "driver={}", profile.config);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(
+                dev.join("System Volume Information"),
+                fs::Permissions::from_mode(0o755),
+            );
         }
     }
 }

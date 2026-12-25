@@ -5,11 +5,7 @@ use crate::{Result, preferences::config_dir};
 use bindery_formats::ConvertOptions;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
-use std::{
-    fs,
-    io::{ErrorKind, Write},
-    path::Path,
-};
+use std::{fs, io::ErrorKind, path::Path};
 
 fn null_as_false<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
     Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
@@ -301,10 +297,8 @@ impl Defaults {
         self.pdf_output.validate()?;
         let rules = parse_search_replace_rules(&self.search_replace)?;
         for (pat, _) in &rules {
-            if !pat.is_empty() {
-                regex::Regex::new(pat)
-                    .map_err(|e| format!("Invalid search/replace regex {pat:?}: {e}"))?;
-            }
+            regex::Regex::new(pat)
+                .map_err(|e| format!("Invalid search/replace regex {pat:?}: {e}"))?;
         }
         Ok(rules)
     }
@@ -360,11 +354,7 @@ fn edit_output(
     let dest = dir.join(format!("{name}.py"));
     let mut existing = decode_recommendations(&contents(&dest)?)?;
     mutate(&mut existing)?;
-    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-    file.write_all(b"json:")?;
-    serde_json::to_writer_pretty(file.as_file_mut(), &existing)?;
-    file.as_file_mut().sync_all()?;
-    file.persist(dest)?;
+    crate::preferences::write_json_atomic(&dir, &dest, b"json:", &existing)?;
     Ok(())
 }
 

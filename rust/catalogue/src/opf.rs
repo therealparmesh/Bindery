@@ -119,7 +119,9 @@ fn fields(m: &Value) -> String {
 fn managed(n: Node<'_, '_>) -> bool {
     if n.tag_name().namespace() == Some(DC) {
         return match n.tag_name().name() {
-            "creator" => n.attribute((OPF, "role")).is_none_or(|v| v == "aut"),
+            "creator" => n
+                .attribute((OPF, "role"))
+                .is_none_or(|v| v.eq_ignore_ascii_case("aut")),
             "title" | "identifier" | "subject" | "publisher" | "language" | "description"
             | "date" => true,
             _ => false,
@@ -394,5 +396,60 @@ mod tests {
         );
         let updated = export_cover(opf, Some("cover.jpg")).unwrap();
         assert!(updated.contains("href=\"cover.jpg\""));
+    }
+
+    #[test]
+    fn managed_replaces_uppercase_aut_creator_role_without_duplicating() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let id = crate::add_checked(
+            &root,
+            None,
+            &crate::Import {
+                title: "Roles".into(),
+                authors: vec!["Alice".into()],
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let meta = crate::metadata(&root, id).unwrap();
+        let opf_path = root
+            .join(meta["path"].as_str().unwrap())
+            .join("metadata.opf");
+        fs::write(
+            &opf_path,
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="{OPF}" unique-identifier="uuid_id" version="2.0">
+  <metadata xmlns:dc="{DC}" xmlns:opf="{OPF}">
+    <dc:creator opf:role="AUT">Alice</dc:creator>
+    <dc:creator opf:role="edt">Editor</dc:creator>
+  </metadata>
+</package>"#
+            ),
+        )
+        .unwrap();
+
+        let fields = std::collections::BTreeMap::from([("authors".into(), "Bob".into())]);
+        crate::edit(&root, id, &fields, None).unwrap();
+        let updated_meta = crate::metadata(&root, id).unwrap();
+        let updated_opf = fs::read_to_string(
+            root.join(updated_meta["path"].as_str().unwrap())
+                .join("metadata.opf"),
+        )
+        .unwrap();
+        let doc = Document::parse(&updated_opf).unwrap();
+        let creators: Vec<(&str, Option<&str>)> = doc
+            .descendants()
+            .filter(|n| n.tag_name().namespace() == Some(DC) && n.tag_name().name() == "creator")
+            .map(|n| (n.text().unwrap_or_default(), n.attribute((OPF, "role"))))
+            .collect();
+        assert_eq!(
+            creators,
+            vec![("Editor", Some("edt")), ("Bob", Some("aut"))]
+        );
     }
 }

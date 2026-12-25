@@ -275,18 +275,6 @@ fn read_kindle_clippings(path: &Path) -> io::Result<Vec<DeviceAnnotation>> {
         .collect())
 }
 
-fn ignored_sidecar_dir(name: &std::ffi::OsStr) -> bool {
-    let name = name.to_string_lossy();
-    name.starts_with(".bindery-")
-        || name.starts_with(".Trash-")
-        || matches!(
-            &*name,
-            ".Trashes" | ".Trash" | ".Spotlight-V100" | ".fseventsd" | ".git"
-        )
-        || name.eq_ignore_ascii_case("$RECYCLE.BIN")
-        || name.eq_ignore_ascii_case("System Volume Information")
-}
-
 /// Scan Kindle and KOReader sidecars on a mounted reader without following symlinks.
 fn read_sidecars(
     device_root: &Path,
@@ -308,7 +296,7 @@ fn read_sidecars(
                 continue;
             }
             if ft.is_dir() {
-                if !ignored_sidecar_dir(&entry.file_name()) {
+                if !crate::folder::is_ignored_system_dir(&entry.file_name().to_string_lossy()) {
                     stack.push(path);
                 }
             } else if ft.is_file()

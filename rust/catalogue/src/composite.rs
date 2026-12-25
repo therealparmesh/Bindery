@@ -208,15 +208,14 @@ pub(crate) fn book_value(
             "identifiers" => {
                 for v in values {
                     if let Some((k, val)) = v.split_once(':') {
-                        data["identifiers"][k] = val.into()
+                        data["identifiers"][k.to_lowercase()] = val.into()
                     }
                 }
             }
             "date" => data["timestamp"] = first.into(),
             "languages" | "annotations" => data[key] = json!(values),
-            "size" | "rating" | "series_index" | "pages" => {
-                data[key] = json!(first.parse::<f64>().ok())
-            }
+            "size" | "pages" => data[key] = json!(first.parse::<i64>().ok()),
+            "rating" | "series_index" => data[key] = json!(first.parse::<f64>().ok()),
             "cover" => data["has_cover"] = json!(true),
             k if !k.starts_with('#') => data[key] = first.into(),
             _ => {}
@@ -690,6 +689,45 @@ mod tests {
             lib.search_checked(r#"template:"{#people}#@#:t:=Smith && Jones & Ada""#)
                 .unwrap()
                 .matches(&lib.books[0])
+        );
+    }
+
+    #[test]
+    fn book_value_lowercases_identifiers_and_uses_i64_for_size_and_pages() {
+        let book = crate::library::Book {
+            id: 7,
+            title: "Spec".into(),
+            authors: vec!["Ada".into()],
+            tags: vec![],
+            series: Some("Vol".into()),
+            modified: "2024-01-01T00:00:00Z".into(),
+            formats: vec![],
+            directory: std::path::PathBuf::from("Ada/Spec (7)"),
+            extra: BTreeMap::from([
+                ("identifiers".into(), vec!["DOI:10.1234/abc".into()]),
+                ("size".into(), vec!["1024".into()]),
+                ("pages".into(), vec!["320".into()]),
+                ("rating".into(), vec!["4.5".into()]),
+                ("series_index".into(), vec!["2.5".into()]),
+            ]),
+        };
+        let data = book_value(&book, &[], true);
+        assert_eq!(data["identifiers"]["doi"], "10.1234/abc");
+        assert_eq!(data["size"], json!(1024i64));
+        assert_eq!(data["pages"], json!(320i64));
+        assert_eq!(data["rating"], json!(4.5f64));
+        assert_eq!(data["series_index"], json!(2.5f64));
+        assert_eq!(
+            render_book_template(&data, &[], None, "{doi}").unwrap(),
+            "10.1234/abc"
+        );
+        assert_eq!(
+            render_book_template(&data, &[], None, "program: select($identifiers, 'doi')").unwrap(),
+            "10.1234/abc"
+        );
+        assert_eq!(
+            render_book_template(&data, &[], None, "program: $$size & '/' & $$pages").unwrap(),
+            "1024/320"
         );
     }
 }

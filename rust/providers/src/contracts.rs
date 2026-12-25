@@ -1373,3 +1373,56 @@ fn trailing_dot_host_cannot_bypass_verification_or_cooldown_and_retry_after_is_c
         b"recovered"
     );
 }
+
+#[test]
+fn first_entry_404_or_parse_error_in_google_and_amazon_does_not_discard_siblings() {
+    // 1. Google Books: first detail returns 404, second detail succeeds with notice.
+    let valid_xml = String::from_utf8(fixture("google.xml")).unwrap();
+    let entry_xml = valid_xml
+        .split("<entry>")
+        .nth(1)
+        .unwrap()
+        .split("</entry>")
+        .next()
+        .unwrap();
+    let missing_entry = entry_xml.replace("harbor123", "missing001");
+    let feed = format!(
+        "<feed xmlns='http://www.w3.org/2005/Atom' xmlns:dc='http://purl.org/dc/terms'><entry>{missing_entry}</entry><entry>{entry_xml}</entry></feed>"
+    );
+    let r = run(vec![
+        ok(feed.as_bytes()),
+        response(404, b"", None),
+        ok(valid_xml.as_bytes()),
+    ]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Google", &[("isbn", "9780743273565")]), false)
+        .unwrap();
+    assert_eq!(m.values["title"], "Night Harbor");
+    assert!(
+        m.notices.iter().any(|n| n.contains("404")),
+        "{:?}",
+        m.notices
+    );
+
+    // 2. Amazon: first search result returns 404, second search result succeeds with notice.
+    let search_html = br#"<html><body>
+        <div data-component-type="s-search-result" data-asin="B000000404"></div>
+        <div data-component-type="s-search-result" data-asin="B012345678"></div>
+    </body></html>"#;
+    let r = run(vec![
+        ok(search_html),
+        response(404, b"", None),
+        ok(&fixture("amazon.html")),
+    ]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[]), false)
+        .unwrap();
+    assert_eq!(m.values["title"], "Night Harbor");
+    assert!(
+        m.notices.iter().any(|n| n.contains("404")),
+        "{:?}",
+        m.notices
+    );
+}

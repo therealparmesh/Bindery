@@ -428,6 +428,11 @@ fn search_library(ctx: &Context<'_>, query: &str, values: Option<(&str, &str)>) 
             "authors" => result.extend(b.authors.iter().cloned()),
             "tags" => result.extend(b.tags.iter().cloned()),
             "series" => result.extend(b.series.iter().cloned()),
+            "series_index" => {
+                if b.series.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    result.extend(b.extra.get("series_index").into_iter().flatten().cloned());
+                }
+            }
             "formats" => result.extend(b.formats.iter().map(|f| f.name.clone())),
             "last_modified" => {
                 result.insert(b.modified.clone());
@@ -618,8 +623,12 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let value = match (name, args.as_slice()) {
         ("field_exists", [key]) => {
-            let k = key.to_lowercase();
-            truth(ctx.metadata.get(&k).is_some() || ctx.metadata["user_metadata"].get(&k).is_some())
+            let k = super::normalize_field_key(key);
+            truth(
+                !k.is_empty()
+                    && (ctx.metadata.get(&k).is_some()
+                        || ctx.metadata["user_metadata"].get(&k).is_some()),
+            )
         }
         ("book_count", [query, _]) => search_library(ctx, query, None)?,
         ("book_values", [column, query, sep, _]) => {
@@ -649,7 +658,12 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
         }
         ("titlecase", [s]) => crate::bulk::format_title_case(s, crate::bulk::TitleCase::Title),
         ("strlen", [s]) => s.chars().count().to_string(),
-        ("strcat", xs) => xs.concat(),
+        ("strcat", xs) => {
+            if xs.iter().copied().map(str::len).sum::<usize>() > 1024 * 1024 {
+                return Err("Template result is too long".into());
+            }
+            xs.concat()
+        }
         ("first_non_empty", xs) => xs
             .iter()
             .copied()
@@ -793,13 +807,7 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
         ("format_date", [val, fmt]) => format_date(val, fmt),
         ("format_date", [val]) => format_date(val, "dd MMM yyyy"),
         ("format_date_field", [field_name, fmt]) => {
-            let key = field_name.trim().to_lowercase();
-            let key = if key == "date" {
-                "timestamp"
-            } else {
-                key.as_str()
-            };
-            format_date(&ctx.raw(key, Some("")), fmt)
+            format_date(&ctx.raw(field_name, Some("")), fmt)
         }
         ("days_between", [d1, d2]) => days_between(d1, d2),
         ("today", []) => chrono::Local::now().format("%Y-%m-%d").to_string(),

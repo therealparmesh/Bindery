@@ -99,12 +99,26 @@ impl State {
     }
 }
 
+pub(super) fn default_cover_save_name(path: Option<&Path>) -> String {
+    let ext = path
+        .and_then(Path::extension)
+        .and_then(std::ffi::OsStr::to_str)
+        .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(str::to_ascii_lowercase);
+    match ext {
+        Some(ext) => format!("cover.{ext}"),
+        None => "cover.jpg".to_owned(),
+    }
+}
+
 fn save_cover(s: &mut State, tx: &mut Tx) {
     let Some(expected_book_id) = s.editor.as_ref().map(|e| e.book_id) else {
         return;
     };
+    let file_name =
+        default_cover_save_name(s.editor.as_ref().and_then(|e| e.cover_path.as_deref()));
     let opts = rune::FileDialogOptions {
-        file_name: Some("cover.jpg".to_owned()),
+        file_name: Some(file_name),
         ..dialog("Save cover image")
     };
     tx.save_file(opts, move |s: &mut State, answer, _| {

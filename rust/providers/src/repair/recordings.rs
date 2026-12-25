@@ -702,4 +702,60 @@ fn google_feed_skips_404_entry_and_redirected_store_pause_blocks_origin_host() {
         .unwrap_err();
     assert!(err.contains("paused"), "{err}");
     assert_eq!(*calls.lock().unwrap(), 2);
+
+    // 3. Redirect from www.barnesandnoble.com -> www.bn.com returning 403 pauses both hosts.
+    let calls = Arc::new(Mutex::new(0usize));
+    let c = calls.clone();
+    let mut batch = Batch::with_providers(None);
+    batch.captured_http = Some(Box::new(move |url, _| {
+        *c.lock().unwrap() += 1;
+        if url.domain() == Some("www.barnesandnoble.com") {
+            ureq::http::Response::builder()
+                .status(302)
+                .header("Location", "https://www.bn.com/w/?ean=9780743273565")
+                .body(ureq::Body::builder().data(Vec::<u8>::new()))
+                .unwrap()
+        } else {
+            ureq::http::Response::builder()
+                .status(403)
+                .body(ureq::Body::builder().data(Vec::<u8>::new()))
+                .unwrap()
+        }
+    }));
+    assert!(
+        batch
+            .lookup("Barnes & Noble", "9780743273565", true)
+            .is_err()
+    );
+    let err = batch
+        .lookup("Barnes & Noble", "9781736110591", true)
+        .unwrap_err();
+    assert!(err.contains("paused"), "{err}");
+    assert_eq!(*calls.lock().unwrap(), 2);
+
+    // 4. Redirect from books.google.com -> www.google.com returning 429 pauses both hosts.
+    let calls = Arc::new(Mutex::new(0usize));
+    let c = calls.clone();
+    let mut batch = Batch::with_providers(None);
+    batch.captured_http = Some(Box::new(move |url, _| {
+        *c.lock().unwrap() += 1;
+        if url.domain() == Some("books.google.com") {
+            ureq::http::Response::builder()
+                .status(302)
+                .header("Location", "https://www.google.com/books/feeds/volumes")
+                .body(ureq::Body::builder().data(Vec::<u8>::new()))
+                .unwrap()
+        } else {
+            ureq::http::Response::builder()
+                .status(429)
+                .body(ureq::Body::builder().data(Vec::<u8>::new()))
+                .unwrap()
+        }
+    }));
+    assert!(batch.lookup("Google Books", "9780743273565", true).is_err());
+    let err = batch
+        .lookup("Google Books", "9781736110591", true)
+        .unwrap_err();
+    assert!(err.contains("paused"), "{err}");
+    assert_eq!(*calls.lock().unwrap(), 2);
 }

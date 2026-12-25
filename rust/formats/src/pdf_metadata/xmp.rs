@@ -79,6 +79,20 @@ pub(super) fn read(data: &[u8], m: &mut BookMetadata) {
     read_doc(&doc, m);
 }
 
+fn field_value(n: Node<'_, '_>, ns: &str, name: &str) -> Option<String> {
+    children(n, ns, name)
+        .map(value)
+        .find(|v| !v.is_empty())
+        .or_else(|| {
+            n.descendants().find_map(|d| {
+                d.attribute((ns, name))
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            })
+        })
+}
+
 fn read_doc(doc: &Document<'_>, m: &mut BookMetadata) {
     let first = |k| values(doc, k).into_iter().next();
     if let Some(v) = first("title") {
@@ -107,41 +121,17 @@ fn read_doc(doc: &Document<'_>, m: &mut BookMetadata) {
         .map(|v| crate::languages::canonical(&v).unwrap_or(&v).to_owned())
         .collect();
     if let Some(n) = get(doc, "series") {
-        m.series = children(n, RDF, "value")
-            .next()
-            .map(value)
-            .or_else(|| {
-                n.descendants().find_map(|d| {
-                    d.attributes()
-                        .find(|a| a.name() == "value" && a.namespace() == Some(RDF))
-                        .map(|a| a.value().trim().to_owned())
-                })
-            })
-            .filter(|v| !v.is_empty());
-        m.series_index = children(n, SI, "series_index")
-            .next()
-            .map(value)
-            .or_else(|| {
-                n.descendants().find_map(|d| {
-                    d.attributes()
-                        .find(|a| a.name() == "series_index" && a.namespace() == Some(SI))
-                        .map(|a| a.value().trim().to_owned())
-                })
-            })
+        m.series = field_value(n, RDF, "value");
+        m.series_index = field_value(n, SI, "series_index")
             .and_then(|v| v.parse::<f64>().ok())
             .filter(|v| v.is_finite());
     }
     if let Some(ids) = get(doc, "identifiers") {
         for n in children(ids, RDF, "li") {
-            if let (Some(key), Some(val)) = (
-                children(n, ID, "Scheme").next(),
-                children(n, RDF, "value").next(),
-            ) {
-                let k = value(key).trim().to_ascii_lowercase();
-                let v = value(val).trim().to_owned();
-                if !k.is_empty() && !v.is_empty() {
-                    m.identifiers.insert(k, v);
-                }
+            if let (Some(key), Some(val)) =
+                (field_value(n, ID, "Scheme"), field_value(n, RDF, "value"))
+            {
+                m.identifiers.insert(key.to_ascii_lowercase(), val);
             }
         }
     }
@@ -151,12 +141,19 @@ fn read_doc(doc: &Document<'_>, m: &mut BookMetadata) {
     ] {
         for kind in ["isbn", "doi"] {
             if !m.identifiers.contains_key(kind)
-                && let Some(n) = children(doc.root(), ns, kind).next()
+                && let Some(v) = children(doc.root(), ns, kind)
+                    .map(value)
+                    .find(|v| !v.is_empty())
+                    .or_else(|| {
+                        children(doc.root(), RDF, "Description").find_map(|desc| {
+                            desc.attribute((ns, kind))
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                                .map(str::to_owned)
+                        })
+                    })
             {
-                let v = value(n);
-                if !v.is_empty() {
-                    m.identifiers.insert(kind.to_owned(), v);
-                }
+                m.identifiers.insert(kind.to_owned(), v);
             }
         }
     }
@@ -411,4 +408,65 @@ pub(super) fn update(
         Some(e) => e.encode(&out),
         None => out.into_bytes(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_supports_attribute_shorthand_identifiers_for_xmp_prism_and_pdfx() {
+        let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about=""
+                    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+                    xmlns:xmpidq="http://ns.adobe.com/xmp/Identifier/qual/1.0/"
+                    xmlns:prism="http://prismstandard.org/namespaces/basic/2.0/"
+                    xmlns:pdfx="http://ns.adobe.com/pdfx/1.3/"
+                    prism:isbn=" 9780140449136 "
+                    pdfx:isbn="9780000000000"
+                    pdfx:doi=" 10.1000/pdfx-doi ">
+                    <xmp:Identifier>
+                        <rdf:Bag>
+                            <rdf:li xmpidq:Scheme="GoodReads" rdf:value=" 12345 "/>
+                            <rdf:li><rdf:Description xmpidq:Scheme="URI" rdf:value="https://example.org/book"/></rdf:li>
+                            <rdf:li xmpidq:Scheme="  " rdf:value="ignored"/>
+                        </rdf:Bag>
+                    </xmp:Identifier>
+                </rdf:Description>
+            </rdf:RDF>
+        </x:xmpmeta>"#;
+
+        let mut meta = BookMetadata::default();
+        read(xml.as_bytes(), &mut meta);
+        assert_eq!(
+            meta.identifiers.get("goodreads").map(String::as_str),
+            Some("12345")
+        );
+        assert_eq!(
+            meta.identifiers.get("uri").map(String::as_str),
+            Some("https://example.org/book")
+        );
+        assert_eq!(
+            meta.identifiers.get("isbn").map(String::as_str),
+            Some("9780140449136")
+        );
+        assert_eq!(
+            meta.identifiers.get("doi").map(String::as_str),
+            Some("10.1000/pdfx-doi")
+        );
+        assert_eq!(meta.identifiers.len(), 4);
+
+        let updated = update(
+            Some(xml.as_bytes()),
+            &BTreeMap::from([("identifiers".into(), "isbn:9780306406157".into())]),
+        )
+        .unwrap();
+        let mut after = BookMetadata::default();
+        read(&updated, &mut after);
+        assert_eq!(
+            after.identifiers,
+            BTreeMap::from([("isbn".into(), "9780306406157".into())])
+        );
+    }
 }

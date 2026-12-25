@@ -49,6 +49,7 @@ impl Sort {
             Self::Title => indices.sort_by_cached_key(|&i| {
                 let book = &books[i];
                 field(book, "title_sort")
+                    .filter(|s| !s.trim().is_empty())
                     .unwrap_or(&book.title)
                     .to_lowercase()
             }),
@@ -142,7 +143,12 @@ fn tag_query(lib: &Library, field: &str, value: &str) -> String {
                 if stars.fract() == 0.0 {
                     format!("{field}:={}", stars as i64)
                 } else {
-                    format!("{field}:={stars}")
+                    let half = format!("{field}:={stars}");
+                    if lib.search_checked(&half).is_ok() {
+                        half
+                    } else {
+                        format!("{field}:={}", stars.floor() as i64)
+                    }
                 }
             }
             _ => format!("{field}:={value}"),

@@ -356,15 +356,12 @@ pub(crate) fn edit(
                     .into_iter()
                     .next()
                     .unwrap_or_default();
-                let short = isolang::Language::from_639_3(&code)
-                    .and_then(|l| l.to_639_1())
-                    .unwrap_or(&code);
                 (
                     "lang",
-                    if short.is_empty() {
+                    if code.is_empty() {
                         String::new()
                     } else {
-                        member("lang", short, ns)
+                        member("lang", &code, ns)
                     },
                     false,
                 )

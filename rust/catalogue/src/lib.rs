@@ -210,7 +210,11 @@ pub(crate) fn read_metadata_fields(
         data["pages"] = pages.into();
     }
     if let Ok(ann_count) = db.query_row(
-        "SELECT COUNT(*) FROM annotations WHERE book=? AND LOWER(annot_type) IN ('highlight', 'bookmark', 'note', 'underline') AND CASE WHEN json_valid(annot_data) THEN COALESCE(json_extract(annot_data, '$.removed'), 0) ELSE 0 END = 0",
+        &format!(
+            "SELECT COUNT(*) FROM annotations WHERE book=? AND {} AND {}",
+            annotations::STANDARD_ANNOT_TYPES_SQL,
+            annotations::ACTIVE_ANNOT_SQL
+        ),
         [id],
         |r| r.get::<_, i64>(0),
     ) {

@@ -794,7 +794,7 @@ pub fn merge_books(
             cover_bytes = Some(std::fs::read(cpath)?);
         }
         let dir = crate::journal::path_inside(root, &src_book.directory)?;
-        let mut managed = vec![dir.join("cover.jpg"), dir.join("metadata.opf")];
+        let mut managed = Vec::with_capacity(src_book.formats.len());
         for fmt in &src_book.formats {
             let path = src_book.file(root, fmt)?;
             if existing_formats.insert(fmt.name.to_ascii_uppercase()) {
@@ -833,7 +833,7 @@ pub fn merge_books(
             )?;
             for (dir, managed) in extras {
                 if dir.try_exists()? {
-                    copy_extras(&dir, next, &managed)?;
+                    copy_extras(&dir, next, &managed, true)?;
                 }
             }
             for &src_id in &sources {
@@ -1043,19 +1043,17 @@ fn copy_book(
                     .any(|sc| sc.key == col.key && sc.kind == col.kind)
         });
         for col in &dst_columns {
-            let value = &meta[&col.key];
-            if !col.multiple && value.is_array() {
-                col.set(db, new_id, &col.text(value))?;
-            } else {
-                col.restore(db, new_id, value, &meta[format!("{}_index", col.key)])?;
-            }
+            col.restore(
+                db,
+                new_id,
+                &meta[&col.key],
+                &meta[format!("{}_index", col.key)],
+            )?;
         }
         let maps = crate::links::read(&source, id, &src_columns)?;
         crate::links::fill_missing(db, &dst_columns, &maps)?;
         if dir.try_exists()? {
-            let mut managed = formats;
-            managed.extend([dir.join("metadata.opf"), dir.join("cover.jpg")]);
-            copy_extras(&dir, next, &managed)?;
+            copy_extras(&dir, next, &formats, true)?;
         }
         crate::annotations::copy_into(&source, id, db, new_id)?;
         copy_book_settings(&source, id, db, new_id)?;
@@ -1103,7 +1101,12 @@ fn copy_metadata(dir: &Path, title: &str, meta: &serde_json::Value) -> Result<cr
 
 // calibre includes arbitrary supplementary files, even outside data/. Never
 // share writable hard links across libraries or overwrite a renamed format.
-fn copy_extras(dir: &Path, next: &Path, managed: &[std::path::PathBuf]) -> Result<()> {
+fn copy_extras(
+    dir: &Path,
+    next: &Path,
+    managed: &[std::path::PathBuf],
+    book_root: bool,
+) -> Result<()> {
     use std::fs;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -1113,13 +1116,18 @@ fn copy_extras(dir: &Path, next: &Path, managed: &[std::path::PathBuf]) -> Resul
         }
         let name = entry.file_name();
         let ty = entry.file_type()?;
-        if crate::config::file_manager_metadata(&name) && ty.is_file() {
+        if ty.is_file()
+            && (crate::config::file_manager_metadata(&name)
+                || (book_root
+                    && (name.eq_ignore_ascii_case("cover.jpg")
+                        || name.eq_ignore_ascii_case("metadata.opf"))))
+        {
             continue;
         }
         let dst = next.join(&name);
         if ty.is_dir() {
             fs::create_dir_all(&dst)?;
-            copy_extras(&path, &dst, &[])?;
+            copy_extras(&path, &dst, &[], false)?;
         } else if ty.is_file() {
             let mut target = dst;
             let mut n = 0;
@@ -2160,5 +2168,134 @@ mod tests {
         assert!(!dir1.join("data/.DS_Store").exists());
         let report = crate::check::library(&root).unwrap();
         assert!(report.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn copy_extras_skips_mixed_case_root_sidecars_and_keeps_nested_data_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_lib = dir.path().join("SrcLib");
+        let dst_lib = dir.path().join("DstLib");
+        crate::create(&src_lib).unwrap();
+        crate::create(&dst_lib).unwrap();
+        crate::custom::create(
+            &src_lib,
+            "tags2",
+            "Tags2",
+            "text",
+            true,
+            serde_json::json!({}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &dst_lib,
+            "tags2",
+            "Tags2",
+            "text",
+            false,
+            serde_json::json!({}),
+        )
+        .unwrap();
+
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let mut cover = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(2, 2)
+            .write_to(&mut cover, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = cover.into_inner();
+
+        let target_id = crate::add(
+            &src_lib,
+            &src,
+            &crate::Import {
+                title: "Target".into(),
+                authors: vec!["Author".into()],
+                cover: Some(jpeg.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let source_id = crate::add(
+            &src_lib,
+            &src,
+            &crate::Import {
+                title: "Source".into(),
+                authors: vec!["Author".into()],
+                fields: BTreeMap::from([("#tags2".into(), "One, Two".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let target_dir = src_lib.join(
+            metadata(&src_lib, target_id).unwrap()["path"]
+                .as_str()
+                .unwrap(),
+        );
+        let source_dir = src_lib.join(
+            metadata(&src_lib, source_id).unwrap()["path"]
+                .as_str()
+                .unwrap(),
+        );
+        std::fs::rename(
+            source_dir.join("metadata.opf"),
+            source_dir.join("Metadata.opf"),
+        )
+        .unwrap();
+        std::fs::write(source_dir.join("COVER.JPG"), &jpeg).unwrap();
+        std::fs::create_dir_all(source_dir.join("data")).unwrap();
+        std::fs::write(source_dir.join("data/cover.jpg"), b"nested-cover").unwrap();
+        std::fs::write(source_dir.join("data/metadata.opf"), b"nested-opf").unwrap();
+
+        let copied = copy_to_library(&src_lib, &dst_lib, &[source_id], false).unwrap();
+        assert_eq!(copied.copied_books, 1);
+        assert!(copied.errors.is_empty(), "{:?}", copied.errors);
+        let dst_opened = crate::library::Library::open(&dst_lib).unwrap();
+        let dst_id = dst_opened.books[0].id;
+        let dst_meta = metadata(&dst_lib, dst_id).unwrap();
+        assert_eq!(dst_meta["#tags2"], "One, Two");
+        let dst_dir = dst_lib.join(dst_meta["path"].as_str().unwrap());
+        assert!(!dst_dir.join("merge conflict").exists());
+        let dst_names: Vec<String> = std::fs::read_dir(&dst_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !dst_names
+                .iter()
+                .any(|n| n == "COVER.JPG" || n == "Metadata.opf"),
+            "unexpected mixed-case sidecars in copied book: {dst_names:?}"
+        );
+        assert_eq!(
+            std::fs::read(dst_dir.join("data/cover.jpg")).unwrap(),
+            b"nested-cover"
+        );
+        assert_eq!(
+            std::fs::read(dst_dir.join("data/metadata.opf")).unwrap(),
+            b"nested-opf"
+        );
+        let report = crate::check::library(&dst_lib).unwrap();
+        assert!(report.is_empty(), "{report:?}");
+
+        merge_books(&src_lib, target_id, &[source_id], false).unwrap();
+        assert!(!target_dir.join("merge conflict").exists());
+        let target_names: Vec<String> = std::fs::read_dir(&target_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !target_names
+                .iter()
+                .any(|n| n == "COVER.JPG" || n == "Metadata.opf"),
+            "unexpected mixed-case sidecars in merged target: {target_names:?}"
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join("data/cover.jpg")).unwrap(),
+            b"nested-cover"
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join("data/metadata.opf")).unwrap(),
+            b"nested-opf"
+        );
     }
 }

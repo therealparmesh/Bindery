@@ -594,7 +594,11 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     if s.popup_menu.is_some()
         || s.shortcuts_open
         || (s.cover_lightbox && s.cover.is_some() && s.book().is_some())
-        || (s.details_visible && s.conversion_visible && s.convert_target_combo.is_open())
+        || (s.details_visible
+            && s.conversion_visible
+            && s.selected_format_convertible()
+            && s.attachments.is_none()
+            && s.convert_target_combo.is_open())
         || (s.bulk_panel == Some(BulkPanel::Convert)
             && !s.selected_books.is_empty()
             && s.any_selected_book_convertible()
@@ -628,7 +632,7 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         }
         let details_inline = s.details_visible
             && (s.confirming_removal
-                || s.conversion_visible
+                || (s.conversion_visible && s.selected_format_convertible())
                 || s.format_change.is_some()
                 || s.attachments.is_some());
         let saved_searches_visible = s.saved_searches_open
@@ -956,17 +960,38 @@ fn tag_browser_section(
     p: Palette,
 ) -> Option<rune_kit::SidebarSection> {
     let needle = s.tag_browser_filter.text.trim().to_lowercase();
-    let mut filtered: Vec<(String, usize)> = items
+    let custom_col = field
+        .starts_with('#')
+        .then(|| {
+            s.library
+                .as_ref()
+                .and_then(|l| l.custom_columns.iter().find(|c| c.key == field))
+        })
+        .flatten();
+    let mut filtered: Vec<(String, String, usize)> = items
         .iter()
-        .filter(|(val, _)| needle.is_empty() || val.to_lowercase().contains(&needle))
-        .cloned()
+        .filter_map(|(val, count)| {
+            let display = if field == "rating" {
+                val.parse::<usize>()
+                    .map(|n| "★".repeat(n))
+                    .unwrap_or_else(|_| val.clone())
+            } else if let Some(col_info) = custom_col {
+                format_custom_display_value(col_info, std::slice::from_ref(val), None)
+            } else {
+                val.clone()
+            };
+            let matched = needle.is_empty()
+                || val.to_lowercase().contains(&needle)
+                || display.to_lowercase().contains(&needle);
+            matched.then(|| (val.clone(), display, *count))
+        })
         .collect();
     if filtered.is_empty() {
         return None;
     }
     if s.tag_browser_sort_count {
         filtered.sort_by(|a, b| {
-            b.1.cmp(&a.1)
+            b.2.cmp(&a.2)
                 .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
         });
     }
@@ -987,22 +1012,8 @@ fn tag_browser_section(
         let show_all = !needle.is_empty() || s.tag_browser_show_all.contains(field);
         let limit = if show_all { filtered.len() } else { 40 };
         let manageable = matches!(field, "tags" | "authors" | "series" | "publisher");
-        for (idx, (val, count)) in filtered.iter().take(limit).enumerate() {
+        for (idx, (val, display, count)) in filtered.iter().take(limit).enumerate() {
             let state = s.tag_filters.get(&(field.to_owned(), val.clone())).copied();
-            let display = if field == "rating" {
-                val.parse::<usize>()
-                    .map(|n| "★".repeat(n))
-                    .unwrap_or_else(|_| val.clone())
-            } else if field.starts_with('#')
-                && let Some(col_info) = s
-                    .library
-                    .as_ref()
-                    .and_then(|l| l.custom_columns.iter().find(|c| c.key == field))
-            {
-                format_custom_display_value(col_info, std::slice::from_ref(val), None)
-            } else {
-                val.clone()
-            };
             let prefix = match state {
                 Some(true) => "+ ",
                 Some(false) => "− ",
@@ -2969,6 +2980,7 @@ fn details_formats_section(
                     |s, idx, _| {
                         s.format = idx;
                         if !s.selected_format_convertible() {
+                            s.conversion_visible = false;
                             s.convert_target_combo.close();
                         }
                     },

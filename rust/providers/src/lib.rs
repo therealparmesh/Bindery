@@ -34,5 +34,19 @@ pub(crate) fn canonical_language(s: &str, split_on: &[char]) -> Option<&'static 
         .map(|l| l.to_639_3())
 }
 
+pub(crate) fn clean_date_tokens(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|tok| {
+            let no_dot = tok.trim_end_matches('.');
+            if no_dot.eq_ignore_ascii_case("sept") {
+                "Sep"
+            } else {
+                no_dot
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 mod contracts;

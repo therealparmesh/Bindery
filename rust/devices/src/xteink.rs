@@ -189,7 +189,7 @@ impl Session {
                     if !e.name.starts_with('.')
                         && !matches!(
                             path.to_ascii_lowercase().as_str(),
-                            "/xtcache" | "/system" | "/system volume information"
+                            "/xtcache" | "/system" | "/system volume information" | "/$recycle.bin"
                         )
                     {
                         dirs.push(path)

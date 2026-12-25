@@ -241,6 +241,7 @@ fn values<'a>(book: &'a Book, field: &str) -> Values<'a> {
 enum TemplateMatch {
     Truthy,
     Presence(bool),
+    DatePresence(bool),
     Text(Text),
     Number(Number),
     Date(Date),
@@ -353,6 +354,9 @@ impl Term {
                 match &t.matcher {
                     TemplateMatch::Truthy => !trimmed.is_empty(),
                     TemplateMatch::Presence(wanted) => *wanted == !trimmed.is_empty(),
+                    TemplateMatch::DatePresence(wanted) => {
+                        *wanted == predicate::defined_template_date(trimmed)
+                    }
                     TemplateMatch::Text(m) => m.test(trimmed),
                     TemplateMatch::Number(n) => trimmed.parse::<f64>().is_ok_and(|x| n.test(x)),
                     TemplateMatch::Date(d) => d.test_template(trimmed),
@@ -501,7 +505,7 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
                     }
                     "d" => {
                         if let Some(b) = bool_word(&val_lower) {
-                            TemplateMatch::Presence(b)
+                            TemplateMatch::DatePresence(b)
                         } else {
                             TemplateMatch::Date(Date::parse(&val_lower)?)
                         }
@@ -597,7 +601,8 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
                     {
                         continue;
                     }
-                    let col_canon = self::canonical(col);
+                    let col_lower = col.to_lowercase();
+                    let col_canon = self::canonical(&col_lower);
                     if value.starts_with('.')
                         && matches!(f.types.get(col_canon), Some(Kind::Text | Kind::Multiple))
                     {
@@ -606,7 +611,7 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
                             test: Test::Text(Text::exact(value, f.sensitive)),
                         }));
                     } else {
-                        members.push(compile_field(col, &format!("={value}"), f, false)?);
+                        members.push(compile_field(&col_lower, &format!("={value}"), f, false)?);
                     }
                 }
             }
@@ -657,7 +662,7 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
         let presence = bool_word(&literal.to_lowercase());
         let mut terms = Vec::new();
         for (key, kind) in &f.types {
-            if matches!(key.as_str(), "id" | "uuid" | "series_sort") {
+            if matches!(key.as_str(), "id" | "uuid" | "series_sort" | "cover") {
                 continue;
             }
             let test = if let Some(v) = presence {
@@ -1113,6 +1118,97 @@ mod tests {
         assert!(
             Search::checked(
                 r#"template:"{title:'$title'}#@#:t:=Foo (1)""#,
+                &fields,
+                &saved
+            )
+            .unwrap()
+            .matches(&book)
+        );
+    }
+
+    #[test]
+    fn cover_all_exclusion_date_presence_rfc3339_user_category_case_and_template_specs() {
+        let mut book = crate::library::Book {
+            id: 2,
+            title: "Nebula".into(),
+            authors: vec!["Ada".into()],
+            tags: vec!["SciFi".into(), ".Hidden".into()],
+            series: None,
+            modified: "2024-05-10T00:00:00Z".into(),
+            formats: vec![],
+            directory: std::path::PathBuf::from("Ada/Nebula (2)"),
+            extra: std::collections::BTreeMap::from([
+                ("cover".into(), vec!["1".into()]),
+                ("pubdate".into(), vec![crate::UNDEFINED_DATE.into()]),
+            ]),
+        };
+
+        // (#1) Unqualified searches exclude cover, while explicit cover queries still work.
+        assert!(!Search::parse("1").matches(&book));
+        assert!(!Search::parse("all:1").matches(&book));
+        assert!(Search::parse("cover:true").matches(&book));
+        assert!(Search::parse("cover:1").matches(&book));
+        assert!(!Search::parse("cover:false").matches(&book));
+        assert!(!Search::parse("cover:0").matches(&book));
+        book.extra.remove("cover");
+        assert!(!Search::parse("0").matches(&book));
+        assert!(!Search::parse("all:0").matches(&book));
+        assert!(Search::parse("cover:false").matches(&book));
+        assert!(Search::parse("cover:0").matches(&book));
+        assert!(!Search::parse("cover:true").matches(&book));
+        assert!(!Search::parse("cover:1").matches(&book));
+
+        // (#14) Template date presence ignores undefined dates / "None", and RFC3339 UTC-midnight matches.
+        assert!(!Search::parse(r#"template:"program: $$pubdate#@#:d:true""#).matches(&book));
+        assert!(Search::parse(r#"template:"program: $$pubdate#@#:d:false""#).matches(&book));
+        assert!(!Search::parse(r#"template:"program: 'None'#@#:d:true""#).matches(&book));
+        assert!(Search::parse(r#"template:"program: 'None'#@#:d:false""#).matches(&book));
+        book.extra
+            .insert("pubdate".into(), vec!["2024-05-10 00:00:00+00:00".into()]);
+        assert!(Search::parse(r#"template:"program: $$pubdate#@#:d:true""#).matches(&book));
+        assert!(!Search::parse(r#"template:"program: $$pubdate#@#:d:false""#).matches(&book));
+        assert!(Search::parse("pubdate:=2024-05-10T00:00:00Z").matches(&book));
+
+        // (#15) Mixed-case column names in user_categories resolve to their canonical field.
+        let mut fields = super::Fields::default();
+        fields.categories.insert(
+            "Shelf".into(),
+            vec![
+                ("SciFi".into(), "Tags".into(), 0),
+                (".Hidden".into(), "TAGS".into(), 0),
+            ],
+        );
+        let saved = crate::saved::Searches::new();
+        assert!(
+            Search::checked("@shelf:=SciFi", &fields, &saved)
+                .unwrap()
+                .matches(&book)
+        );
+        assert!(
+            Search::checked("@shelf:Hidden", &fields, &saved)
+                .unwrap()
+                .matches(&book)
+        );
+        book.tags = vec!["Hidden".into()];
+        assert!(
+            !Search::checked("@shelf:Hidden", &fields, &saved)
+                .unwrap()
+                .matches(&book)
+        );
+
+        // (#6) Embedded python:, unclosed inline GPM, and invalid display specs fail under negation.
+        for bad in [
+            r#"not template:"{title:python: 1}""#,
+            r#"not template:"{title:'unclosed}""#,
+            r#"not template:"{title:0>5s:'unclosed}""#,
+            r#"not template:"{title:badfmt}""#,
+            r#"not template:"{title:0>9999s}""#,
+        ] {
+            assert!(Search::checked(bad, &fields, &saved).is_err(), "{bad}");
+        }
+        assert!(
+            Search::checked(
+                r#"template:"{title:0>7s:uppercase()}#@#:t:=0NEBULA""#,
                 &fields,
                 &saved
             )

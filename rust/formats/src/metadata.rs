@@ -198,6 +198,7 @@ pub(crate) fn refined<'a>(
                 && n.attribute("refines").and_then(|v| v.strip_prefix('#')) == Some(id)
         })
         .map(node_text)
+        .filter(|s| !s.is_empty())
 }
 
 fn refinement_target<'a>(node: Node<'a, '_>) -> Option<&'a str> {
@@ -498,13 +499,7 @@ pub(crate) fn bcp47_or_short(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    crate::languages::bcp47(trimmed).unwrap_or_else(|| {
-        let lower = trimmed.to_ascii_lowercase();
-        isolang::Language::from_639_3(&lower)
-            .and_then(|l| l.to_639_1())
-            .map(str::to_owned)
-            .unwrap_or_else(|| trimmed.to_owned())
-    })
+    crate::languages::bcp47(trimmed).unwrap_or_else(|| trimmed.to_owned())
 }
 
 /// Read an OPF metadata element without opening external cover resources.
@@ -543,6 +538,8 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                         m.title = val;
                         if !explicit_title_sort {
                             m.title_sort = attr(n, "file-as")
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
                                 .map(str::to_owned)
                                 .or_else(|| refined(node, n, "file-as"));
                         }
@@ -556,6 +553,8 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                 {
                     if m.author_sort.is_none() {
                         m.author_sort = attr(n, "file-as")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                             .map(str::to_owned)
                             .or_else(|| refined(node, n, "file-as"));
                     }
@@ -584,25 +583,39 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                 _ => {}
             }
         } else if n.tag_name().name() == "meta" {
+            let trimmed_content = || {
+                n.attribute("content")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            };
             match n.attribute("name") {
                 Some("calibre:rating") => {
                     m.rating = n
                         .attribute("content")
-                        .and_then(|v| v.parse::<f64>().ok())
+                        .and_then(|v| v.trim().parse::<f64>().ok())
                         .filter(|v| v.is_finite() && (0.0..=10.0).contains(v))
                 }
                 Some("calibre:title_sort") => {
-                    m.title_sort = n.attribute("content").map(str::to_owned);
-                    explicit_title_sort = m.title_sort.is_some();
+                    if let Some(sort) = trimmed_content() {
+                        m.title_sort = Some(sort);
+                        explicit_title_sort = true;
+                    }
                 }
                 Some("calibre:author_sort") => {
-                    m.author_sort = n.attribute("content").map(str::to_owned)
+                    if let Some(sort) = trimmed_content() {
+                        m.author_sort = Some(sort);
+                    }
                 }
-                Some("calibre:series") => m.series = n.attribute("content").map(str::to_owned),
+                Some("calibre:series") => {
+                    if let Some(series) = trimmed_content() {
+                        m.series = Some(series);
+                    }
+                }
                 Some("calibre:series_index") => {
                     m.series_index = n
                         .attribute("content")
-                        .and_then(|i| i.parse::<f64>().ok())
+                        .and_then(|i| i.trim().parse::<f64>().ok())
                         .filter(|v| v.is_finite())
                 }
                 _ if n.attribute("property") == Some("calibre:rating") => {
@@ -1246,6 +1259,47 @@ mod tests {
             </package>"##,
         );
         assert_eq!(meta_v2.title, "First Title");
+    }
+
+    #[test]
+    fn opf_metadata_trims_numbers_and_ignores_empty_calibre_file_as_and_refined_values() {
+        let epub2 = parse_opf_meta(
+            r##"<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+                <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+                    <meta name="calibre:title_sort" content="   "/>
+                    <dc:title id="t1" opf:file-as="  Title, The  ">The Title</dc:title>
+                    <dc:creator id="a1" opf:file-as="   ">Jane Doe</dc:creator>
+                    <meta refines="#a1" property="role">   </meta>
+                    <meta refines="#a1" property="file-as">Doe, Jane</meta>
+                    <meta name="calibre:author_sort" content=""/>
+                    <meta name="calibre:rating" content=" 8.5 "/>
+                    <meta name="calibre:series" content="  Foundation  "/>
+                    <meta name="calibre:series_index" content=" 2.5 "/>
+                </metadata>
+            </package>"##,
+        );
+        assert_eq!(epub2.title_sort.as_deref(), Some("Title, The"));
+        assert_eq!(epub2.authors, vec!["Jane Doe"]);
+        assert_eq!(epub2.author_sort.as_deref(), Some("Doe, Jane"));
+        assert_eq!(epub2.rating, Some(8.5));
+        assert_eq!(epub2.series.as_deref(), Some("Foundation"));
+        assert_eq!(epub2.series_index, Some(2.5));
+
+        let epub3 = parse_opf_meta(
+            r##"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title id="t1">The Book</dc:title>
+                    <meta refines="#t1" property="file-as">   </meta>
+                    <meta name="calibre:series" content=""/>
+                    <meta property="belongs-to-collection" id="s1">Culture</meta>
+                    <meta refines="#s1" property="collection-type">series</meta>
+                    <meta refines="#s1" property="group-position">3</meta>
+                </metadata>
+            </package>"##,
+        );
+        assert_eq!(epub3.title_sort, None);
+        assert_eq!(epub3.series.as_deref(), Some("Culture"));
+        assert_eq!(epub3.series_index, Some(3.0));
     }
 
     #[test]

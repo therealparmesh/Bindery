@@ -211,12 +211,7 @@ impl Providers {
                 return Err(format!("Invalid retailer URL: {url}").into());
             }
             let host = url.host_str().unwrap_or_default().trim_end_matches('.');
-            if ((host == "google.com" || host.ends_with(".google.com"))
-                && url.path().starts_with("/sorry/"))
-                || ((host.starts_with("amazon.") || host.contains(".amazon."))
-                    && url.path().starts_with("/ap/"))
-                || host == "consent.google.com"
-            {
+            if is_verification_url(&url, host) {
                 return Err(FetchError::Refused(format!(
                     "{host} requested verification or sign-in."
                 )));
@@ -309,6 +304,13 @@ impl Providers {
             .and_then(|v| serde_json::from_slice(&v).ok())
             .unwrap_or_default()
     }
+}
+
+pub(crate) fn is_verification_url(url: &Url, host: &str) -> bool {
+    (host_matches(host, "google.com") && url.path().starts_with("/sorry/"))
+        || ((host.starts_with("amazon.") || host.contains(".amazon."))
+            && url.path().starts_with("/ap/"))
+        || host == "consent.google.com"
 }
 
 pub(crate) fn host_matches(host: &str, domain: &str) -> bool {

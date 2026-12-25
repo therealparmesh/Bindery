@@ -211,7 +211,8 @@ fn parse_date_query(input: &str) -> Option<(NaiveDate, u8)> {
     }
     DateTime::parse_from_rfc3339(input)
         .ok()
-        .map(|v| (v.with_timezone(&Utc).with_timezone(&Local).date_naive(), 3))
+        .and_then(|_| stored_date(input))
+        .map(|d| (d, 3))
 }
 fn template_date(s: &str) -> Option<NaiveDate> {
     let trimmed = s.trim();

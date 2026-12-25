@@ -10,6 +10,7 @@ mod syntax;
 use syntax::Expr;
 
 const MAX_TEMPLATE_NESTING_DEPTH: usize = 32;
+const MAX_TEMPLATE_ARG_BYTES: usize = 4 * 1024 * 1024;
 
 thread_local! {
     static TEMPLATE_NESTING_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -37,6 +38,82 @@ impl Drop for TemplateDepthGuard {
     }
 }
 
+enum FieldAction<'a> {
+    Plain,
+    Program(&'a str),
+    SimpleCall { name: &'a str, args: &'a str },
+}
+
+struct FieldSpec<'a> {
+    display: &'a str,
+    action: FieldAction<'a>,
+    prefix: &'a str,
+    suffix: &'a str,
+}
+
+fn parse_field_spec(spec: &str) -> Result<FieldSpec<'_>> {
+    if spec.trim_start().starts_with("python:") {
+        return Err("Python templates are not supported".into());
+    }
+    // The first top-level bar begins literal prefix, and the next bar begins literal suffix.
+    let (fmt, prefix, suffix) = split_prefix_suffix(spec);
+    if let Some(program) = fmt.trim_start().strip_prefix("program:") {
+        return Ok(FieldSpec {
+            display: "",
+            action: FieldAction::Program(program),
+            prefix,
+            suffix,
+        });
+    }
+    let starts_with_fill_quote = fmt
+        .strip_prefix('\'')
+        .and_then(|s| s.chars().next())
+        .is_some_and(is_align);
+    if !starts_with_fill_quote && let Some(after) = fmt.strip_prefix('\'') {
+        let program = after
+            .strip_suffix('\'')
+            .ok_or("Unclosed template expression")?;
+        return Ok(FieldSpec {
+            display: "",
+            action: FieldAction::Program(program),
+            prefix,
+            suffix,
+        });
+    }
+    if let Some((head, rest)) = fmt.split_once('(').filter(|_| fmt.ends_with(')')) {
+        let (display, name) = head.split_once(':').unwrap_or(("", head));
+        let name = name.trim();
+        if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Ok(FieldSpec {
+                display,
+                action: FieldAction::SimpleCall {
+                    name,
+                    args: &rest[..rest.len() - 1],
+                },
+                prefix,
+                suffix,
+            });
+        }
+    }
+    if let Some((display, after)) = fmt.split_once(":'") {
+        let program = after
+            .strip_suffix('\'')
+            .ok_or("Unclosed template expression")?;
+        return Ok(FieldSpec {
+            display,
+            action: FieldAction::Program(program),
+            prefix,
+            suffix,
+        });
+    }
+    Ok(FieldSpec {
+        display: fmt,
+        action: FieldAction::Plain,
+        prefix,
+        suffix,
+    })
+}
+
 pub(crate) fn validate_template(template: &str) -> Result<()> {
     if template.trim_start().starts_with("python:") {
         return Err("Python templates are not supported".into());
@@ -57,23 +134,23 @@ pub(crate) fn validate_template(template: &str) -> Result<()> {
         let close = find_closing_brace(&rest[1..]).ok_or("Unclosed field in template")?;
         let spec = &rest[1..1 + close];
         let (_, fmt_spec) = spec.split_once(':').unwrap_or((spec, ""));
-        let (fmt, _, _) = split_prefix_suffix(fmt_spec);
-        if let Some(program) = fmt.trim_start().strip_prefix("program:") {
-            syntax::parse(program)?;
-        } else if fmt.ends_with('\'') && (fmt.starts_with('\'') || fmt.contains(":'")) {
-            let program = if let Some(p) = fmt.strip_prefix('\'') {
-                p
-            } else {
-                fmt.split_once(":'").unwrap().1
-            };
-            let program = program
-                .strip_suffix('\'')
-                .ok_or("Unclosed template expression")?;
+        let parsed = parse_field_spec(fmt_spec)?;
+        if let FieldAction::Program(program) = parsed.action {
             syntax::parse(program)?;
         }
+        crate::export::display(parsed.display, "0")?;
         rest = &rest[1 + close + 1..];
     }
     Ok(())
+}
+
+pub(super) fn normalize_field_key(key: &str) -> String {
+    let key = key.trim().to_lowercase();
+    if key == "date" {
+        "timestamp".to_owned()
+    } else {
+        key
+    }
 }
 
 pub struct Context<'a> {
@@ -82,13 +159,19 @@ pub struct Context<'a> {
     pub field: &'a dyn Fn(&str) -> Result<String>,
 }
 impl Context<'_> {
-    fn value(&self, key: &str) -> &Value {
+    fn value_normalized(&self, key: &str) -> &Value {
         self.metadata
             .get(key)
             .unwrap_or(&self.metadata["user_metadata"][key]["#value#"])
     }
+    fn value(&self, key: &str) -> &Value {
+        let key = normalize_field_key(key);
+        self.value_normalized(&key)
+    }
     fn raw(&self, key: &str, default: Option<&str>) -> String {
-        match self.value(key) {
+        let key = normalize_field_key(key);
+        let key = key.as_str();
+        match self.value_normalized(key) {
             Value::Null if key.starts_with('#') && self.metadata.get(key).is_some() => {
                 (self.field)(key)
                     .ok()
@@ -133,11 +216,10 @@ impl Context<'_> {
             vec![args.trim().to_owned()]
         } else if name == "format_date_field" {
             let has_field = |candidate: &str| {
-                let k = candidate.trim().to_lowercase();
-                let k = if k == "date" { "timestamp" } else { k.as_str() };
+                let k = normalize_field_key(candidate);
                 !k.is_empty()
-                    && (self.metadata.get(k).is_some()
-                        || self.metadata["user_metadata"].get(k).is_some())
+                    && (self.metadata.get(&k).is_some()
+                        || self.metadata["user_metadata"].get(&k).is_some())
             };
             if let Some((field_name, fmt)) = args.split_once(',')
                 && (key.trim().is_empty() || has_field(field_name))
@@ -513,7 +595,8 @@ impl State<'_, '_> {
                             "inlist" | "inlist_field" => {
                                 let pattern = regex(&a)?;
                                 let list_items: Vec<String> = if op == "inlist_field" {
-                                    match self.ctx.value(&b) {
+                                    let field_key = normalize_field_key(&b);
+                                    match self.ctx.value_normalized(&field_key) {
                                         Value::Array(arr) => arr
                                             .iter()
                                             .filter_map(Value::as_str)
@@ -521,8 +604,8 @@ impl State<'_, '_> {
                                             .filter(|s| !s.is_empty())
                                             .collect(),
                                         _ => {
-                                            let raw = self.ctx.raw(&b, Some(""));
-                                            if b.eq_ignore_ascii_case("authors") {
+                                            let raw = self.ctx.raw(&field_key, Some(""));
+                                            if field_key == "authors" {
                                                 raw.split('&')
                                                     .map(|s| s.trim().to_owned())
                                                     .filter(|s| !s.is_empty())
@@ -578,13 +661,25 @@ impl State<'_, '_> {
             match self.eval(body) {
                 Ok(v) => result = v,
                 Err(e) => match *e.downcast::<Flow>()? {
-                    Flow::Continue(v) => result = v.unwrap_or_default(),
-                    Flow::Break(v) => return Ok(v.unwrap_or_default()),
+                    Flow::Continue(v) => {
+                        if let Some(v) = v {
+                            result = v;
+                        }
+                    }
+                    Flow::Break(v) => return Ok(v.unwrap_or(result)),
                     f => return Err(f.into()),
                 },
             }
         }
         Ok(result)
+    }
+    fn eval_bounded_arg(&mut self, expr: &Expr, total: &mut usize) -> Result<String> {
+        let value = self.eval(expr)?;
+        *total = total.saturating_add(value.len());
+        if *total > MAX_TEMPLATE_ARG_BYTES {
+            return Err("Template arguments are too long".into());
+        }
+        Ok(value)
     }
     fn call(&mut self, name: &str, args: &[Expr]) -> Result<String> {
         if let Some(f) = self.functions.get(name).cloned() {
@@ -595,8 +690,11 @@ impl State<'_, '_> {
                 return Err("Template call nesting is too deep".into());
             }
             let mut vars = HashMap::new();
+            let mut arg_bytes = 0usize;
             for (i, (key, default)) in f.parameters.iter().enumerate() {
-                vars.insert(key.clone(), self.eval(args.get(i).unwrap_or(default))?);
+                let value =
+                    self.eval_bounded_arg(args.get(i).unwrap_or(default), &mut arg_bytes)?;
+                vars.insert(key.clone(), value);
             }
             let outer = std::mem::replace(&mut self.vars, vars);
             self.call_depth += 1;
@@ -611,8 +709,10 @@ impl State<'_, '_> {
             }
             let program = program.as_ref().map_err(|e| e.to_string())?;
             let mut vars = HashMap::new();
+            let mut arg_bytes = 0usize;
             for (i, arg) in args.iter().enumerate() {
-                vars.insert(format!("*arg_{i}"), self.eval(arg)?);
+                let value = self.eval_bounded_arg(arg, &mut arg_bytes)?;
+                vars.insert(format!("*arg_{i}"), value);
             }
             let previous = std::mem::replace(&mut self.vars, vars);
             let local_functions = std::mem::take(&mut self.functions);
@@ -705,6 +805,9 @@ impl State<'_, '_> {
                     return Err("Empty template list separator".into());
                 }
                 let prefix = self.eval(prefix_expr)?;
+                if prefix.len() > 256 {
+                    return Err("Template variable prefix is too long".into());
+                }
                 let parts: Vec<&str> = if list_val.trim().is_empty() {
                     Vec::new()
                 } else {
@@ -716,6 +819,9 @@ impl State<'_, '_> {
                 }
                 if self.vars.len().saturating_add(parts.len()) > 10_000 {
                     return Err("Too many template variables".into());
+                }
+                if parts.len().saturating_mul(prefix.len().saturating_add(16)) > 1024 * 1024 {
+                    return Err("Template variables are too large".into());
                 }
                 for (idx, item) in parts.iter().enumerate() {
                     self.vars
@@ -736,11 +842,12 @@ impl State<'_, '_> {
                 self.eval(default)
             }
             _ => {
-                let args = args
-                    .iter()
-                    .map(|e| self.eval(e))
-                    .collect::<Result<Vec<_>>>()?;
-                functions::apply(self.ctx, name, &args)
+                let mut evaluated = Vec::with_capacity(args.len());
+                let mut arg_bytes = 0usize;
+                for e in args {
+                    evaluated.push(self.eval_bounded_arg(e, &mut arg_bytes)?);
+                }
+                functions::apply(self.ctx, name, &evaluated)
             }
         }
     }
@@ -938,48 +1045,23 @@ fn find_closing_brace(s: &str) -> Option<usize> {
 
 impl Context<'_> {
     fn formatted(&self, key: &str, spec: &str, current: &str) -> Result<String> {
-        // The first top-level bar begins literal prefix, and the next bar begins literal suffix.
-        let (fmt, prefix, suffix) = split_prefix_suffix(spec);
-        let (display, value) = if let Some(program) = fmt.trim_start().strip_prefix("program:") {
-            ("", self.program(program, current)?)
-        } else if fmt.ends_with('\'') && (fmt.starts_with('\'') || fmt.contains(":'")) {
-            let (display, program) = if let Some(p) = fmt.strip_prefix('\'') {
-                ("", p)
-            } else {
-                fmt.split_once(":'").unwrap()
-            };
-            (
-                display,
-                self.program(
-                    program
-                        .strip_suffix('\'')
-                        .ok_or("Unclosed template expression")?,
-                    current,
-                )?,
-            )
-        } else if let Some((head, rest)) = fmt.split_once('(').filter(|_| fmt.ends_with(')'))
-            && let (display, name) = head.split_once(':').unwrap_or(("", head))
-            && !name.trim().is_empty()
-            && name
+        let parsed = parse_field_spec(spec)?;
+        let value = match parsed.action {
+            FieldAction::Program(program) => self.program(program, current)?,
+            FieldAction::SimpleCall { name, args } => self
+                .simple_call(name, key, current, args)?
                 .trim()
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            (
-                display,
-                self.simple_call(name.trim(), key, current, &rest[..rest.len() - 1])?
-                    .trim()
-                    .to_owned(),
-            )
-        } else {
-            (fmt, current.to_owned())
+                .to_owned(),
+            FieldAction::Plain => current.to_owned(),
         };
         if value.is_empty() {
             return Ok(String::new());
         }
         Ok(format!(
-            "{prefix}{}{suffix}",
-            crate::export::display(display, &value)?
+            "{}{}{}",
+            parsed.prefix,
+            crate::export::display(parsed.display, &value)?,
+            parsed.suffix
         ))
     }
     pub fn render(&self, template: &str) -> Result<String> {
@@ -1470,6 +1552,189 @@ mod tests {
                 .to_string()
                 .contains("Template substitution is too long"),
             "{map_err}"
+        );
+    }
+
+    #[test]
+    fn pass2_caps_loop_preservation_validate_spec_key_normalization_and_book_values() {
+        let meta = json!({
+            "title": "Dune",
+            "authors": ["Frank Herbert", "Brian Herbert"],
+            "tags": ["SciFi", "Classic"],
+            "timestamp": "2024-06-15T10:00:00+00:00",
+            "pubdate": "1965-08-01T12:00:00+00:00",
+        });
+        let lookup = |k: &str| Ok(meta[k].as_str().unwrap_or_default().to_owned());
+        let ctx = Context {
+            metadata: &meta,
+            field: &lookup,
+            stored: None,
+        };
+
+        // (#2) list_split prefix/key-size cap, State::call cumulative arg byte cap, and strcat cap.
+        let long_prefix = "p".repeat(257);
+        assert!(
+            ctx.program(&format!("list_split('a,b', ',', '{long_prefix}')"), "")
+                .is_err()
+        );
+        let p200 = "p".repeat(200);
+        let many_parts = "a,".repeat(5_000);
+        assert!(
+            ctx.program(&format!("list_split('{many_parts}', ',', '{p200}')"), "")
+                .is_err()
+        );
+        let chunk = "x".repeat(600 * 1024);
+        let strcat_err = ctx
+            .program(&format!("x='{chunk}'; strcat(x, x)"), "")
+            .unwrap_err();
+        assert!(
+            strcat_err
+                .to_string()
+                .contains("Template result is too long"),
+            "{strcat_err}"
+        );
+        let arg_err = ctx
+            .program(
+                &format!("x='{chunk}'; def f(a,b,c,d,e,g,h,i): 'ok' fed; f(x,x,x,x,x,x,x,x)"),
+                "",
+            )
+            .unwrap_err();
+        assert!(
+            arg_err
+                .to_string()
+                .contains("Template arguments are too long"),
+            "{arg_err}"
+        );
+        let builtin_arg_err = ctx
+            .program(&format!("x='{chunk}'; and(x,x,x,x,x,x,x,x)"), "")
+            .unwrap_err();
+        assert!(
+            builtin_arg_err
+                .to_string()
+                .contains("Template arguments are too long"),
+            "{builtin_arg_err}"
+        );
+
+        // (#5) Valueless break/continue preserves the previous iteration's result.
+        assert_eq!(
+            ctx.program("for i in range(3): if i ==# 2 then break fi; i rof", "")
+                .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            ctx.program("for i in range(3): if i ==# 2 then continue fi; i rof", "")
+                .unwrap(),
+            "1"
+        );
+
+        // (#6) validate_template shares parse_field_spec and display validation with Context::formatted.
+        for bad in [
+            "{title:python: 1}",
+            "{title:'unclosed}",
+            "{title:0>5s:'unclosed}",
+            "{title:badfmt}",
+            "{title:0>9999s}",
+            "{title:0>9999s:uppercase()}",
+        ] {
+            assert!(validate_template(bad).is_err(), "{bad}");
+        }
+        for good in [
+            "{title:uppercase()}",
+            "{title:0>5s:uppercase()}",
+            "{title:0>5s:'$title'}",
+            "{title:program: $title}",
+            "{title:|pre|suf}",
+            "{title:'>5s}",
+            "{title:re(:',x)}",
+        ] {
+            assert!(validate_template(good).is_ok(), "{good}");
+        }
+
+        // (#7) Key normalization handles case, whitespace, and date -> timestamp aliasing.
+        assert_eq!(
+            ctx.program("$$date", "").unwrap(),
+            "2024-06-15T10:00:00+00:00"
+        );
+        assert_eq!(
+            ctx.program("raw_field('date')", "").unwrap(),
+            "2024-06-15T10:00:00+00:00"
+        );
+        assert_eq!(ctx.program("$$Title", "").unwrap(), "Dune");
+        assert_eq!(
+            ctx.program("raw_field('PubDate')", "").unwrap(),
+            "1965-08-01T12:00:00+00:00"
+        );
+        assert_eq!(
+            ctx.program("raw_field('Authors')", "").unwrap(),
+            "Frank Herbert & Brian Herbert"
+        );
+        assert_eq!(
+            ctx.program("raw_list('Tags', ',')", "").unwrap(),
+            "SciFi,Classic"
+        );
+        assert_eq!(
+            ctx.program("format_date_field(' Date ', 'yyyy-MM-dd')", "")
+                .unwrap(),
+            "2024-06-15"
+        );
+        assert_eq!(ctx.program("field_exists('Date')", "").unwrap(), "1");
+        assert_eq!(ctx.program("'scifi' inlist_field 'Tags'", "").unwrap(), "1");
+        assert_eq!(
+            ctx.program("'Brian Herbert' inlist_field ' Authors '", "")
+                .unwrap(),
+            "1"
+        );
+
+        // (#13) book_values('series_index', ...) omits default series_index for non-series books.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, "hello").unwrap();
+        crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Standalone".into(),
+                authors: vec!["Ada".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("series".into(), "Saga".into());
+        fields.insert("series_index".into(), "2.5".into());
+        crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Sequel".into(),
+                authors: vec!["Ada".into()],
+                fields,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let stored = Stored::for_library(&root).unwrap();
+        let lib_ctx = Context {
+            metadata: &meta,
+            field: &lookup,
+            stored: Some(&stored),
+        };
+        assert_eq!(
+            lib_ctx
+                .program(
+                    "book_values('series_index', 'title:Standalone', ',', 0)",
+                    ""
+                )
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            lib_ctx
+                .program("book_values('series_index', 'authors:Ada', ',', 0)", "")
+                .unwrap(),
+            "2.5"
         );
     }
 }

@@ -6,7 +6,8 @@ use serde_json::Value;
 pub(crate) fn articles(tweaks: &Value, global: &Value, language: Option<&str>) -> Option<Regex> {
     fn non_empty(s: &str) -> Option<&str> {
         let trimmed = s.trim();
-        (!trimmed.is_empty()).then_some(trimmed)
+        let base = trimmed.split('.').next().unwrap_or("");
+        (!trimmed.is_empty() && crate::languages::canonical(base) != Some("und")).then_some(trimmed)
     }
     let override_lang = std::env::var("CALIBRE_OVERRIDE_LANG").ok();
     let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
@@ -113,7 +114,9 @@ impl TitleOrder {
             .filter(|m| !m.is_empty())
         {
             let rest = unquote(plain[prefix.end()..].trim());
-            return format!("{rest}, {}", prefix.as_str().trim());
+            if !rest.is_empty() {
+                return format!("{rest}, {}", prefix.as_str().trim());
+            }
         }
         plain.trim().into()
     }
@@ -131,5 +134,16 @@ mod tests {
         let re = articles(&tweaks, &empty_global, Some("   ")).unwrap();
         assert!(re.is_match("Le Comte"));
         assert!(!re.is_match("The Count"));
+
+        let re_und = articles(&tweaks, &empty_global, Some("und")).unwrap();
+        assert!(re_und.is_match("Le Comte"));
+        assert!(!re_und.is_match("The Count"));
+
+        let order = TitleOrder {
+            strict: false,
+            articles: Some(re_und),
+        };
+        assert_eq!(order.sort("L'"), "L'");
+        assert_eq!(order.sort("L'Étranger"), "Étranger, L'");
     }
 }

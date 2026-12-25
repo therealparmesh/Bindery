@@ -11,7 +11,6 @@ use std::{collections::BTreeMap, path::Path};
 #[derive(Default)]
 pub struct Decision {
     pub id: Option<i64>,
-    force: bool,
     pub changed: bool,
     pub metadata_due: bool,
     pub format: Option<String>,
@@ -241,9 +240,10 @@ fn decide(
             )),
         }
     }
+    let mut force = false;
     if !fields.is_empty() && result.warnings.is_empty() {
         let mode = book["_sync_type_"].as_i64();
-        result.force = mode == Some(3);
+        force = mode == Some(3);
         let mut writes = BTreeMap::new();
         if mode != Some(3) {
             for (column, attr, kind) in fields {
@@ -253,7 +253,7 @@ fn decide(
                 let current = field_value(&column.read(tx, id)?.0, kind);
                 let previous = field_value(&book["user_metadata"][&column.key]["#value#"], kind);
                 if mode == Some(2) && reader.is_null() {
-                    result.force |= current.is_some_and(|v| !v.is_null());
+                    force |= current.is_some_and(|v| !v.is_null());
                 } else if (mode == Some(2) && !values_equal(current.as_ref(), &reader, kind))
                     || (mode != Some(2) && !values_equal(previous.as_ref(), &reader, kind))
                 {
@@ -271,7 +271,7 @@ fn decide(
             result.changed = true;
         }
     }
-    result.metadata_due = result.force
+    result.metadata_due = force
         || result.changed
         || timestamp(&modified) != datetime_str(&book["last_modified"]).and_then(timestamp);
     Ok(result)
@@ -339,5 +339,26 @@ mod tests {
         assert!(decision.marked);
         let updated = crate::metadata(lib.path(), id).unwrap();
         assert_eq!(updated["#readdate"], "2026-03-11 19:45:30+00:00");
+        let updated_mod = updated["last_modified"].as_str().unwrap().to_owned();
+
+        // Mode 3 and mode 2 with null reader on a populated column force metadata_due without writing.
+        for payload in [
+            json!({
+                "uuid": uuid,
+                "last_modified": updated_mod,
+                "_sync_type_": 3,
+                "_last_read_date_": "2026-03-12T00:00:00+00:00",
+            }),
+            json!({
+                "uuid": uuid,
+                "last_modified": updated_mod,
+                "_sync_type_": 2,
+                "_last_read_date_": null,
+            }),
+        ] {
+            let decision = synchronize(lib.path(), None, &device, &payload, Utc::now()).unwrap();
+            assert!(!decision.changed);
+            assert!(decision.metadata_due);
+        }
     }
 }

@@ -527,46 +527,38 @@ pub fn device_fields(
     for c in columns {
         let at = rec_index;
         rec_index += if c.kind == "series" { 2 } else { 1 };
-        let (mut value, extra) = if c.kind == "composite" {
-            (computed[&c.key].clone(), Value::Null)
-        } else if let Some(id) = book {
-            c.read(&snapshot, id)?
-        } else {
-            (Value::Null, Value::Null)
-        };
-        if book.is_some() && c.kind == "datetime" {
-            value = value
-                .as_str()
-                .map(|s| json!(crate::metadata::iso_with_tz(s)))
-                .unwrap_or_else(|| json!("None"));
-        }
-        let mut entry = if book.is_some() && c.kind == "datetime" {
-            let mut e = c.opf(Value::Null, extra);
-            e["#value#"] = value;
-            e
-        } else {
-            c.opf(value, extra)
-        };
-        entry["rec_index"] = json!(at);
-        if c.kind == "composite"
-            && let Some(obj) = entry.as_object_mut()
-        {
-            obj.remove("#extra#");
-        }
-        if book.is_none() {
-            if let Some(obj) = entry.as_object_mut() {
-                let multiple = obj.remove("is_multiple2").unwrap_or_default();
-                obj.insert("is_multiple".into(), multiple);
-                obj.remove("#value#");
-                obj.remove("#extra#");
+        let mut entry = if let Some(id) = book {
+            let (value, extra) = if c.kind == "composite" {
+                (computed[&c.key].clone(), Value::Null)
+            } else {
+                c.read(&snapshot, id)?
+            };
+            if c.kind == "datetime" {
+                let mut e = c.opf(Value::Null, extra);
+                e["#value#"] = value
+                    .as_str()
+                    .map(|s| json!(crate::metadata::iso_with_tz(s)))
+                    .unwrap_or_else(|| json!("None"));
+                e
+            } else {
+                let mut e = c.opf(value, extra);
+                if c.kind == "composite"
+                    && let Some(obj) = e.as_object_mut()
+                {
+                    obj.remove("#extra#");
+                }
+                e
             }
+        } else {
             if c.kind == "series" {
                 let key = format!("{}_index", c.key);
                 let mut idx_meta = series_index_metadata(&key);
                 idx_meta["rec_index"] = json!(at + 1);
                 fields.insert(key, idx_meta);
             }
-        }
+            c.field_metadata()
+        };
+        entry["rec_index"] = json!(at);
         fields.insert(c.key, entry);
     }
     Ok(fields)
@@ -627,5 +619,52 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn device_fields_schema_reuses_field_metadata_and_assigns_rec_indices() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        create(&root, "arc", "Arc", "series", false, json!({})).unwrap();
+        create(
+            &root,
+            "comp",
+            "Comp",
+            "composite",
+            false,
+            json!({"composite_template": "{title}"}),
+        )
+        .unwrap();
+        create(&root, "tags2", "Tags 2", "text", true, json!({})).unwrap();
+
+        let schema = device_fields(&root, None).unwrap();
+        assert_eq!(schema["#arc"]["rec_index"], 23);
+        assert_eq!(schema["#arc_index"]["rec_index"], 24);
+        assert_eq!(schema["#comp"]["rec_index"], 25);
+        assert_eq!(schema["#tags2"]["rec_index"], 26);
+        assert_eq!(schema["#tags2"]["is_multiple"]["cache_to_list"], "|");
+        for key in ["#arc", "#comp", "#tags2"] {
+            assert!(schema[key].get("is_multiple2").is_none());
+            assert!(schema[key].get("#value#").is_none());
+            assert!(schema[key].get("#extra#").is_none());
+        }
+
+        let book_id = crate::add_checked(
+            &root,
+            None,
+            &crate::Import {
+                title: "Book".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let record = device_fields(&root, Some(book_id)).unwrap();
+        assert_eq!(record["#comp"]["#value#"], "Book");
+        assert!(record["#comp"].get("#extra#").is_none());
+        assert_eq!(record["#tags2"]["is_multiple"], "|");
     }
 }

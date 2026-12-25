@@ -414,15 +414,6 @@ fn purchased_series(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Stri
     .collect()
 }
 
-fn has_exact_plugboard(boards: &Value, format: &str, device: &str) -> bool {
-    let devices = &boards[format];
-    devices
-        .get(device)
-        .or_else(|| devices.get("any device"))
-        .and_then(Value::as_array)
-        .is_some_and(|v| !v.is_empty())
-}
-
 fn plugboard_format(content_id: &str) -> &str {
     if content_id.to_ascii_lowercase().ends_with(".kepub.epub") {
         return "kepub";
@@ -550,7 +541,7 @@ pub fn sync_for_device(
             ]
             .into_iter()
             .flatten()
-            .find(|candidate| has_exact_plugboard(&plugboards, candidate, device))
+            .find(|candidate| folder::has_format_plugboard(&plugboards, candidate, device))
             .unwrap_or(format.as_str());
             meta = bindery_catalogue::plugboard::apply_with_stored(
                 &raw_meta,

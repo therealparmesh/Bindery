@@ -362,20 +362,11 @@ pub fn preview_progress_with_model(
         on_progress,
     )
 }
-pub fn preview_progress(
-    root: &Path,
-    ids: &[i64],
-    mode: Mode,
-    stop: &AtomicBool,
-    on_progress: impl FnMut(usize, usize),
-) -> Result<Vec<Preview>, String> {
-    preview_progress_with_model(root, ids, mode, true, stop, on_progress)
-}
 pub fn preview(
     root: &Path,
     ids: &[i64],
     mode: Mode,
     stop: &AtomicBool,
 ) -> Result<Vec<Preview>, String> {
-    preview_progress(root, ids, mode, stop, |_, _| {})
+    preview_progress_with_model(root, ids, mode, true, stop, |_, _| {})
 }

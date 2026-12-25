@@ -378,6 +378,8 @@ impl Providers {
             }
         }
         let mut editions: Vec<BookMetadata> = Vec::new();
+        let mut notices: Vec<String> = Vec::new();
+        let mut first_err: Option<FetchError> = None;
         let mut seen = HashSet::new();
         for url in details
             .into_iter()
@@ -386,22 +388,26 @@ impl Providers {
         {
             let bytes = match self.get(url) {
                 Ok(bytes) => bytes,
-                Err(error) if !editions.is_empty() => {
-                    editions[0].notices.push(error.to_string());
-                    if matches!(error, FetchError::Refused(_)) {
-                        break;
+                Err(error @ FetchError::Refused(_)) => {
+                    if editions.is_empty() {
+                        return Err(error);
                     }
+                    notices.push(error.to_string());
+                    break;
+                }
+                Err(error) => {
+                    notices.push(error.to_string());
+                    first_err.get_or_insert(error);
                     continue;
                 }
-                Err(error) => return Err(error),
             };
             let parsed = match google_entries(&bytes) {
                 Ok(entries) => entries,
-                Err(error) if !editions.is_empty() => {
-                    editions[0].notices.push(error.to_string());
+                Err(error) => {
+                    notices.push(error.to_string());
+                    first_err.get_or_insert(error);
                     continue;
                 }
-                Err(error) => return Err(error),
             };
             if let Some((m, _, thumb)) = parsed
                 .into_iter()
@@ -423,6 +429,14 @@ impl Providers {
                 }
                 editions.push(m);
             }
+        }
+        if editions.is_empty()
+            && let Some(err) = first_err
+        {
+            return Err(err);
+        }
+        if let Some(first) = editions.first_mut() {
+            first.notices.extend(notices);
         }
         Ok(editions)
     }
@@ -571,6 +585,8 @@ impl Providers {
         if !title.is_empty() && !queries.contains(&title) {
             queries.push(title);
         }
+        let mut first_err: Option<FetchError> = None;
+        let mut notices: Vec<String> = Vec::new();
         for term in queries {
             let mut url = base
                 .join("s/")
@@ -600,18 +616,26 @@ impl Providers {
                 match self.amazon_details(detail_url, id, &region) {
                     Ok(Some(m)) => editions.push(m),
                     Ok(None) => (),
-                    Err(error) if !editions.is_empty() => {
-                        editions[0].notices.push(error.to_string());
-                        if matches!(error, FetchError::Refused(_)) {
-                            break;
+                    Err(error @ FetchError::Refused(_)) => {
+                        if editions.is_empty() {
+                            return Err(error);
                         }
+                        notices.push(error.to_string());
+                        break;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        notices.push(error.to_string());
+                        first_err.get_or_insert(error);
+                    }
                 }
             }
             if !editions.is_empty() {
+                editions[0].notices.extend(notices);
                 return Ok(editions);
             }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(vec![])
     }

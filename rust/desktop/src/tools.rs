@@ -345,45 +345,43 @@ impl State {
             ))
         });
     }
-    fn save_search(&mut self, delete: bool) {
+    fn save_named_query(&mut self, virtual_library: bool, delete: bool) {
         let Some(root) = self.root() else {
             return;
         };
-        let name = self.tools.search_name.text.trim().to_owned();
-        let query = self.tools.search_query.text.clone();
-        self.run("Updating saved searches…", move || {
-            bindery_catalogue::saved::update(&root, &name, (!delete).then_some(query.as_str()))
-                .map_err(|e| e.to_string())?;
-            let msg = if delete {
-                "Removed saved search"
-            } else {
-                "Saved search"
-            };
-            Ok(Update::Catalogue(
-                crate::Library::open(&root)?,
-                format!("{msg} “{name}”."),
-                theme::StatusLevel::Success,
-            ))
-        });
-    }
-    fn save_virtual_library(&mut self, delete: bool) {
-        let Some(root) = self.root() else {
-            return;
-        };
-        let name = self.tools.vl_name.text.trim().to_owned();
-        let query = self.tools.vl_query.text.clone();
-        self.run("Updating virtual libraries…", move || {
-            bindery_catalogue::saved::update_virtual_library(
-                &root,
-                &name,
-                (!delete).then_some(query.as_str()),
+        let (name, query) = if virtual_library {
+            (
+                self.tools.vl_name.text.trim().to_owned(),
+                self.tools.vl_query.text.clone(),
             )
-            .map_err(|e| e.to_string())?;
-            let msg = if delete {
-                "Removed virtual library"
+        } else {
+            (
+                self.tools.search_name.text.trim().to_owned(),
+                self.tools.search_query.text.clone(),
+            )
+        };
+        let (status, removed_verb, saved_verb) = if virtual_library {
+            (
+                "Updating virtual libraries…",
+                "Removed virtual library",
+                "Saved virtual library",
+            )
+        } else {
+            (
+                "Updating saved searches…",
+                "Removed saved search",
+                "Saved search",
+            )
+        };
+        self.run(status, move || {
+            let expr = (!delete).then_some(query.as_str());
+            if virtual_library {
+                bindery_catalogue::saved::update_virtual_library(&root, &name, expr)
             } else {
-                "Saved virtual library"
-            };
+                bindery_catalogue::saved::update(&root, &name, expr)
+            }
+            .map_err(|e| e.to_string())?;
+            let msg = if delete { removed_verb } else { saved_verb };
             Ok(Update::Catalogue(
                 crate::Library::open(&root)?,
                 format!("{msg} “{name}”."),
@@ -1355,125 +1353,191 @@ fn trash_card(s: &State, ready: bool, p: Palette) -> El {
     trash
 }
 
-fn saved_searches_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
-    let mut cards = Vec::new();
-    let mut actions = row().gap(8.).child(filled_button(
-        "save-search",
-        "Save search",
-        p,
-        ready
-            && !s.tools.search_name.text.trim().is_empty()
-            && !s.tools.search_query.text.trim().is_empty(),
-        |s, _| s.save_search(false),
-    ));
-    if let Some(lib) = &s.library
-        && lib
-            .saved_searches
-            .contains_key(s.tools.search_name.text.trim())
-    {
-        actions = actions.child(danger_button(
+fn named_query_tab_view(s: &State, ready: bool, vl: bool, p: Palette) -> Vec<El> {
+    let kit = theme::kit_ref(p);
+    let (name_edit, query_edit, items) = if vl {
+        (
+            &s.tools.vl_name,
+            &s.tools.vl_query,
+            s.library.as_ref().map(|lib| &lib.virtual_libraries),
+        )
+    } else {
+        (
+            &s.tools.search_name,
+            &s.tools.search_query,
+            s.library.as_ref().map(|lib| &lib.saved_searches),
+        )
+    };
+    let (save_key, save_label, del_key, del_label, title, subtitle) = if vl {
+        (
+            "save-vl",
+            "Save virtual library",
+            "delete-vl",
+            "Remove virtual library",
+            "Virtual libraries",
+            "Create named subsets of your library using any search query. Active virtual libraries filter both the book list and Tag browser.",
+        )
+    } else {
+        (
+            "save-search",
+            "Save search",
             "delete-search",
             "Remove saved search",
+            "Saved searches",
+            "Save frequently used search queries for one-click filtering.",
+        )
+    };
+    let (name_key, name_label, query_key) = if vl {
+        ("tools-vl-name", "Virtual library name", "tools-vl-query")
+    } else {
+        ("tools-search-name", "Search name", "tools-search-query")
+    };
+    let (empty_key, list_key, list_heading, empty_msg) = if vl {
+        (
+            "virtual-libraries-empty",
+            "virtual-libraries-list",
+            "Saved virtual libraries",
+            "No virtual libraries yet. Save one above to switch between focused subsets of your books.",
+        )
+    } else {
+        (
+            "saved-searches-empty",
+            "saved-searches-list",
+            "Saved queries",
+            "No saved searches yet. Name a search query above to save it for quick filtering.",
+        )
+    };
+    let (row_prefix, open_prefix, edit_prefix) = if vl {
+        ("vl-row", "open-vl", "edit-vl")
+    } else {
+        ("saved-search-row", "open-search", "edit-search")
+    };
+
+    let mut actions = row().gap(8.).child(filled_button(
+        save_key,
+        save_label,
+        p,
+        ready && !name_edit.text.trim().is_empty() && !query_edit.text.trim().is_empty(),
+        move |s, _| s.save_named_query(vl, false),
+    ));
+    if items.is_some_and(|map| map.contains_key(name_edit.text.trim())) {
+        actions = actions.child(danger_button(
+            del_key,
+            del_label,
             p,
             ready,
             false,
-            |s, _| s.save_search(true),
+            move |s, _| s.save_named_query(vl, true),
         ));
     }
-    let form = card(p)
-        .padding(20.)
-        .gap(12.)
-        .child(heading("Saved searches", 18., p))
-        .child(muted(
-            "Save frequently used search queries for one-click filtering.",
-            p,
-        ))
-        .child(
-            row()
-                .w_full()
-                .gap(12.)
-                .child(
-                    tool_field(
-                        "tools-search-name",
-                        "Search name",
-                        &s.tools.search_name,
-                        ready,
-                        |s| &mut s.tools.search_name,
-                        p,
+    let name_acc: fn(&mut State) -> &mut TextEdit = if vl {
+        |s| &mut s.tools.vl_name
+    } else {
+        |s| &mut s.tools.search_name
+    };
+    let query_acc: fn(&mut State) -> &mut TextEdit = if vl {
+        |s| &mut s.tools.vl_query
+    } else {
+        |s| &mut s.tools.search_query
+    };
+    let mut cards = vec![
+        theme::page_card(p)
+            .child(heading(title, 18., p))
+            .child(muted(subtitle, p))
+            .child(
+                row()
+                    .w_full()
+                    .gap(12.)
+                    .child(
+                        tool_field(name_key, name_label, name_edit, ready, name_acc, p)
+                            .grow(1.)
+                            .min_w(0.),
                     )
-                    .grow(1.)
-                    .min_w(0.),
-                )
-                .child(
-                    tool_field(
-                        "tools-search-query",
-                        "Search query",
-                        &s.tools.search_query,
-                        ready,
-                        |s| &mut s.tools.search_query,
-                        p,
-                    )
-                    .grow(2.)
-                    .min_w(0.),
-                ),
-        )
-        .child(actions);
-    cards.push(form);
+                    .child(
+                        tool_field(query_key, "Search query", query_edit, ready, query_acc, p)
+                            .grow(2.)
+                            .min_w(0.),
+                    ),
+            )
+            .child(actions),
+    ];
 
-    if let Some(lib) = &s.library {
-        if lib.saved_searches.is_empty() {
+    if let Some(map) = items {
+        if map.is_empty() {
             cards.push(
                 theme::page_card(p)
-                    .key("saved-searches-empty")
+                    .key(empty_key)
                     .gap(8.)
-                    .child(section("Saved queries", p))
-                    .child(muted(
-                        "No saved searches yet. Name a search query above to save it for quick filtering.",
-                        p,
-                    )),
+                    .child(section(list_heading, p))
+                    .child(muted(empty_msg, p)),
             );
         } else {
             let mut list = theme::page_card(p)
-                .key("saved-searches-list")
-                .child(section("Saved queries", p));
-            for (idx, (name, query)) in lib.saved_searches.iter().enumerate() {
+                .key(list_key)
+                .child(section(list_heading, p));
+            for (idx, (name, query)) in map.iter().enumerate() {
                 let (label, value) = (name.clone(), query.clone());
-                let apply = query.clone();
+                let open_btn = if vl {
+                    let apply_name = name.clone();
+                    let active = s.active_virtual_library.as_deref() == Some(name.as_str());
+                    crate::theme::value_button(name)
+                        .variant(if active {
+                            rune_kit::ButtonVariant::Neutral
+                        } else {
+                            rune_kit::ButtonVariant::Outline
+                        })
+                        .control_size(rune_kit::ControlSize::Large)
+                        .pressed(active)
+                        .disabled(!ready)
+                        .on_press(move |s: &mut State| {
+                            s.active_virtual_library = Some(apply_name.clone());
+                            s.close_tools();
+                            s.filter();
+                        })
+                } else {
+                    let apply = query.clone();
+                    crate::theme::value_button(name)
+                        .variant(rune_kit::ButtonVariant::Neutral)
+                        .control_size(rune_kit::ControlSize::Large)
+                        .skin_with(move |skin| {
+                            skin.ink(p.on_secondary_container)
+                                .icon(p.on_secondary_container)
+                        })
+                        .disabled(!ready)
+                        .on_press(move |s: &mut State| {
+                            s.query = TextEdit::new(&apply);
+                            s.close_tools();
+                            s.filter();
+                        })
+                };
                 list = list.child(
                     row()
-                        .key(format!("saved-search-row-{idx}"))
+                        .key(format!("{row_prefix}-{idx}"))
                         .w_full()
                         .center_y()
                         .gap(8.)
                         .child(
-                            crate::theme::value_button(name)
-                                .variant(rune_kit::ButtonVariant::Neutral)
-                                .control_size(rune_kit::ControlSize::Large)
-                                .skin_with(move |skin| {
-                                    skin.ink(p.on_secondary_container)
-                                        .icon(p.on_secondary_container)
-                                })
-                                .disabled(!ready)
-                                .on_press(move |s: &mut State| {
-                                    s.query = TextEdit::new(&apply);
-                                    s.close_tools();
-                                    s.filter();
-                                })
-                                .build(theme::kit_ref(p))
+                            open_btn
+                                .build(kit)
                                 .shrink()
                                 .min_w(0.)
                                 .max_w_full()
-                                .key(format!("open-search-{idx}")),
+                                .key(format!("{open_prefix}-{idx}")),
                         )
                         .child(muted(query, p).min_w(0.).truncate().grow(1.).help(query))
                         .child(button(
-                            &format!("edit-search-{idx}"),
+                            &format!("{edit_prefix}-{idx}"),
                             "Edit",
                             p,
                             ready,
                             move |s, _| {
-                                s.tools.search_name = TextEdit::new(&label);
-                                s.tools.search_query = TextEdit::new(&value);
+                                if vl {
+                                    s.tools.vl_name = TextEdit::new(&label);
+                                    s.tools.vl_query = TextEdit::new(&value);
+                                } else {
+                                    s.tools.search_name = TextEdit::new(&label);
+                                    s.tools.search_query = TextEdit::new(&value);
+                                }
                             },
                         )),
                 );
@@ -1868,138 +1932,6 @@ fn manage_categories_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
     cards
 }
 
-fn virtual_libraries_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
-    let kit = theme::kit_ref(p);
-    let mut cards = Vec::new();
-    let mut actions = row().gap(8.).child(filled_button(
-        "save-vl",
-        "Save virtual library",
-        p,
-        ready
-            && !s.tools.vl_name.text.trim().is_empty()
-            && !s.tools.vl_query.text.trim().is_empty(),
-        |s, _| s.save_virtual_library(false),
-    ));
-    if let Some(lib) = &s.library
-        && lib
-            .virtual_libraries
-            .contains_key(s.tools.vl_name.text.trim())
-    {
-        actions = actions.child(danger_button(
-            "delete-vl",
-            "Remove virtual library",
-            p,
-            ready,
-            false,
-            |s, _| s.save_virtual_library(true),
-        ));
-    }
-    let form = card(p)
-        .padding(20.)
-        .gap(12.)
-        .child(heading("Virtual libraries", 18., p))
-        .child(muted(
-            "Create named subsets of your library using any search query. Active virtual libraries filter both the book list and Tag browser.",
-            p,
-        ))
-        .child(
-            row()
-                .w_full()
-                .gap(12.)
-                .child(
-                    tool_field(
-                        "tools-vl-name",
-                        "Virtual library name",
-                        &s.tools.vl_name,
-                        ready,
-                        |s| &mut s.tools.vl_name,
-                        p,
-                    )
-                    .grow(1.)
-                    .min_w(0.),
-                )
-                .child(
-                    tool_field(
-                        "tools-vl-query",
-                        "Search query",
-                        &s.tools.vl_query,
-                        ready,
-                        |s| &mut s.tools.vl_query,
-                        p,
-                    )
-                    .grow(2.)
-                    .min_w(0.),
-                ),
-        )
-        .child(actions);
-    cards.push(form);
-
-    if let Some(lib) = &s.library {
-        if lib.virtual_libraries.is_empty() {
-            cards.push(
-                theme::page_card(p)
-                    .key("virtual-libraries-empty")
-                    .gap(8.)
-                    .child(section("Saved virtual libraries", p))
-                    .child(muted(
-                        "No virtual libraries yet. Save one above to switch between focused subsets of your books.",
-                        p,
-                    )),
-            );
-        } else {
-            let mut list = theme::page_card(p)
-                .key("virtual-libraries-list")
-                .child(section("Saved virtual libraries", p));
-            for (idx, (name, query)) in lib.virtual_libraries.iter().enumerate() {
-                let (label, value) = (name.clone(), query.clone());
-                let apply_name = name.clone();
-                let active = s.active_virtual_library.as_deref() == Some(name.as_str());
-                list = list.child(
-                    row()
-                        .key(format!("vl-row-{idx}"))
-                        .w_full()
-                        .center_y()
-                        .gap(8.)
-                        .child(
-                            crate::theme::value_button(name)
-                                .variant(if active {
-                                    rune_kit::ButtonVariant::Neutral
-                                } else {
-                                    rune_kit::ButtonVariant::Outline
-                                })
-                                .control_size(rune_kit::ControlSize::Large)
-                                .pressed(active)
-                                .disabled(!ready)
-                                .on_press(move |s: &mut State| {
-                                    s.active_virtual_library = Some(apply_name.clone());
-                                    s.close_tools();
-                                    s.filter();
-                                })
-                                .build(kit)
-                                .shrink()
-                                .min_w(0.)
-                                .max_w_full()
-                                .key(format!("open-vl-{idx}")),
-                        )
-                        .child(muted(query, p).min_w(0.).truncate().grow(1.).help(query))
-                        .child(button(
-                            &format!("edit-vl-{idx}"),
-                            "Edit",
-                            p,
-                            ready,
-                            move |s, _| {
-                                s.tools.vl_name = TextEdit::new(&label);
-                                s.tools.vl_query = TextEdit::new(&value);
-                            },
-                        )),
-                );
-            }
-            cards.push(list);
-        }
-    }
-    cards
-}
-
 fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool {
     if s.shortcuts_open || s.popup_menu.is_some() || s.tools.has_open_popover(s.library.is_some()) {
         return false;
@@ -2096,11 +2028,11 @@ pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             Tab::Catalogue => panel = panel.child(catalogue_tab_view(s, ready, p, overlays)),
             Tab::Repair => panel = panel.child(repair_ui::view(s, p)),
             Tab::Library => panel = panel.children(library_maintenance_tab_view(s, ready, p)),
-            Tab::Searches => panel = panel.children(saved_searches_tab_view(s, ready, p)),
+            Tab::Searches => panel = panel.children(named_query_tab_view(s, ready, false, p)),
             Tab::Columns => panel = panel.children(custom_columns_tab_view(s, ready, p, overlays)),
             Tab::Categories => panel = panel.children(manage_categories_tab_view(s, ready, p)),
             Tab::VirtualLibraries => {
-                panel = panel.children(virtual_libraries_tab_view(s, ready, p))
+                panel = panel.children(named_query_tab_view(s, ready, true, p))
             }
             Tab::Bulk => panel = panel.child(crate::bulk_edit::view(s, p, overlays)),
             Tab::AddingPrefs => panel = panel.child(crate::prefs_ui::adding_view(s, p)),

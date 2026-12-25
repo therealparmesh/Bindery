@@ -4,7 +4,7 @@ use crate::metadata::{BookMetadata, node_text, save_edited};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{Read, Write},
+    io::Write,
     path::Path,
 };
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
@@ -47,13 +47,11 @@ fn iso639_1(lang: &str) -> Option<String> {
         return None;
     }
     if let Some(iso3) = crate::metadata::canonical_language_opt(trimmed) {
-        if let Some(short) = crate::languages::short_code(&iso3) {
-            return Some(short.to_owned());
-        }
-        if let Some(l) = isolang::Language::from_639_3(&iso3) {
-            return Some(l.to_639_1().unwrap_or_else(|| l.to_639_3()).to_owned());
-        }
-        return Some(iso3);
+        return Some(
+            crate::languages::short_code(&iso3)
+                .unwrap_or(&iso3)
+                .to_owned(),
+        );
     }
     let code = trimmed.to_ascii_lowercase();
     let primary = code.split(['-', '_']).next().unwrap_or(&code);
@@ -93,18 +91,11 @@ fn extract_cover(zip: &mut ZipArchive<File>) -> Option<Vec<u8>> {
         })
         .collect();
     candidates.sort();
-    for (_, name) in candidates {
-        if let Ok(file) = zip.by_name(&name) {
-            let mut bytes = Vec::new();
-            if file.take(LIMIT + 1).read_to_end(&mut bytes).is_ok()
-                && bytes.len() as u64 <= LIMIT
-                && image::guess_format(&bytes).is_ok()
-            {
-                return Some(bytes);
-            }
-        }
-    }
-    None
+    candidates.into_iter().find_map(|(_, name)| {
+        crate::metadata::entry(zip, &name, LIMIT)
+            .ok()
+            .filter(|bytes| image::guess_format(bytes).is_ok())
+    })
 }
 
 pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
@@ -494,14 +485,13 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
                         && n.attribute((METANS, "name"))
                             .is_some_and(|name| name.eq_ignore_ascii_case("opf.seriesindex"))
                 })
-                .and_then(|n| n.text())
-                .map(str::trim)
+                .map(node_text)
                 .filter(|s| !s.is_empty());
             let idx = fields
                 .get("series_index")
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
-                .or(existing_idx)
+                .or(existing_idx.as_deref())
                 .unwrap_or("1.0");
             add_um(&mut added, &mut remove_um, "opf.seriesindex", idx, "string");
         }
@@ -751,4 +741,40 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(),
         drop(zip);
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn series_rename_preserves_seriesindex_with_preceding_xml_comment() {
+        let raw = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <office:document-meta xmlns:office="{OFFICENS}" xmlns:meta="{METANS}" xmlns:dc="{DCNS}" office:version="1.3">
+                <office:meta>
+                    <meta:user-defined meta:name="opf.metadata" meta:value-type="boolean">true</meta:user-defined>
+                    <meta:user-defined meta:name="opf.series" meta:value-type="string">Old Series</meta:user-defined>
+                    <meta:user-defined meta:name="opf.seriesindex" meta:value-type="string"><!-- kept --> 4.5 </meta:user-defined>
+                </office:meta>
+            </office:document-meta>"#
+        );
+
+        let updated = update_meta_xml(
+            &raw,
+            &BTreeMap::from([("series".into(), "Renamed Series".into())]),
+        )
+        .unwrap();
+        let text = String::from_utf8(updated).unwrap();
+        let doc = crate::metadata::parse_xml_dtd(&text).unwrap();
+        let idx = doc
+            .descendants()
+            .find(|n| {
+                n.tag_name().namespace() == Some(METANS)
+                    && n.tag_name().name() == "user-defined"
+                    && n.attribute((METANS, "name")) == Some("opf.seriesindex")
+            })
+            .map(node_text);
+        assert_eq!(idx.as_deref(), Some("4.5"));
+    }
 }

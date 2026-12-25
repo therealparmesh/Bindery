@@ -2234,7 +2234,7 @@ fn author_as_publisher_is_deprioritized_with_self_published_fallback() {
 
     // Apple Books (higher publisher precedence) lists the author as publisher;
     // Google Books lists the real publisher. The author-matching publisher is excluded
-    // from both preferred() and Jev candidates.
+    // from both preferred() and decider candidates.
     let mut apple = sample_edition("Apple Books", isbn, "Draft Title", "Scott Horton");
     apple.publisher = "Scott Horton".into();
     let mut google = sample_edition("Google Books", isbn, "Draft Title", "Scott Horton");
@@ -2527,6 +2527,22 @@ fn edition_read_handles_ebook_before_hardcover_printers_key_and_cip_control_numb
     assert_eq!(
         ev3.labelled.into_iter().collect::<Vec<_>>(),
         vec!["9780306406157"]
+    );
+
+    // 4. Ebook labels must never bridge across <br/> or block breaks onto adjacent hardcover ISBNs.
+    let epub4 = dir.path().join("no_cross_line_ebook_label.epub");
+    epub_with_copyright(
+        &epub4,
+        concat!(
+            "Hardcover ISBN: 978-0-306-40615-7<br/>(ebook) 978-0-15-603030-4<br/>",
+            "Published in digital format<br/>ISBN 978-0-8044-2957-3 (hardcover)<br/>",
+            "ISBN 978-0-15-603030-4 (ebook)"
+        ),
+    );
+    let ev4 = edition::read(&epub4).unwrap();
+    assert_eq!(
+        ev4.labelled.into_iter().collect::<Vec<_>>(),
+        vec!["9780156030304"]
     );
 }
 

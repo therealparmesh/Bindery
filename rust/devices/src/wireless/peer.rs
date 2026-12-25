@@ -863,12 +863,9 @@ impl Peer {
         }
         let all_books = cache
             .books
-            .values()
-            .filter(|v| {
-                !v["uuid"]
-                    .as_str()
-                    .is_some_and(|u| u.eq_ignore_ascii_case(uuid))
-            })
+            .iter()
+            .filter(|(p, _)| !paths.contains(p))
+            .map(|(_, v)| v)
             .chain(updates.iter());
         let collections = self.send_metadata(&updates, all_books, true)?;
         for (path, merged) in paths.into_iter().zip(&updates) {
@@ -1663,5 +1660,119 @@ mod tests {
         );
         assert_eq!(sent.get("Dune.pdf").map(String::as_str), Some("PDF: Dune"));
         assert_eq!(cache.books["Empty.epub"]["title"], "Untouched");
+    }
+
+    #[test]
+    fn update_metadata_excludes_stale_padded_uuid_from_collections() {
+        const CHILD: &str = "BINDERY_PEER_PADDED_UUID_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let cfg = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "wireless::peer::tests::update_metadata_excludes_stale_padded_uuid_from_collections",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+        std::fs::write(
+            cfg.join("global.py.json"),
+            r#"{"manage_device_metadata":"on_connect"}"#,
+        )
+        .unwrap();
+        let mut extras = vec![Value::Null; 18];
+        extras[8] = json!("tags");
+        std::fs::write(
+            cfg.join(super::super::preferences::FILE),
+            serde_json::to_vec(&json!({"extra_customization": extras})).unwrap(),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let reader_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let mut read_frame = || -> (u8, Value) {
+                let mut len_buf = Vec::new();
+                reader.read_until(b'[', &mut len_buf).unwrap();
+                let n: usize = std::str::from_utf8(&len_buf[..len_buf.len() - 1])
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut body = vec![0u8; n];
+                body[0] = b'[';
+                reader.read_exact(&mut body[1..]).unwrap();
+                serde_json::from_slice(&body).unwrap()
+            };
+            let (op, header) = read_frame();
+            assert_eq!(op, 7);
+            assert_eq!(header["count"], 1);
+            let (op, _) = read_frame();
+            assert_eq!(op, 16);
+            let (op, _) = read_frame();
+            assert_eq!(op, 12);
+            Peer::write_frame(&mut server, 0, json!({})).unwrap();
+            header["collections"].clone()
+        });
+
+        let mut peer = Peer {
+            input: BufReader::new(client),
+            sync: Default::default(),
+            name: String::new(),
+            formats: vec!["epub".into()],
+            ack: false,
+            can_delete: false,
+            uuid_filenames: false,
+            path_lengths: Default::default(),
+            cover_width: None,
+            cover_height: 160,
+            packet_size: 4096,
+            cover_quality: 75,
+            auto_disconnect_secs: None,
+            use_cache: false,
+            device_id: String::new(),
+            library: String::new(),
+        };
+        let mut cache = BookCache::default();
+        cache.books.insert(
+            "Dune.epub".into(),
+            json!({
+                "lpath": "Dune.epub",
+                "title": "Dune",
+                "authors": ["Frank"],
+                "uuid": " u-dune ",
+                "tags": ["OldTag"],
+                "device_collections": ["OldTag"]
+            }),
+        );
+        let updated = TransferBook {
+            file: std::path::PathBuf::new(),
+            format: "epub".into(),
+            metadata: json!({
+                "title": "Dune",
+                "authors": ["Frank"],
+                "uuid": "u-dune",
+                "tags": ["NewTag"]
+            }),
+            plugboards: Value::Null,
+            stored: Default::default(),
+            template_fields: Default::default(),
+        };
+        peer.update_metadata(&updated, &mut cache).unwrap().unwrap();
+        let collections = reader_thread.join().unwrap();
+        assert_eq!(collections["NewTag"], json!(["Dune.epub"]));
+        assert!(collections.get("OldTag").is_none());
+        assert_eq!(
+            cache.books["Dune.epub"]["device_collections"],
+            json!(["NewTag"])
+        );
     }
 }

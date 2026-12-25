@@ -59,7 +59,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Open Library…",
         Some("mod+o"),
         |s, tx| {
-            if s.dismiss_editor() {
+            if !s.busy && s.can_leave_editor() {
                 State::open(tx, false);
             }
         },
@@ -70,7 +70,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Create Library…",
         Some("mod+shift+n"),
         |s, tx| {
-            if s.dismiss_editor() {
+            if !s.busy && s.can_leave_editor() {
                 State::open(tx, true);
             }
         },
@@ -82,7 +82,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Add Books…",
         Some("mod+i"),
         |s, tx| {
-            if s.library.is_some() && s.dismiss_editor() {
+            if s.library.is_some() && !s.busy && s.can_leave_editor() {
                 State::choose_books(tx);
             }
         },
@@ -93,7 +93,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Add Books from Folder…",
         None,
         |s, tx| {
-            if s.library.is_some() && s.dismiss_editor() {
+            if s.library.is_some() && !s.busy && s.can_leave_editor() {
                 State::choose_book_folder(tx);
             }
         },

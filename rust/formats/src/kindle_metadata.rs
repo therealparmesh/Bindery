@@ -31,10 +31,7 @@ fn locale(language: &str) -> u32 {
         }
     }
     let mut parts = trimmed.split(['-', '_']);
-    let raw = parts.next().unwrap_or_default().to_ascii_lowercase();
-    let prefix = isolang::Language::from_639_3(&raw)
-        .and_then(|l| l.to_639_1())
-        .unwrap_or(&raw);
+    let prefix = parts.next().unwrap_or_default();
     for region in parts {
         let tag = format!("{prefix}-{region}");
         if let Some((_, value)) = locales::LOCALES
@@ -401,12 +398,13 @@ impl Header {
                 ),
                 "identifiers" => {
                     self.set(104, vec![]);
-                    if value.trim().is_empty() {
+                    let pairs = crate::edit::split_identifier_pairs(value)?;
+                    if pairs.is_empty() {
                         self.set(113, vec![]);
                         self.set(504, vec![]);
                         continue;
                     }
-                    for (kind, val) in crate::edit::split_identifier_pairs(value)? {
+                    for (kind, val) in pairs {
                         let codes: &[u32] = match kind.as_str() {
                             "isbn" => &[104],
                             "amazon" | "asin" | "mobi-asin" => &[113, 504],
@@ -864,5 +862,68 @@ mod tests {
         raw[16..20].copy_from_slice(b"MOBI");
         raw[20..24].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(Header::parse(raw).is_err());
+    }
+
+    #[test]
+    fn render_identifiers_empty_json_clears_exth_asin_while_empty_isbn_preserves_it() {
+        use super::Fields;
+
+        let build_header = |entries: &[(u32, &[u8])]| -> Header {
+            let mut exth = b"EXTH\0\0\0\0".to_vec();
+            exth.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            for &(code, val) in entries {
+                exth.extend_from_slice(&code.to_be_bytes());
+                exth.extend_from_slice(&((val.len() + 8) as u32).to_be_bytes());
+                exth.extend_from_slice(val);
+            }
+            while !exth.len().is_multiple_of(4) {
+                exth.push(0);
+            }
+            let exth_len = exth.len() as u32;
+            exth[4..8].copy_from_slice(&exth_len.to_be_bytes());
+
+            let mobi_len: u32 = 132;
+            let header_end = 16 + mobi_len as usize;
+            let mut raw = vec![0u8; header_end];
+            raw[16..20].copy_from_slice(b"MOBI");
+            raw[20..24].copy_from_slice(&mobi_len.to_be_bytes());
+            raw[28..32].copy_from_slice(&65001u32.to_be_bytes());
+            raw[128..132].copy_from_slice(&0x40u32.to_be_bytes());
+            raw.extend_from_slice(&exth);
+            let title_pos = raw.len() as u32;
+            let title = b"Book";
+            raw.extend_from_slice(title);
+            raw[84..88].copy_from_slice(&title_pos.to_be_bytes());
+            raw[88..92].copy_from_slice(&(title.len() as u32).to_be_bytes());
+            Header::parse(raw).unwrap()
+        };
+
+        let seed = &[
+            (104, b"9780140449136".as_slice()),
+            (113, b"B00MOBI123".as_slice()),
+            (504, b"B00MOBI123".as_slice()),
+        ];
+
+        // "isbn:" clears EXTH 104 but preserves EXTH 113 and 504.
+        let keep_asin = Header::parse(
+            build_header(seed)
+                .render(&Fields::from([("identifiers".into(), "isbn:".into())]))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(keep_asin.strings(104).is_empty());
+        assert_eq!(keep_asin.strings(113), vec!["B00MOBI123"]);
+        assert_eq!(keep_asin.strings(504), vec!["B00MOBI123"]);
+
+        // "{}" clears EXTH 104, 113, and 504.
+        let cleared = Header::parse(
+            build_header(seed)
+                .render(&Fields::from([("identifiers".into(), "{}".into())]))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(cleared.strings(104).is_empty());
+        assert!(cleared.strings(113).is_empty());
+        assert!(cleared.strings(504).is_empty());
     }
 }

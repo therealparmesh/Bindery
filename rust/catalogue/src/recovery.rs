@@ -201,7 +201,7 @@ fn add_columns(stage: &Path, books: &[Book], prefs: &Value, report: &mut Recover
 }
 fn is_format(path: &Path) -> Option<String> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    (metadata::is_format_name(&ext)
+    (metadata::valid_extension(&ext)
         && !matches!(
             ext.as_str(),
             "jpg" | "jpeg" | "gif" | "png" | "bmp" | "opf" | "swp" | "swo"
@@ -329,8 +329,7 @@ fn restore_book(
             path.extension()
                 .and_then(|x| x.to_str())
                 .filter(|ext| {
-                    ext.len() <= 32
-                        && metadata::is_format_name(ext)
+                    metadata::valid_extension(ext)
                         && path.file_name().is_some_and(|f| {
                             !f.eq_ignore_ascii_case("cover.jpg")
                                 && !f.eq_ignore_ascii_case("metadata.opf")
@@ -792,5 +791,44 @@ mod tests {
         crate::restore_book(&root, id).unwrap();
         let meta = crate::metadata(&root, id).unwrap();
         assert_eq!(meta["formats"], json!(["KFX-ZIP", "TXT"]));
+    }
+
+    #[test]
+    fn recovery_restore_skips_overlong_format_extensions() {
+        let ok_ext = "a".repeat(32);
+        let too_long = "a".repeat(33);
+        assert_eq!(
+            is_format(Path::new(&format!("book.{ok_ext}"))),
+            Some(ok_ext)
+        );
+        assert_eq!(is_format(Path::new(&format!("book.{too_long}"))), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &root,
+            &src,
+            &Import {
+                title: "Recovered".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let book_dir = root.join(
+            crate::metadata(&root, id).unwrap()["path"]
+                .as_str()
+                .unwrap(),
+        );
+        fs::write(book_dir.join(format!("extra.{too_long}")), b"long").unwrap();
+
+        let report = restore(&root).unwrap();
+        assert_eq!(report.books, 1);
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        let meta = crate::metadata(&root, id).unwrap();
+        assert_eq!(meta["formats"], json!(["TXT"]));
     }
 }

@@ -134,7 +134,8 @@ impl Entry {
                 .as_str()
                 .unwrap_or_default()
                 .chars()
-                .filter(|c| c.is_ascii_digit() || matches!(c, 'X' | '-'))
+                .filter(|c| c.is_ascii_digit() || matches!(c, 'x' | 'X' | '-'))
+                .map(|c| c.to_ascii_uppercase())
                 .collect(),
             "identifiers" => m["identifiers"]
                 .as_object()
@@ -154,6 +155,9 @@ impl Entry {
                 .filter(|v| *v != 0.)
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
+            "series_index" if m["series"].as_str().unwrap_or_default().trim().is_empty() => {
+                String::new()
+            }
             "timestamp" | "pubdate" => date(m[key].as_str().unwrap_or_default()),
             _ => scalar(&m[key]),
         }
@@ -837,5 +841,47 @@ mod tests {
                 && !xml.contains("&amp;apos;"),
             "apostrophe must not be double-escaped: {xml}"
         );
+    }
+
+    #[test]
+    fn entry_field_suppresses_series_index_without_series_and_preserves_lowercase_x_isbn() {
+        let without_series = Entry {
+            meta: serde_json::json!({
+                "id": 1,
+                "title": "Standalone",
+                "authors": ["Author"],
+                "series": "",
+                "series_index": 1.0,
+                "identifiers": { "isbn": "0-201-61622-x" },
+            }),
+            paths: vec![],
+            cover: None,
+        };
+        assert_eq!(without_series.field("series_index", "Lib"), "");
+        assert_eq!(without_series.field("isbn", "Lib"), "0-201-61622-X");
+
+        let mut bib = String::new();
+        bibtex_record(
+            &mut bib,
+            &without_series,
+            &["title".into(), "isbn".into(), "series_index".into()],
+            "Lib",
+        );
+        assert!(bib.contains("isbn = \"02-0161-622-X\""), "{bib}");
+        assert!(!bib.contains("volume ="), "{bib}");
+
+        let with_series = Entry {
+            meta: serde_json::json!({
+                "id": 2,
+                "title": "Sequel",
+                "series": "Saga",
+                "series_index": 2.5,
+                "identifiers": { "isbn": "020161622x" },
+            }),
+            paths: vec![],
+            cover: None,
+        };
+        assert_eq!(with_series.field("series_index", "Lib"), "2.5");
+        assert_eq!(with_series.field("isbn", "Lib"), "020161622X");
     }
 }

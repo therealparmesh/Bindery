@@ -126,6 +126,7 @@ mod native {
         Devices::DeviceAndDriverInstallation::*,
         Storage::FileSystem::*,
         System::{
+            Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode, THREAD_ERROR_MODE},
             IO::DeviceIoControl,
             Ioctl::{
                 GUID_DEVINTERFACE_DISK, IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER,
@@ -199,12 +200,33 @@ mod native {
             .collect()
     }
 
+    struct ThreadErrorModeGuard(Option<THREAD_ERROR_MODE>);
+
+    impl ThreadErrorModeGuard {
+        fn suppress_critical_errors() -> Self {
+            let mut prev = 0;
+            // SAFETY: &mut prev is valid for writing a THREAD_ERROR_MODE.
+            let ok = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut prev) };
+            Self((ok != 0).then_some(prev))
+        }
+    }
+
+    impl Drop for ThreadErrorModeGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0 {
+                // SAFETY: prev was returned by SetThreadErrorMode; lpoldmode may be null.
+                let _ = unsafe { SetThreadErrorMode(prev, null_mut()) };
+            }
+        }
+    }
+
     /// Check volume writability and readiness only for drives already matched
-    /// to a USB reader's disks (avoiding critical-error prompts on unrelated drives).
+    /// to a USB reader's disks, suppressing critical-error dialogs on unready/empty card LUNs.
     pub(super) fn is_writable_volume(path: &Path) -> bool {
         let Some(root) = wide(path.as_os_str()) else {
             return false;
         };
+        let _error_mode = ThreadErrorModeGuard::suppress_critical_errors();
         let mut flags = 0;
         // SAFETY: root is NUL-terminated UTF-16, optional buffers are null with length 0, and &mut flags is writable.
         let ok = unsafe {

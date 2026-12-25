@@ -625,7 +625,7 @@ pub(super) fn format_change(
         other => other,
     }
 }
-fn valid_extension(ext: &str) -> bool {
+pub(super) fn valid_extension(ext: &str) -> bool {
     ext.len() <= 32 && is_format_name(ext)
 }
 
@@ -1077,9 +1077,13 @@ pub fn restore_book(root: &Path, id: i64) -> Result<()> {
         }
         let Some((dest, snapshot)) = saved else {
             let dest = crate::recovery::restore_trash_entry(root, db, &old, id)?;
-            let trash_meta = next.join("metadata.json");
-            if trash_meta.is_file() {
-                let _ = fs::remove_file(&trash_meta);
+            for entry in fs::read_dir(next)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file()
+                    && entry.file_name().eq_ignore_ascii_case("metadata.json")
+                {
+                    fs::remove_file(entry.path())?;
+                }
             }
             return Ok(((), Some(old), dest));
         };
@@ -1585,5 +1589,44 @@ mod tests {
         assert!(!lib.search("isbn:true").matches(&lib.books[0]));
         assert!(!lib.search("identifiers:isbn:true").matches(&lib.books[0]));
         assert!(lib.search("identifiers:amazon:true").matches(&lib.books[0]));
+    }
+
+    #[test]
+    fn trash_fallback_restore_removes_mixed_case_metadata_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Restored".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        crate::remove(&root, id).unwrap();
+        {
+            let db = crate::connect(&root).unwrap();
+            db.execute("DELETE FROM rune_trash WHERE id=?", [id])
+                .unwrap();
+        }
+        let trash_dir = root.join(format!(".caltrash/b/{id}"));
+        std::fs::write(trash_dir.join("Metadata.JSON"), br#"{"title":"Restored"}"#).unwrap();
+
+        crate::restore_book(&root, id).unwrap();
+        let meta = crate::metadata(&root, id).unwrap();
+        let restored_dir = root.join(meta["path"].as_str().unwrap());
+        let has_meta_json = std::fs::read_dir(&restored_dir)
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .any(|e| e.file_name().eq_ignore_ascii_case("metadata.json"));
+        assert!(!has_meta_json);
+        let report = crate::check::library(&root).unwrap();
+        assert!(report.is_empty(), "{report:?}");
     }
 }

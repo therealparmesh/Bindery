@@ -1980,12 +1980,13 @@ pub(crate) fn edit(
     }
 
     let asin_update: Option<Option<String>> = if let Some(ids) = fields.get("identifiers") {
-        if ids.trim().is_empty() {
+        let pairs = crate::edit::split_identifier_pairs(ids)?;
+        if pairs.is_empty() {
             Some(None)
         } else {
             let mut found: Option<String> = None;
             let mut saw_asin_key = false;
-            for (kind, val) in crate::edit::split_identifier_pairs(ids)? {
+            for (kind, val) in pairs {
                 if !matches!(kind.as_str(), "mobi-asin" | "asin" | "amazon") {
                     continue;
                 }
@@ -2579,5 +2580,115 @@ mod tests {
         let non_canonical_root = sub.join("..");
         let sidecar_meta = on_reader(&drm_book, &non_canonical_root);
         assert_eq!(sidecar_meta.title, "Legacy Title");
+    }
+
+    #[test]
+    fn edit_identifiers_empty_json_clears_asin_while_empty_isbn_preserves_it() {
+        use super::{
+            ContainerLayout, ENTY_PREAMBLE, EditableContainer, EditableEntity, IonValue,
+            SYM_NULL_EID, YJ_MAX_SYMBOL_ID, decode_stream, edit, encode_stream, read, split_enty,
+            wrap_enty,
+        };
+        use std::collections::BTreeMap;
+
+        let ent_490 = encode_stream(&[IonValue::Struct(vec![(
+            491,
+            IonValue::List(vec![IonValue::Struct(vec![
+                (495, IonValue::String("kindle_title_metadata".into())),
+                (
+                    258,
+                    IonValue::List(vec![
+                        IonValue::Struct(vec![
+                            (492, IonValue::String("title".into())),
+                            (307, IonValue::String("KFX IDs".into())),
+                        ]),
+                        IonValue::Struct(vec![
+                            (492, IonValue::String("ASIN".into())),
+                            (307, IonValue::String("B00KFX1234".into())),
+                        ]),
+                        IonValue::Struct(vec![
+                            (492, IonValue::String("content_id".into())),
+                            (307, IonValue::String("B00KFX1234".into())),
+                        ]),
+                    ]),
+                ),
+            ])]),
+        )])]);
+        let bytes = EditableContainer {
+            version: 2,
+            doc_symbols: Vec::new(),
+            local_sym_base: YJ_MAX_SYMBOL_ID,
+            doc_symbols_modified: false,
+            layout: ContainerLayout::Ion {
+                info_val: IonValue::Struct(vec![
+                    (409, IonValue::String("KFXIDTEST".into())),
+                    (412, IonValue::Int(4096)),
+                    (411, IonValue::Int(0)),
+                ]),
+                doc_symbols_raw: None,
+                doc_symbols_val: None,
+                fcap_raw: None,
+                trailer: Vec::new(),
+            },
+            entities: vec![EditableEntity {
+                entity_id: SYM_NULL_EID,
+                type_id: 490,
+                raw: wrap_enty(&ENTY_PREAMBLE, &ent_490),
+            }],
+        }
+        .serialize()
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ids.kfx");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            read(&path)
+                .unwrap()
+                .identifiers
+                .get("mobi-asin")
+                .map(String::as_str),
+            Some("B00KFX1234")
+        );
+
+        // "isbn:" parses to 1 pair and preserves existing ASIN / content_id.
+        edit(
+            &path,
+            &BTreeMap::from([("identifiers".into(), "isbn:".into())]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            read(&path)
+                .unwrap()
+                .identifiers
+                .get("mobi-asin")
+                .map(String::as_str),
+            Some("B00KFX1234")
+        );
+
+        // "{}" parses to 0 pairs and clears both ASIN and content_id.
+        edit(
+            &path,
+            &BTreeMap::from([("identifiers".into(), "{}".into())]),
+            None,
+        )
+        .unwrap();
+        assert!(!read(&path).unwrap().identifiers.contains_key("mobi-asin"));
+        let parsed = EditableContainer::parse(&std::fs::read(&path).unwrap()).unwrap();
+        let ent = parsed.entities.iter().find(|e| e.type_id == 490).unwrap();
+        let (_, body) = split_enty(&ent.raw).unwrap();
+        let vals = decode_stream(body).unwrap();
+        let kvs = match vals[0].get_field(491) {
+            Some(IonValue::List(cats)) => match cats[0].get_field(258) {
+                Some(IonValue::List(kvs)) => kvs,
+                _ => panic!("missing kvs"),
+            },
+            _ => panic!("missing categories"),
+        };
+        assert!(!kvs.iter().any(|kv| matches!(
+            kv.get_field(492),
+            Some(IonValue::String(k)) if k == "ASIN" || k == "content_id"
+        )));
     }
 }

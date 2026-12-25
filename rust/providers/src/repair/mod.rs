@@ -3,15 +3,36 @@ mod apple;
 mod google;
 mod retailers;
 mod settings;
-use crate::http::{host_matches, public_web_url};
+use crate::http::{host_matches, is_verification_url, public_web_url};
 pub use crate::metadata::{normalize_isbn, usable_google_cover};
 use serde::Serialize;
 pub use settings::{google_key_configured, set_google_key};
 use std::{
     collections::{HashMap, VecDeque},
+    env, fs, io,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use url::Url;
+
+/// Open (without locking) an advisory lock file keyed by canonicalized `path`
+/// inside Bindery's user-private state `locks/` directory (falling back to temp).
+pub fn open_path_lock(prefix: &str, path: &Path) -> io::Result<fs::File> {
+    let canon = crate::state::canonicalize_for_lock(path);
+    let hash = crate::state::fnv1a64(canon.as_os_str().as_encoded_bytes());
+    let filename = format!("{prefix}-{hash:016x}.lock");
+    let open_in = |dir: PathBuf| -> io::Result<fs::File> {
+        fs::create_dir_all(&dir)?;
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join(&filename))
+    };
+    open_in(crate::state::bindery_state_dir().join("locks"))
+        .or_else(|_| open_in(env::temp_dir().join("bindery-locks")))
+}
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct Edition {
@@ -182,12 +203,7 @@ impl Batch {
                 .trim_end_matches('.')
                 .to_owned();
             let origin_host = first_host.get_or_insert_with(|| host.clone());
-            if ((host == "google.com" || host.ends_with(".google.com"))
-                && url.path().starts_with("/sorry/"))
-                || ((host.starts_with("amazon.") || host.contains(".amazon."))
-                    && url.path().starts_with("/ap/"))
-                || host == "consent.google.com"
-            {
+            if is_verification_url(&url, &host) {
                 self.paused.insert(host.clone(), 403);
                 if origin_host != &host {
                     self.paused.insert(origin_host.clone(), 403);
@@ -237,9 +253,11 @@ impl Batch {
                 continue;
             }
             if !(200..300).contains(&code) {
+                let is_bn =
+                    |h: &str| host_matches(h, "barnesandnoble.com") || host_matches(h, "bn.com");
                 let pause = code == 429
                     || (host == "www.googleapis.com" && matches!(code, 401 | 403))
-                    || (host_matches(&host, "barnesandnoble.com") && code == 403)
+                    || (is_bn(&host) && code == 403)
                     || ((host == "itunes.apple.com" || host_matches(&host, "books.apple.com"))
                         && matches!(code, 403 | 503))
                     || (code == 503 && res.headers().contains_key("retry-after"));
@@ -247,8 +265,9 @@ impl Batch {
                     self.paused.insert(host.clone(), code);
                     let same_store = (host_matches(origin_host, "books.apple.com")
                         && host_matches(&host, "books.apple.com"))
-                        || (host_matches(origin_host, "barnesandnoble.com")
-                            && host_matches(&host, "barnesandnoble.com"))
+                        || (is_bn(origin_host) && is_bn(&host))
+                        || (host_matches(origin_host, "google.com")
+                            && host_matches(&host, "google.com"))
                         || ((origin_host.starts_with("amazon.")
                             || origin_host.contains(".amazon."))
                             && (host.starts_with("amazon.") || host.contains(".amazon.")));

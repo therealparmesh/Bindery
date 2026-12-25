@@ -38,18 +38,7 @@ fn normalize_edelweiss_date(raw: &str) -> Option<String> {
         return Some(format!("{y:04}-{m:02}"));
     }
     // Normalize dotted month abbreviations (e.g., "Mar. 5, 2024", "Sept. 5, 2024").
-    let cleaned = trimmed
-        .split_whitespace()
-        .map(|tok| {
-            let no_dot = tok.trim_end_matches('.');
-            if no_dot.eq_ignore_ascii_case("sept") {
-                "Sep"
-            } else {
-                no_dot
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    let cleaned = crate::clean_date_tokens(trimmed);
     for fmt in [
         "%Y-%m-%d",
         "%Y/%m/%d",
@@ -65,7 +54,7 @@ fn normalize_edelweiss_date(raw: &str) -> Option<String> {
         "%e %b, %Y",
     ] {
         if let Ok(d) = NaiveDate::parse_from_str(&cleaned, fmt)
-            && d.year() >= 1000
+            && (1000..=9999).contains(&d.year())
         {
             return Some(d.format("%Y-%m-%d").to_string());
         }
@@ -79,7 +68,7 @@ fn normalize_edelweiss_date(raw: &str) -> Option<String> {
     let with_day = format!("1 {cleaned}");
     for fmt in ["%e %B %Y", "%e %b %Y"] {
         if let Ok(d) = NaiveDate::parse_from_str(&with_day, fmt)
-            && d.year() >= 1000
+            && (1000..=9999).contains(&d.year())
         {
             return Some(format!("{:04}-{:02}", d.year(), d.month()));
         }

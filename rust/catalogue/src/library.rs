@@ -4,7 +4,7 @@ use rusqlite::OptionalExtension;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct Format {
@@ -27,14 +27,8 @@ pub struct Book {
 
 impl Book {
     pub fn cover(&self, root: &Path) -> Option<PathBuf> {
-        if !self
-            .directory
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-        {
-            return None;
-        }
-        let path = crate::journal::path_inside(root, &self.directory.join("cover.jpg")).ok()?;
+        let dir = crate::journal::path_inside(root, &self.directory).ok()?;
+        let path = crate::journal::path_inside(&dir, Path::new("cover.jpg")).ok()?;
         path.is_file().then_some(path)
     }
 
@@ -409,7 +403,7 @@ impl Library {
             ("pages".into(),"SELECT book,cast(pages as text) FROM books_pages_link WHERE pages > 0".into()),
             ("publisher".to_string(),"SELECT l.book,p.name FROM books_publishers_link l JOIN publishers p ON l.publisher=p.id".to_string()),
             ("languages".into(),"SELECT l.book,p.lang_code FROM books_languages_link l JOIN languages p ON l.lang_code=p.id ORDER BY l.item_order".into()),
-            ("identifiers".into(),"SELECT book,type || ':' || val FROM identifiers".into()),
+            ("identifiers".into(),"SELECT book,lower(type) || ':' || val FROM identifiers".into()),
             ("isbn".into(),"SELECT book,val FROM identifiers WHERE type='isbn'".into()),
             ("rating".into(),"SELECT l.book,cast(r.rating/2.0 AS TEXT) FROM books_ratings_link l JOIN ratings r ON l.rating=r.id".into()),
             ("comments".into(),"SELECT book,text FROM comments".into()),
@@ -429,7 +423,11 @@ impl Library {
         {
             extra.push((
                 "annotations".into(),
-                "SELECT book, searchable_text FROM annotations WHERE searchable_text <> '' AND LOWER(annot_type) IN ('highlight', 'bookmark', 'note', 'underline') AND CASE WHEN json_valid(annot_data) THEN COALESCE(json_extract(annot_data, '$.removed'), 0) ELSE 0 END = 0".into(),
+                format!(
+                    "SELECT book, searchable_text FROM annotations WHERE searchable_text <> '' AND {} AND {}",
+                    crate::annotations::STANDARD_ANNOT_TYPES_SQL,
+                    crate::annotations::ACTIVE_ANNOT_SQL
+                ),
             ));
         }
         let columns = crate::custom::columns(&tx)?;
@@ -502,5 +500,79 @@ impl Library {
             custom_columns,
             search_fields,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn book_cover_rejects_empty_and_escaping_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        let book_dir = root.join("Author").join("Title (1)");
+        fs::create_dir_all(&book_dir).unwrap();
+        fs::write(root.join("cover.jpg"), b"root-cover").unwrap();
+        fs::write(book_dir.join("cover.jpg"), b"book-cover").unwrap();
+
+        let make = |directory: PathBuf| Book {
+            id: 1,
+            title: "Title".into(),
+            authors: vec!["Author".into()],
+            tags: Vec::new(),
+            series: None,
+            modified: String::new(),
+            formats: Vec::new(),
+            directory,
+            extra: BTreeMap::new(),
+        };
+
+        assert!(make(PathBuf::new()).cover(&root).is_none());
+        assert!(make(PathBuf::from("../Lib")).cover(&root).is_none());
+        assert_eq!(
+            make(PathBuf::from("Author/Title (1)")).cover(&root),
+            Some(book_dir.join("cover.jpg"))
+        );
+    }
+
+    #[test]
+    fn library_open_lowercases_mixed_case_identifier_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Book".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        {
+            let db = crate::connect(&root).unwrap();
+            db.execute(
+                "INSERT INTO identifiers(book, type, val) VALUES (?1, 'DOI', '10.1234/abc'), (?1, 'ISBN', '9780140449136')",
+                [id],
+            )
+            .unwrap();
+        }
+
+        let lib = Library::open(&root).unwrap();
+        let ids = lib.books[0]
+            .extra
+            .get("identifiers")
+            .expect("identifiers should be populated");
+        assert!(ids.iter().any(|v| v == "doi:10.1234/abc"), "{ids:?}");
+        assert!(ids.iter().any(|v| v == "isbn:9780140449136"), "{ids:?}");
+        assert!(
+            !ids.iter()
+                .any(|v| v.starts_with("DOI:") || v.starts_with("ISBN:"))
+        );
     }
 }

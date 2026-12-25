@@ -957,4 +957,19 @@ fn lookup_diff_uses_live_series_index_dedups_tags_and_trims_rating() {
         changes.fields.get("rating").map(String::as_str),
         Some("4.5")
     );
+
+    // Default cover save filename matches the active draft's image extension.
+    assert_eq!(
+        cover_art::default_cover_save_name(Some(Path::new("/tmp/draft.png"))),
+        "cover.png"
+    );
+    assert_eq!(
+        cover_art::default_cover_save_name(Some(Path::new("/tmp/art.WEBP"))),
+        "cover.webp"
+    );
+    assert_eq!(cover_art::default_cover_save_name(None), "cover.jpg");
+    assert_eq!(
+        cover_art::default_cover_save_name(Some(Path::new("/tmp/noext"))),
+        "cover.jpg"
+    );
 }

@@ -7,7 +7,7 @@ use roxmltree::Document;
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
-    io::{Read, Write},
+    io::Write,
     path::Path,
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
@@ -23,12 +23,15 @@ const THUMB: &str = "metadata/thumbnail";
 type Changes = BTreeMap<String, Vec<u8>>;
 type Result<T> = std::result::Result<T, String>;
 
+fn is_rel_kind(rel_type: &str, kind: &str) -> bool {
+    rel_type.ends_with(&format!("/{kind}"))
+        || (kind == APP && rel_type.ends_with("/extendedProperties"))
+}
+
 fn part(rels: &str, kind: &str) -> Result<Option<String>> {
     let d = parse_xml_dtd(rels).map_err(|e| e.to_string())?;
     for r in d.root_element().children().filter(|r| r.is_element()) {
-        if r.attribute("Type")
-            .is_some_and(|s| s.ends_with(&format!("/{kind}")))
-        {
+        if r.attribute("Type").is_some_and(|s| is_rel_kind(s, kind)) {
             if r.attribute("TargetMode") == Some("External") {
                 return Err("External document property part".into());
             }
@@ -81,11 +84,10 @@ fn children(
 }
 fn relationship(rels: &mut String, kind: &str, target: Option<&str>) -> Result<()> {
     let old = parse_xml_dtd(rels).map_err(|e| e.to_string())?;
-    let suffix = format!("/{kind}");
     let current = old
         .root_element()
         .children()
-        .find(|r| r.attribute("Type").is_some_and(|v| v.ends_with(&suffix)));
+        .find(|r| r.attribute("Type").is_some_and(|v| is_rel_kind(v, kind)));
     let id = current
         .and_then(|r| r.attribute("Id"))
         .map(str::to_owned)
@@ -119,7 +121,7 @@ fn relationship(rels: &mut String, kind: &str, target: Option<&str>) -> Result<(
     *rels = children_in_doc(
         rels,
         &old,
-        |r| r.attribute("Type").is_some_and(|v| v.ends_with(&suffix)),
+        |r| r.attribute("Type").is_some_and(|v| is_rel_kind(v, kind)),
         &add,
     )?;
     Ok(())
@@ -278,17 +280,10 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
             .map(node_text)
             .filter(|s| !s.is_empty());
     }
-    if let Some(t) = part(&rels, THUMB)?
-        && let Ok(file) = z.by_name(&t)
-        && file.size() <= 32 << 20
-    {
-        let mut b = vec![];
-        file.take((32 << 20) + 1)
-            .read_to_end(&mut b)
-            .map_err(|e| e.to_string())?;
-        if b.len() <= 32 << 20 && image::guess_format(&b).is_ok() {
-            m.cover = Some(b);
-        }
+    if let Some(t) = part(&rels, THUMB)? {
+        m.cover = metadata::entry(&mut z, &t, 32 << 20)
+            .ok()
+            .filter(|b| image::guess_format(b).is_ok());
     }
     if m.cover.is_none() {
         let mut media: Vec<String> = (0..z.len())
@@ -306,18 +301,11 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
             let b_cov = !b.to_ascii_lowercase().contains("cover");
             a_cov.cmp(&b_cov).then_with(|| a.cmp(b))
         });
-        for name in media {
-            if let Ok(file) = z.by_name(&name) {
-                let mut b = Vec::new();
-                if file.take((32 << 20) + 1).read_to_end(&mut b).is_ok()
-                    && b.len() <= 32 << 20
-                    && image::guess_format(&b).is_ok()
-                {
-                    m.cover = Some(b);
-                    break;
-                }
-            }
-        }
+        m.cover = media.into_iter().find_map(|name| {
+            metadata::entry(&mut z, &name, 32 << 20)
+                .ok()
+                .filter(|b| image::guess_format(b).is_ok())
+        });
     }
     Ok(m)
 }
@@ -594,5 +582,69 @@ mod tests {
             .collect();
         assert_eq!(companies.len(), 1);
         assert_eq!(companies[0].tag_name().namespace(), Some(EP));
+    }
+
+    #[test]
+    fn strict_ooxml_extended_properties_relationship_is_read_and_preserved_without_duplication() {
+        const STRICT_REL: &str =
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/extendedProperties";
+        const STRICT_EP: &str = "http://purl.oclc.org/ooxml/officeDocument/extendedProperties";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("strict-rel.docx");
+        let file = File::create(&path).unwrap();
+        let mut z = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        z.start_file(RELS, opts).unwrap();
+        z.write_all(
+            format!(
+                r#"<Relationships xmlns="{PR}"><Relationship Id="rIdStrictApp" Type="{STRICT_REL}" Target="docProps/strict-app.xml"/></Relationships>"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        z.start_file(TYPES, opts).unwrap();
+        z.write_all(
+            br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
+        )
+        .unwrap();
+        z.start_file("docProps/strict-app.xml", opts).unwrap();
+        z.write_all(
+            format!(
+                r#"<Properties xmlns="{STRICT_EP}"><Company>Original Strict Pub</Company></Properties>"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        z.finish().unwrap();
+
+        assert_eq!(
+            read(&path).unwrap().publisher.as_deref(),
+            Some("Original Strict Pub")
+        );
+
+        edit(
+            &path,
+            &BTreeMap::from([("publisher".into(), "Updated Strict Pub".into())]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            read(&path).unwrap().publisher.as_deref(),
+            Some("Updated Strict Pub")
+        );
+
+        let mut z = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let rels_xml = metadata::xml(&mut z, RELS).unwrap();
+        let rels_doc = parse_xml_dtd(&rels_xml).unwrap();
+        let rels: Vec<_> = rels_doc
+            .root_element()
+            .children()
+            .filter(|n| n.is_element())
+            .collect();
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0].attribute("Id"), Some("rIdStrictApp"));
+        assert_eq!(rels[0].attribute("Type"), Some(STRICT_REL));
+        assert_eq!(rels[0].attribute("Target"), Some("docProps/strict-app.xml"));
+        assert!(z.index_for_name("docProps/app.xml").is_none());
     }
 }

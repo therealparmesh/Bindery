@@ -1,6 +1,4 @@
-use crate::{
-    BulkPanel, Library, PAGE_SIZE, Sort, State, actions, parse_cli_args, parse_library_arg, ui,
-};
+use crate::{BulkPanel, Library, PAGE_SIZE, Sort, State, actions, parse_cli_args, ui};
 use rune::TextEdit;
 use std::{collections::BTreeMap, ffi::OsString, fs, path::PathBuf};
 
@@ -69,24 +67,18 @@ fn make_library(count: usize) -> (tempfile::TempDir, PathBuf) {
 }
 
 #[test]
-fn parse_library_arg_extracts_path_across_flag_positions() {
-    let parse = |xs: &[&str]| parse_library_arg(xs.iter().map(OsString::from));
-    assert_eq!(
-        parse(&["--library", "/tmp/lib"]),
-        Some(OsString::from("/tmp/lib"))
-    );
-    assert_eq!(
-        parse(&["--other", "x", "--library", "/tmp/a", "--tail"]),
-        Some(OsString::from("/tmp/a"))
-    );
-    assert_eq!(parse(&["--library"]), None);
-    assert_eq!(parse(&["--script", "a.txt"]), None);
-}
-
-#[test]
 fn parse_cli_args_collects_positional_files_and_queues_existing_startup_imports() {
     let parse = |xs: &[&str]| parse_cli_args(xs.iter().map(OsString::from));
 
+    assert_eq!(parse(&["--library"]), (None, vec![]));
+    assert_eq!(
+        parse(&["--script", "a.txt"]),
+        (None, vec![PathBuf::from("a.txt")])
+    );
+    assert_eq!(
+        parse(&["--other", "x", "--library", "/tmp/a", "--tail"]),
+        (Some(OsString::from("/tmp/a")), vec![PathBuf::from("x")])
+    );
     assert_eq!(
         parse(&[
             "--library",
@@ -107,6 +99,17 @@ fn parse_cli_args_collects_positional_files_and_queues_existing_startup_imports(
             vec![PathBuf::from("only.epub")]
         )
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let raw_path = std::ffi::OsStr::from_bytes(b"/tmp/lib-\xff").to_os_string();
+        let mut eq_arg = OsString::from("--library=");
+        eq_arg.push(&raw_path);
+        assert_eq!(
+            parse_cli_args([eq_arg, OsString::from("book.epub")].into_iter()),
+            (Some(raw_path), vec![PathBuf::from("book.epub")])
+        );
+    }
     // `--` ends option parsing so dashed filenames and `--library` are treated as positional paths.
     assert_eq!(
         parse(&["--library", "/tmp/lib", "--", "--dashed.epub", "--library"]),
@@ -8164,4 +8167,172 @@ fn audit_ui_dup_merge_saved_searches_escape_and_toolbar_padding() {
         "top_bar_toolbar trailing control should end 20pt from right edge when insets == 0, got {:?}",
         close_rect
     );
+}
+
+#[test]
+fn pass2_ui_audit_regressions() {
+    let (dir, lib_path) = make_library(2);
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "read",
+        "Read",
+        "bool",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "score",
+        "Score",
+        "rating",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "half",
+        "Half",
+        "rating",
+        false,
+        serde_json::json!({"allow_half_stars": true}),
+    )
+    .unwrap();
+
+    let lib = Library::open(&lib_path).unwrap();
+    let id1 = lib.books[0].id;
+    let id2 = lib.books[1].id;
+    let djvu = dir.path().join("scan.djvu");
+    fs::write(&djvu, b"AT&TFORM").unwrap();
+    bindery_catalogue::attach_format(&lib_path, id1, &djvu, true).unwrap();
+    bindery_catalogue::edit(
+        &lib_path,
+        id1,
+        &BTreeMap::from([
+            ("title".into(), "Zulu".into()),
+            ("title_sort".into(), "   ".into()),
+            ("#read".into(), "true".into()),
+            ("#score".into(), "7".into()),
+            ("#half".into(), "7".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+    bindery_catalogue::edit(
+        &lib_path,
+        id2,
+        &BTreeMap::from([
+            ("title".into(), "Alpha".into()),
+            ("#read".into(), "false".into()),
+            ("#score".into(), "4".into()),
+            ("#half".into(), "6".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 900.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+
+    // 1. Sort::Title ignores whitespace-only title_sort and falls back to title ("Alpha" before "Zulu").
+    rt.state.set_sort(Sort::Title, false);
+    let ordered: Vec<i64> = rt
+        .state
+        .matches
+        .iter()
+        .map(|&i| rt.state.library.as_ref().unwrap().books[i].id)
+        .collect();
+    assert_eq!(ordered, vec![id2, id1]);
+
+    // 2. Switching detail-formats to a non-convertible format clears conversion_visible & focus guard.
+    rt.state.select(Some(id1));
+    let djvu_idx = rt
+        .state
+        .book()
+        .unwrap()
+        .formats
+        .iter()
+        .position(|f| f.name.eq_ignore_ascii_case("DJVU"))
+        .expect("djvu format");
+    rt.state.format = 1 - djvu_idx;
+    rt.state.conversion_visible = true;
+    rt.state.set_input_focus("convert-target", true);
+    click(
+        &mut rt,
+        &format!("detail-formats/segments/#0/segment{djvu_idx}"),
+    );
+    assert!(!rt.state.conversion_visible);
+    assert!(!rt.state.has_focused_library_input());
+
+    // 3. Tag Browser odd custom rating works when allow_half_stars is false (include & exclude)
+    //    and retains half-star precision when allow_half_stars is true.
+    rt.state.toggle_tag_filter("#score", "7");
+    assert_eq!(rt.state.matches.len(), 1);
+    assert_eq!(
+        rt.state.library.as_ref().unwrap().books[rt.state.matches[0]].id,
+        id1
+    );
+    rt.state.toggle_tag_filter("#score", "7"); // exclude
+    assert_eq!(rt.state.matches.len(), 1);
+    assert_eq!(
+        rt.state.library.as_ref().unwrap().books[rt.state.matches[0]].id,
+        id2
+    );
+    rt.state.tag_filters.clear();
+    rt.state.toggle_tag_filter("#half", "7");
+    assert_eq!(rt.state.matches.len(), 1);
+    assert_eq!(
+        rt.state.library.as_ref().unwrap().books[rt.state.matches[0]].id,
+        id1
+    );
+    rt.state.tag_filters.clear();
+    rt.state.filter();
+
+    // 4. Tag Browser filter matches displayed labels (e.g. "yes" matches custom bool "1" -> "Yes").
+    rt.state.tag_browser_open = true;
+    rt.state.tag_browser_filter = TextEdit::new("yes");
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("tb-sec-#read").is_some());
+    assert!(rt.find("tb-item-#read-0").is_some());
+    assert!(rt.find("tb-item-#read-1").is_none());
+    rt.state.tag_browser_filter = TextEdit::new("");
+
+    // 5. Same-library reload clears stale format_change and confirming_removal prompts.
+    rt.state.select(Some(id1));
+    rt.state.format_change = Some(crate::attachments::FormatChange::Remove {
+        root: lib_path.clone(),
+        id: id1,
+        fmt: "TXT".into(),
+    });
+    rt.state.confirming_removal = true;
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    assert_eq!(rt.state.selected, Some(id1));
+    assert!(rt.state.format_change.is_none());
+    assert!(!rt.state.confirming_removal);
+
+    // 6. Picker-opening File menu items keep a clean Metadata Editor open until a dialog completes.
+    rt.state.edit();
+    assert!(rt.state.editor.is_some());
+    for cmd in [
+        "menu-open-library",
+        "menu-create-library",
+        "menu-add-books",
+        "menu-add-folder",
+    ] {
+        rt.update(|s, tx| assert!(crate::trigger_native_menu(s, cmd, tx)));
+        assert!(
+            rt.state.editor.is_some(),
+            "{cmd} must not close a clean metadata editor before the picker completes"
+        );
+    }
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-refresh", tx)));
+    assert!(rt.state.editor.is_none());
+    drain_job(&mut rt.state);
 }

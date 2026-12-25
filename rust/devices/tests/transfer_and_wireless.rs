@@ -32,6 +32,101 @@ fn add_txt_book(
     id
 }
 
+struct MockXteinkServer {
+    addr: std::net::SocketAddr,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockXteinkServer {
+    fn spawn(
+        handler: impl Fn(&str, &str, &[u8]) -> (&'static str, Vec<u8>) + Send + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_stop = stop.clone();
+        listener.set_nonblocking(true).unwrap();
+        let handle = thread::spawn(move || {
+            while !server_stop.load(std::sync::atomic::Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let parts: Vec<&str> = request_line.split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line == "\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut body).unwrap();
+                }
+                let (status, payload) = handler(parts[0], parts[1], &body);
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload);
+                let _ = stream.flush();
+            }
+        });
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+impl Drop for MockXteinkServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn parse_multipart_upload(body: &[u8]) -> (String, Vec<u8>) {
+    let text = String::from_utf8_lossy(body);
+    let fname_start = text.find("filename=\"").unwrap() + 10;
+    let fname_end = text[fname_start..].find('"').unwrap() + fname_start;
+    let remote_path = text[fname_start..fname_end].to_owned();
+    let data_start = text.find("\r\n\r\n").unwrap() + 4;
+    let data_end = text.rfind("\r\n--").unwrap();
+    (remote_path, body[data_start..data_end].to_vec())
+}
+
+fn decode_xteink_path(raw: &str) -> String {
+    percent_encoding::percent_decode_str(raw)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
 #[test]
 fn driveinfo_and_metadata_calibre_schema_and_device_book_ids() {
     let dir = tempfile::tempdir().unwrap();
@@ -815,104 +910,40 @@ fn xteink_supports_txt_and_replaces_modified_file_cleanly() {
     );
 
     // Mock XTEINK X4 HTTP server
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let addr = listener.local_addr().unwrap();
     let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
     let server_files = files.clone();
-    let server_stop = stop.clone();
-    listener.set_nonblocking(true).unwrap();
-    let handle = thread::spawn(move || {
-        while !server_stop.load(std::sync::atomic::Ordering::Acquire) {
-            let Ok((mut stream, _)) = listener.accept() else {
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            };
-            stream.set_nonblocking(false).unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut request_line = String::new();
-            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-                continue;
+    let server = MockXteinkServer::spawn(move |method, target, body| {
+        if method == "GET" && target == "/status" {
+            (
+                "200 OK",
+                br#"{"type":"x4","isOk":true,"id":"MOCK-X4-01"}"#.to_vec(),
+            )
+        } else if method == "GET" && target.starts_with("/list") {
+            let list: Vec<Value> = server_files
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(name, data)| {
+                    json!({"name": name.trim_start_matches('/'), "type": "file", "size": data.len()})
+                })
+                .collect();
+            ("200 OK", serde_json::to_vec(&list).unwrap())
+        } else if method == "POST" && target == "/edit" {
+            let (remote_path, payload) = parse_multipart_upload(body);
+            server_files.lock().unwrap().insert(remote_path, payload);
+            ("200 OK", b"OK".to_vec())
+        } else if method == "DELETE" && target.starts_with("/edit?path=") {
+            let decoded = decode_xteink_path(target.strip_prefix("/edit?path=").unwrap());
+            server_files.lock().unwrap().remove(&decoded);
+            ("200 OK", b"OK".to_vec())
+        } else if method == "GET" {
+            let decoded = decode_xteink_path(target);
+            match server_files.lock().unwrap().get(&decoded).cloned() {
+                Some(data) => ("200 OK", data),
+                None => ("404 Not Found", Vec::new()),
             }
-            let parts: Vec<&str> = request_line.split_whitespace().collect();
-            if parts.len() < 2 {
-                continue;
-            }
-            let method = parts[0];
-            let target = parts[1];
-            let mut content_len = 0usize;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" || line == "\n" || line.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = line.split_once(':')
-                    && k.trim().eq_ignore_ascii_case("content-length")
-                {
-                    content_len = v.trim().parse().unwrap_or(0);
-                }
-            }
-            let mut body = vec![0u8; content_len];
-            if content_len > 0 {
-                reader.read_exact(&mut body).unwrap();
-            }
-
-            let respond = |s: &mut TcpStream, status: &str, payload: &[u8]| {
-                let header = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    payload.len()
-                );
-                let _ = s.write_all(header.as_bytes());
-                let _ = s.write_all(payload);
-                let _ = s.flush();
-            };
-
-            if method == "GET" && target == "/status" {
-                let body = br#"{"type":"x4","isOk":true,"id":"MOCK-X4-01"}"#;
-                respond(&mut stream, "200 OK", body);
-            } else if method == "GET" && target.starts_with("/list") {
-                let list: Vec<Value> = server_files
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|(name, data)| {
-                        json!({"name": name.trim_start_matches('/'), "type": "file", "size": data.len()})
-                    })
-                    .collect();
-                let payload = serde_json::to_vec(&list).unwrap();
-                respond(&mut stream, "200 OK", &payload);
-            } else if method == "POST" && target == "/edit" {
-                // Parse filename="..." and payload between \r\n\r\n and \r\n--
-                let text = String::from_utf8_lossy(&body);
-                let fname_start = text.find("filename=\"").unwrap() + 10;
-                let fname_end = text[fname_start..].find('"').unwrap() + fname_start;
-                let remote_path = text[fname_start..fname_end].to_owned();
-                let data_start = text.find("\r\n\r\n").unwrap() + 4;
-                let data_end = text.rfind("\r\n--").unwrap();
-                server_files
-                    .lock()
-                    .unwrap()
-                    .insert(remote_path, body[data_start..data_end].to_vec());
-                respond(&mut stream, "200 OK", b"OK");
-            } else if method == "DELETE" && target.starts_with("/edit?path=") {
-                let raw = target.strip_prefix("/edit?path=").unwrap();
-                let decoded = percent_encoding::percent_decode_str(raw)
-                    .decode_utf8_lossy()
-                    .into_owned();
-                server_files.lock().unwrap().remove(&decoded);
-                respond(&mut stream, "200 OK", b"OK");
-            } else if method == "GET" {
-                let decoded = percent_encoding::percent_decode_str(target)
-                    .decode_utf8_lossy()
-                    .into_owned();
-                if let Some(data) = server_files.lock().unwrap().get(&decoded).cloned() {
-                    respond(&mut stream, "200 OK", &data);
-                } else {
-                    respond(&mut stream, "404 Not Found", b"");
-                }
-            }
+        } else {
+            ("404 Not Found", Vec::new())
         }
     });
 
@@ -925,7 +956,7 @@ fn xteink_supports_txt_and_replaces_modified_file_cleanly() {
     f.insert("authors".into(), "Jane".into());
     let id = add_txt_book(&lib, dir.path(), "notes.txt", "Version 1", f);
 
-    let session = xteink::Session::open(&format!("http://{addr}")).unwrap();
+    let session = xteink::Session::open(&server.url()).unwrap();
     let formats = xteink::send_formats();
     assert_eq!(formats, ["epub", "txt"]);
     let book1 = TransferBook::from_library(&lib, id, &formats).unwrap();
@@ -996,9 +1027,6 @@ fn xteink_supports_txt_and_replaces_modified_file_cleanly() {
     fs::write(&settings, "{").unwrap();
     assert!(prefs.save().is_err());
     assert_eq!(fs::read(&settings).unwrap(), b"{");
-
-    stop.store(true, std::sync::atomic::Ordering::Release);
-    handle.join().unwrap();
 }
 
 #[test]
@@ -1188,117 +1216,52 @@ fn xteink_preserves_existing_file_on_upload_failure_skips_malformed_list_and_nul
         return;
     }
 
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let addr = listener.local_addr().unwrap();
     let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::from([(
         "/Untitled Note.txt".to_owned(),
         b"ORIGINAL SAFE CONTENT".to_vec(),
     )])));
     let fail_post = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
     let server_files = files.clone();
     let server_fail = fail_post.clone();
-    let server_stop = stop.clone();
-    listener.set_nonblocking(true).unwrap();
-    let handle = thread::spawn(move || {
-        while !server_stop.load(std::sync::atomic::Ordering::Acquire) {
-            let Ok((mut stream, _)) = listener.accept() else {
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            };
-            stream.set_nonblocking(false).unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut request_line = String::new();
-            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-                continue;
+    let server = MockXteinkServer::spawn(move |method, target, body| {
+        if method == "GET" && target == "/status" {
+            (
+                "200 OK",
+                br#"{"type":"x4","isOk":true,"id":"MOCK-X4-SAFE"}"#.to_vec(),
+            )
+        } else if method == "GET" && target.starts_with("/list") {
+            let mut list: Vec<Value> = vec![
+                json!({"name": "../escape", "type": "file", "size": 10}),
+                json!({"name": "weird", "type": "symlink", "size": 0}),
+                json!({"type": "file"}),
+            ];
+            for (name, data) in server_files.lock().unwrap().iter() {
+                list.push(json!({"name": name.trim_start_matches('/'), "type": "file", "size": data.len()}));
             }
-            let parts: Vec<&str> = request_line.split_whitespace().collect();
-            if parts.len() < 2 {
-                continue;
+            ("200 OK", serde_json::to_vec(&list).unwrap())
+        } else if method == "POST" && target == "/edit" {
+            if server_fail.load(std::sync::atomic::Ordering::Acquire) {
+                return ("500 Internal Server Error", b"fail".to_vec());
             }
-            let method = parts[0];
-            let target = parts[1];
-            let mut content_len = 0usize;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" || line == "\n" || line.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = line.split_once(':')
-                    && k.trim().eq_ignore_ascii_case("content-length")
-                {
-                    content_len = v.trim().parse().unwrap_or(0);
-                }
+            let (remote_path, payload) = parse_multipart_upload(body);
+            server_files.lock().unwrap().insert(remote_path, payload);
+            ("200 OK", b"OK".to_vec())
+        } else if method == "DELETE" && target.starts_with("/edit?path=") {
+            let decoded = decode_xteink_path(target.strip_prefix("/edit?path=").unwrap());
+            server_files.lock().unwrap().remove(&decoded);
+            ("200 OK", b"OK".to_vec())
+        } else if method == "GET" {
+            let decoded = decode_xteink_path(target);
+            match server_files.lock().unwrap().get(&decoded).cloned() {
+                Some(data) => ("200 OK", data),
+                None => ("404 Not Found", Vec::new()),
             }
-            let mut body = vec![0u8; content_len];
-            if content_len > 0 {
-                reader.read_exact(&mut body).unwrap();
-            }
-            let respond = |s: &mut TcpStream, status: &str, payload: &[u8]| {
-                let header = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    payload.len()
-                );
-                let _ = s.write_all(header.as_bytes());
-                let _ = s.write_all(payload);
-                let _ = s.flush();
-            };
-            if method == "GET" && target == "/status" {
-                respond(
-                    &mut stream,
-                    "200 OK",
-                    br#"{"type":"x4","isOk":true,"id":"MOCK-X4-SAFE"}"#,
-                );
-            } else if method == "GET" && target.starts_with("/list") {
-                let mut list: Vec<Value> = vec![
-                    json!({"name": "../escape", "type": "file", "size": 10}),
-                    json!({"name": "weird", "type": "symlink", "size": 0}),
-                    json!({"type": "file"}),
-                ];
-                for (name, data) in server_files.lock().unwrap().iter() {
-                    list.push(json!({"name": name.trim_start_matches('/'), "type": "file", "size": data.len()}));
-                }
-                let payload = serde_json::to_vec(&list).unwrap();
-                respond(&mut stream, "200 OK", &payload);
-            } else if method == "POST" && target == "/edit" {
-                if server_fail.load(std::sync::atomic::Ordering::Acquire) {
-                    respond(&mut stream, "500 Internal Server Error", b"fail");
-                    continue;
-                }
-                let text = String::from_utf8_lossy(&body);
-                let fname_start = text.find("filename=\"").unwrap() + 10;
-                let fname_end = text[fname_start..].find('"').unwrap() + fname_start;
-                let remote_path = text[fname_start..fname_end].to_owned();
-                let data_start = text.find("\r\n\r\n").unwrap() + 4;
-                let data_end = text.rfind("\r\n--").unwrap();
-                server_files
-                    .lock()
-                    .unwrap()
-                    .insert(remote_path, body[data_start..data_end].to_vec());
-                respond(&mut stream, "200 OK", b"OK");
-            } else if method == "DELETE" && target.starts_with("/edit?path=") {
-                let raw = target.strip_prefix("/edit?path=").unwrap();
-                let decoded = percent_encoding::percent_decode_str(raw)
-                    .decode_utf8_lossy()
-                    .into_owned();
-                server_files.lock().unwrap().remove(&decoded);
-                respond(&mut stream, "200 OK", b"OK");
-            } else if method == "GET" {
-                let decoded = percent_encoding::percent_decode_str(target)
-                    .decode_utf8_lossy()
-                    .into_owned();
-                if let Some(data) = server_files.lock().unwrap().get(&decoded).cloned() {
-                    respond(&mut stream, "200 OK", &data);
-                } else {
-                    respond(&mut stream, "404 Not Found", b"");
-                }
-            }
+        } else {
+            ("404 Not Found", Vec::new())
         }
     });
 
-    let session = xteink::Session::open(&format!("http://{addr}")).unwrap();
+    let session = xteink::Session::open(&server.url()).unwrap();
     let listed = session.books().unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].path, "/Untitled Note.txt");
@@ -1343,9 +1306,6 @@ fn xteink_preserves_existing_file_on_upload_failure_skips_malformed_list_and_nul
         files.lock().unwrap().get("/Untitled Note.txt").unwrap(),
         b"NEW REPLACEMENT CONTENT"
     );
-
-    stop.store(true, std::sync::atomic::Ordering::Release);
-    handle.join().unwrap();
 }
 
 #[test]
@@ -1354,142 +1314,82 @@ fn xteink_case_differing_fat32_overwrite_preserves_uploaded_file() {
 
     // Case 1: Case-insensitive FAT32 SD card where POST /edit for /dune.epub
     // overwrites the existing /Dune.epub entry in place (only "Dune.epub" appears in /list).
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let addr = listener.local_addr().unwrap();
     let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::from([(
         "/Dune.epub".to_owned(),
         b"OLD FAT32 BYTES".to_vec(),
     )])));
     let delete_count = Arc::new(AtomicUsize::new(0));
     let case_insensitive = Arc::new(AtomicBool::new(true));
-    let stop = Arc::new(AtomicBool::new(false));
 
     let server_files = files.clone();
     let server_deletes = delete_count.clone();
     let server_ci = case_insensitive.clone();
-    let server_stop = stop.clone();
-    listener.set_nonblocking(true).unwrap();
-    let handle = thread::spawn(move || {
-        while !server_stop.load(Ordering::Acquire) {
-            let Ok((mut stream, _)) = listener.accept() else {
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            };
-            stream.set_nonblocking(false).unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut request_line = String::new();
-            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-                continue;
+    let server = MockXteinkServer::spawn(move |method, target, body| {
+        if method == "GET" && target == "/status" {
+            (
+                "200 OK",
+                br#"{"type":"x4","isOk":true,"id":"MOCK-X4-FAT32"}"#.to_vec(),
+            )
+        } else if method == "GET" && target.starts_with("/list") {
+            let list: Vec<Value> = server_files
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(name, data)| {
+                    json!({"name": name.trim_start_matches('/'), "type": "file", "size": data.len()})
+                })
+                .collect();
+            ("200 OK", serde_json::to_vec(&list).unwrap())
+        } else if method == "POST" && target == "/edit" {
+            let (remote_path, payload) = parse_multipart_upload(body);
+            let mut map = server_files.lock().unwrap();
+            if server_ci.load(Ordering::Acquire)
+                && let Some(existing_key) = map
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(&remote_path))
+                    .cloned()
+            {
+                map.insert(existing_key, payload);
+            } else {
+                map.insert(remote_path, payload);
             }
-            let parts: Vec<&str> = request_line.split_whitespace().collect();
-            if parts.len() < 2 {
-                continue;
-            }
-            let method = parts[0];
-            let target = parts[1];
-            let mut content_len = 0usize;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" || line == "\n" || line.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = line.split_once(':')
-                    && k.trim().eq_ignore_ascii_case("content-length")
+            ("200 OK", b"OK".to_vec())
+        } else if method == "DELETE" && target.starts_with("/edit?path=") {
+            server_deletes.fetch_add(1, Ordering::AcqRel);
+            let decoded = decode_xteink_path(target.strip_prefix("/edit?path=").unwrap());
+            let mut map = server_files.lock().unwrap();
+            if server_ci.load(Ordering::Acquire) {
+                if let Some(k) = map
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(&decoded))
+                    .cloned()
                 {
-                    content_len = v.trim().parse().unwrap_or(0);
+                    map.remove(&k);
                 }
+            } else {
+                map.remove(&decoded);
             }
-            let mut body = vec![0u8; content_len];
-            if content_len > 0 {
-                reader.read_exact(&mut body).unwrap();
-            }
-            let respond = |s: &mut TcpStream, status: &str, payload: &[u8]| {
-                let header = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    payload.len()
-                );
-                let _ = s.write_all(header.as_bytes());
-                let _ = s.write_all(payload);
-                let _ = s.flush();
+            ("200 OK", b"OK".to_vec())
+        } else if method == "GET" {
+            let decoded = decode_xteink_path(target);
+            let map = server_files.lock().unwrap();
+            let found = if server_ci.load(Ordering::Acquire) {
+                map.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&decoded))
+                    .map(|(_, v)| v.clone())
+            } else {
+                map.get(&decoded).cloned()
             };
-            if method == "GET" && target == "/status" {
-                respond(
-                    &mut stream,
-                    "200 OK",
-                    br#"{"type":"x4","isOk":true,"id":"MOCK-X4-FAT32"}"#,
-                );
-            } else if method == "GET" && target.starts_with("/list") {
-                let list: Vec<Value> = server_files
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|(name, data)| {
-                        json!({"name": name.trim_start_matches('/'), "type": "file", "size": data.len()})
-                    })
-                    .collect();
-                respond(&mut stream, "200 OK", &serde_json::to_vec(&list).unwrap());
-            } else if method == "POST" && target == "/edit" {
-                let text = String::from_utf8_lossy(&body);
-                let fname_start = text.find("filename=\"").unwrap() + 10;
-                let fname_end = text[fname_start..].find('"').unwrap() + fname_start;
-                let remote_path = text[fname_start..fname_end].to_owned();
-                let data_start = text.find("\r\n\r\n").unwrap() + 4;
-                let data_end = text.rfind("\r\n--").unwrap();
-                let payload = body[data_start..data_end].to_vec();
-                let mut map = server_files.lock().unwrap();
-                if server_ci.load(Ordering::Acquire)
-                    && let Some(existing_key) = map
-                        .keys()
-                        .find(|k| k.eq_ignore_ascii_case(&remote_path))
-                        .cloned()
-                {
-                    map.insert(existing_key, payload);
-                } else {
-                    map.insert(remote_path, payload);
-                }
-                respond(&mut stream, "200 OK", b"OK");
-            } else if method == "DELETE" && target.starts_with("/edit?path=") {
-                server_deletes.fetch_add(1, Ordering::AcqRel);
-                let raw = target.strip_prefix("/edit?path=").unwrap();
-                let decoded = percent_encoding::percent_decode_str(raw)
-                    .decode_utf8_lossy()
-                    .into_owned();
-                let mut map = server_files.lock().unwrap();
-                if server_ci.load(Ordering::Acquire) {
-                    if let Some(k) = map
-                        .keys()
-                        .find(|k| k.eq_ignore_ascii_case(&decoded))
-                        .cloned()
-                    {
-                        map.remove(&k);
-                    }
-                } else {
-                    map.remove(&decoded);
-                }
-                respond(&mut stream, "200 OK", b"OK");
-            } else if method == "GET" {
-                let decoded = percent_encoding::percent_decode_str(target)
-                    .decode_utf8_lossy()
-                    .into_owned();
-                let map = server_files.lock().unwrap();
-                let found = if server_ci.load(Ordering::Acquire) {
-                    map.iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(&decoded))
-                        .map(|(_, v)| v.clone())
-                } else {
-                    map.get(&decoded).cloned()
-                };
-                if let Some(data) = found {
-                    respond(&mut stream, "200 OK", &data);
-                } else {
-                    respond(&mut stream, "404 Not Found", b"");
-                }
+            match found {
+                Some(data) => ("200 OK", data),
+                None => ("404 Not Found", Vec::new()),
             }
+        } else {
+            ("404 Not Found", Vec::new())
         }
     });
 
-    let reader = xteink::Reader::find(&format!("http://{addr}")).unwrap();
+    let reader = xteink::Reader::find(&server.url()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("dune.epub");
     fs::write(&src, b"NEW FAT32 CONTENT 123").unwrap();
@@ -1540,18 +1440,12 @@ fn xteink_case_differing_fat32_overwrite_preserves_uploaded_file() {
         final_files.get("/dune.epub").map(Vec::as_slice),
         Some(&b"NEW FAT32 CONTENT 123"[..])
     );
-    drop(final_files);
-
-    stop.store(true, Ordering::Release);
-    handle.join().unwrap();
 }
 
 #[test]
 fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_without_size() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let addr = listener.local_addr().unwrap();
     let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::from([
         ("/Append.txt".to_owned(), b"OLD".to_vec()),
         ("/Retry.txt".to_owned(), b"OLD".to_vec()),
@@ -1562,148 +1456,88 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
     let flush_get_count = Arc::new(AtomicUsize::new(0));
     let flush_delete_count = Arc::new(AtomicUsize::new(0));
     let append_delete_count = Arc::new(AtomicUsize::new(0));
-    let stop = Arc::new(AtomicBool::new(false));
 
     let server_files = files.clone();
     let server_flush_gets = flush_get_count.clone();
     let server_flush_deletes = flush_delete_count.clone();
     let server_append_deletes = append_delete_count.clone();
-    let server_stop = stop.clone();
-    listener.set_nonblocking(true).unwrap();
-    let handle = thread::spawn(move || {
-        while !server_stop.load(Ordering::Acquire) {
-            let Ok((mut stream, _)) = listener.accept() else {
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            };
-            stream.set_nonblocking(false).unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut request_line = String::new();
-            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-                continue;
-            }
-            let parts: Vec<&str> = request_line.split_whitespace().collect();
-            if parts.len() < 2 {
-                continue;
-            }
-            let method = parts[0];
-            let target = parts[1];
-            let mut content_len = 0usize;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" || line == "\n" || line.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = line.split_once(':')
-                    && k.trim().eq_ignore_ascii_case("content-length")
-                {
-                    content_len = v.trim().parse().unwrap_or(0);
-                }
-            }
-            let mut body = vec![0u8; content_len];
-            if content_len > 0 {
-                reader.read_exact(&mut body).unwrap();
-            }
-            let respond = |s: &mut TcpStream, status: &str, payload: &[u8]| {
-                let header = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    payload.len()
-                );
-                let _ = s.write_all(header.as_bytes());
-                let _ = s.write_all(payload);
-                let _ = s.flush();
-            };
-            if method == "GET" && target == "/status" {
-                respond(
-                    &mut stream,
-                    "200 OK",
-                    br#"{"type":"x4","isOk":true,"id":"MOCK-X4-VERIFY"}"#,
-                );
-            } else if method == "GET" && target.starts_with("/list") {
-                let list: Vec<Value> = server_files
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|(name, data)| {
-                        let short = name.trim_start_matches('/');
-                        if short == "Append.txt" {
-                            // Firmware omits "size" on /list
-                            json!({"name": short, "type": "file"})
-                        } else {
-                            json!({"name": short, "type": "file", "size": data.len()})
-                        }
-                    })
-                    .collect();
-                respond(&mut stream, "200 OK", &serde_json::to_vec(&list).unwrap());
-            } else if method == "POST" && target == "/edit" {
-                let text = String::from_utf8_lossy(&body);
-                let fname_start = text.find("filename=\"").unwrap() + 10;
-                let fname_end = text[fname_start..].find('"').unwrap() + fname_start;
-                let remote_path = text[fname_start..fname_end].to_owned();
-                let data_start = text.find("\r\n\r\n").unwrap() + 4;
-                let data_end = text.rfind("\r\n--").unwrap();
-                let payload = body[data_start..data_end].to_vec();
-                let mut map = server_files.lock().unwrap();
-                if remote_path == "/Stale.txt" {
-                    // A successful HTTP response without a change on the card.
-                } else if matches!(remote_path.as_str(), "/Retry.txt" | "/Occupied.txt")
-                    && !map.contains_key(&remote_path)
-                    && payload == b"NEW!"
-                {
-                    if remote_path == "/Occupied.txt" {
-                        map.insert(remote_path, b"OTHER".to_vec());
+    let server = MockXteinkServer::spawn(move |method, target, body| {
+        if method == "GET" && target == "/status" {
+            (
+                "200 OK",
+                br#"{"type":"x4","isOk":true,"id":"MOCK-X4-VERIFY"}"#.to_vec(),
+            )
+        } else if method == "GET" && target.starts_with("/list") {
+            let list: Vec<Value> = server_files
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(name, data)| {
+                    let short = name.trim_start_matches('/');
+                    if short == "Append.txt" {
+                        // Firmware omits "size" on /list
+                        json!({"name": short, "type": "file"})
+                    } else {
+                        json!({"name": short, "type": "file", "size": data.len()})
                     }
-                    respond(&mut stream, "500 Update failed", b"");
-                    continue;
-                } else if matches!(
-                    remote_path.as_str(),
-                    "/Append.txt" | "/Retry.txt" | "/Occupied.txt"
-                ) {
-                    // Simulate append-only firmware when the file already exists
-                    map.entry(remote_path)
-                        .or_default()
-                        .extend_from_slice(&payload);
-                } else {
-                    map.insert(remote_path, payload);
+                })
+                .collect();
+            ("200 OK", serde_json::to_vec(&list).unwrap())
+        } else if method == "POST" && target == "/edit" {
+            let (remote_path, payload) = parse_multipart_upload(body);
+            let mut map = server_files.lock().unwrap();
+            if remote_path == "/Stale.txt" {
+                // A successful HTTP response without a change on the card.
+            } else if matches!(remote_path.as_str(), "/Retry.txt" | "/Occupied.txt")
+                && !map.contains_key(&remote_path)
+                && payload == b"NEW!"
+            {
+                if remote_path == "/Occupied.txt" {
+                    map.insert(remote_path, b"OTHER".to_vec());
                 }
-                respond(&mut stream, "200 OK", b"OK");
-            } else if method == "DELETE" && target.starts_with("/edit?path=") {
-                let raw = target.strip_prefix("/edit?path=").unwrap();
-                let decoded = percent_encoding::percent_decode_str(raw)
-                    .decode_utf8_lossy()
-                    .into_owned();
-                if decoded == "/Append.txt" {
-                    server_append_deletes.fetch_add(1, Ordering::AcqRel);
-                } else if decoded == "/Flush.txt" {
-                    server_flush_deletes.fetch_add(1, Ordering::AcqRel);
-                }
-                server_files.lock().unwrap().remove(&decoded);
-                respond(&mut stream, "200 OK", b"OK");
-            } else if method == "GET" {
-                let decoded = percent_encoding::percent_decode_str(target)
-                    .decode_utf8_lossy()
-                    .into_owned();
-                if decoded == "/Flush.txt" {
-                    let n = server_flush_gets.fetch_add(1, Ordering::AcqRel);
-                    // Call 0 is the pre-upload identical-check (returns old "AAAA").
-                    // Call 1 is write_and_verify delay==0 (still unflushed -> returns stale "AAAA"!).
-                    // Call 2+ is write_and_verify delay==300 (flushed -> returns new "BBBB").
-                    if n <= 1 {
-                        respond(&mut stream, "200 OK", b"AAAA");
-                        continue;
-                    }
-                }
-                if let Some(data) = server_files.lock().unwrap().get(&decoded).cloned() {
-                    respond(&mut stream, "200 OK", &data);
-                } else {
-                    respond(&mut stream, "404 Not Found", b"");
+                return ("500 Update failed", Vec::new());
+            } else if matches!(
+                remote_path.as_str(),
+                "/Append.txt" | "/Retry.txt" | "/Occupied.txt"
+            ) {
+                // Simulate append-only firmware when the file already exists
+                map.entry(remote_path)
+                    .or_default()
+                    .extend_from_slice(&payload);
+            } else {
+                map.insert(remote_path, payload);
+            }
+            ("200 OK", b"OK".to_vec())
+        } else if method == "DELETE" && target.starts_with("/edit?path=") {
+            let decoded = decode_xteink_path(target.strip_prefix("/edit?path=").unwrap());
+            if decoded == "/Append.txt" {
+                server_append_deletes.fetch_add(1, Ordering::AcqRel);
+            } else if decoded == "/Flush.txt" {
+                server_flush_deletes.fetch_add(1, Ordering::AcqRel);
+            }
+            server_files.lock().unwrap().remove(&decoded);
+            ("200 OK", b"OK".to_vec())
+        } else if method == "GET" {
+            let decoded = decode_xteink_path(target);
+            if decoded == "/Flush.txt" {
+                let n = server_flush_gets.fetch_add(1, Ordering::AcqRel);
+                // Call 0 is the pre-upload identical-check (returns old "AAAA").
+                // Call 1 is write_and_verify delay==0 (still unflushed -> returns stale "AAAA"!).
+                // Call 2+ is write_and_verify delay==300 (flushed -> returns new "BBBB").
+                if n <= 1 {
+                    return ("200 OK", b"AAAA".to_vec());
                 }
             }
+            match server_files.lock().unwrap().get(&decoded).cloned() {
+                Some(data) => ("200 OK", data),
+                None => ("404 Not Found", Vec::new()),
+            }
+        } else {
+            ("404 Not Found", Vec::new())
         }
     });
 
-    let reader = xteink::Reader::find(&format!("http://{addr}")).unwrap();
+    let reader = xteink::Reader::find(&server.url()).unwrap();
     let dir = tempfile::tempdir().unwrap();
 
     // 1. Append-firmware when /list omits size: write_and_verify must NOT propagate
@@ -1792,15 +1626,10 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
             .is_err()
     );
     assert_eq!(files.lock().unwrap()["/Stale.txt"], b"OLD");
-
-    stop.store(true, Ordering::Release);
-    handle.join().unwrap();
 }
 
 #[test]
 fn xteink_session_preserves_catalog_uuid_across_fat32_case_only_rename() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let child = "BINDERY_TRANSFER_XTEINK_FAT32_RENAME_CHILD";
     if std::env::var_os(child).is_none() {
         let cfg = tempfile::tempdir().unwrap();
@@ -1818,112 +1647,54 @@ fn xteink_session_preserves_catalog_uuid_across_fat32_case_only_rename() {
         return;
     }
 
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let addr = listener.local_addr().unwrap();
     let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
-    let stop = Arc::new(AtomicBool::new(false));
-
     let server_files = files.clone();
-    let server_stop = stop.clone();
-    listener.set_nonblocking(true).unwrap();
-    let handle = thread::spawn(move || {
-        while !server_stop.load(Ordering::Acquire) {
-            let Ok((mut stream, _)) = listener.accept() else {
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            };
-            stream.set_nonblocking(false).unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut request_line = String::new();
-            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-                continue;
+    let server = MockXteinkServer::spawn(move |method, target, body| {
+        if method == "GET" && target == "/status" {
+            (
+                "200 OK",
+                br#"{"type":"x4","isOk":true,"id":"MOCK-X4-FAT32-RENAME"}"#.to_vec(),
+            )
+        } else if method == "GET" && target.starts_with("/list") {
+            let list: Vec<Value> = server_files
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(name, data)| {
+                    json!({"name": name.trim_start_matches('/'), "type": "file", "size": data.len()})
+                })
+                .collect();
+            ("200 OK", serde_json::to_vec(&list).unwrap())
+        } else if method == "POST" && target == "/edit" {
+            let (remote_path, payload) = parse_multipart_upload(body);
+            let mut map = server_files.lock().unwrap();
+            if let Some(existing_key) = map
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(&remote_path))
+                .cloned()
+            {
+                map.insert(existing_key, payload);
+            } else {
+                map.insert(remote_path, payload);
             }
-            let parts: Vec<&str> = request_line.split_whitespace().collect();
-            if parts.len() < 2 {
-                continue;
+            ("200 OK", b"OK".to_vec())
+        } else if method == "GET" {
+            let decoded = decode_xteink_path(target);
+            let map = server_files.lock().unwrap();
+            let found = map
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&decoded))
+                .map(|(_, v)| v.clone());
+            match found {
+                Some(data) => ("200 OK", data),
+                None => ("404 Not Found", Vec::new()),
             }
-            let method = parts[0];
-            let target = parts[1];
-            let mut content_len = 0usize;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" || line == "\n" || line.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = line.split_once(':')
-                    && k.trim().eq_ignore_ascii_case("content-length")
-                {
-                    content_len = v.trim().parse().unwrap_or(0);
-                }
-            }
-            let mut body = vec![0u8; content_len];
-            if content_len > 0 {
-                reader.read_exact(&mut body).unwrap();
-            }
-            let respond = |s: &mut TcpStream, status: &str, payload: &[u8]| {
-                let header = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    payload.len()
-                );
-                let _ = s.write_all(header.as_bytes());
-                let _ = s.write_all(payload);
-                let _ = s.flush();
-            };
-            if method == "GET" && target == "/status" {
-                respond(
-                    &mut stream,
-                    "200 OK",
-                    br#"{"type":"x4","isOk":true,"id":"MOCK-X4-FAT32-RENAME"}"#,
-                );
-            } else if method == "GET" && target.starts_with("/list") {
-                let list: Vec<Value> = server_files
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|(name, data)| {
-                        json!({"name": name.trim_start_matches('/'), "type": "file", "size": data.len()})
-                    })
-                    .collect();
-                respond(&mut stream, "200 OK", &serde_json::to_vec(&list).unwrap());
-            } else if method == "POST" && target == "/edit" {
-                let text = String::from_utf8_lossy(&body);
-                let fname_start = text.find("filename=\"").unwrap() + 10;
-                let fname_end = text[fname_start..].find('"').unwrap() + fname_start;
-                let remote_path = text[fname_start..fname_end].to_owned();
-                let data_start = text.find("\r\n\r\n").unwrap() + 4;
-                let data_end = text.rfind("\r\n--").unwrap();
-                let payload = body[data_start..data_end].to_vec();
-                let mut map = server_files.lock().unwrap();
-                if let Some(existing_key) = map
-                    .keys()
-                    .find(|k| k.eq_ignore_ascii_case(&remote_path))
-                    .cloned()
-                {
-                    map.insert(existing_key, payload);
-                } else {
-                    map.insert(remote_path, payload);
-                }
-                respond(&mut stream, "200 OK", b"OK");
-            } else if method == "GET" {
-                let decoded = percent_encoding::percent_decode_str(target)
-                    .decode_utf8_lossy()
-                    .into_owned();
-                let map = server_files.lock().unwrap();
-                let found = map
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(&decoded))
-                    .map(|(_, v)| v.clone());
-                if let Some(data) = found {
-                    respond(&mut stream, "200 OK", &data);
-                } else {
-                    respond(&mut stream, "404 Not Found", b"");
-                }
-            }
+        } else {
+            ("404 Not Found", Vec::new())
         }
     });
 
-    let session = xteink::Session::open(&format!("http://{addr}")).unwrap();
+    let session = xteink::Session::open(&server.url()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("dune.txt");
     fs::write(&src, "FIRST EDITION").unwrap();
@@ -1985,9 +1756,6 @@ fn xteink_session_preserves_catalog_uuid_across_fat32_case_only_rename() {
         files.lock().unwrap().insert(renamed.clone(), data.to_vec());
         assert!(session.books().unwrap()[0].uuid.is_none());
     }
-
-    stop.store(true, Ordering::Release);
-    handle.join().unwrap();
 }
 
 #[test]
@@ -3448,119 +3216,61 @@ fn wireless_metadata_only_bind_pref_and_xteink_nested_dir_casing() {
         serde_json::from_slice(&fs::read(cfg.join(wireless::preferences::FILE)).unwrap()).unwrap();
     assert_eq!(saved["extra_customization"][11], "");
 
-    // 3. XTEINK nested directory check resolves FAT32 casing and rejects missing nested dirs.
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let addr = listener.local_addr().unwrap();
+    // 3. XTEINK nested directory check resolves FAT32 casing, rejects missing nested dirs,
+    // and skips Windows $RECYCLE.BIN during listing.
     let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
-    let stop = Arc::new(AtomicBool::new(false));
     let server_files = files.clone();
-    let server_stop = stop.clone();
-    listener.set_nonblocking(true).unwrap();
-    let handle = thread::spawn(move || {
-        while !server_stop.load(Ordering::Acquire) {
-            let Ok((mut stream, _)) = listener.accept() else {
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            };
-            stream.set_nonblocking(false).unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut request_line = String::new();
-            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-                continue;
-            }
-            let parts: Vec<&str> = request_line.split_whitespace().collect();
-            if parts.len() < 2 {
-                continue;
-            }
-            let method = parts[0];
-            let target = parts[1];
-            let mut content_len = 0usize;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" || line == "\n" || line.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = line.split_once(':')
-                    && k.trim().eq_ignore_ascii_case("content-length")
-                {
-                    content_len = v.trim().parse().unwrap_or(0);
-                }
-            }
-            let mut body = vec![0u8; content_len];
-            if content_len > 0 {
-                reader.read_exact(&mut body).unwrap();
-            }
-            let respond = |s: &mut TcpStream, status: &str, payload: &[u8]| {
-                let header = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    payload.len()
-                );
-                let _ = s.write_all(header.as_bytes());
-                let _ = s.write_all(payload);
-                let _ = s.flush();
-            };
-            if method == "GET" && target == "/status" {
-                respond(
-                    &mut stream,
-                    "200 OK",
-                    br#"{"type":"x4","isOk":true,"id":"MOCK-X4-NESTED"}"#,
-                );
-            } else if method == "GET" && target.starts_with("/list") {
-                let dir_param = target
-                    .split_once("dir=")
-                    .map(|(_, d)| {
-                        percent_encoding::percent_decode_str(d)
-                            .decode_utf8_lossy()
-                            .into_owned()
-                    })
-                    .unwrap_or_else(|| "/".into());
-                let dir_norm = dir_param.trim_end_matches('/');
-                let list = if dir_norm.is_empty() {
-                    vec![json!({"name": "Books", "type": "dir"})]
-                } else if dir_norm.eq_ignore_ascii_case("/Books") {
-                    vec![json!({"name": "SciFi", "type": "dir"})]
-                } else if dir_norm.eq_ignore_ascii_case("/Books/SciFi") {
-                    server_files
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter_map(|(k, v)| {
-                            k.strip_prefix("/Books/SciFi/")
-                                .map(|name| json!({"name": name, "type": "file", "size": v.len()}))
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                respond(&mut stream, "200 OK", &serde_json::to_vec(&list).unwrap());
-            } else if method == "POST" && target == "/edit" {
-                let text = String::from_utf8_lossy(&body);
-                let fname_start = text.find("filename=\"").unwrap() + 10;
-                let fname_end = text[fname_start..].find('"').unwrap() + fname_start;
-                let remote_path = text[fname_start..fname_end].to_owned();
-                let data_start = text.find("\r\n\r\n").unwrap() + 4;
-                let data_end = text.rfind("\r\n--").unwrap();
+    let server = MockXteinkServer::spawn(move |method, target, body| {
+        if method == "GET" && target == "/status" {
+            (
+                "200 OK",
+                br#"{"type":"x4","isOk":true,"id":"MOCK-X4-NESTED"}"#.to_vec(),
+            )
+        } else if method == "GET" && target.starts_with("/list") {
+            let dir_param = target
+                .split_once("dir=")
+                .map(|(_, d)| decode_xteink_path(d))
+                .unwrap_or_else(|| "/".into());
+            let dir_norm = dir_param.trim_end_matches('/');
+            let list = if dir_norm.is_empty() {
+                vec![
+                    json!({"name": "Books", "type": "dir"}),
+                    json!({"name": "$RECYCLE.BIN", "type": "dir"}),
+                ]
+            } else if dir_norm.eq_ignore_ascii_case("/$RECYCLE.BIN") {
+                vec![json!({"name": "Deleted.txt", "type": "file", "size": 5})]
+            } else if dir_norm.eq_ignore_ascii_case("/Books") {
+                vec![json!({"name": "SciFi", "type": "dir"})]
+            } else if dir_norm.eq_ignore_ascii_case("/Books/SciFi") {
                 server_files
                     .lock()
                     .unwrap()
-                    .insert(remote_path, body[data_start..data_end].to_vec());
-                respond(&mut stream, "200 OK", b"OK");
-            } else if method == "GET" {
-                let decoded = percent_encoding::percent_decode_str(target)
-                    .decode_utf8_lossy()
-                    .into_owned();
-                if let Some(data) = server_files.lock().unwrap().get(&decoded).cloned() {
-                    respond(&mut stream, "200 OK", &data);
-                } else {
-                    respond(&mut stream, "404 Not Found", b"");
-                }
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        k.strip_prefix("/Books/SciFi/")
+                            .map(|name| json!({"name": name, "type": "file", "size": v.len()}))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            ("200 OK", serde_json::to_vec(&list).unwrap())
+        } else if method == "POST" && target == "/edit" {
+            let (remote_path, payload) = parse_multipart_upload(body);
+            server_files.lock().unwrap().insert(remote_path, payload);
+            ("200 OK", b"OK".to_vec())
+        } else if method == "GET" {
+            let decoded = decode_xteink_path(target);
+            match server_files.lock().unwrap().get(&decoded).cloned() {
+                Some(data) => ("200 OK", data),
+                None => ("404 Not Found", Vec::new()),
             }
+        } else {
+            ("404 Not Found", Vec::new())
         }
     });
 
-    let session = xteink::Session::open(&format!("http://{addr}")).unwrap();
+    let session = xteink::Session::open(&server.url()).unwrap();
     let src = dir.path().join("dune.txt");
     fs::write(&src, "Nested X4 prose").unwrap();
     let book = TransferBook {
@@ -3582,6 +3292,9 @@ fn wireless_metadata_only_bind_pref_and_xteink_nested_dir_casing() {
             .map(Vec::as_slice),
         Some(&b"Nested X4 prose"[..])
     );
+    let listed = session.books().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path, "/Books/SciFi/Dune - Frank.txt");
 
     // Case-differing remote filename resolved via lookup must download the entry's real casing.
     let downloaded = dir.path().join("downloaded.txt");
@@ -3589,7 +3302,4 @@ fn wireless_metadata_only_bind_pref_and_xteink_nested_dir_casing() {
         .download("/Books/SciFi/dune - frank.txt", &downloaded)
         .unwrap();
     assert_eq!(fs::read_to_string(&downloaded).unwrap(), "Nested X4 prose");
-
-    stop.store(true, Ordering::Release);
-    handle.join().unwrap();
 }

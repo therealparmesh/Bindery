@@ -1,6 +1,7 @@
 use super::{Batch, Edition, Failure, language, normalize_isbn, trusted};
 use crate::http::FetchError;
 use crate::listings::{asin, first, parse_page, sel, text};
+use chrono::Datelike;
 use regex::Regex;
 use scraper::Html;
 use serde_json::Value;
@@ -135,21 +136,14 @@ pub(super) fn barnes(bytes: &[u8], key: &str) -> Result<Vec<Edition>, FetchError
     Ok(found.into_iter().collect())
 }
 fn parse_amazon_date(raw: &str) -> String {
-    let cleaned = raw
-        .split_whitespace()
-        .map(|tok| {
-            let no_dot = tok.trim_end_matches('.');
-            if no_dot.eq_ignore_ascii_case("sept") {
-                "Sep"
-            } else {
-                no_dot
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    let cleaned = crate::clean_date_tokens(raw);
     ["%B %e, %Y", "%b %e, %Y", "%e %B %Y", "%e %b %Y"]
         .iter()
-        .find_map(|fmt| chrono::NaiveDate::parse_from_str(&cleaned, fmt).ok())
+        .find_map(|fmt| {
+            chrono::NaiveDate::parse_from_str(&cleaned, fmt)
+                .ok()
+                .filter(|d| (1000..=9999).contains(&d.year()))
+        })
         .map(|d| d.to_string())
         .unwrap_or_else(|| raw.to_owned())
 }
@@ -524,6 +518,8 @@ mod tests {
             ("2 Sept. 2024", "2024-09-02"),
             ("Sept. 5, 2024", "2024-09-05"),
             ("January 2, 2024", "2024-01-02"),
+            // 2-digit years must not be parsed into 00xx-MM-DD dates.
+            ("August 25, 24", "August 25, 24"),
         ] {
             let html = format!(
                 r#"<html><input name="ASIN" value="B000000001"><strong id="binding">Kindle Edition</strong>

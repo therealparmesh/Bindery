@@ -365,15 +365,17 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
                 .filter(|line| !line.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n");
-            for pat in PATTERNS.iter() {
-                for c in pat.captures_iter(&text) {
-                    let m = c.get(1).unwrap();
-                    if non_isbn_label_before(&text, m.start()) || !bounded_match(&text, m) {
-                        continue;
-                    }
-                    let v = isbn(m.as_str());
-                    if !v.is_empty() {
-                        e.labelled.insert(v);
+            for line in text.lines() {
+                for pat in PATTERNS.iter() {
+                    for c in pat.captures_iter(line) {
+                        let m = c.get(1).unwrap();
+                        if non_isbn_label_before(line, m.start()) || !bounded_match(line, m) {
+                            continue;
+                        }
+                        let v = isbn(m.as_str());
+                        if !v.is_empty() {
+                            e.labelled.insert(v);
+                        }
                     }
                 }
             }

@@ -3,6 +3,7 @@ use candle_core::{DType, Device, Tensor, quantized::gguf_file};
 use candle_transformers::models::quantized_qwen3::ModelWeights;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::VecDeque,
     env, fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -101,51 +102,19 @@ pub fn model_dir() -> Result<PathBuf, String> {
     Ok(cache_base_dir()?.join(MODEL_SUBDIR))
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
-
-fn canonical_lock_key(dir: &Path) -> PathBuf {
-    for ancestor in dir.ancestors() {
-        let probe = if ancestor.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            ancestor
-        };
-        let Ok(base) = probe.canonicalize() else {
-            continue;
-        };
-        if ancestor == dir {
-            return base;
-        }
-        if let Ok(tail) = dir.strip_prefix(ancestor) {
-            return base.join(tail);
-        }
-    }
-    dir.to_path_buf()
-}
-
 fn open_model_lock(dir: &Path) -> io::Result<fs::File> {
-    let key = canonical_lock_key(dir);
-    let hash = fnv1a64(key.as_os_str().as_encoded_bytes());
-    let lock_dir = env::temp_dir().join("bindery-locks");
-    fs::create_dir_all(&lock_dir)?;
-    fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_dir.join(format!("model-{hash:016x}.lock")))
+    bindery_providers::repair::open_path_lock("model", dir)
 }
 
 fn acquire_model_lock(dir: &Path) -> Result<fs::File, String> {
     let file = open_model_lock(dir).map_err(err)?;
     file.lock().map_err(err)?;
+    Ok(file)
+}
+
+fn acquire_shared_model_lock(dir: &Path) -> Result<fs::File, String> {
+    let file = open_model_lock(dir).map_err(err)?;
+    file.lock_shared().map_err(err)?;
     Ok(file)
 }
 
@@ -208,18 +177,21 @@ fn prune_empty_parent(dir: &Path) {
     }
 }
 
+fn assets_present(dir: &Path) -> bool {
+    ASSETS.iter().all(|asset| {
+        fs::metadata(dir.join(asset.name))
+            .is_ok_and(|meta| meta.is_file() && meta.len() == asset.bytes)
+    })
+}
+
 fn status_in(dir: &Path) -> ModelStatus {
     cleanup_orphaned_part_files(dir);
-    for asset in &ASSETS {
-        let Ok(meta) = fs::metadata(dir.join(asset.name)) else {
-            return ModelStatus::NotInstalled;
-        };
-        if !meta.is_file() || meta.len() != asset.bytes {
-            return ModelStatus::NotInstalled;
+    if assets_present(dir) {
+        ModelStatus::Installed {
+            bytes: MODEL_TOTAL_BYTES,
         }
-    }
-    ModelStatus::Installed {
-        bytes: MODEL_TOTAL_BYTES,
+    } else {
+        ModelStatus::NotInstalled
     }
 }
 
@@ -342,14 +314,6 @@ fn temp_part_path(dest: &Path) -> PathBuf {
     }
 }
 
-fn rename_part(part: &Path, dest: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    if dest.exists() {
-        fs::remove_file(dest).map_err(err)?;
-    }
-    fs::rename(part, dest).map_err(err)
-}
-
 fn stream_verified_to_part(
     mut reader: impl Read,
     dest: &Path,
@@ -425,7 +389,7 @@ fn stream_verified(
 ) -> Result<(), String> {
     let (out, part) = stream_verified_to_part(reader, dest, check, stop, on_progress)?;
     drop(out);
-    let res = rename_part(&part, dest);
+    let res = fs::rename(&part, dest).map_err(err);
     if res.is_err() {
         let _ = fs::remove_file(&part);
     }
@@ -450,7 +414,7 @@ fn download_assets_in(
     cleanup_orphaned_part_files_unlocked(dir);
 
     let total_bytes: u64 = assets.iter().map(|a| a.bytes).sum();
-    let mut staged: Vec<(fs::File, PathBuf, PathBuf)> = Vec::new();
+    let mut staged: VecDeque<(fs::File, PathBuf, PathBuf)> = VecDeque::new();
     let result = (|| -> Result<(), String> {
         let mut done = 0u64;
         on_progress(0, total_bytes);
@@ -477,15 +441,15 @@ fn download_assets_in(
                 stop,
                 &mut on_progress,
             )?;
-            staged.push((file, part, dest));
+            staged.push_back((file, part, dest));
             done += asset.bytes;
         }
         if stop.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
-        for (file, part, dest) in staged.drain(..) {
+        while let Some((file, part, dest)) = staged.pop_front() {
             drop(file);
-            if let Err(e) = rename_part(&part, &dest) {
+            if let Err(e) = fs::rename(&part, &dest).map_err(err) {
                 let _ = fs::remove_file(&part);
                 return Err(e);
             }
@@ -703,7 +667,8 @@ pub struct LocalDecider {
 impl LocalDecider {
     pub fn load_if_installed() -> Result<Option<Self>, String> {
         let dir = model_dir()?;
-        if status_in(&dir) == ModelStatus::NotInstalled {
+        let _lock = acquire_shared_model_lock(&dir)?;
+        if !assets_present(&dir) {
             return Ok(None);
         }
         for asset in &ASSETS {
@@ -1250,6 +1215,67 @@ Answer:";
         assert_eq!(fs::read(sub.join(TOKENIZER_FILE)).unwrap(), tok);
         assert_eq!(fs::read(sub.join(GGUF_FILE)).unwrap(), gguf);
         assert!(no_part_files(&sub));
+
+        // 3. Atomic replacement overwrites an existing corrupt asset cleanly without leftover .part files.
+        fs::write(sub.join(TOKENIZER_FILE), b"corrupt-bytes").unwrap();
+        download_assets_in(
+            &sub,
+            &assets,
+            &stop,
+            |asset| {
+                if asset.name == TOKENIZER_FILE {
+                    Ok(Box::new(&tok[..]))
+                } else {
+                    Ok(Box::new(&gguf[..]))
+                }
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(sub.join(TOKENIZER_FILE)).unwrap(), tok);
+        assert!(no_part_files(&sub));
+
+        // 4. Rename failure on asset 0 cleans up remaining staged asset 1 .part file.
+        let fail_sub = dir.path().join("fail-models").join(MODEL_SUBDIR);
+        fs::create_dir_all(fail_sub.join(TOKENIZER_FILE)).unwrap();
+        let err = download_assets_in(
+            &fail_sub,
+            &assets,
+            &stop,
+            |asset| {
+                if asset.name == TOKENIZER_FILE {
+                    Ok(Box::new(&tok[..]))
+                } else {
+                    Ok(Box::new(&gguf[..]))
+                }
+            },
+            |_, _| {},
+        );
+        assert!(err.is_err());
+        assert!(
+            no_part_files(&fail_sub),
+            "remaining staged .part files must be removed when an earlier rename fails"
+        );
+    }
+
+    #[test]
+    fn model_lock_normalizes_uncreated_paths_and_serializes_shared_vs_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let unnormalized = dir.path().join("missing").join("..").join(MODEL_SUBDIR);
+        let canonical_target = dir.path().join(MODEL_SUBDIR);
+
+        // Lock acquired before creation via `missing/../<subdir>` must collide with
+        // the normalized/created target path lock.
+        let shared1 = acquire_shared_model_lock(&unnormalized).unwrap();
+        let shared2 = acquire_shared_model_lock(&canonical_target).unwrap();
+        fs::create_dir_all(&canonical_target).unwrap();
+        assert!(
+            try_acquire_model_lock(&canonical_target).is_none(),
+            "shared reader lock must block exclusive writer lock across normalized path"
+        );
+        drop(shared1);
+        drop(shared2);
+        assert!(try_acquire_model_lock(&canonical_target).is_some());
     }
 
     #[test]

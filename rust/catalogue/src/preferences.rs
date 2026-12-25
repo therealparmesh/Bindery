@@ -76,106 +76,108 @@ fn is_py_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn has_unescaped_delimiter(inner: &str, delim: &str) -> bool {
-    let mut escaped = false;
-    for (i, c) in inner.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if c == '\\' {
-            escaped = true;
-            continue;
-        }
-        if inner[i..].starts_with(delim) {
-            return true;
-        }
+fn parse_py_string_prefix(prefix: &str) -> Option<bool> {
+    match prefix.as_bytes() {
+        [b'r' | b'R'] | [b'r' | b'R', b'u' | b'U'] | [b'u' | b'U', b'r' | b'R'] => Some(true),
+        [b'u' | b'U'] => Some(false),
+        _ => None,
     }
-    escaped
+}
+
+fn push_py_escaped_char(out: &mut String, c: char) {
+    match c {
+        '\\' => out.push_str("\\\\"),
+        '"' => out.push_str("\\\""),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        _ => out.push(c),
+    }
+}
+
+fn normalize_py_strings(src: &str) -> Option<String> {
+    let mut out = String::with_capacity(src.len() + 8);
+    let mut rest = src;
+
+    while let Some(c) = rest.chars().next() {
+        let (is_raw, after_prefix) = if c.is_ascii_alphabetic() || c == '_' {
+            let ident_end = rest
+                .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                .unwrap_or(rest.len());
+            let ident = &rest[..ident_end];
+            let after = &rest[ident_end..];
+            if after.starts_with(['\'', '"']) {
+                (parse_py_string_prefix(ident)?, after)
+            } else {
+                out.push_str(ident);
+                rest = after;
+                continue;
+            }
+        } else if matches!(c, '\'' | '"') {
+            (false, rest)
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        };
+
+        let quote = char::from(after_prefix.as_bytes()[0]);
+        let delim = if quote == '\'' { "'''" } else { "\"\"\"" };
+        let (triple, mut body) = if let Some(after_triple) = after_prefix.strip_prefix(delim) {
+            (true, after_triple)
+        } else {
+            (false, &after_prefix[1..])
+        };
+
+        out.push('"');
+        let mut closed = false;
+        while let Some(ch) = body.chars().next() {
+            if triple {
+                if let Some(after_close) = body.strip_prefix(delim) {
+                    body = after_close;
+                    closed = true;
+                    break;
+                }
+            } else if ch == quote {
+                body = &body[1..];
+                closed = true;
+                break;
+            } else if matches!(ch, '\n' | '\r') {
+                return None;
+            }
+
+            if ch == '\\' {
+                body = &body[1..];
+                let next = body.chars().next()?;
+                body = &body[next.len_utf8()..];
+                if is_raw {
+                    push_py_escaped_char(&mut out, '\\');
+                    push_py_escaped_char(&mut out, next);
+                } else if next == '\n' {
+                    // Line continuation in a non-raw Python string literal.
+                } else if next == '\r' {
+                    body = body.strip_prefix('\n').unwrap_or(body);
+                } else {
+                    out.push('\\');
+                    out.push(next);
+                }
+            } else {
+                body = &body[ch.len_utf8()..];
+                push_py_escaped_char(&mut out, ch);
+            }
+        }
+        if !closed {
+            return None;
+        }
+        out.push('"');
+        rest = body;
+    }
+
+    Some(out)
 }
 
 fn parse_py_literal_value(src: &str) -> Option<serde_json::Value> {
-    if let Ok(lit) = src.parse::<py_literal::Value>() {
-        return crate::conversion_preferences::json_value(lit).ok();
-    }
-    // Strip optional Python string prefixes (r, R, u, U, ru, ur, etc.) before quotes.
-    let prefix_len = src
-        .bytes()
-        .take(2)
-        .take_while(|b| matches!(b, b'r' | b'R' | b'u' | b'U'))
-        .count();
-    let prefix = &src[..prefix_len];
-    let rest = &src[prefix_len..];
-    let is_raw = prefix.bytes().any(|b| matches!(b, b'r' | b'R'));
-
-    // Handle triple-quoted strings (including raw/unicode variants: r''', r""", u''', u""").
-    if let Some((delim, inner)) = rest
-        .strip_prefix("'''")
-        .and_then(|s| s.strip_suffix("'''"))
-        .map(|inner| ("'''", inner))
-        .or_else(|| {
-            rest.strip_prefix("\"\"\"")
-                .and_then(|s| s.strip_suffix("\"\"\""))
-                .map(|inner| ("\"\"\"", inner))
-        })
-    {
-        if has_unescaped_delimiter(inner, delim) {
-            return None;
-        }
-        if is_raw {
-            return Some(serde_json::Value::String(inner.to_owned()));
-        }
-        return unescape_py_string(inner);
-    }
-
-    // Handle single-quoted raw/unicode strings (e.g. r'...', u'...', r"...", u"...")
-    // if py_literal did not accept the prefix directly.
-    if prefix_len > 0
-        && let Some((delim, inner)) = rest
-            .strip_prefix('\'')
-            .and_then(|s| s.strip_suffix('\''))
-            .map(|inner| ("'", inner))
-            .or_else(|| {
-                rest.strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .map(|inner| ("\"", inner))
-            })
-    {
-        if has_unescaped_delimiter(inner, delim) {
-            return None;
-        }
-        if is_raw {
-            return Some(serde_json::Value::String(inner.to_owned()));
-        }
-        return unescape_py_string(inner);
-    }
-
-    None
-}
-
-fn unescape_py_string(inner: &str) -> Option<serde_json::Value> {
-    let mut quoted = String::with_capacity(inner.len() + 2);
-    quoted.push('"');
-    let mut escaped = false;
-    for c in inner.chars() {
-        if escaped {
-            quoted.push(c);
-            escaped = false;
-        } else if c == '\\' {
-            quoted.push('\\');
-            escaped = true;
-        } else if c == '"' {
-            quoted.push_str("\\\"");
-        } else if c == '\n' {
-            quoted.push_str("\\n");
-        } else if c == '\r' {
-            quoted.push_str("\\r");
-        } else {
-            quoted.push(c);
-        }
-    }
-    quoted.push('"');
-    let lit = quoted.parse::<py_literal::Value>().ok()?;
+    let normalized = normalize_py_strings(src)?;
+    let lit = normalized.parse::<py_literal::Value>().ok()?;
     crate::conversion_preferences::json_value(lit).ok()
 }
 
@@ -508,7 +510,7 @@ fn read_json_map(path: &Path) -> io::Result<Option<serde_json::Map<String, serde
         .transpose()
 }
 
-fn write_json_atomic(
+pub(crate) fn write_json_atomic(
     dir: &Path,
     path: &Path,
     prefix: &[u8],
@@ -1291,6 +1293,35 @@ next"""
         assert_eq!(
             parse_py_literal_value("'''it's ok'''"),
             Some(serde_json::Value::String("it's ok".into()))
+        );
+
+        // Nested raw/unicode/triple-quoted strings in containers (stock Calibre tweaks.py).
+        assert_eq!(
+            parse_py_literal_value(
+                r#"{"eng": (r'A\s+', R'The\s+', u'An\\s+'), "fra": [ru"L'\s*", UR'Le\s+', '''a
+b''']}"#
+            ),
+            Some(serde_json::json!({
+                "eng": ["A\\s+", "The\\s+", "An\\s+"],
+                "fra": ["L'\\s*", "Le\\s+", "a\nb"],
+            }))
+        );
+        // Invalid duplicate prefixes and trailing odd backslashes in raw strings must be rejected.
+        for bad in [
+            "rr'x'",
+            "uu'x'",
+            "RR\"x\"",
+            "UU'x'",
+            r"r'a\'",
+            r"r'a\\\'",
+            r"r'''a\'''",
+            "r'unclosed",
+        ] {
+            assert!(parse_py_literal_value(bad).is_none(), "{bad}");
+        }
+        assert_eq!(
+            parse_py_literal_value(r"r'a\\'"),
+            Some(serde_json::Value::String(r"a\\".into()))
         );
     }
 

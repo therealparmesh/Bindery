@@ -455,6 +455,31 @@ impl Default for State {
     }
 }
 
+fn strip_os_prefix(arg: &std::ffi::OsStr, prefix: &str) -> Option<std::ffi::OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        arg.as_bytes()
+            .strip_prefix(prefix.as_bytes())
+            .map(|rest| std::ffi::OsStr::from_bytes(rest).to_os_string())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let units: Vec<u16> = arg.encode_wide().collect();
+        let pref: Vec<u16> = prefix.encode_utf16().collect();
+        units
+            .strip_prefix(pref.as_slice())
+            .map(std::ffi::OsString::from_wide)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        arg.to_str()
+            .and_then(|s| s.strip_prefix(prefix))
+            .map(std::ffi::OsString::from)
+    }
+}
+
 fn parse_cli_args(
     mut args: impl Iterator<Item = std::ffi::OsString>,
 ) -> (Option<std::ffi::OsString>, Vec<PathBuf>) {
@@ -478,9 +503,9 @@ fn parse_cli_args(
             }
             continue;
         }
-        if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--library=")) {
+        if let Some(val) = strip_os_prefix(&arg, "--library=") {
             if !val.is_empty() {
-                library = Some(std::ffi::OsString::from(val));
+                library = Some(val);
             }
             continue;
         }
@@ -492,11 +517,6 @@ fn parse_cli_args(
         }
     }
     (library, files)
-}
-
-#[cfg(test)]
-fn parse_library_arg(args: impl Iterator<Item = std::ffi::OsString>) -> Option<std::ffi::OsString> {
-    parse_cli_args(args).0
 }
 
 impl State {
@@ -654,8 +674,6 @@ impl State {
         };
         if switching_root {
             self.leave_transient_screens();
-            self.format_change = None;
-            self.confirming_removal = false;
             self.conversion_visible = false;
             self.format = 0;
             self.devices.disconnect();
@@ -775,6 +793,8 @@ impl State {
         self.tools.duplicate_groups = None;
         self.tools.bulk.sr_preview.clear();
         self.tools.bulk.confirm = None;
+        self.format_change = None;
+        self.confirming_removal = false;
         self.reset_repair();
         if self.tools_visible {
             self.refresh_trash();
@@ -1740,7 +1760,12 @@ impl State {
             "search" => true,
             "tb-filter" => self.tag_browser_open,
             "data-name" => self.attachments.is_some() && self.details_visible,
-            "convert-target" => self.conversion_visible && self.details_visible,
+            "convert-target" => {
+                self.conversion_visible
+                    && self.details_visible
+                    && self.selected_format_convertible()
+                    && self.attachments.is_none()
+            }
             "bulk-convert-target" => {
                 self.bulk_panel == Some(BulkPanel::Convert)
                     && !self.selected_books.is_empty()
