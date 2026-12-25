@@ -134,6 +134,26 @@ pub(super) fn barnes(bytes: &[u8], key: &str) -> Result<Vec<Edition>, FetchError
     }
     Ok(found.into_iter().collect())
 }
+fn parse_amazon_date(raw: &str) -> String {
+    let cleaned = raw
+        .split_whitespace()
+        .map(|tok| {
+            let no_dot = tok.trim_end_matches('.');
+            if no_dot.eq_ignore_ascii_case("sept") {
+                "Sep"
+            } else {
+                no_dot
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    ["%B %e, %Y", "%b %e, %Y", "%e %B %Y", "%e %b %Y"]
+        .iter()
+        .find_map(|fmt| chrono::NaiveDate::parse_from_str(&cleaned, fmt).ok())
+        .map(|d| d.to_string())
+        .unwrap_or_else(|| raw.to_owned())
+}
+
 pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Option<Edition> {
     let ids: BTreeSet<_> = doc
         .select(&sel("input#ASIN, input[name='ASIN']"))
@@ -232,11 +252,7 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
         title,
         authors,
         publisher: fields.remove("publisher").unwrap_or_default(),
-        pubdate: ["%B %d, %Y", "%b %d, %Y"]
-            .iter()
-            .find_map(|fmt| chrono::NaiveDate::parse_from_str(&date, fmt).ok())
-            .map(|d| d.to_string())
-            .unwrap_or(date),
+        pubdate: parse_amazon_date(&date),
         language: language(fields.get("language").map(String::as_str).unwrap_or("")),
         series,
         number,
@@ -386,6 +402,13 @@ mod tests {
         )
         .unwrap();
         assert!(untrusted[0].covers.is_empty());
+
+        let with_port = barnes(
+            make("https://images.barnesandnoble.com:8443/c.jpg").as_bytes(),
+            "9780743273565",
+        )
+        .unwrap();
+        assert!(with_port[0].covers.is_empty());
     }
 
     #[test]
@@ -491,5 +514,25 @@ mod tests {
         let doc = parse_page(html.as_bytes(), "Amazon").unwrap();
         let edition = amazon_detail(&doc, "B000000001", Some("9780743273565")).unwrap();
         assert_eq!(edition.number, None);
+    }
+
+    #[test]
+    fn amazon_detail_parses_regional_and_dotted_publication_dates() {
+        for (raw, expected) in [
+            ("25 August 2020", "2020-08-25"),
+            ("25 Aug. 2020", "2020-08-25"),
+            ("2 Sept. 2024", "2024-09-02"),
+            ("Sept. 5, 2024", "2024-09-05"),
+            ("January 2, 2024", "2024-01-02"),
+        ] {
+            let html = format!(
+                r#"<html><input name="ASIN" value="B000000001"><strong id="binding">Kindle Edition</strong>
+                <h1 id="productTitle">Night Harbor</h1>
+                <table id="productDetails"><tr><th>Publication date:</th><td>{raw}</td></tr></table></html>"#
+            );
+            let doc = parse_page(html.as_bytes(), "Amazon").unwrap();
+            let edition = amazon_detail(&doc, "B000000001", None).unwrap();
+            assert_eq!(edition.pubdate, expected, "raw date {raw:?}");
+        }
     }
 }

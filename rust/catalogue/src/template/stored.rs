@@ -12,7 +12,8 @@ use std::{
 pub struct Stored {
     programs: Arc<BTreeMap<String, std::result::Result<syntax::Expr, String>>>,
     root: Option<PathBuf>,
-    snapshot: Arc<OnceLock<std::result::Result<crate::library::Library, String>>>,
+    full_snapshot: Arc<OnceLock<std::result::Result<crate::library::Library, String>>>,
+    composite_snapshot: Arc<OnceLock<std::result::Result<crate::library::Library, String>>>,
     allow_database_in_composite: bool,
     pub(super) in_composite: bool,
 }
@@ -46,7 +47,8 @@ impl Stored {
                 .path()
                 .and_then(|p| Path::new(p).parent())
                 .map(Path::to_owned),
-            snapshot: Default::default(),
+            full_snapshot: Default::default(),
+            composite_snapshot: Default::default(),
             allow_database_in_composite: crate::preferences::read_tweaks()
                 .get("allow_template_database_functions_in_composites")
                 == Some(&Value::Bool(true)),
@@ -68,7 +70,12 @@ impl Stored {
             );
         }
         let root = self.root.as_deref().ok_or("No open library")?;
-        self.snapshot
+        let snapshot = if self.in_composite {
+            &self.composite_snapshot
+        } else {
+            &self.full_snapshot
+        };
+        snapshot
             .get_or_init(|| {
                 crate::library::Library::read(root, !self.in_composite).map_err(|e| e.to_string())
             })

@@ -101,6 +101,9 @@ pub(crate) fn decode_xml(bytes: &[u8], name: &str) -> Result<(String, XmlEncodin
         None => {
             let mut codec = encoding_rs::UTF_8;
             if bytes.starts_with(b"<?xml")
+                && bytes
+                    .get(5)
+                    .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
                 && let Some(end) = bytes.windows(2).position(|p| p == b"?>")
             {
                 let header = std::str::from_utf8(&bytes[..end]).map_err(|e| e.to_string())?;
@@ -513,7 +516,8 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
         .and_then(|v| v.split('.').next()?.trim().parse::<i32>().ok())
         .is_some_and(|major| major >= 3);
     let mut m = BookMetadata::default();
-    let mut has_main_title = false;
+    let mut best_title_rank: Option<u8> = None;
+    let mut explicit_title_sort = false;
     let mut has_pub_date = false;
     for n in node.descendants().filter(|n| {
         n.is_element()
@@ -525,20 +529,22 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
         if n.tag_name().namespace() == Some(DC) && !val.is_empty() {
             match n.tag_name().name().to_ascii_lowercase().as_str() {
                 "title" => {
-                    let is_main = epub3
-                        && refined(node, n, "title-type")
-                            .is_some_and(|t| t.eq_ignore_ascii_case("main"));
-                    if (is_main && !has_main_title) || m.title.is_empty() {
-                        m.title = val;
-                        if is_main {
-                            has_main_title = true;
+                    let rank = if epub3 {
+                        match refined(node, n, "title-type") {
+                            Some(t) if t.eq_ignore_ascii_case("main") => 2,
+                            None => 1,
+                            Some(_) => 0,
                         }
-                        if (is_main || m.title_sort.is_none())
-                            && let Some(sort) = attr(n, "file-as")
+                    } else {
+                        0
+                    };
+                    if best_title_rank.is_none_or(|best| rank > best) {
+                        best_title_rank = Some(rank);
+                        m.title = val;
+                        if !explicit_title_sort {
+                            m.title_sort = attr(n, "file-as")
                                 .map(str::to_owned)
-                                .or_else(|| refined(node, n, "file-as"))
-                        {
-                            m.title_sort = Some(sort);
+                                .or_else(|| refined(node, n, "file-as"));
                         }
                     }
                 }
@@ -586,7 +592,8 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                         .filter(|v| v.is_finite() && (0.0..=10.0).contains(v))
                 }
                 Some("calibre:title_sort") => {
-                    m.title_sort = n.attribute("content").map(str::to_owned)
+                    m.title_sort = n.attribute("content").map(str::to_owned);
+                    explicit_title_sort = m.title_sort.is_some();
                 }
                 Some("calibre:author_sort") => {
                     m.author_sort = n.attribute("content").map(str::to_owned)
@@ -732,7 +739,6 @@ pub fn epub_has_encrypted_content(path: &Path) -> Result<bool, String> {
                     return Ok(true);
                 }
             }
-            break;
         }
     }
     if z.index_for_name("META-INF/encryption.xml").is_none() {
@@ -1125,4 +1131,156 @@ pub(crate) fn save_edited(
 ) -> Result<(), String> {
     let original = std::fs::metadata(path).map_err(|e| e.to_string())?;
     save_edited_with_meta(path, &original, None, write)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    fn parse_opf_meta(xml: &str) -> BookMetadata {
+        let doc = parse_xml_dtd(xml).unwrap();
+        opf_metadata(metadata_root(&doc).unwrap())
+    }
+
+    #[test]
+    fn decode_xml_requires_whitespace_after_xml_prefix() {
+        let pi = br#"<?xml-stylesheet type="text/xsl" href="encoding.xsl"?><root>ok</root>"#;
+        let (text, enc) = decode_xml(pi, "pi.xml").unwrap();
+        assert_eq!(enc.name(), "UTF-8");
+        assert!(text.contains("<root>ok</root>"));
+
+        let mut latin1 = b"<?xml\tversion=\"1.0\" encoding=\"windows-1252\"?><r>".to_vec();
+        latin1.push(0xe9);
+        latin1.extend_from_slice(b"</r>");
+        let (decoded, enc) = decode_xml(&latin1, "latin1.xml").unwrap();
+        assert_eq!(enc.name(), "windows-1252");
+        assert!(decoded.contains("<r>\u{e9}</r>"));
+    }
+
+    #[test]
+    fn opf_metadata_ranks_epub3_titles_and_preserves_explicit_title_sort() {
+        let meta = parse_opf_meta(
+            r##"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title id="t1">The Subtitle</dc:title>
+                    <meta refines="#t1" property="title-type">subtitle</meta>
+                    <meta refines="#t1" property="file-as">Subtitle, The</meta>
+                    <dc:title id="t2">Unrefined Title</dc:title>
+                </metadata>
+            </package>"##,
+        );
+        assert_eq!(meta.title, "Unrefined Title");
+        assert_eq!(meta.title_sort, None);
+
+        let meta_main_no_sort = parse_opf_meta(
+            r##"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title id="t1">Subtitle</dc:title>
+                    <meta refines="#t1" property="title-type">subtitle</meta>
+                    <meta refines="#t1" property="file-as">Sub Sort</meta>
+                    <dc:title id="t2">Unrefined</dc:title>
+                    <meta refines="#t2" property="file-as">Unref Sort</meta>
+                    <dc:title id="t3">The Main Title</dc:title>
+                    <meta refines="#t3" property="title-type">main</meta>
+                </metadata>
+            </package>"##,
+        );
+        assert_eq!(meta_main_no_sort.title, "The Main Title");
+        assert_eq!(meta_main_no_sort.title_sort, None);
+
+        let meta_main_sort = parse_opf_meta(
+            r##"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title id="t1">Subtitle</dc:title>
+                    <meta refines="#t1" property="title-type">subtitle</meta>
+                    <meta refines="#t1" property="file-as">Sub Sort</meta>
+                    <dc:title id="t2">The Main Title</dc:title>
+                    <meta refines="#t2" property="title-type">main</meta>
+                    <meta refines="#t2" property="file-as">Main Title, The</meta>
+                </metadata>
+            </package>"##,
+        );
+        assert_eq!(meta_main_sort.title, "The Main Title");
+        assert_eq!(
+            meta_main_sort.title_sort.as_deref(),
+            Some("Main Title, The")
+        );
+
+        let meta_before = parse_opf_meta(
+            r##"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <meta name="calibre:title_sort" content="Explicit Sort"/>
+                    <dc:title id="t1">Subtitle</dc:title>
+                    <meta refines="#t1" property="title-type">subtitle</meta>
+                    <dc:title id="t2">Main Title</dc:title>
+                    <meta refines="#t2" property="title-type">main</meta>
+                    <meta refines="#t2" property="file-as">Main Sort</meta>
+                </metadata>
+            </package>"##,
+        );
+        assert_eq!(meta_before.title, "Main Title");
+        assert_eq!(meta_before.title_sort.as_deref(), Some("Explicit Sort"));
+
+        let meta_after = parse_opf_meta(
+            r##"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title id="t1">Main Title</dc:title>
+                    <meta refines="#t1" property="title-type">main</meta>
+                    <meta refines="#t1" property="file-as">Main Sort</meta>
+                    <meta name="calibre:title_sort" content="Late Explicit"/>
+                </metadata>
+            </package>"##,
+        );
+        assert_eq!(meta_after.title, "Main Title");
+        assert_eq!(meta_after.title_sort.as_deref(), Some("Late Explicit"));
+
+        let meta_v2 = parse_opf_meta(
+            r##"<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+                <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title id="t1">First Title</dc:title>
+                    <dc:title id="t2">Second Title</dc:title>
+                    <meta refines="#t2" property="title-type">main</meta>
+                </metadata>
+            </package>"##,
+        );
+        assert_eq!(meta_v2.title, "First Title");
+    }
+
+    #[test]
+    fn epub_has_encrypted_content_checks_all_spine_items_with_rights_xml() {
+        let write_epub = |path: &Path, ch1_bytes: &[u8]| {
+            let file = File::create(path).unwrap();
+            let mut z = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            z.start_file("rights.xml", opts).unwrap();
+            z.write_all(b"<rights/>").unwrap();
+            z.start_file("META-INF/container.xml", opts).unwrap();
+            z.write_all(br#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("content.opf", opts).unwrap();
+            z.write_all(br#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Book</dc:title></metadata><manifest><item id="cov" href="cover.xhtml" media-type="application/xhtml+xml"/><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="cov"/><itemref idref="ch1"/></spine></package>"#).unwrap();
+            z.start_file("cover.xhtml", opts).unwrap();
+            z.write_all(b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>Cover</body></html>")
+                .unwrap();
+            z.start_file("ch1.xhtml", opts).unwrap();
+            z.write_all(ch1_bytes).unwrap();
+            z.finish().unwrap();
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let encrypted = dir.path().join("encrypted.epub");
+        write_epub(
+            &encrypted,
+            &[0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04],
+        );
+        assert!(epub_has_encrypted_content(&encrypted).unwrap());
+
+        let clear = dir.path().join("clear.epub");
+        write_epub(
+            &clear,
+            b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>Ch 1</body></html>",
+        );
+        assert!(!epub_has_encrypted_content(&clear).unwrap());
+    }
 }

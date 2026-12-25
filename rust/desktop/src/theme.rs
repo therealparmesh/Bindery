@@ -366,6 +366,16 @@ pub fn key_slug(raw: &str) -> String {
 /// Edge-to-edge native desktop top bar backed by [`rune_kit::Toolbar`] with a hairline divider.
 pub fn top_bar_toolbar(toolbar: Toolbar, insets: rune::ChromeInsets, p: Palette) -> El {
     let k = kit_ref(p);
+    let left = if insets.leading > 0.0 {
+        insets.leading
+    } else {
+        8.0
+    };
+    let right = if insets.trailing > 0.0 {
+        insets.trailing
+    } else {
+        8.0
+    };
     let height = 56.0_f32.max(insets.height);
     col()
         .w_full()
@@ -377,8 +387,8 @@ pub fn top_bar_toolbar(toolbar: Toolbar, insets: rune::ChromeInsets, p: Palette)
                 .h(height)
                 .center_y()
                 .window_drag()
-                .pl(insets.leading)
-                .pr(insets.trailing)
+                .pl(left)
+                .pr(right)
                 .child(toolbar.label("Page actions").build(k).w_full()),
         )
         .child(Divider::horizontal().build(k))

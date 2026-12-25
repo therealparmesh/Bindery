@@ -727,6 +727,7 @@ fn cbz_comic_extracts_first_page_as_cover_and_converts_to_epub() {
     let cbz = dir.path().join("comic.cbz");
     let f = fs::File::create(&cbz).unwrap();
     let mut z = ZipWriter::new(f);
+    let mut page01_bytes = Vec::new();
     for (name, rgb) in [("page02.jpg", [200, 40, 40]), ("page01.jpg", [40, 200, 40])] {
         let img = image::RgbImage::from_pixel(32, 48, image::Rgb(rgb));
         let mut buf = Vec::new();
@@ -738,11 +739,14 @@ fn cbz_comic_extracts_first_page_as_cover_and_converts_to_epub() {
             .unwrap();
         z.start_file(name, SimpleFileOptions::default()).unwrap();
         z.write_all(&buf).unwrap();
+        if name == "page01.jpg" {
+            page01_bytes = buf;
+        }
     }
     z.finish().unwrap();
 
     let meta = read_metadata(&cbz).unwrap();
-    assert!(meta.cover.is_some(), "expected CBZ cover extracted");
+    assert_eq!(meta.cover.as_deref(), Some(page01_bytes.as_slice()));
     let epub = dir.path().join("comic.epub");
     convert(&cbz, &epub).unwrap();
     assert!(epub.is_file());
@@ -982,13 +986,37 @@ fn kfx_edit_rejects_drm_without_modifying_file() {
     assert!(edit_metadata(&drmion, &fields(&[("title", "Hack")]), None).is_err());
     assert_eq!(fs::read(&drmion).unwrap(), orig_drmion);
 
+    // Valid CONT container whose ENTY payload starts with DRMION magic.
     let cont_drm = dir.path().join("cont_drm.kfx");
+    let mut enty_drmion = Vec::new();
+    enty_drmion.extend_from_slice(b"ENTY\x01\x00\x0a\x00\x00\x00");
+    enty_drmion.extend_from_slice(b"\xeaDRMION\xee\x00\x01\x02\x03encrypted");
+    let mut drmion_entry = Vec::new();
+    drmion_entry.extend_from_slice(&348u32.to_le_bytes()); // entity_id
+    drmion_entry.extend_from_slice(&490u32.to_le_bytes()); // type_id
+    drmion_entry.extend_from_slice(&0u64.to_le_bytes()); // offset
+    drmion_entry.extend_from_slice(&(enty_drmion.len() as u64).to_le_bytes()); // length
+    let drmion_hdr_len = 18u32 + drmion_entry.len() as u32;
     let mut orig_cont = Vec::new();
-    orig_cont.extend_from_slice(b"CONT\x02\x00\x12\x00\x00\x00\x12\x00\x00\x00\x00\x00\x00\x00");
-    orig_cont.extend_from_slice(b"payload with $DRM marker");
+    orig_cont.extend_from_slice(b"CONT\x01\x00");
+    orig_cont.extend_from_slice(&drmion_hdr_len.to_le_bytes());
+    orig_cont.extend_from_slice(&0u32.to_le_bytes());
+    orig_cont.extend_from_slice(&0u32.to_le_bytes());
+    orig_cont.extend_from_slice(&drmion_entry);
+    orig_cont.extend_from_slice(&enty_drmion);
     fs::write(&cont_drm, &orig_cont).unwrap();
-    assert!(edit_metadata(&cont_drm, &fields(&[("title", "Hack")]), None).is_err());
+    let cont_err = edit_metadata(&cont_drm, &fields(&[("title", "Hack")]), None).unwrap_err();
+    assert!(
+        cont_err.contains("DRM"),
+        "expected DRM rejection on in-container DRMION edit, got: {cont_err}"
+    );
     assert_eq!(fs::read(&cont_drm).unwrap(), orig_cont);
+    let cont_conv_err = convert(&cont_drm, &dir.path().join("cont_drm.txt")).unwrap_err();
+    assert!(
+        cont_conv_err.contains("encrypted"),
+        "expected encrypted rejection on in-container DRMION convert, got: {cont_conv_err}"
+    );
+    assert!(searchable_text(&cont_drm).is_err());
 
     // Valid CONT container whose ENTY header declares bcDRMScheme (symbol 411) = 1.
     let mut drm_enty = Vec::new();
@@ -1792,7 +1820,7 @@ fn epub_dtd_cdata_fb2_shared_cover_odt_ids_docx_orphan_and_huff_trailers() {
         assert!(!ct.contains("calibre-cover.png"));
     }
 
-    // 5. strip_mobi_trailers rejects empty, unterminated, and zero-length trailing entries.
+    // 5. strip_mobi_trailers rejects empty, unterminated, zero-length, and overlong varint entries.
     assert_eq!(bindery_formats::huff::strip_mobi_trailers(b"", 2), None);
     assert_eq!(
         bindery_formats::huff::strip_mobi_trailers(b"\x01\x02\x03\x04", 2),
@@ -1801,6 +1829,18 @@ fn epub_dtd_cdata_fb2_shared_cover_odt_ids_docx_orphan_and_huff_trailers() {
     assert_eq!(
         bindery_formats::huff::strip_mobi_trailers(b"abc\x80", 2),
         None
+    );
+    assert_eq!(
+        bindery_formats::huff::strip_mobi_trailers(b"abc\x80\x01", 2),
+        None
+    );
+    assert_eq!(
+        bindery_formats::huff::strip_mobi_trailers(b"abc\x80\x00\x02", 2),
+        None
+    );
+    assert_eq!(
+        bindery_formats::huff::strip_mobi_trailers(b"abc\x80\x02", 2),
+        Some(b"abc".as_slice())
     );
     assert_eq!(
         bindery_formats::huff::strip_mobi_trailers(b"abc\x00\x82", 2),

@@ -151,12 +151,14 @@ impl Batch {
                 .and_then(|s| s.rsplit('/').next())
                 .filter(|s| valid(s))
             {
-                let detail = self
-                    .fetch(
-                        &format!("https://www.google.com/books/feeds/volumes/{gid}"),
-                        7_000_000,
-                    )
-                    .map_err(|e| e.message)?;
+                let detail = match self.fetch(
+                    &format!("https://www.google.com/books/feeds/volumes/{gid}"),
+                    7_000_000,
+                ) {
+                    Ok(data) => data,
+                    Err(e) if e.code == 404 => continue,
+                    Err(e) => return Err(e.message),
+                };
                 if let Some(edition) = feed_detail(&detail, gid, key)? {
                     result.push(edition)
                 }

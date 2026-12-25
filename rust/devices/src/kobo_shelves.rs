@@ -646,7 +646,7 @@ pub fn edit_for_library(
         find.push_str(" AND Accessibility=-1");
     }
     if contains_column(&tx, "content", "IsDownloaded")? {
-        find.push_str(" AND IsDownloaded IN ('true',1)");
+        find.push_str(" AND lower(CAST(IsDownloaded AS TEXT)) IN ('true','1')");
     }
     let id:String=tx.query_row(&find,params![url,raw],|r|r.get(0)).optional()?.ok_or("Kobo has no indexed, downloaded sideloaded book at this path. Eject and reconnect after transferring a new book.")?;
     let options = ShelfValues::for_device(ver, profile.usb_product, &main);
@@ -1231,6 +1231,56 @@ mod tests {
                 Action::CreateAndAdd,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn edit_accepts_text_and_mixed_case_is_downloaded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Kobo");
+        fs::create_dir_all(root.join(".kobo")).unwrap();
+        fs::write(root.join("One.epub"), b"epub").unwrap();
+        fs::write(root.join("Two.epub"), b"epub").unwrap();
+        let db = Connection::open(root.join(".kobo/KoboReader.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE dbversion (version INTEGER);
+             INSERT INTO dbversion VALUES (175);
+             CREATE TABLE content (ContentID TEXT, BookID TEXT, Accessibility INTEGER, IsDownloaded TEXT);
+             CREATE TABLE Shelf (CreationDate TEXT, Id TEXT, InternalName TEXT, LastModified TEXT, Name TEXT, Type TEXT, _IsDeleted TEXT, _IsVisible TEXT, _IsSynced TEXT);
+             CREATE TABLE ShelfContent (ShelfName TEXT, ContentId TEXT, DateModified TEXT, _IsDeleted TEXT, _IsSynced TEXT);
+             INSERT INTO content VALUES
+                 ('file:///mnt/onboard/One.epub', NULL, -1, '1'),
+                 ('file:///mnt/onboard/Two.epub', NULL, -1, 'True');",
+        )
+        .unwrap();
+        drop(db);
+        let profile = crate::DRIVERS
+            .iter()
+            .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
+            .unwrap();
+        assert_eq!(
+            edit(
+                &root,
+                profile,
+                Storage::Main,
+                "One.epub",
+                "SciFi",
+                Action::CreateAndAdd,
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            edit(
+                &root,
+                profile,
+                Storage::Main,
+                "Two.epub",
+                "SciFi",
+                Action::Add,
+            )
+            .unwrap(),
+            1
         );
     }
 }

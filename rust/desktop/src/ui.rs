@@ -631,7 +631,11 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
                 || s.conversion_visible
                 || s.format_change.is_some()
                 || s.attachments.is_some());
-        if details_inline || s.bulk_panel.is_some() || s.saved_searches_open {
+        let saved_searches_visible = s.saved_searches_open
+            && s.library
+                .as_ref()
+                .is_some_and(|l| !l.saved_searches.is_empty());
+        if details_inline || s.bulk_panel.is_some() || saved_searches_visible {
             if s.details_visible {
                 s.confirming_removal = false;
                 s.conversion_visible = false;

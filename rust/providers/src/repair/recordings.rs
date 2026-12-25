@@ -647,3 +647,59 @@ fn google_strips_orm_distributor_suffix_in_keyed_and_feed_detail() {
     assert_eq!(feed_editions.len(), 1);
     assert_eq!(feed_editions[0].publisher, "Éditions du Seuil");
 }
+
+#[test]
+fn google_feed_skips_404_entry_and_redirected_store_pause_blocks_origin_host() {
+    // 1. A 404 on one Google Atom feed entry does not discard a valid sibling entry.
+    let search = br#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://www.google.com/books/feeds/volumes/missing1</id></entry><entry><id>http://www.google.com/books/feeds/volumes/valid2</id></entry></feed>"#;
+    let detail = br#"<entry xmlns="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/terms"><title>Night Harbor</title><dc:creator>A. Reader</dc:creator><dc:publisher>Shelf Press</dc:publisher><dc:date>2021-04-27</dc:date><dc:language>en</dc:language><dc:identifier>ISBN:9781953295248</dc:identifier></entry>"#;
+    let mut batch = Batch::with_providers(None);
+    batch.captured_http = Some(Box::new(move |url, _| {
+        if url.path().ends_with("/missing1") {
+            ureq::http::Response::builder()
+                .status(404)
+                .body(ureq::Body::builder().data(Vec::<u8>::new()))
+                .unwrap()
+        } else if url.path().ends_with("/valid2") {
+            ureq::http::Response::new(ureq::Body::builder().data(detail.to_vec()))
+        } else {
+            ureq::http::Response::new(ureq::Body::builder().data(search.to_vec()))
+        }
+    }));
+    let editions = batch.lookup("Google Books", "9781953295248", true).unwrap();
+    assert_eq!(editions.len(), 1);
+    assert_eq!(editions[0].title, "Night Harbor");
+
+    // 2. Redirect from www.barnesandnoble.com -> barnesandnoble.com returning 403 pauses both hosts.
+    let calls = Arc::new(Mutex::new(0usize));
+    let c = calls.clone();
+    let mut batch = Batch::with_providers(None);
+    batch.captured_http = Some(Box::new(move |url, _| {
+        *c.lock().unwrap() += 1;
+        if url.domain() == Some("www.barnesandnoble.com") {
+            ureq::http::Response::builder()
+                .status(302)
+                .header(
+                    "Location",
+                    "https://barnesandnoble.com/w/?ean=9780743273565",
+                )
+                .body(ureq::Body::builder().data(Vec::<u8>::new()))
+                .unwrap()
+        } else {
+            ureq::http::Response::builder()
+                .status(403)
+                .body(ureq::Body::builder().data(Vec::<u8>::new()))
+                .unwrap()
+        }
+    }));
+    assert!(
+        batch
+            .lookup("Barnes & Noble", "9780743273565", true)
+            .is_err()
+    );
+    let err = batch
+        .lookup("Barnes & Noble", "9781736110591", true)
+        .unwrap_err();
+    assert!(err.contains("paused"), "{err}");
+    assert_eq!(*calls.lock().unwrap(), 2);
+}

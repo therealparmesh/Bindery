@@ -403,17 +403,28 @@ impl Devices {
         let mut dismissed = false;
         if self.confirm_delete {
             self.confirm_delete = false;
-            if self.wireless.is_some()
+            let w_needle = self.wireless_filter.text.trim().to_lowercase();
+            let visible = self.wireless.is_some()
                 && self.reader.is_some()
-                && self.selected.is_some_and(|i| i < self.remote.len())
-            {
+                && self
+                    .selected
+                    .and_then(|i| self.remote.get(i))
+                    .is_some_and(|b| device_book_matches_filter(b, &w_needle, false));
+            if visible {
                 dismissed = true;
             }
         }
         if let Some(confirm_path) = self.confirm_mounted.take() {
+            let m_needle = self.mounted_filter.text.trim().to_lowercase();
             let visible = self.folder.as_ref().is_some_and(|folder| {
                 self.mounted_selected
                     .and_then(|i| self.books.get(i))
+                    .filter(|b| device_book_matches_filter(b, &m_needle, true))
+                    .filter(|b| {
+                        b.kobo
+                            .as_ref()
+                            .is_none_or(|k| k.sideloaded && k.available_file)
+                    })
                     .is_some_and(|b| folder.join(&b.path) == confirm_path)
             });
             if visible {
@@ -1545,7 +1556,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
             |s| s.toggle_wireless_startup(),
         )));
     if let Some(w) = &d.wireless {
-        let mut active = col().key("wireless-active-body").w_full().gap(10.);
+        let mut active = col().key("wireless-active-body").w_full().gap(12.);
         let address_bar = if let Some(primary_address) =
             w.addresses.first().map(|ip| format!("{ip}:{}", w.port))
         {
@@ -1889,7 +1900,7 @@ fn wireless_card(s: &State, p: Palette) -> El {
         let idle = col()
             .key("wireless-idle-body")
             .w_full()
-            .gap(10.)
+            .gap(12.)
             .child(
                 Field::new()
                     .label("Password (optional)")
@@ -2742,7 +2753,7 @@ pub(crate) fn view(s: &State, p: Palette, width: f32, overlays: &mut Vec<El>) ->
         row()
             .w_full()
             .center_y()
-            .gap(10.)
+            .gap(8.)
             .child(headline("Devices & e-readers", p)),
     );
 
@@ -3553,7 +3564,46 @@ mod transfer_tests {
         assert!(!s.devices.dismiss_inline_state());
         assert!(!s.devices.confirm_delete);
 
-        // 4. Partial-conversion warning helper combines warning and send status cleanly.
+        // 4. Filter-hidden wireless & mounted confirmations must not swallow Escape.
+        s.devices.bind = TextEdit::new("127.0.0.1");
+        s.devices.port.set_value(Some(0.0));
+        s.start_wireless(true).unwrap();
+        let _ = wait_job(&mut s);
+        s.devices.reader = Some("KOReader".into());
+        s.devices.selected = Some(0);
+        s.devices.wireless_filter = TextEdit::new("nonexistent");
+        s.devices.confirm_delete = true;
+        assert!(
+            !s.devices.dismiss_inline_state(),
+            "wireless confirmation hidden by wireless_filter must not swallow Escape"
+        );
+        assert!(!s.devices.confirm_delete);
+        s.devices.disconnect();
+
+        let dev2 = tmp.path().join("ReaderFilter");
+        fs::create_dir_all(&dev2).unwrap();
+        s.devices.set_mounted_folder(
+            dev2.clone(),
+            vec![DeviceBook {
+                title: "Visible Book".into(),
+                authors: vec!["Author".into()],
+                path: "visible.epub".into(),
+                uuid: None,
+                application_id: None,
+                collections: vec![],
+                kobo: None,
+            }],
+            None,
+        );
+        s.devices.mounted_selected = Some(0);
+        s.devices.mounted_filter = TextEdit::new("other");
+        s.devices.confirm_mounted = Some(dev2.join("visible.epub"));
+        assert!(
+            !s.devices.dismiss_inline_state(),
+            "mounted confirmation hidden by mounted_filter must not swallow Escape"
+        );
+
+        // 5. Partial-conversion warning helper combines warning and send status cleanly.
         assert_eq!(
             convert::prepend_warning("1 book could not be converted.", "Sent 1 book."),
             "1 book could not be converted. Sent 1 book."

@@ -811,9 +811,9 @@ impl Peer {
         );
         self.sync.apply_read_state(metadata);
     }
-    pub(super) fn metadata(&self, book: &TransferBook) -> Value {
+    pub(super) fn metadata_for_format(&self, book: &TransferBook, format: &str) -> Value {
         let mut metadata = book
-            .plugboarded("SMART_DEVICE_APP", &book.format)
+            .plugboarded("SMART_DEVICE_APP", format)
             .unwrap_or_else(|_| book.metadata.clone());
         self.decorate_metadata(book.file.parent(), &mut metadata);
         metadata
@@ -825,17 +825,27 @@ impl Peer {
         book: &TransferBook,
         cache: &mut BookCache,
     ) -> io::Result<Option<Vec<DeviceBook>>> {
-        let Some(uuid) = book.metadata["uuid"].as_str() else {
+        let Some(uuid) = book.metadata["uuid"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             return Ok(None);
         };
-        let fresh = self.metadata(book);
         let mut paths = Vec::new();
         let mut updates = Vec::new();
         for (path, old) in cache.books.iter().filter(|(_, v)| {
             v["uuid"]
                 .as_str()
+                .map(str::trim)
                 .is_some_and(|u| u.eq_ignore_ascii_case(uuid))
         }) {
+            let ext = Path::new(path)
+                .extension()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&book.format);
+            let fresh = self.metadata_for_format(book, ext);
             let mut merged = old.clone();
             for (key, value) in fresh.as_object().into_iter().flatten() {
                 if !matches!(
@@ -1548,5 +1558,110 @@ mod tests {
                 "input={bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn update_metadata_ignores_empty_uuid_and_uses_device_path_extension_for_plugboards() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let reader_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let mut read_frame = || -> (u8, Value) {
+                let mut len_buf = Vec::new();
+                reader.read_until(b'[', &mut len_buf).unwrap();
+                let n: usize = std::str::from_utf8(&len_buf[..len_buf.len() - 1])
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut body = vec![0u8; n];
+                body[0] = b'[';
+                reader.read_exact(&mut body[1..]).unwrap();
+                serde_json::from_slice(&body).unwrap()
+            };
+            // SEND_BOOKLISTS header (7), two book records (16), then keepalive (12).
+            let (op, header) = read_frame();
+            assert_eq!(op, 7);
+            assert_eq!(header["count"], 2);
+            let mut titles = std::collections::BTreeMap::new();
+            for _ in 0..2 {
+                let (op, msg) = read_frame();
+                assert_eq!(op, 16);
+                let lpath = msg["data"]["lpath"].as_str().unwrap().to_owned();
+                let title = msg["data"]["title"].as_str().unwrap().to_owned();
+                titles.insert(lpath, title);
+            }
+            let (op, _) = read_frame();
+            assert_eq!(op, 12);
+            Peer::write_frame(&mut server, 0, json!({})).unwrap();
+            titles
+        });
+
+        let mut peer = Peer {
+            input: BufReader::new(client),
+            sync: Default::default(),
+            name: String::new(),
+            formats: vec!["epub".into(), "pdf".into()],
+            ack: false,
+            can_delete: false,
+            uuid_filenames: false,
+            path_lengths: Default::default(),
+            cover_width: None,
+            cover_height: 160,
+            packet_size: 4096,
+            cover_quality: 75,
+            auto_disconnect_secs: None,
+            use_cache: false,
+            device_id: String::new(),
+            library: String::new(),
+        };
+        let mut cache = BookCache::default();
+        cache.books.insert(
+            "Empty.epub".into(),
+            json!({"lpath": "Empty.epub", "title": "Untouched", "authors": ["A"], "uuid": ""}),
+        );
+        cache.books.insert(
+            "Dune.epub".into(),
+            json!({"lpath": "Dune.epub", "title": "Old", "authors": ["Frank"], "uuid": "u-dune"}),
+        );
+        cache.books.insert(
+            "Dune.pdf".into(),
+            json!({"lpath": "Dune.pdf", "title": "Old", "authors": ["Frank"], "uuid": "u-dune"}),
+        );
+
+        let empty_book = TransferBook {
+            file: std::path::PathBuf::new(),
+            format: String::new(),
+            metadata: json!({"title": "Blank", "authors": ["B"], "uuid": "   "}),
+            plugboards: Value::Null,
+            stored: Default::default(),
+            template_fields: Default::default(),
+        };
+        assert!(
+            peer.update_metadata(&empty_book, &mut cache)
+                .unwrap()
+                .is_none()
+        );
+
+        let dune = TransferBook {
+            file: std::path::PathBuf::new(),
+            format: String::new(),
+            metadata: json!({"title": "Dune", "authors": ["Frank"], "uuid": "u-dune"}),
+            plugboards: json!({
+                "epub": {"SMART_DEVICE_APP": [["EPUB: {title}", "title"]]},
+                "pdf": {"SMART_DEVICE_APP": [["PDF: {title}", "title"]]}
+            }),
+            stored: Default::default(),
+            template_fields: Default::default(),
+        };
+        peer.update_metadata(&dune, &mut cache).unwrap().unwrap();
+        let sent = reader_thread.join().unwrap();
+        assert_eq!(
+            sent.get("Dune.epub").map(String::as_str),
+            Some("EPUB: Dune")
+        );
+        assert_eq!(sent.get("Dune.pdf").map(String::as_str), Some("PDF: Dune"));
+        assert_eq!(cache.books["Empty.epub"]["title"], "Untouched");
     }
 }

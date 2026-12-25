@@ -3340,6 +3340,108 @@ fn wireless_metadata_only_bind_pref_and_xteink_nested_dir_casing() {
     );
     assert!(meta_only.format.is_empty());
 
+    // 1b. Wireless reconnect synchronize applies format-specific SMART_DEVICE_APP plugboards
+    // even when the book's local format was removed from the library.
+    let lib_db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+    lib_db
+        .execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES ('plugboards', ?)",
+            [json!({
+                "epub": {"SMART_DEVICE_APP": [["SYNC: {title}", "title"]]}
+            })
+            .to_string()],
+        )
+        .unwrap();
+    drop(lib_db);
+    let server = Wireless::start(
+        Options {
+            bind: Ipv4Addr::LOCALHOST,
+            port: 0,
+            password: String::new(),
+            library: LibraryIdentity {
+                name: "SyncLib".into(),
+                uuid: folder::library_uuid(&lib).unwrap(),
+                root: Some(lib.clone()),
+                custom_fields: serde_json::Map::new(),
+            },
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let sync_port = server.port;
+    let book_uuid = meta["uuid"].as_str().unwrap().to_owned();
+    let pushed_titles = Arc::new(Mutex::new(Vec::<String>::new()));
+    let pushed_client = pushed_titles.clone();
+    let sync_client = thread::spawn(move || {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, sync_port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        loop {
+            let (op, body) = read_wireless_frame(&mut reader);
+            match op {
+                9 => write_wireless_frame(
+                    reader.get_mut(),
+                    0,
+                    json!({
+                        "versionOK": true,
+                        "canStreamBooks": true,
+                        "canStreamMetadata": true,
+                        "canReceiveBookBinary": true,
+                        "canDeleteMultipleBooks": true,
+                        "maxBookContentPacketLen": 65536,
+                        "deviceName": "Sync Reader",
+                        "acceptedExtensions": ["epub"],
+                        "canUseCachedMetadata": false,
+                        "canSendOkToSendbook": true,
+                        "canAcceptLibraryInfo": false
+                    }),
+                ),
+                3 => write_wireless_frame(reader.get_mut(), 0, json!({"device_info": {}})),
+                1 => write_wireless_frame(reader.get_mut(), 0, json!({})),
+                6 => {
+                    write_wireless_frame(reader.get_mut(), 0, json!({"count": 1}));
+                    write_wireless_frame(
+                        reader.get_mut(),
+                        0,
+                        json!({
+                            "title": "Stale Title",
+                            "authors": ["Ada"],
+                            "lpath": "Metadata Only.epub",
+                            "uuid": book_uuid,
+                            "size": 4,
+                            "last_modified": "2020-01-01T00:00:00+00:00"
+                        }),
+                    );
+                }
+                7 => {}
+                16 => {
+                    if let Some(title) = body["data"]["title"].as_str() {
+                        pushed_client.lock().unwrap().push(title.to_owned());
+                    }
+                }
+                12 => {
+                    if body["ejecting"] == true {
+                        break;
+                    }
+                    write_wireless_frame(reader.get_mut(), 0, json!({}));
+                }
+                other => panic!("unexpected opcode {other}: {body}"),
+            }
+        }
+    });
+    match server.events.recv_timeout(Duration::from_secs(20)).unwrap() {
+        Event::Connected { books, .. } => {
+            assert_eq!(books.len(), 1);
+            assert_eq!(books[0].title, "SYNC: Metadata Only");
+        }
+        other => panic!("expected Connected, got {other:?}"),
+    }
+    server.connection.eject().unwrap();
+    sync_client.join().unwrap();
+    assert_eq!(*pushed_titles.lock().unwrap(), vec!["SYNC: Metadata Only"]);
+
     // 2. wireless::preferences::save_connection normalizes "0.0.0.0" to "" on disk.
     wireless::preferences::save_connection("secret", "9090", "0.0.0.0", false).unwrap();
     let saved: Value =
@@ -3480,6 +3582,13 @@ fn wireless_metadata_only_bind_pref_and_xteink_nested_dir_casing() {
             .map(Vec::as_slice),
         Some(&b"Nested X4 prose"[..])
     );
+
+    // Case-differing remote filename resolved via lookup must download the entry's real casing.
+    let downloaded = dir.path().join("downloaded.txt");
+    session
+        .download("/Books/SciFi/dune - frank.txt", &downloaded)
+        .unwrap();
+    assert_eq!(fs::read_to_string(&downloaded).unwrap(), "Nested X4 prose");
 
     stop.store(true, Ordering::Release);
     handle.join().unwrap();

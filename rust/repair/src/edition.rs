@@ -43,7 +43,8 @@ fn prefixed_kindle_value(raw: &str) -> Option<&str> {
 fn non_isbn_label_before(text: &str, start: usize) -> bool {
     let mut prefix = text[..start]
         .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '#' | '-' | '.'));
-    for _ in 0..2 {
+    let mut saw_control_or_num = false;
+    for _ in 0..4 {
         let word = prefix
             .rsplit(|c: char| !c.is_ascii_alphabetic())
             .next()
@@ -52,10 +53,16 @@ fn non_isbn_label_before(text: &str, start: usize) -> bool {
             || word.eq_ignore_ascii_case("issn")
             || word.eq_ignore_ascii_case("oclc")
             || word.eq_ignore_ascii_case("doi")
+            || (saw_control_or_num && word.eq_ignore_ascii_case("congress"))
         {
             return true;
         }
-        if word.eq_ignore_ascii_case("no") || word.eq_ignore_ascii_case("num") {
+        if word.eq_ignore_ascii_case("no")
+            || word.eq_ignore_ascii_case("num")
+            || word.eq_ignore_ascii_case("number")
+            || word.eq_ignore_ascii_case("control")
+        {
+            saw_control_or_num = true;
             prefix = prefix[..prefix.len() - word.len()].trim_end_matches(|c: char| {
                 c.is_whitespace() || matches!(c, ':' | '#' | '-' | '.')
             });
@@ -152,50 +159,53 @@ impl Evidence {
 static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     let number = r"((?:97[89](?:\s*-\s*| )?)?(?:[0-9](?:\s*-\s*| )?){9}[0-9Xx])";
     let digital = r"(?:e[\s-]?book|e[\s-]?pub|digital|electronic|kindle)";
-    [format!(r"(?i)\be[- ]?ISBN(?:-1[03])?\s*[:#]?\s*{number}"),format!(r"(?i)\b{digital}(?:\s+(?:edition|format))?\s*[:(]?\s*(?:ISBN(?:-1[03])?)?\s*[):#-]*\s*{number}"),format!(r"(?i)\b(?:ISBN(?:-1[03])?\s*[:#]?\s*)?{number}\s*\(\s*{digital}\s*\)")].iter().map(|p|Regex::new(p).unwrap()).collect()
+    [
+        format!(r"(?i)\be[- ]?ISBN(?:-1[03])?\s*[:#]?\s*{number}"),
+        format!(
+            r"(?i)\b{digital}(?:\s+(?:edition|format))?\s*(?:\(\s*ISBN(?:-1[03])?\s*\)\s*[:#-]*|[:(]?\s*(?:ISBN(?:-1[03])?)?\s*[:#-]*)\s*{number}"
+        ),
+        format!(r"(?i)\b(?:ISBN(?:-1[03])?\s*[:#]?\s*)?{number}\s*\(\s*{digital}\s*\)"),
+    ]
+    .iter()
+    .map(|p| Regex::new(p).unwrap())
+    .collect()
 });
 static ANY_ISBN: LazyLock<Regex> = LazyLock::new(|| {
     let number = r"((?:97[89](?:\s*-\s*| )?)?(?:[0-9](?:\s*-\s*| )?){9}[0-9Xx])";
     Regex::new(&format!(r"(?i)\bISBN(?:-1[03])?\s*[:#]?\s*{number}")).unwrap()
 });
 
-fn flatten_block_text(el: scraper::ElementRef<'_>, out: &mut String) {
+fn flatten_block_text(el: scraper::ElementRef<'_>, in_pre: bool, out: &mut String) {
+    let in_pre = in_pre || el.value().name() == "pre";
     for child in el.children() {
         match child.value() {
-            scraper::Node::Text(t) => out.push_str(t),
+            scraper::Node::Text(t) => {
+                for ch in t.chars() {
+                    if ch == '\n' && in_pre {
+                        out.push('\n');
+                    } else if ch.is_whitespace() {
+                        out.push(' ');
+                    } else {
+                        out.push(ch);
+                    }
+                }
+            }
             scraper::Node::Element(tag) => {
-                let block_break = matches!(
-                    tag.name(),
-                    "br" | "p"
-                        | "div"
-                        | "li"
-                        | "tr"
-                        | "td"
-                        | "th"
-                        | "dt"
-                        | "dd"
-                        | "h1"
-                        | "h2"
-                        | "h3"
-                        | "h4"
-                        | "h5"
-                        | "h6"
-                        | "section"
-                        | "article"
-                        | "header"
-                        | "footer"
-                        | "blockquote"
-                        | "pre"
-                        | "hr"
-                );
-                if block_break {
-                    out.push(' ');
+                let sep = match tag.name() {
+                    "td" | "th" => Some(' '),
+                    "br" | "p" | "div" | "li" | "tr" | "dt" | "dd" | "h1" | "h2" | "h3" | "h4"
+                    | "h5" | "h6" | "section" | "article" | "header" | "footer" | "blockquote"
+                    | "pre" | "hr" => Some('\n'),
+                    _ => None,
+                };
+                if let Some(ch) = sep {
+                    out.push(ch);
                 }
                 if let Some(child_el) = scraper::ElementRef::wrap(child) {
-                    flatten_block_text(child_el, out);
+                    flatten_block_text(child_el, in_pre, out);
                 }
-                if block_break {
-                    out.push(' ');
+                if let Some(ch) = sep {
+                    out.push(ch);
                 }
             }
             _ => {}
@@ -348,8 +358,13 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
                 continue;
             }
             let mut raw_text = String::new();
-            flatten_block_text(block, &mut raw_text);
-            let text = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+            flatten_block_text(block, false, &mut raw_text);
+            let text = raw_text
+                .split('\n')
+                .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
             for pat in PATTERNS.iter() {
                 for c in pat.captures_iter(&text) {
                     let m = c.get(1).unwrap();

@@ -69,6 +69,7 @@ pub(crate) fn image(base: &Url, value: &Value) -> Option<Url> {
             url.set_scheme("https").ok()?;
         }
         (url.scheme() == "https"
+            && url.port().is_none()
             && public_web_url(&url)
             && url.domain().is_some_and(|d| {
                 d == "cdn.shopify.com"

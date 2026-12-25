@@ -135,6 +135,13 @@ fn normalize_kind(raw: &str) -> &'static str {
     }
 }
 
+fn is_standard_annot_type(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "highlight" | "bookmark" | "note" | "underline"
+    )
+}
+
 /// Stock Calibre only permits `annot_type` to be `"highlight"` or `"bookmark"`.
 fn normalize_db_type(raw: &str) -> &'static str {
     if raw.trim().eq_ignore_ascii_case("bookmark") {
@@ -423,8 +430,9 @@ pub fn list(
          LEFT JOIN books b ON b.id = a.book
          WHERE (?1 IS NULL OR a.book = ?1)
            AND (?2 IS NULL OR UPPER(a.format) = ?2)
+           AND LOWER(a.annot_type) IN ('highlight', 'bookmark', 'note', 'underline')
            AND (?3 IS NULL OR LOWER(a.annot_type) = ?3)
-           AND COALESCE(json_extract(a.annot_data, '$.removed'), 0) = 0
+           AND CASE WHEN json_valid(a.annot_data) THEN COALESCE(json_extract(a.annot_data, '$.removed'), 0) ELSE 0 END = 0
          ORDER BY a.timestamp DESC, a.id DESC",
     )?;
     let rows = stmt.query_map(
@@ -497,7 +505,8 @@ pub fn search(
          LEFT JOIN books b ON b.id = a.book
          WHERE {table} MATCH ?1
            AND (?2 IS NULL OR a.book = ?2)
-           AND COALESCE(json_extract(a.annot_data, '$.removed'), 0) = 0
+           AND LOWER(a.annot_type) IN ('highlight', 'bookmark', 'note', 'underline')
+           AND CASE WHEN json_valid(a.annot_data) THEN COALESCE(json_extract(a.annot_data, '$.removed'), 0) ELSE 0 END = 0
          ORDER BY bm25({table}), a.timestamp DESC"
     );
     let mut stmt = db.prepare(&sql)?;
@@ -708,32 +717,45 @@ pub fn delete(root: &Path, id: i64) -> Result<()> {
     if let Some((book_id, annot_id, annot_type, raw_str)) = row {
         let now = now_epoch();
         let ts_iso = iso_from_epoch(now);
-        let db_type = normalize_db_type(&annot_type);
         let raw_data: Value = serde_json::from_str(&raw_str).unwrap_or_else(|_| json!({}));
-        let tombstone = if db_type == "bookmark" {
-            let title = raw_data["title"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&annot_id);
-            json!({
-                "removed": true,
-                "timestamp": ts_iso,
-                "type": "bookmark",
-                "title": title,
-            })
+        let (db_type, tombstone) = if is_standard_annot_type(&annot_type) {
+            let db_type = normalize_db_type(&annot_type);
+            let tombstone = if db_type == "bookmark" {
+                let title = raw_data["title"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&annot_id);
+                json!({
+                    "removed": true,
+                    "timestamp": ts_iso,
+                    "type": "bookmark",
+                    "title": title,
+                })
+            } else {
+                let uuid = raw_data["uuid"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&annot_id);
+                json!({
+                    "removed": true,
+                    "timestamp": ts_iso,
+                    "type": "highlight",
+                    "uuid": uuid,
+                })
+            };
+            (db_type.to_owned(), tombstone)
         } else {
-            let uuid = raw_data["uuid"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&annot_id);
-            json!({
-                "removed": true,
-                "timestamp": ts_iso,
-                "type": "highlight",
-                "uuid": uuid,
-            })
+            let mut obj = match raw_data {
+                Value::Object(map) => map,
+                _ => serde_json::Map::new(),
+            };
+            obj.insert("removed".into(), Value::Bool(true));
+            obj.insert("timestamp".into(), Value::String(ts_iso));
+            obj.entry("type".to_owned())
+                .or_insert_with(|| Value::String(annot_type.clone()));
+            (annot_type, Value::Object(obj))
         };
         let tombstone_str = serde_json::to_string(&tombstone)?;
         tx.execute(
@@ -762,7 +784,7 @@ pub(crate) fn copy_into(
         "SELECT format, user_type, user, timestamp, annot_id, annot_type, annot_data, searchable_text
          FROM annotations
          WHERE book = ?1
-           AND COALESCE(json_extract(annot_data, '$.removed'), 0) = 0",
+           AND CASE WHEN json_valid(annot_data) THEN COALESCE(json_extract(annot_data, '$.removed'), 0) ELSE 0 END = 0",
     )?;
     type RowTuple = (String, String, String, f64, String, String, String, String);
     let items = stmt.query_map([src_book], |r| -> rusqlite::Result<RowTuple> {
@@ -787,15 +809,20 @@ pub(crate) fn copy_into(
         {
             continue;
         }
-        let db_type = normalize_db_type(&annot_type);
-        let normalized_data = if let Some(Value::Object(mut map)) = parsed_opt {
-            if normalize_stock_annot_map(&annot_type, db_type, &mut map) {
-                serde_json::to_string(&map)?
+        let (db_type, normalized_data) = if is_standard_annot_type(&annot_type) {
+            let db_type = normalize_db_type(&annot_type);
+            let normalized = if let Some(Value::Object(mut map)) = parsed_opt {
+                if normalize_stock_annot_map(&annot_type, db_type, &mut map) {
+                    serde_json::to_string(&map)?
+                } else {
+                    annot_data
+                }
             } else {
                 annot_data
-            }
+            };
+            (db_type.to_owned(), normalized)
         } else {
-            annot_data
+            (annot_type, annot_data)
         };
         copied += tx.execute(
             "INSERT OR IGNORE INTO annotations
@@ -1222,9 +1249,9 @@ pub(crate) fn restore_opf_annotations(
             .unwrap_or("highlight")
             .to_ascii_lowercase();
         let db_type = match raw_type.as_str() {
-            "bookmark" => "bookmark".to_owned(),
-            "highlight" | "note" | "underline" => "highlight".to_owned(),
-            _ => raw_type,
+            "bookmark" => "bookmark",
+            "highlight" | "note" | "underline" => "highlight",
+            _ => raw_type.as_str(),
         };
         let non_empty_str = |v: &Value| {
             v.as_str()
@@ -1252,7 +1279,14 @@ pub(crate) fn restore_opf_annotations(
                 annot["title"].as_str().unwrap_or_default(),
             )
         };
-        let data_str = serde_json::to_string(annot)?;
+        let data_str = if matches!(raw_type.as_str(), "note" | "underline")
+            && let Some(mut map) = annot.as_object().cloned()
+        {
+            normalize_stock_annot_map(&raw_type, db_type, &mut map);
+            serde_json::to_string(&map)?
+        } else {
+            serde_json::to_string(annot)?
+        };
         tx.execute(
             "INSERT INTO annotations (book, format, user_type, user, timestamp, annot_id, annot_type, annot_data, searchable_text)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -1898,5 +1932,189 @@ mod tests {
         fs::write(&lua_path, lua_raw).unwrap();
         let lua_imported = import_from_file(&lib, book_id, "EPUB", &lua_path).unwrap();
         assert_eq!(lua_imported, 1);
+    }
+
+    #[test]
+    fn last_read_malformed_json_and_opf_legacy_note_underline_preserve_integrity() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_lib = dir.path().join("SrcLib");
+        let dst_lib = dir.path().join("DstLib");
+        crate::create(&src_lib).unwrap();
+        crate::create(&dst_lib).unwrap();
+        let src_id = crate::add_checked(
+            &src_lib,
+            None,
+            &crate::Import {
+                title: "Source".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let dst_id = crate::add_checked(
+            &dst_lib,
+            None,
+            &crate::Import {
+                title: "Dest".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut conn = crate::connect(&src_lib).unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            let entries = vec![
+                json!({
+                    "format": "EPUB",
+                    "user_type": "local",
+                    "user": "viewer",
+                    "annotation": {
+                        "type": "last-read",
+                        "uuid": "lr-keep",
+                        "pos": "epubcfi(/6/4!/4/2)",
+                        "timestamp": "2026-04-02T10:00:00Z"
+                    }
+                }),
+                json!({
+                    "format": "EPUB",
+                    "user_type": "local",
+                    "user": "viewer",
+                    "annotation": {
+                        "type": "note",
+                        "uuid": "opf-note-1",
+                        "highlighted_text": "Noted text",
+                        "notes": "Marginalia",
+                        "timestamp": "2026-04-02T11:00:00Z"
+                    }
+                }),
+                json!({
+                    "format": "EPUB",
+                    "user_type": "local",
+                    "user": "viewer",
+                    "annotation": {
+                        "type": "underline",
+                        "uuid": "opf-ul-1",
+                        "highlighted_text": "Underlined text",
+                        "timestamp": "2026-04-02T12:00:00Z"
+                    }
+                }),
+            ];
+            restore_opf_annotations(&tx, src_id, &entries).unwrap();
+            // Also insert a row with malformed JSON and give last-read searchable text
+            // to verify Library::open() and annotations: search tolerate malformed JSON
+            // and exclude non-standard annotation types.
+            tx.execute(
+                "UPDATE annotations SET searchable_text = 'Last read secret' WHERE book=?1 AND annot_id='lr-keep'",
+                [src_id],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO annotations (book, format, user_type, user, timestamp, annot_id, annot_type, annot_data, searchable_text)
+                 VALUES (?1, 'EPUB', 'local', 'viewer', 10.0, 'bad-json', 'highlight', '{not-json', 'Broken JSON searchable')",
+                [src_id],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        drop(conn);
+
+        // Library::open() succeeds with malformed JSON and excludes last-read from annotations: search.
+        let opened = crate::library::Library::open(&src_lib).unwrap();
+        let match_marginalia = opened.search_checked("annotations:Marginalia").unwrap();
+        let match_bad_json = opened
+            .search_checked("annotations:\"Broken JSON searchable\"")
+            .unwrap();
+        let match_last_read = opened
+            .search_checked("annotations:\"Last read secret\"")
+            .unwrap();
+        assert!(
+            opened
+                .books
+                .iter()
+                .any(|b| b.id == src_id && match_marginalia.matches(b))
+        );
+        assert!(
+            opened
+                .books
+                .iter()
+                .any(|b| b.id == src_id && match_bad_json.matches(b))
+        );
+        assert!(
+            !opened
+                .books
+                .iter()
+                .any(|b| b.id == src_id && match_last_read.matches(b))
+        );
+
+        // list(), search(), and export_calibre_json() exclude last-read and tolerate malformed JSON.
+        let items = list(&src_lib, Some(src_id), None, None).unwrap();
+        assert!(!items.iter().any(|a| a.annot_id == "lr-keep"));
+        assert!(
+            items
+                .iter()
+                .any(|a| a.annot_id == "opf-note-1" && a.annot_type == "note")
+        );
+        assert!(
+            items
+                .iter()
+                .any(|a| a.annot_id == "opf-ul-1" && a.annot_type == "underline")
+        );
+        assert!(items.iter().any(|a| a.annot_id == "bad-json"));
+        let hits = search(&src_lib, "Marginalia", false, Some(src_id)).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].annot_id, "opf-note-1");
+        let exported = export_calibre_json(&src_lib, Some(src_id)).unwrap();
+        assert!(!exported.contains("lr-keep"));
+
+        // copy_into preserves last-read verbatim and tolerates malformed JSON rows.
+        assert_eq!(
+            copy_into(
+                &crate::connect_read(&src_lib).unwrap(),
+                src_id,
+                &crate::connect(&dst_lib).unwrap(),
+                dst_id,
+            )
+            .unwrap(),
+            4
+        );
+        let dst_db = crate::connect_read(&dst_lib).unwrap();
+        let (copied_lr_type, copied_lr_data): (String, String) = dst_db
+            .query_row(
+                "SELECT annot_type, annot_data FROM annotations WHERE book=?1 AND annot_id='lr-keep'",
+                [dst_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(copied_lr_type, "last-read");
+        assert!(copied_lr_data.contains("\"last-read\""));
+        let lr_row_id: i64 = dst_db
+            .query_row(
+                "SELECT id FROM annotations WHERE book=?1 AND annot_id='lr-keep'",
+                [dst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(dst_db);
+
+        // delete() on a non-standard row preserves its annot_type instead of rewriting to highlight.
+        delete(&dst_lib, lr_row_id).unwrap();
+        let dst_db = crate::connect_read(&dst_lib).unwrap();
+        let (deleted_lr_type, deleted_lr_data): (String, String) = dst_db
+            .query_row(
+                "SELECT annot_type, annot_data FROM annotations WHERE id=?1",
+                [lr_row_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(deleted_lr_type, "last-read");
+        let deleted_val: Value = serde_json::from_str(&deleted_lr_data).unwrap();
+        assert_eq!(deleted_val["removed"], true);
+        assert_eq!(deleted_val["type"], "last-read");
     }
 }

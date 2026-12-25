@@ -1,6 +1,6 @@
 //! Apply negotiated reader changes only after the configured handshake succeeds.
 use super::{Event, LibraryIdentity, peer::Peer};
-use crate::{DeviceBook, TransferBook, folder};
+use crate::{DeviceBook, TransferBook};
 use bindery_catalogue::wireless_sync;
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -170,21 +170,17 @@ impl Peer {
                     files.push((index, path, book));
                 } else {
                     let fresh = match candidate {
-                        Ok(book) => self.metadata(&book),
+                        Ok(book) => {
+                            let fmt = if ext.is_empty() { &book.format } else { ext };
+                            self.metadata_for_format(&book, fmt)
+                        }
                         Err(_) => {
                             // A reader can retain a book after its format was removed locally.
-                            let library =
-                                bindery_catalogue::metadata(&root, id).map_err(io::Error::other)?;
-                            if !same_uuid(&library["uuid"], &item["uuid"]) {
+                            let book = TransferBook::from_wireless_metadata(&root, id)?;
+                            if !same_uuid(&book.metadata["uuid"], &item["uuid"]) {
                                 continue;
                             }
-                            let mut m = json!({ "thumbnail": Value::Null });
-                            folder::apply_library_metadata(&mut m, &library, &root, id)?;
-                            let dir = library["path"].as_str().and_then(|rel_dir| {
-                                folder::verify_no_symlinks_within(&root, &root.join(rel_dir)).ok()
-                            });
-                            self.decorate_metadata(dir.as_deref(), &mut m);
-                            m
+                            self.metadata_for_format(&book, ext)
                         }
                     };
                     if !decision.metadata_due && fresh.get("thumbnail") == item.get("thumbnail") {

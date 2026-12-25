@@ -319,7 +319,7 @@ pub(super) fn after_send(
     );
     let size = i64::try_from(size).map_err(io::Error::other)?;
     tx.execute(
-        "DELETE FROM content WHERE ContentID=? AND Accessibility=1 AND IsDownloaded IN ('false',0)",
+        "DELETE FROM content WHERE ContentID=? AND Accessibility=1 AND lower(CAST(IsDownloaded AS TEXT)) IN ('false','0')",
         [&id],
     )
     .map_err(io::Error::other)?;
@@ -675,5 +675,53 @@ mod tests {
         };
         assert!(!condition_matches("{rating}", &make_book(0.0)));
         assert!(condition_matches("{rating}", &make_book(6.0)));
+    }
+
+    #[test]
+    fn after_send_clears_text_and_mixed_case_tombstones() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = dir.path().join("Kobo");
+        fs::create_dir_all(dev.join(".kobo")).unwrap();
+        let db_path = dev.join(".kobo/KoboReader.sqlite");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dbversion (version INTEGER);
+             INSERT INTO dbversion VALUES (175);
+             CREATE TABLE content (ContentID TEXT, ContentType INTEGER, Accessibility INTEGER, IsDownloaded TEXT, ___FileSize INTEGER);
+             INSERT INTO content VALUES
+                 ('file:///mnt/onboard/Zero.epub', 6, 1, '0', 100),
+                 ('file:///mnt/onboard/False.epub', 6, 1, 'False', 100);",
+        )
+        .unwrap();
+        drop(conn);
+        let profile = crate::DRIVERS
+            .iter()
+            .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
+            .unwrap()
+            .clone();
+        let config = serde_json::json!({"upload_covers": true});
+        after_send(
+            &dev,
+            Path::new("Zero.epub"),
+            &profile,
+            Storage::Main,
+            200,
+            &config,
+        )
+        .unwrap();
+        after_send(
+            &dev,
+            Path::new("False.epub"),
+            &profile,
+            Storage::Main,
+            200,
+            &config,
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT count(*) FROM content", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
     }
 }

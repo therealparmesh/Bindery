@@ -1324,3 +1324,52 @@ fn nook_reads_organization_publisher_and_google_upgrades_http_self_link() {
     assert_eq!(found.editions.len(), 1);
     assert_eq!(found.editions[0].asin, "B000000001");
 }
+
+#[test]
+fn trailing_dot_host_cannot_bypass_verification_or_cooldown_and_retry_after_is_capped() {
+    // 1. Trailing-dot verification URLs are refused immediately without network calls.
+    let r = run(vec![]);
+    for url in [
+        "https://www.google.com./sorry/index",
+        "https://consent.google.com./m",
+        "https://www.amazon.com./ap/signin",
+    ] {
+        assert!(
+            r.api
+                .get(Url::parse(url).unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("verification"),
+            "expected refusal for {url}"
+        );
+    }
+    assert!(r.calls.lock().unwrap().is_empty());
+
+    // 2. Cooldown stored for host applies to trailing-dot host too, and huge Retry-After is capped to 24h.
+    let r = run(vec![
+        response(429, b"", Some("999999999")),
+        ok(b"recovered"),
+    ]);
+    assert!(
+        r.api
+            .get(Url::parse("https://www.barnesandnoble.com/w/book/1").unwrap())
+            .is_err()
+    );
+    assert!(
+        r.api
+            .get(Url::parse("https://www.barnesandnoble.com./w/book/2").unwrap())
+            .unwrap_err()
+            .to_string()
+            .contains("cooldown")
+    );
+    assert_eq!(r.calls.lock().unwrap().len(), 1);
+
+    // After 24 hours (86400s), the capped cooldown expires.
+    r.clock.store(1000 + 86_400, Ordering::Relaxed);
+    assert_eq!(
+        r.api
+            .get(Url::parse("https://www.barnesandnoble.com/w/book/3").unwrap())
+            .unwrap(),
+        b"recovered"
+    );
+}

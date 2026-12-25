@@ -2535,6 +2535,7 @@ fn epub3_series_only_odt_pubdate_trim_and_pdf_xmp_series_validation() {
 #[test]
 fn kfx_writer_preserves_alt_encoding_syncs_258_updates_sha1_and_transcodes_webp() {
     use bindery_formats::ebook_rs::kfx::ion::{IonValue, decode_stream, encode_stream};
+    use sha1::{Digest, Sha1};
 
     let dir = tempfile::tempdir().unwrap();
 
@@ -2543,6 +2544,18 @@ fn kfx_writer_preserves_alt_encoding_syncs_258_updates_sha1_and_transcodes_webp(
     fs::write(&txt, "First chapter of KFX SHA1 parity test.").unwrap();
     let kfx = dir.path().join("sha1_webp.kfx");
     convert(&txt, &kfx).unwrap();
+
+    let sha1_re = regex::Regex::new(
+        r#"key\s*:\s*"kfxgen_payload_sha1"\s*,\s*value\s*:\s*"([0-9a-fA-F]{40})""#,
+    )
+    .unwrap();
+    let raw_before = fs::read(&kfx).unwrap();
+    let header_len_before = u32::from_le_bytes(raw_before[6..10].try_into().unwrap()) as usize;
+    let header_before = String::from_utf8_lossy(&raw_before[..header_len_before]);
+    let orig_sha1 = sha1_re
+        .captures(&header_before)
+        .expect("expected pre-edit kfxgen_payload_sha1 40-hex digest")[1]
+        .to_ascii_lowercase();
 
     let mut webp = Vec::new();
     image::RgbaImage::from_pixel(16, 20, image::Rgba([40, 180, 90, 255]))
@@ -2563,6 +2576,7 @@ fn kfx_writer_preserves_alt_encoding_syncs_258_updates_sha1_and_transcodes_webp(
     let meta = read_metadata(&kfx).unwrap();
     assert_eq!(meta.title, "WebP KFX");
     assert_eq!(meta.authors, vec!["First Author", "Second Author"]);
+    assert_eq!(meta.author_sort, None);
     assert_eq!(
         meta.identifiers.get("mobi-asin").map(String::as_str),
         Some("B0WEBP1234")
@@ -2574,13 +2588,24 @@ fn kfx_writer_preserves_alt_encoding_syncs_258_updates_sha1_and_transcodes_webp(
         "WebP cover must be transcoded to JPEG for Kindle compatibility"
     );
 
-    // Check kfxgen_payload_sha1 trailer was recomputed (changed from original and 40 hex chars).
+    // Check kfxgen_payload_sha1 trailer was recomputed to match the edited payload digest.
     let raw_after = fs::read(&kfx).unwrap();
     let header_len = u32::from_le_bytes(raw_after[6..10].try_into().unwrap()) as usize;
     let header_str = String::from_utf8_lossy(&raw_after[..header_len]);
+    let expected_sha1 = format!("{:x}", Sha1::digest(&raw_after[header_len..]));
+    assert_eq!(expected_sha1.len(), 40);
+    assert_ne!(
+        expected_sha1, orig_sha1,
+        "expected kfxgen_payload_sha1 digest to change after edit"
+    );
+    let actual_sha1 = sha1_re
+        .captures(&header_str)
+        .expect("expected post-edit kfxgen_payload_sha1 40-hex digest")[1]
+        .to_owned();
+    assert_eq!(actual_sha1, expected_sha1);
     assert!(
-        header_str.contains("kfxgen_payload_sha1"),
-        "expected kfxgen_payload_sha1 trailer preserved"
+        header_str.contains(&expected_sha1),
+        "expected recomputed SHA-1 {expected_sha1} in header trailer"
     );
 
     // 2. Container with alt 492/493/494 encoding in 490 AND legacy 258 entity.
@@ -3461,9 +3486,27 @@ fn kindle_import_preserves_inverted_names_as_sort_keys() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("source.txt");
     fs::write(&src, "An author test.").unwrap();
+    let mut multi_by_ext = BTreeMap::new();
     for ext in ["mobi", "azw3", "kfx"] {
         let dst = dir.path().join(format!("book.{ext}"));
         convert(&src, &dst).unwrap();
+
+        // Normal (non-inverted) authors must leave author_sort unset.
+        edit_metadata(
+            &dst,
+            &BTreeMap::from([("authors".into(), "Ada Lovelace & Grace Hopper".into())]),
+            None,
+        )
+        .unwrap();
+        let normal = read_metadata(&dst).unwrap();
+        assert_eq!(
+            normal.authors,
+            vec!["Ada Lovelace", "Grace Hopper"],
+            "{ext}"
+        );
+        assert_eq!(normal.author_sort, None, "{ext}");
+
+        // Single inverted + non-inverted co-author.
         edit_metadata(
             &dst,
             &BTreeMap::from([("authors".into(), "Doe, Jane & Noël".into())]),
@@ -3472,8 +3515,41 @@ fn kindle_import_preserves_inverted_names_as_sort_keys() {
         .unwrap();
         let m = read_metadata(&dst).unwrap();
         assert_eq!(m.author_sort.as_deref(), Some("Doe, Jane"), "{ext}");
-        assert_eq!(m.authors[1], "Noël");
+        assert_eq!(m.authors[1], "Noël", "{ext}");
+
+        // Non-inverted first + inverted second author.
+        edit_metadata(
+            &dst,
+            &BTreeMap::from([("authors".into(), "Noël & Doe, Jane".into())]),
+            None,
+        )
+        .unwrap();
+        let second_inv = read_metadata(&dst).unwrap();
+        assert_eq!(second_inv.authors[0], "Noël", "{ext}");
+        assert_eq!(
+            second_inv.author_sort.as_deref(),
+            Some("Doe, Jane"),
+            "{ext}"
+        );
+
+        // Multiple inverted authors join all sort keys with " & ".
+        edit_metadata(
+            &dst,
+            &BTreeMap::from([("authors".into(), "Doe, Jane & Smith, John".into())]),
+            None,
+        )
+        .unwrap();
+        let multi = read_metadata(&dst).unwrap();
+        assert_eq!(
+            multi.author_sort.as_deref(),
+            Some("Doe, Jane & Smith, John"),
+            "{ext}"
+        );
+        assert_eq!(multi.authors.len(), 2, "{ext}");
+        multi_by_ext.insert(ext, (multi.authors, multi.author_sort));
     }
+    assert_eq!(multi_by_ext["kfx"], multi_by_ext["mobi"]);
+    assert_eq!(multi_by_ext["azw3"], multi_by_ext["mobi"]);
 }
 
 #[test]
@@ -3737,4 +3813,184 @@ fn epub_xml_id_comment_nodes_and_tab_prefix_and_docx_odt_pdf_rtf_fb2_edge_cases(
         bindery_formats::languages::for_opf(std::iter::empty(), "en_US@euro"),
         vec!["en-US"]
     );
+}
+
+#[test]
+fn kindle_short_encrypted_header_dual_thumbs_and_cover_removal_edge_cases() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let build_mobi_header = |mobi_len: u32,
+                             encryption: u16,
+                             first_image_index: u32,
+                             exth_entries: &[(u32, Vec<u8>)]|
+     -> Vec<u8> {
+        let mut h = vec![0u8; 16 + mobi_len as usize];
+        h[12..14].copy_from_slice(&encryption.to_be_bytes());
+        h[16..20].copy_from_slice(b"MOBI");
+        h[20..24].copy_from_slice(&mobi_len.to_be_bytes());
+        h[28..32].copy_from_slice(&65001u32.to_be_bytes());
+        h[108..112].copy_from_slice(&first_image_index.to_be_bytes());
+        h[128..132].copy_from_slice(&0x40u32.to_be_bytes());
+        let mut exth = Vec::new();
+        exth.extend_from_slice(b"EXTH");
+        exth.extend_from_slice(&0u32.to_be_bytes());
+        exth.extend_from_slice(&(exth_entries.len() as u32).to_be_bytes());
+        for (code, data) in exth_entries {
+            exth.extend_from_slice(&code.to_be_bytes());
+            exth.extend_from_slice(&((data.len() + 8) as u32).to_be_bytes());
+            exth.extend_from_slice(data);
+        }
+        while !exth.len().is_multiple_of(4) {
+            exth.push(0);
+        }
+        let exth_len = exth.len() as u32;
+        exth[4..8].copy_from_slice(&exth_len.to_be_bytes());
+        h.extend_from_slice(&exth);
+        let title_pos = h.len() as u32;
+        let title = b"Kindle Edge";
+        h.extend_from_slice(title);
+        h[84..88].copy_from_slice(&title_pos.to_be_bytes());
+        h[88..92].copy_from_slice(&(title.len() as u32).to_be_bytes());
+        h
+    };
+
+    let build_pdb = |records: &[Vec<u8>]| -> Vec<u8> {
+        let mut pdb = vec![0u8; 78 + records.len() * 8];
+        pdb[60..68].copy_from_slice(b"BOOKMOBI");
+        pdb[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
+        let mut offset = pdb.len() as u32;
+        for (i, rec) in records.iter().enumerate() {
+            let entry_at = 78 + i * 8;
+            pdb[entry_at..entry_at + 4].copy_from_slice(&offset.to_be_bytes());
+            pdb[entry_at + 5..entry_at + 8].copy_from_slice(&((i as u32 + 1).to_be_bytes()[1..4]));
+            offset += rec.len() as u32;
+        }
+        for rec in records {
+            pdb.extend_from_slice(rec);
+        }
+        pdb
+    };
+
+    let rec_slice = |pdb: &[u8], idx: usize| -> Vec<u8> {
+        let rec_count = u16::from_be_bytes([pdb[76], pdb[77]]) as usize;
+        let start =
+            u32::from_be_bytes(pdb[78 + idx * 8..82 + idx * 8].try_into().unwrap()) as usize;
+        let end = if idx + 1 < rec_count {
+            u32::from_be_bytes(
+                pdb[78 + (idx + 1) * 8..82 + (idx + 1) * 8]
+                    .try_into()
+                    .unwrap(),
+            ) as usize
+        } else {
+            pdb.len()
+        };
+        pdb[start..end].to_vec()
+    };
+
+    // 1. Encrypted MOBI with short header (start = 148 < 0xb0) must be rejected without
+    //    reading EXTH bytes at 0xa8..0xb0 as DRM table metadata.
+    let short_enc_hdr = build_mobi_header(
+        132,
+        2,
+        u32::MAX,
+        &[
+            (201, 0u32.to_be_bytes().to_vec()),
+            (0, 0u32.to_be_bytes().to_vec()),
+        ],
+    );
+    assert!(short_enc_hdr.len() >= 0xb0);
+    let short_enc_pdb = build_pdb(&[short_enc_hdr, b"body".to_vec()]);
+    let short_enc_path = dir.path().join("short_encrypted.mobi");
+    fs::write(&short_enc_path, &short_enc_pdb).unwrap();
+    assert!(
+        edit_metadata(
+            &short_enc_path,
+            &BTreeMap::from([("title".into(), "Updated".into())]),
+            None,
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&short_enc_path).unwrap(), short_enc_pdb);
+
+    // 2. Dual MOBI6+KF8 cover write updates KF8 EXTH 202 thumbnail even when h_base <= slot.
+    let old_cover = jpeg_bytes(8, 8);
+    let old_mobi_thumb = jpeg_bytes(4, 4);
+    let old_kf8_thumb = jpeg_bytes(6, 6);
+    let new_cover = png_bytes(16, 20);
+    let dual_thumb_pdb = build_pdb(&[
+        build_mobi_header(
+            232,
+            0,
+            2,
+            &[
+                (121, 6u32.to_be_bytes().to_vec()),
+                (201, 0u32.to_be_bytes().to_vec()),
+                (202, 1u32.to_be_bytes().to_vec()),
+            ],
+        ),
+        b"MOBI6 text".to_vec(),
+        old_cover.clone(),
+        old_mobi_thumb.clone(),
+        old_kf8_thumb.clone(),
+        b"BOUNDARY".to_vec(),
+        build_mobi_header(
+            232,
+            0,
+            2,
+            &[
+                (201, 0u32.to_be_bytes().to_vec()),
+                (202, 2u32.to_be_bytes().to_vec()),
+            ],
+        ),
+        b"KF8 text".to_vec(),
+        vec![0xe9, 0x8e, 0x0d, 0x0a],
+    ]);
+    let dual_thumb_path = dir.path().join("dual_thumbs.mobi");
+    fs::write(&dual_thumb_path, &dual_thumb_pdb).unwrap();
+    edit_metadata(&dual_thumb_path, &BTreeMap::new(), Some(Some(&new_cover))).unwrap();
+    let updated_dual = fs::read(&dual_thumb_path).unwrap();
+    assert_eq!(rec_slice(&updated_dual, 2), new_cover);
+    let new_mobi_thumb = rec_slice(&updated_dual, 3);
+    let new_kf8_thumb = rec_slice(&updated_dual, 4);
+    assert_ne!(new_mobi_thumb, old_mobi_thumb, "MOBI6 thumb must update");
+    assert_ne!(new_kf8_thumb, old_kf8_thumb, "KF8 thumb must update");
+    assert_eq!(
+        image::guess_format(&new_mobi_thumb).unwrap(),
+        image::ImageFormat::Jpeg
+    );
+    assert_eq!(
+        image::guess_format(&new_kf8_thumb).unwrap(),
+        image::ImageFormat::Jpeg
+    );
+
+    // 3. EOF-less imageless MOBI book allows adding and removing a terminal cover
+    //    (image_base + 2 == db.offsets.len()).
+    let no_eof_pdb = build_pdb(&[
+        build_mobi_header(232, 0, u32::MAX, &[]),
+        b"body".to_vec(),
+        b"FLIS\0\0\0\x08".to_vec(),
+    ]);
+    let no_eof_path = dir.path().join("no_eof.mobi");
+    fs::write(&no_eof_path, &no_eof_pdb).unwrap();
+    edit_metadata(&no_eof_path, &BTreeMap::new(), Some(Some(&new_cover))).unwrap();
+    assert_eq!(
+        read_metadata(&no_eof_path).unwrap().cover.as_deref(),
+        Some(new_cover.as_slice())
+    );
+    edit_metadata(&no_eof_path, &BTreeMap::new(), Some(None)).unwrap();
+    assert!(read_metadata(&no_eof_path).unwrap().cover.is_none());
+
+    // 4. Dual MOBI6+KF8 with KF8-only images must reject cover removal (checking all headers).
+    let kf8_only_pdb = build_pdb(&[
+        build_mobi_header(232, 0, u32::MAX, &[(121, 3u32.to_be_bytes().to_vec())]),
+        b"MOBI6 text".to_vec(),
+        b"BOUNDARY".to_vec(),
+        build_mobi_header(232, 0, 4, &[(201, 0u32.to_be_bytes().to_vec())]),
+        old_cover,
+        vec![0xe9, 0x8e, 0x0d, 0x0a],
+    ]);
+    let kf8_only_path = dir.path().join("kf8_only_img.mobi");
+    fs::write(&kf8_only_path, &kf8_only_pdb).unwrap();
+    assert!(edit_metadata(&kf8_only_path, &BTreeMap::new(), Some(None)).is_err());
+    assert_eq!(fs::read(&kf8_only_path).unwrap(), kf8_only_pdb);
 }

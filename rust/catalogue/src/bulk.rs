@@ -173,7 +173,7 @@ fn read_field_text(meta: &serde_json::Value, field: &str) -> String {
 
 fn field_list_separator<'a>(meta: &'a serde_json::Value, field: &str) -> Option<&'a str> {
     match field {
-        "tags" | "languages" => Some(", "),
+        "tags" | "languages" | "identifiers" => Some(", "),
         "authors" => Some(" & "),
         _ => {
             let custom = meta.get("user_metadata").and_then(|u| u.get(field))?;
@@ -1111,8 +1111,12 @@ fn copy_extras(dir: &Path, next: &Path, managed: &[std::path::PathBuf]) -> Resul
         if managed.contains(&path) {
             continue;
         }
-        let dst = next.join(entry.file_name());
+        let name = entry.file_name();
         let ty = entry.file_type()?;
+        if crate::config::file_manager_metadata(&name) && ty.is_file() {
+            continue;
+        }
+        let dst = next.join(&name);
         if ty.is_dir() {
             fs::create_dir_all(&dst)?;
             copy_extras(&path, &dst, &[])?;
@@ -1125,7 +1129,7 @@ fn copy_extras(dir: &Path, next: &Path, managed: &[std::path::PathBuf]) -> Resul
                 } else {
                     format!("merge conflict {n}")
                 };
-                target = next.join(conflict).join(entry.file_name());
+                target = next.join(conflict).join(&name);
                 n += 1;
             }
             fs::create_dir_all(target.parent().ok_or("Invalid supplement path")?)?;
@@ -2028,5 +2032,133 @@ mod tests {
             err.to_string().contains("Foreign key violation"),
             "expected FK violation from update trigger, got: {err}"
         );
+    }
+
+    #[test]
+    fn bulk_search_replace_append_and_prepend_identifiers_with_separator() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Identifiers".into(),
+                authors: vec!["Author".into()],
+                fields: BTreeMap::from([("identifiers".into(), "isbn:9780140449136".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let sr_append = SearchReplace {
+            field: "title".into(),
+            destination: Some("identifiers".into()),
+            mode: ReplaceMode::Append,
+            search: "Identifiers".into(),
+            replace: "doi:10.1234/abc".into(),
+            regex: false,
+            case_sensitive: true,
+        };
+        let preview = preview_search_replace(&root, &[id], &sr_append, 10).unwrap();
+        assert_eq!(preview[0].1, "isbn:9780140449136");
+        assert_eq!(preview[0].2, "isbn:9780140449136, doi:10.1234/abc");
+        apply(
+            &root,
+            &[id],
+            &BulkEdit {
+                search_replace: Some(sr_append),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            metadata(&root, id).unwrap()["identifiers"],
+            serde_json::json!({
+                "isbn": "9780140449136",
+                "doi": "10.1234/abc"
+            })
+        );
+
+        let sr_prepend = SearchReplace {
+            field: "title".into(),
+            destination: Some("identifiers".into()),
+            mode: ReplaceMode::Prepend,
+            search: "Identifiers".into(),
+            replace: "asin:B001234567".into(),
+            regex: false,
+            case_sensitive: true,
+        };
+        let preview = preview_search_replace(&root, &[id], &sr_prepend, 10).unwrap();
+        assert_eq!(
+            preview[0].2,
+            "asin:B001234567, doi:10.1234/abc, isbn:9780140449136"
+        );
+        apply(
+            &root,
+            &[id],
+            &BulkEdit {
+                search_replace: Some(sr_prepend),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            metadata(&root, id).unwrap()["identifiers"],
+            serde_json::json!({
+                "asin": "B001234567",
+                "doi": "10.1234/abc",
+                "isbn": "9780140449136"
+            })
+        );
+    }
+
+    #[test]
+    fn merge_books_skips_os_file_manager_metadata_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let id1 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Target".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id2 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Source".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dir1 = root.join(metadata(&root, id1).unwrap()["path"].as_str().unwrap());
+        let dir2 = root.join(metadata(&root, id2).unwrap()["path"].as_str().unwrap());
+        for d in [&dir1, &dir2] {
+            for meta_file in [".DS_Store", "._sidecar", "Thumbs.db", "desktop.ini"] {
+                std::fs::write(d.join(meta_file), b"junk").unwrap();
+            }
+        }
+        std::fs::create_dir_all(dir2.join("data")).unwrap();
+        std::fs::write(dir2.join("data/notes.txt"), b"keep").unwrap();
+        std::fs::write(dir2.join("data/.DS_Store"), b"junk").unwrap();
+
+        merge_books(&root, id1, &[id2], false).unwrap();
+        assert!(!dir1.join("merge conflict").exists());
+        assert_eq!(std::fs::read(dir1.join("data/notes.txt")).unwrap(), b"keep");
+        assert!(!dir1.join("data/.DS_Store").exists());
+        let report = crate::check::library(&root).unwrap();
+        assert!(report.is_empty(), "{report:?}");
     }
 }

@@ -53,6 +53,7 @@ pub(crate) struct BulkState {
     pub(crate) cover_select: rune_kit::SelectState,
     pub(crate) custom_values: BTreeMap<String, TextEdit>,
     pub(crate) custom_dates: BTreeMap<String, DateFieldState>,
+    pub(crate) custom_selects: BTreeMap<String, rune_kit::SelectState>,
     pub(crate) custom_clears: BTreeSet<String>,
     pub(crate) pick_combos: BTreeMap<String, rune_kit::ComboboxState>,
     pub(crate) focused_field: Option<String>,
@@ -102,6 +103,7 @@ impl Default for BulkState {
             cover_select: rune_kit::SelectState::new(),
             custom_values: BTreeMap::new(),
             custom_dates: BTreeMap::new(),
+            custom_selects: BTreeMap::new(),
             custom_clears: BTreeSet::new(),
             pick_combos: BTreeMap::new(),
             focused_field: None,
@@ -141,10 +143,15 @@ impl BulkState {
                         !cleared && c.is_open()
                     })
             }
-            BulkTab::Custom => self
-                .custom_dates
-                .values()
-                .any(rune_kit::DateFieldState::is_picker_open),
+            BulkTab::Custom => {
+                self.custom_dates
+                    .iter()
+                    .any(|(k, d)| !self.custom_clears.contains(k) && d.is_picker_open())
+                    || self
+                        .custom_selects
+                        .iter()
+                        .any(|(k, sel)| !self.custom_clears.contains(k) && sel.is_open())
+            }
             BulkTab::SearchReplace => self.sr_field_combo.is_open() || self.sr_dest_combo.is_open(),
         }
     }
@@ -171,6 +178,9 @@ impl BulkState {
         for date in self.custom_dates.values_mut() {
             date.close_picker();
         }
+        for sel in self.custom_selects.values_mut() {
+            sel.close();
+        }
     }
 
     pub(crate) fn reset_fields(&mut self) {
@@ -196,6 +206,8 @@ impl BulkState {
                     self.custom_dates
                         .entry(c.key.clone())
                         .or_insert_with(|| DateFieldState::new(parsed));
+                } else if c.kind == "enumeration" {
+                    self.custom_selects.entry(c.key.clone()).or_default();
                 }
             }
         }
@@ -353,7 +365,24 @@ impl BulkState {
             }
             if let Some(val) = non_empty(te) {
                 let label = bulk_field_display_name(key, custom_cols);
-                summary.push(format!("Set {label} to “{val}”"));
+                let is_rating = custom_cols
+                    .iter()
+                    .find(|c| c.key == *key)
+                    .is_some_and(|c| c.kind == "rating");
+                if is_rating {
+                    match val.parse::<u8>() {
+                        Ok(0) => summary.push(format!("Clear {label}")),
+                        Ok(n @ 1..=10) if n % 2 == 0 => {
+                            summary.push(format!("Set {label} to {}★", n / 2));
+                        }
+                        Ok(n @ 1..=10) => {
+                            summary.push(format!("Set {label} to {:.1}★", f64::from(n) / 2.0));
+                        }
+                        _ => summary.push(format!("Set {label} to “{val}”")),
+                    }
+                } else {
+                    summary.push(format!("Set {label} to “{val}”"));
+                }
                 spec.custom.insert(key.clone(), val);
             }
         }
@@ -644,7 +673,7 @@ fn bulk_field_with_picker(
     if focused && !values.is_empty() {
         let ranked = completion_suggestions(completion_key, &edit.text, &values, false, 8);
         if !ranked.is_empty() {
-            let mut chips = row().w_full().gap(6.).flex_wrap();
+            let mut chips = row().w_full().gap(8.).flex_wrap();
             for (i, val) in ranked.into_iter().enumerate() {
                 let picked = val.clone();
                 chips = chips.child(
@@ -1219,6 +1248,9 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                             if let Some(df) = s.tools.bulk.custom_dates.get_mut(&k_clear) {
                                 df.close_picker();
                             }
+                            if let Some(sel) = s.tools.bulk.custom_selects.get_mut(&k_clear) {
+                                sel.close();
+                            }
                         }
                     })
                     .build(kit)
@@ -1278,6 +1310,87 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                             .insert(k_set.clone(), TextEdit::new(val));
                     },
                 )));
+            } else if col_info.kind == "rating" {
+                let raw = te.text.trim();
+                let sel = if raw.is_empty() {
+                    0
+                } else {
+                    match raw.parse::<f64>() {
+                        Ok(n) if n <= 0.0 => 1,
+                        Ok(n) => ((n / 2.0).round() as usize).clamp(1, 5) + 1,
+                        Err(_) => 0,
+                    }
+                };
+                let k_set = key.clone();
+                col_box = col_box.child(row().child(segmented_control(
+                    format!("bulk-custom-rating-{key}"),
+                    &col_info.name,
+                    &["Keep", "Clear", "1 ★", "2 ★", "3 ★", "4 ★", "5 ★"],
+                    sel,
+                    p,
+                    ready,
+                    move |s, idx, _| {
+                        let val = match idx {
+                            1 => "0",
+                            2 => "2",
+                            3 => "4",
+                            4 => "6",
+                            5 => "8",
+                            6 => "10",
+                            _ => "",
+                        };
+                        s.tools
+                            .bulk
+                            .custom_values
+                            .insert(k_set.clone(), TextEdit::new(val));
+                    },
+                )));
+            } else if col_info.kind == "enumeration" {
+                let keep_label = if col_info.enum_values.iter().any(|v| v == "Keep existing") {
+                    "(Keep existing)"
+                } else {
+                    "Keep existing"
+                };
+                let mut options = Vec::with_capacity(col_info.enum_values.len() + 2);
+                options.push(rune_kit::SelectOption::new("", keep_label));
+                options.extend(
+                    col_info
+                        .enum_values
+                        .iter()
+                        .map(|v| rune_kit::SelectOption::new(v.as_str(), v.as_str())),
+                );
+                if !te.text.is_empty() && !col_info.enum_values.iter().any(|v| v == &te.text) {
+                    options.push(rune_kit::SelectOption::new(
+                        te.text.as_str(),
+                        te.text.as_str(),
+                    ));
+                }
+                let sel_state = bulk.custom_selects.get(&key).unwrap_or(&s.scratch_select);
+                let k_open = key.clone();
+                let k_set = key.clone();
+                col_box = col_box.child(
+                    rune_kit::Select::options(format!("bulk-custom-enum-{key}"), options)
+                        .appearance(rune_kit::SelectAppearance::Field)
+                        .control_size(rune_kit::ControlSize::Large)
+                        .fill()
+                        .label(col_info.name.clone())
+                        .current(Some(te.text.as_str()))
+                        .open_state(sel_state, move |s: &mut State| {
+                            s.tools
+                                .bulk
+                                .custom_selects
+                                .entry(k_open.clone())
+                                .or_default()
+                        })
+                        .disabled(!ready)
+                        .on_choose(move |s: &mut State, val: &str, _| {
+                            s.tools
+                                .bulk
+                                .custom_values
+                                .insert(k_set.clone(), TextEdit::new(val));
+                        })
+                        .build(kit, overlays),
+                );
             } else if col_info.kind == "datetime" {
                 let date_state = bulk.custom_dates.get(&key).unwrap_or(&s.scratch_date);
                 let k_edit = key.clone();
@@ -1323,7 +1436,7 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 ));
                 let existing_vals = s.completion_values(&key);
                 if !existing_vals.is_empty() {
-                    let mut chips = row().w_full().gap(6.).flex_wrap();
+                    let mut chips = row().w_full().gap(8.).flex_wrap();
                     for (i, val) in existing_vals.into_iter().take(10).enumerate() {
                         let k_pick = key.clone();
                         let v_pick = val.clone();

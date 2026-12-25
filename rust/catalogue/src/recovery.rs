@@ -224,14 +224,15 @@ pub(crate) fn restore_trash_links(root: &Path, db: &Connection, dir: &Path, id: 
         )?;
     metadata::apply(db, id, &book.fields)?;
     let columns = custom::columns(db)?;
-    crate::links::fill_missing(db, &columns, &book.links)?;
-    for col in columns {
+    for col in &columns {
         if col.normalized
             && let Some(v) = book.custom.get(&col.key)
+            && v["datatype"].as_str() == Some(col.kind.as_str())
         {
             col.restore(db, id, &v["#value#"], &v["#extra#"])?;
         }
     }
+    crate::links::fill_missing(db, &columns, &book.links)?;
     db.execute(
         "UPDATE books SET sort=?,author_sort=?,last_modified=? WHERE id=?",
         params![title_sort, sort, modified, id],
@@ -308,7 +309,9 @@ fn restore_book(
         .map(|s| s.replace('T', " "));
     db.execute("UPDATE books SET uuid=coalesce(?,uuid),timestamp=coalesce(?,timestamp),last_modified=strftime('%Y-%m-%d %H:%M:%f+00:00',?,'unixepoch') WHERE id=?",params![book.uuid,added,book.modified,book.id])?;
     for col in columns {
-        if let Some(v) = book.custom.get(&col.key) {
+        if let Some(v) = book.custom.get(&col.key)
+            && v["datatype"].as_str() == Some(col.kind.as_str())
+        {
             col.restore(db, book.id, &v["#value#"], &v["#extra#"])?;
         }
     }
@@ -326,12 +329,15 @@ fn restore_book(
             path.extension()
                 .and_then(|x| x.to_str())
                 .filter(|ext| {
-                    !ext.is_empty()
+                    ext.len() <= 32
+                        && metadata::is_format_name(ext)
                         && path.file_name().is_some_and(|f| {
-                            f != "cover.jpg" && f != "metadata.opf" && f != "metadata.json"
+                            !f.eq_ignore_ascii_case("cover.jpg")
+                                && !f.eq_ignore_ascii_case("metadata.opf")
+                                && !f.eq_ignore_ascii_case("metadata.json")
                         })
                 })
-                .map(str::to_lowercase)
+                .map(str::to_ascii_lowercase)
         } else {
             is_format(&path)
         };
@@ -630,4 +636,161 @@ pub fn clone_settings(source: &Path, dest: &Path) -> Result<()> {
     file.as_file().sync_all()?;
     file.persist_noclobber(dest.join("metadata.db"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn restore_from_trash_preserves_custom_column_category_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let col_id = custom::create(&root, "shelf", "Shelf", "text", false, json!({})).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &root,
+            &src,
+            &Import {
+                title: "Linked".into(),
+                authors: vec!["Author".into()],
+                fields: BTreeMap::from([("#shelf".into(), "Rare".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        {
+            let db = crate::connect(&root).unwrap();
+            db.execute(
+                &format!(
+                    "UPDATE custom_column_{col_id} SET link='https://example.com/rare' WHERE value='Rare'"
+                ),
+                [],
+            )
+            .unwrap();
+        }
+        crate::remove(&root, id).unwrap();
+        {
+            let db = crate::connect(&root).unwrap();
+            db.execute(
+                &format!("DELETE FROM custom_column_{col_id} WHERE value='Rare'"),
+                [],
+            )
+            .unwrap();
+        }
+
+        crate::restore_book(&root, id).unwrap();
+        let db = crate::connect_read(&root).unwrap();
+        let link: String = db
+            .query_row(
+                &format!("SELECT link FROM custom_column_{col_id} WHERE value='Rare'"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(link, "https://example.com/rare");
+    }
+
+    #[test]
+    fn trash_restore_and_recovery_handle_custom_column_type_and_cardinality_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        custom::create(&root, "genre", "Genre", "text", true, json!({})).unwrap();
+        custom::create(&root, "code", "Code", "text", false, json!({})).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &root,
+            &src,
+            &Import {
+                title: "Shifted".into(),
+                authors: vec!["Author".into()],
+                fields: BTreeMap::from([
+                    ("#genre".into(), "Fantasy, Sci-Fi".into()),
+                    ("#code".into(), "ABC".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        crate::remove(&root, id).unwrap();
+        custom::delete(&root, "genre").unwrap();
+        custom::create(&root, "genre", "Genre", "text", false, json!({})).unwrap();
+        custom::delete(&root, "code").unwrap();
+        custom::create(&root, "code", "Code", "rating", false, json!({})).unwrap();
+
+        crate::restore_book(&root, id).unwrap();
+        let meta = crate::metadata(&root, id).unwrap();
+        assert_eq!(meta["#genre"], "Fantasy, Sci-Fi");
+        assert!(meta["#code"].is_null());
+        {
+            let db = crate::connect_read(&root).unwrap();
+            let genre_id: i64 = db
+                .query_row(
+                    "SELECT id FROM custom_columns WHERE label='genre'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let count: i64 = db
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM books_custom_column_{genre_id}_link WHERE book=?"
+                    ),
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+
+        let report = restore(&root).unwrap();
+        assert_eq!(report.books, 1);
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        let recovered = crate::metadata(&root, id).unwrap();
+        assert_eq!(recovered["#genre"], "Fantasy, Sci-Fi");
+        assert!(recovered["#code"].is_null());
+    }
+
+    #[test]
+    fn trash_fallback_restore_ignores_mixed_case_sidecars_and_invalid_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &root,
+            &src,
+            &Import {
+                title: "Fallback".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        crate::remove(&root, id).unwrap();
+        {
+            let db = crate::connect(&root).unwrap();
+            db.execute("DELETE FROM rune_trash WHERE id=?", [id])
+                .unwrap();
+        }
+        let trash_dir = root.join(format!(".caltrash/b/{id}"));
+        fs::write(trash_dir.join("Metadata.JSON"), br#"{"title":"Fallback"}"#).unwrap();
+        fs::write(trash_dir.join("COVER.JPG"), b"jpg").unwrap();
+        fs::write(trash_dir.join("extra.bad-ext"), b"bad").unwrap();
+        fs::write(trash_dir.join(format!("extra.{}", "a".repeat(33))), b"long").unwrap();
+        fs::write(trash_dir.join("Fallback - Author.kfx-zip"), b"kfx").unwrap();
+
+        crate::restore_book(&root, id).unwrap();
+        let meta = crate::metadata(&root, id).unwrap();
+        assert_eq!(meta["formats"], json!(["KFX-ZIP", "TXT"]));
+    }
 }

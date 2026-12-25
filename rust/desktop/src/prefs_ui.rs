@@ -192,7 +192,6 @@ impl PrefsState {
             && template_matches
             && self.export_single_dir == export.single_dir
             && self.export_all_formats
-            && self.export_formats.is_empty()
             && self.export_update_metadata == export.update
             && self.export_save_cover == export.cover
     }
@@ -653,7 +652,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         .child(migrate_actions);
 
     if !st.migrated_libraries.is_empty() {
-        let mut libs_col = col().key("pref-calibre-libs").w_full().gap(6.);
+        let mut libs_col = col().key("pref-calibre-libs").w_full().gap(8.);
         for (i, lib_path) in st.migrated_libraries.iter().enumerate() {
             let label = lib_path.display().to_string();
             let name = lib_path
@@ -1324,5 +1323,44 @@ mod tests {
         assert_eq!(restored_export.update, default_export.update);
         assert_eq!(restored_export.cover, default_export.cover);
         assert!(!is_focusable(&mut rt, "pref-reset-export"));
+    }
+
+    #[test]
+    fn export_formats_toggle_selected_then_all_restores_default_state() {
+        let mut rt = Runtime::new(
+            State::default(),
+            ui::view,
+            (1100., 780.),
+            Env {
+                system_dark: false,
+                scale: 1.,
+            },
+        );
+        rt.state.tools.prefs.loaded = true;
+        rt.state.open_tools();
+        click(&mut rt, "prefs-export");
+        assert!(rt.state.tools.prefs.is_export_default());
+
+        // Switching to "Selected formats" populates export_formats -> no longer default.
+        click(&mut rt, "pref-export-formats-mode/segment1");
+        assert!(!rt.state.tools.prefs.export_all_formats);
+        assert!(!rt.state.tools.prefs.export_formats.is_empty());
+        assert!(!rt.state.tools.prefs.is_export_default());
+
+        // Switching back to "All formats" must restore is_export_default() even though
+        // export_formats still caches the previous selection until save.
+        click(&mut rt, "pref-export-formats-mode/segment0");
+        assert!(rt.state.tools.prefs.export_all_formats);
+        assert!(rt.state.tools.prefs.is_export_default());
+        let reset_focusable = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("pref-reset-export"))
+            .expect("pref-reset-export")
+            .focusable;
+        assert!(
+            !reset_focusable,
+            "Restore defaults must be disabled after returning to All formats"
+        );
     }
 }

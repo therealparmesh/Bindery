@@ -121,10 +121,14 @@ impl Evaluator<'_> {
                 let number = n.as_f64().unwrap_or_default().to_string();
                 if let Some(fmt) = column
                     .and_then(|c| c.display["number_format"].as_str())
-                    .and_then(|f| f.strip_prefix("{:"))
-                    .and_then(|f| f.strip_suffix('}'))
+                    .filter(|f| !f.is_empty())
                 {
-                    crate::export::display(fmt, &number).unwrap_or(number)
+                    let formatted = crate::template::format_number_template(&number, fmt);
+                    if formatted.is_empty() {
+                        number
+                    } else {
+                        formatted
+                    }
                 } else {
                     number
                 }
@@ -228,7 +232,15 @@ pub(crate) fn book_value(
             ("composite", _) if !include_composites => Value::Null,
             ("composite", _) => {
                 if c.multiple {
-                    let joined = items.map(|v| v.join(c.separator())).unwrap_or_default();
+                    let joined = items
+                        .map(|v| {
+                            if c.display["is_names"] == true {
+                                bindery_formats::join_authors(v)
+                            } else {
+                                v.join(c.separator())
+                            }
+                        })
+                        .unwrap_or_default();
                     json!(joined)
                 } else {
                     json!(first.map(String::as_str).unwrap_or(""))
@@ -616,5 +628,68 @@ mod tests {
 
         let meta = crate::metadata(&root, id).unwrap();
         assert_eq!(meta["#datecomp"], "2024-07-19 %H:%M:%S %");
+    }
+
+    #[test]
+    fn composite_number_format_and_is_names_escaping_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, "hello").unwrap();
+        let id = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Format Test".into(),
+                authors: vec!["Smith & Jones".into(), "Ada".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "price",
+            "Price",
+            "float",
+            false,
+            json!({"number_format": "${0:,.2f} USD"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "price_label",
+            "Price Label",
+            "composite",
+            false,
+            json!({"composite_template": "{#price}"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "people",
+            "People",
+            "composite",
+            true,
+            json!({"composite_template": "{authors}", "is_names": true}),
+        )
+        .unwrap();
+        crate::edit(
+            &root,
+            id,
+            &BTreeMap::from([("#price".into(), "1234.5".into())]),
+            None,
+        )
+        .unwrap();
+
+        let meta = crate::metadata(&root, id).unwrap();
+        assert_eq!(meta["#price_label"], "$1,234.50 USD");
+
+        let lib = crate::library::Library::open(&root).unwrap();
+        assert!(
+            lib.search_checked(r#"template:"{#people}#@#:t:=Smith && Jones & Ada""#)
+                .unwrap()
+                .matches(&lib.books[0])
+        );
     }
 }

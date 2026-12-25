@@ -50,6 +50,21 @@ fn matching_ids(lib: &Library, query: &str) -> Vec<i64> {
         .collect()
 }
 
+fn run_with_isolated_config(test_name: &str, child_env: &str) -> bool {
+    if std::env::var_os(child_env).is_some() {
+        return false;
+    }
+    let cfg = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env(child_env, "1")
+        .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "isolated child test {test_name} failed");
+    true
+}
+
 #[test]
 fn create_rejects_non_empty_directory_and_opens_clean_empty_library() {
     let dir = tempfile::tempdir().unwrap();
@@ -298,7 +313,8 @@ fn custom_columns_support_all_types_and_computed_columns() {
             ("#pages", "320"),
             ("#score", "4.75"),
             ("#stars", "5"),
-            ("#arc", "Main [2]"),
+            ("#arc", "Main"),
+            ("#arc_index", "2"),
             ("#notes", "Great read"),
             ("#status", "Done"),
             ("#keywords", "Maps, Travel"),
@@ -323,10 +339,17 @@ fn custom_columns_support_all_types_and_computed_columns() {
     );
 
     let meta = metadata(&lib, id).unwrap();
+    assert_eq!(meta["#shelf"], "North");
     assert_eq!(meta["#summary"], "Atlas [North]");
     assert_eq!(meta["#pages"], 320);
     assert_eq!(meta["#read"], true);
-    assert_eq!(meta["#arc"], "Main [2]");
+    assert_eq!(meta["#score"], 4.75);
+    assert_eq!(meta["#stars"], 5);
+    assert_eq!(meta["#arc"], "Main");
+    assert_eq!(meta["#arc_index"], 2.0);
+    assert_eq!(meta["#notes"], "Great read");
+    assert_eq!(meta["#status"], "Done");
+    assert_eq!(meta["#keywords"], json!(["Maps", "Travel"]));
 }
 
 #[test]
@@ -429,6 +452,12 @@ fn search_queries_cover_fields_booleans_negation_regex_comparisons_and_saved_sea
 
 #[test]
 fn full_text_search_indexes_books_and_supports_phrases_diacritics_stemming_and_updates() {
+    if run_with_isolated_config(
+        "full_text_search_indexes_books_and_supports_phrases_diacritics_stemming_and_updates",
+        "BINDERY_FTS_TEST_CHILD",
+    ) {
+        return;
+    }
     let (dir, lib) = new_library();
     let id1 = add_txt(
         &lib,
@@ -466,6 +495,31 @@ fn full_text_search_indexes_books_and_supports_phrases_diacritics_stemming_and_u
             .hits
             .is_empty()
     );
+
+    // Updating a book's format refreshes the index; removing a book evicts stale hits.
+    let updated = dir.path().join("s1_updated.txt");
+    fs::write(&updated, "A brass telescope watches the comet.").unwrap();
+    attach_format(&lib, id1, &updated, true).unwrap();
+    assert!(
+        full_text::search(&lib, "\"silver lantern\"", false)
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    let refreshed = full_text::search(&lib, "\"brass telescope\"", false).unwrap();
+    assert_eq!(refreshed.hits.len(), 1);
+    assert_eq!(refreshed.hits[0].book_id, id1);
+
+    remove(&lib, id2).unwrap();
+    assert!(
+        full_text::search(&lib, "amber", false)
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    let remaining = full_text::search(&lib, "comet", false).unwrap();
+    assert_eq!(remaining.hits.len(), 1);
+    assert_eq!(remaining.hits[0].book_id, id1);
 }
 
 fn minimal_pdf_bytes(text: &str) -> Vec<u8> {
@@ -508,6 +562,12 @@ fn minimal_pdf_bytes(text: &str) -> Vec<u8> {
 
 #[test]
 fn full_text_search_indexes_pdf_books() {
+    if run_with_isolated_config(
+        "full_text_search_indexes_pdf_books",
+        "BINDERY_FTS_PDF_TEST_CHILD",
+    ) {
+        return;
+    }
     let (dir, lib) = new_library();
     let pdf_path = dir.path().join("observatory.pdf");
     fs::write(&pdf_path, minimal_pdf_bytes("Quartz Observatory Almanac")).unwrap();
@@ -1187,7 +1247,11 @@ fn filename_field_formats_identifiers_and_sanitizes_separators() {
         "authors": ["Ada"],
         "series": "Orbit",
         "series_index": 2.0,
-        "pubdate": "2020-05-10T00:00:00+00:00"
+        "pubdate": "2020-05-10T00:00:00+00:00",
+        "identifiers": {
+            "doi": "10.1234/abc",
+            "isbn": "9780441172719"
+        }
     });
     assert_eq!(
         export::filename_field(&m, "title", 1, "%Y-%m").unwrap(),
@@ -1200,6 +1264,14 @@ fn filename_field_formats_identifiers_and_sanitizes_separators() {
     assert_eq!(
         export::filename_field(&m, "series_index", 1, "%Y-%m").unwrap(),
         "2"
+    );
+    assert_eq!(
+        export::filename_field(&m, "identifiers", 1, "%Y-%m").unwrap(),
+        "doi:10.1234_abc, isbn:9780441172719"
+    );
+    assert_eq!(
+        export::filename_field(&m, "isbn", 1, "%Y-%m").unwrap(),
+        "9780441172719"
     );
 }
 
@@ -5027,4 +5099,147 @@ fn saving_an_attachment_cannot_change_the_library_through_a_file_or_link() {
         );
         assert!(!lib.join("leak.txt").exists());
     }
+}
+
+#[test]
+fn grouped_search_terms_composite_date_and_book_values_timestamp_and_modified() {
+    let (dir, lib) = new_library();
+    custom::create(
+        &lib,
+        "pub_comp",
+        "Published Composite",
+        "composite",
+        false,
+        json!({"composite_template": "{pubdate}", "composite_sort": "date"}),
+    )
+    .unwrap();
+    let id1 = add_txt(
+        &lib,
+        dir.path(),
+        "b1.txt",
+        "one",
+        import(
+            "Dune",
+            &["Frank Herbert"],
+            &[
+                ("publisher", "Chilton"),
+                ("pubdate", "1965-08-01"),
+                ("timestamp", "2025-02-03 10:00:00+00:00"),
+            ],
+        ),
+    );
+    let id2 = add_txt(
+        &lib,
+        dir.path(),
+        "b2.txt",
+        "two",
+        import("Undated", &["Ada"], &[("pubdate", "")]),
+    );
+    {
+        let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES('grouped_search_terms', ?)",
+            [json!({"People": ["Authors", "Publisher"]}).to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES('grouped_search_make_user_categories', ?)",
+            [json!(["People"]).to_string()],
+        )
+        .unwrap();
+    }
+
+    let opened = Library::open(&lib).unwrap();
+
+    // (#14) Mixed-case grouped_search_terms keys and member columns resolve case-insensitively.
+    assert_eq!(matching_ids(&opened, "people:Herbert"), vec![id1]);
+    assert_eq!(matching_ids(&opened, "People:Chilton"), vec![id1]);
+    assert_eq!(matching_ids(&opened, "@people:Herbert"), vec![id1]);
+
+    // (#15) Date-sorted composites use template_date parsing for presence and comparisons.
+    assert_eq!(matching_ids(&opened, "#pub_comp:true"), vec![id1]);
+    assert_eq!(matching_ids(&opened, "#pub_comp:false"), vec![id2]);
+    assert_eq!(matching_ids(&opened, "#pub_comp:>1960"), vec![id1]);
+    assert_eq!(matching_ids(&opened, "#pub_comp:<1970"), vec![id1]);
+    assert!(matching_ids(&opened, "#pub_comp:>2000").is_empty());
+
+    // (#32) book_values handles last_modified (case-insensitively) and timestamp.
+    let m1 = metadata(&lib, id1).unwrap();
+    let stored = template::Stored::for_library(&lib).unwrap();
+    let lookup = |_: &str| -> bindery_catalogue::Result<String> { Ok(String::new()) };
+    let ctx = template::Context {
+        metadata: &m1,
+        stored: Some(&stored),
+        field: &lookup,
+    };
+    let lm = ctx
+        .program("book_values('Last_Modified', 'title:Dune', ',', 0)", "")
+        .unwrap();
+    assert!(!lm.is_empty());
+    assert_eq!(
+        lm,
+        ctx.program("book_values('last_modified', 'title:Dune', ',', 0)", "")
+            .unwrap()
+    );
+    let ts = ctx
+        .program("book_values('timestamp', 'title:Dune', ',', 0)", "")
+        .unwrap();
+    assert!(ts.contains("2025-02-03"), "{ts}");
+}
+
+#[test]
+fn stored_composite_snapshot_does_not_poison_template_search_snapshot() {
+    if run_with_isolated_config(
+        "stored_composite_snapshot_does_not_poison_template_search_snapshot",
+        "BINDERY_COMPOSITE_SNAPSHOT_CHILD",
+    ) {
+        return;
+    }
+    let cfg = bindery_catalogue::preferences::config_dir().unwrap();
+    fs::create_dir_all(&cfg).unwrap();
+    fs::write(
+        cfg.join("tweaks.json"),
+        r#"{"allow_template_database_functions_in_composites": true}"#,
+    )
+    .unwrap();
+
+    let (dir, lib) = new_library();
+    custom::create(
+        &lib,
+        "badge",
+        "Badge",
+        "composite",
+        false,
+        json!({"composite_template": "{title}-BADGE"}),
+    )
+    .unwrap();
+    custom::create(
+        &lib,
+        "peer_count",
+        "Peer Count",
+        "composite",
+        false,
+        json!({"composite_template": "program: book_count('author:Ada', 0)"}),
+    )
+    .unwrap();
+    let id = add_txt(
+        &lib,
+        dir.path(),
+        "a.txt",
+        "body",
+        import("Alpha", &["Ada"], &[]),
+    );
+
+    let opened = Library::open(&lib).unwrap();
+    assert_eq!(
+        opened.books[0].extra.get("#peer_count"),
+        Some(&vec!["1".to_owned()])
+    );
+    assert_eq!(
+        matching_ids(
+            &opened,
+            r##"template:"program: book_values('#badge', 'author:Ada', ',', 0)#@#:t:=Alpha-BADGE""##,
+        ),
+        vec![id]
+    );
 }

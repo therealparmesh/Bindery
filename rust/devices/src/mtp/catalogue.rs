@@ -72,10 +72,10 @@ pub(super) fn order_storages<T>(rows: &mut [T], info: impl Fn(&T) -> &StorageInf
     }
 }
 fn stamp_identity(info: &mut Value, device: &DeviceInfo, storage: &StorageInfo) {
-    if info["device_store_uuid"].is_null() {
+    if info["device_store_uuid"].as_str().is_none_or(str::is_empty) {
         info["device_store_uuid"] = json!(uuid::Uuid::new_v4().to_string());
     }
-    if info["device_name"].is_null() {
+    if info["device_name"].as_str().is_none_or(str::is_empty) {
         info["device_name"] = json!(super::history::friendly_name(device));
     }
     if storage.wpd_object_id.is_some() || !cfg!(windows) || info["mtp_prefix"].is_null() {
@@ -600,5 +600,10 @@ mod tests {
         stamp_identity(&mut info, &device, &volumes[0]);
         assert_eq!(info["device_name"], "Kindle Paperwhite");
         assert!(uuid::Uuid::parse_str(info["device_store_uuid"].as_str().unwrap()).is_ok());
+
+        let mut blank = json!({"device_store_uuid": "", "device_name": ""});
+        stamp_identity(&mut blank, &device, &volumes[0]);
+        assert_eq!(blank["device_name"], "Kindle Paperwhite");
+        assert!(uuid::Uuid::parse_str(blank["device_store_uuid"].as_str().unwrap()).is_ok());
     }
 }

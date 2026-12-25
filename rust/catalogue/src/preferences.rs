@@ -76,6 +76,24 @@ fn is_py_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn has_unescaped_delimiter(inner: &str, delim: &str) -> bool {
+    let mut escaped = false;
+    for (i, c) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if inner[i..].starts_with(delim) {
+            return true;
+        }
+    }
+    escaped
+}
+
 fn parse_py_literal_value(src: &str) -> Option<serde_json::Value> {
     if let Ok(lit) = src.parse::<py_literal::Value>() {
         return crate::conversion_preferences::json_value(lit).ok();
@@ -91,14 +109,19 @@ fn parse_py_literal_value(src: &str) -> Option<serde_json::Value> {
     let is_raw = prefix.bytes().any(|b| matches!(b, b'r' | b'R'));
 
     // Handle triple-quoted strings (including raw/unicode variants: r''', r""", u''', u""").
-    if let Some(inner) = rest
+    if let Some((delim, inner)) = rest
         .strip_prefix("'''")
         .and_then(|s| s.strip_suffix("'''"))
+        .map(|inner| ("'''", inner))
         .or_else(|| {
             rest.strip_prefix("\"\"\"")
                 .and_then(|s| s.strip_suffix("\"\"\""))
+                .map(|inner| ("\"\"\"", inner))
         })
     {
+        if has_unescaped_delimiter(inner, delim) {
+            return None;
+        }
         if is_raw {
             return Some(serde_json::Value::String(inner.to_owned()));
         }
@@ -108,11 +131,19 @@ fn parse_py_literal_value(src: &str) -> Option<serde_json::Value> {
     // Handle single-quoted raw/unicode strings (e.g. r'...', u'...', r"...", u"...")
     // if py_literal did not accept the prefix directly.
     if prefix_len > 0
-        && let Some(inner) = rest
+        && let Some((delim, inner)) = rest
             .strip_prefix('\'')
             .and_then(|s| s.strip_suffix('\''))
-            .or_else(|| rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+            .map(|inner| ("'", inner))
+            .or_else(|| {
+                rest.strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .map(|inner| ("\"", inner))
+            })
     {
+        if has_unescaped_delimiter(inner, delim) {
+            return None;
+        }
         if is_raw {
             return Some(serde_json::Value::String(inner.to_owned()));
         }
@@ -1247,6 +1278,20 @@ next"""
         assert_eq!(tweaks["raw_double"], "C:\\Users\\Books\\n\nsecond");
         assert_eq!(tweaks["uni_single"], "hello\nworld");
         assert_eq!(tweaks["uni_double"], "tab\there\nnext");
+
+        // Concatenated string expressions with unescaped closing quotes must be rejected.
+        assert!(parse_py_literal_value("r'a' + r'b'").is_none());
+        assert!(parse_py_literal_value("r\"a\" + r\"b\"").is_none());
+        assert!(parse_py_literal_value("'''a''' + '''b'''").is_none());
+        assert!(parse_py_literal_value("\"\"\"a\"\"\" + \"\"\"b\"\"\"").is_none());
+        assert_eq!(
+            parse_py_literal_value(r"r'a\'b'"),
+            Some(serde_json::Value::String(r"a\'b".into()))
+        );
+        assert_eq!(
+            parse_py_literal_value("'''it's ok'''"),
+            Some(serde_json::Value::String("it's ok".into()))
+        );
     }
 
     #[test]

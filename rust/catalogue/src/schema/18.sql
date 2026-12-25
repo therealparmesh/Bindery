@@ -91,6 +91,6 @@ CREATE TRIGGER books_delete_trg
         DELETE FROM identifiers WHERE book=OLD.id;
 END;
 
-INSERT INTO identifiers (book, val) SELECT id,isbn FROM books WHERE isbn;
+INSERT INTO identifiers (book, val) SELECT id,isbn FROM books WHERE isbn IS NOT NULL AND trim(isbn) <> '';
 
 ALTER TABLE books ADD COLUMN last_modified TIMESTAMP NOT NULL DEFAULT "2000-01-01 00:00:00+00:00";

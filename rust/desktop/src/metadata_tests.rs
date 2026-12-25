@@ -868,3 +868,93 @@ fn fractional_rating_input_stays_mounted_during_backspace_and_clear() {
         );
     }
 }
+
+#[test]
+fn lookup_diff_uses_live_series_index_dedups_tags_and_trims_rating() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Lib");
+    bindery_catalogue::create(&root).unwrap();
+    let src = dir.path().join("book.txt");
+    fs::write(&src, b"body").unwrap();
+    bindery_catalogue::add(
+        &root,
+        &src,
+        &bindery_catalogue::Import {
+            title: "Original".into(),
+            authors: vec!["Ada".into()],
+            fields: [
+                ("series".into(), "Saga".into()),
+                ("series_index".into(), "1".into()),
+                ("tags".into(), "Existing".into()),
+                ("rating".into(), "3.5".into()),
+            ]
+            .into_iter()
+            .collect(),
+            cover: None,
+        },
+    )
+    .unwrap();
+
+    let mut state = State::default();
+    state.set_library(Library::open(&root).unwrap());
+    state.edit();
+    let book_id = state.editor.as_ref().unwrap().book_id;
+    let query = LookupQuery {
+        title: "Original".into(),
+        authors: "Ada".into(),
+        identifiers: String::new(),
+        source: None,
+    };
+
+    // Uncommitted NumberField edit ("4") must be captured as `before` in lookup_diff.
+    state
+        .editor
+        .as_mut()
+        .unwrap()
+        .series_index_field
+        .set_value(Some(4.0));
+    state.received_lookup(
+        book_id,
+        query.clone(),
+        Downloaded {
+            values: BTreeMap::from([
+                ("series_index".into(), "2".into()),
+                ("tags".into(), "Sci-Fi, , sci-fi, Existing, ".into()),
+            ]),
+            ..Downloaded::default()
+        },
+    );
+    let editor = state.editor.as_ref().unwrap();
+    let series_diff = editor
+        .lookup_diff
+        .iter()
+        .find(|(k, _, _, _)| k == "series_index")
+        .expect("series_index diff row");
+    assert_eq!(series_diff.2, "4");
+    assert_eq!(series_diff.3, "2");
+    assert_eq!(editor.value("tags"), "Sci-Fi, Existing");
+
+    // Empty initial tags also filter empty tokens and dedup case-insensitively.
+    state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("tags", String::new());
+    state.received_lookup(
+        book_id,
+        query,
+        Downloaded {
+            values: BTreeMap::from([("tags".into(), " , Alpha, alpha, Beta , ".into())]),
+            ..Downloaded::default()
+        },
+    );
+    assert_eq!(state.editor.as_ref().unwrap().value("tags"), "Alpha, Beta");
+
+    // Whitespace-padded rating validates and trims cleanly.
+    edit_field(&mut state, "rating", " 4.5 ");
+    let changes = state.editor.as_ref().unwrap().changes().unwrap();
+    assert_eq!(
+        changes.fields.get("rating").map(String::as_str),
+        Some("4.5")
+    );
+}

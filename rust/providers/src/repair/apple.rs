@@ -278,6 +278,7 @@ impl Batch {
             .collect();
         let ambiguous = ebooks.len() > 1;
         let mut out = Vec::new();
+        let mut fetch_error: Option<String> = None;
         for entry in ebooks {
             let mut edition = Edition {
                 source: "Apple Books".into(),
@@ -301,11 +302,16 @@ impl Batch {
                 listed_isbn: String::new(),
                 ..Default::default()
             };
-            let detail = entry["trackViewUrl"]
-                .as_str()
-                .and_then(books_view_url)
-                .and_then(|view_url| self.fetch(view_url.as_str(), 7_000_000).ok())
-                .and_then(|html| parse_book_detail(&html, key));
+            let detail = match entry["trackViewUrl"].as_str().and_then(books_view_url) {
+                Some(view_url) => match self.fetch(view_url.as_str(), 7_000_000) {
+                    Ok(html) => parse_book_detail(&html, key),
+                    Err(e) => {
+                        fetch_error.get_or_insert(e.message);
+                        None
+                    }
+                },
+                None => None,
+            };
             match detail {
                 Some(detail) if detail.isbn == IsbnMatch::Mismatch => continue,
                 Some(detail) if detail.isbn == IsbnMatch::Confirmed => {
@@ -333,6 +339,12 @@ impl Batch {
                     out.push(edition);
                 }
             }
+        }
+        if ambiguous
+            && out.is_empty()
+            && let Some(err) = fetch_error
+        {
+            return Err(err);
         }
         Ok(out)
     }
@@ -751,5 +763,50 @@ mod tests {
             assert!(err.contains("paused"), "status {status}: {err}");
             assert_eq!(*calls.lock().unwrap(), 1);
         }
+    }
+
+    #[test]
+    fn apple_ambiguous_detail_outage_returns_error_instead_of_cached_miss() {
+        let calls = Arc::new(Mutex::new(0usize));
+        let c = calls.clone();
+        let lookup_json = json!({
+            "results": [
+                {
+                    "kind": "ebook",
+                    "trackName": "Candidate A",
+                    "artistName": "Jane Doe",
+                    "trackViewUrl": "https://books.apple.com/us/book/a/id1"
+                },
+                {
+                    "kind": "ebook",
+                    "trackName": "Candidate B",
+                    "artistName": "Jane Doe",
+                    "trackViewUrl": "https://books.apple.com/us/book/b/id2"
+                }
+            ]
+        })
+        .to_string();
+        let mut batch = Batch::with_providers(None);
+        batch.captured_http = Some(Box::new(move |url, _| {
+            if url.domain() == Some("itunes.apple.com") {
+                ureq::http::Response::new(ureq::Body::builder().data(lookup_json.clone()))
+            } else {
+                *c.lock().unwrap() += 1;
+                ureq::http::Response::builder()
+                    .status(503)
+                    .body(ureq::Body::builder().data(Vec::<u8>::new()))
+                    .unwrap()
+            }
+        }));
+        let err = batch
+            .lookup("Apple Books", "9780743273565", true)
+            .unwrap_err();
+        assert!(err.contains("503"), "{err}");
+        // Not cached as empty miss; second call still sees books.apple.com paused and errors.
+        let err2 = batch
+            .lookup("Apple Books", "9780743273565", true)
+            .unwrap_err();
+        assert!(err2.contains("paused"), "{err2}");
+        assert_eq!(*calls.lock().unwrap(), 1);
     }
 }

@@ -2488,3 +2488,105 @@ fn decider_offers_keep_existing_publisher_in_merge_mode_disagreements() {
         assert_eq!(d.seen_options[0].len(), 2, "{:?}", d.seen_options[0]);
     }
 }
+
+#[test]
+fn edition_read_handles_ebook_before_hardcover_printers_key_and_cip_control_number() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Closing ')' of (ebook) must not bridge across <br/> onto a following hardcover ISBN.
+    let epub1 = dir.path().join("ebook_then_hardcover.epub");
+    epub_with_copyright(
+        &epub1,
+        "ISBN:<br/>978-0-15-603030-4 (ebook)<br/>978-0-306-40615-7 (hardcover)",
+    );
+    let ev1 = edition::read(&epub1).unwrap();
+    assert_eq!(
+        ev1.labelled.into_iter().collect::<Vec<_>>(),
+        vec!["9780156030304"]
+    );
+
+    // 2. Valid ebook ISBN followed by <br/> + printer's key / year / bare ISBN is preserved.
+    let epub2 = dir.path().join("printers_key.epub");
+    epub_with_copyright(
+        &epub2,
+        "eBook ISBN: 978-0-15-603030-4<br/>10 9 8 7 6 5 4 3 2 1<br/>2024 Acme Press",
+    );
+    let ev2 = edition::read(&epub2).unwrap();
+    assert_eq!(
+        ev2.labelled.into_iter().collect::<Vec<_>>(),
+        vec!["9780156030304"]
+    );
+
+    // 3. "Library of Congress Control Number" and "OCLC Number" before (ebook) are ignored.
+    let epub3 = dir.path().join("cip_number.epub");
+    epub_with_copyright(
+        &epub3,
+        "Library of Congress Control Number: 2023046211 (ebook)<br/>OCLC Number: 2023046211 (ebook)<br/>eBook (ISBN-13): 978-0-306-40615-7",
+    );
+    let ev3 = edition::read(&epub3).unwrap();
+    assert_eq!(
+        ev3.labelled.into_iter().collect::<Vec<_>>(),
+        vec!["9780306406157"]
+    );
+}
+
+#[test]
+fn decider_skipped_when_merge_mixed_case_guard_would_discard_title_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("mixed_title.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title: A Guide".into(),
+            authors: vec!["Draft Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Stores disagree only in punctuation/casing while matching norm() of the mixed-case library title.
+    let apple = sample_edition("Apple Books", isbn, "Draft Title: A Guide", "Draft Author");
+    let google = sample_edition(
+        "Google Books",
+        isbn,
+        "DRAFT TITLE - A GUIDE",
+        "Draft Author",
+    );
+    let mut sources = MockSources {
+        editions: BTreeMap::from([
+            (("Apple Books".into(), isbn.into()), vec![apple]),
+            (("Google Books".into(), isbn.into()), vec![google]),
+        ]),
+        covers: BTreeMap::new(),
+    };
+    let mut decider = MockDecider {
+        pick: 1,
+        prob: 0.96,
+        calls: 0,
+    };
+    let previews = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+        Some(&mut decider),
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(decider.calls, 0);
+    assert!(!previews[0].changes.contains_key("title"));
+    assert!(
+        !previews[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("Local decision model chose title")),
+        "{:?}",
+        previews[0].notes
+    );
+}

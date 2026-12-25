@@ -960,7 +960,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 |s, _| s.commit_repair(),
             )
         };
-        let mut results = col().key("repair-results").w_full().gap(10.).child(
+        let mut results = col().key("repair-results").w_full().gap(12.).child(
             row()
                 .w_full()
                 .center_y()
@@ -1111,7 +1111,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 el().key(key)
                     .w(96.)
                     .h(144.)
-                    .radius(6.)
+                    .radius(8.)
                     .fill(p.surface_container_highest)
                     .pixels_fit(i.pixels(), SurfaceFit::Fit)
             };
@@ -1128,7 +1128,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         .key("repair-cover-empty")
                         .w(96.)
                         .h(144.)
-                        .radius(6.)
+                        .radius(8.)
                         .fill(p.surface_container_high)
                         .center()
                         .child(muted(placeholder_label, p))
@@ -1140,13 +1140,15 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .flex_wrap()
                     .child(
                         crate::theme::inset_panel(p)
-                            .w(120.)
+                            .w(136.)
+                            .items_center()
                             .child(section("Library cover", p))
                             .child(library),
                     )
                     .child(
                         crate::theme::inset_panel(p)
-                            .w(120.)
+                            .w(136.)
+                            .items_center()
                             .child(section("Proposed cover", p))
                             .child(picture(new, "repair-cover-proposed")),
                     ),
@@ -1287,6 +1289,30 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(img.is_ready() && !img.is_not_found());
+        rt.invalidate();
+        rt.frame(0.5);
+        let els = rt.elements();
+        let cover_rect = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("repair-cover-proposed"))
+            .expect("repair-cover-proposed")
+            .rect;
+        let heading_rect = els
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Proposed cover"))
+            .expect("Proposed cover heading")
+            .rect;
+        // Cover is 96pt centered inside a 136pt inset_panel (12pt padding -> 112pt inner width).
+        assert!(
+            heading_rect[2] <= 112.0,
+            "Proposed cover heading ({}pt) must fit inside 112pt inner width",
+            heading_rect[2]
+        );
+        assert!(
+            heading_rect[0] >= cover_rect[0] - 8.5
+                && heading_rect[0] + heading_rect[2] <= cover_rect[0] + cover_rect[2] + 8.5,
+            "Proposed cover heading {heading_rect:?} must stay within padded 136pt panel around {cover_rect:?}"
+        );
         click(&mut rt, "repair-next");
         assert_eq!(rt.state.tools.repair.page, 1);
         assert!(rt.state.tools.repair.previews[1].skipped.is_some());

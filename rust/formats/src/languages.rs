@@ -50,7 +50,10 @@ pub fn canonical(raw: &str) -> Option<&'static str> {
         lookup
     });
     let language = raw.split(['-', '_', '@']).next()?.trim().to_lowercase();
-    LOOKUP.get(language.as_str()).copied()
+    LOOKUP
+        .get(language.as_str())
+        .or_else(|| LOOKUP.get(raw.trim().to_lowercase().as_str()))
+        .copied()
 }
 
 fn script_subtag(part: &str) -> Option<&'static str> {
@@ -94,8 +97,11 @@ pub(crate) fn locale(
         }
         m
     });
-    let mut parts = raw.trim().split(['-', '_', '@']);
-    let language = canonical(parts.next()?)?;
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split(['-', '_', '@']);
+    let Some(language) = parts.next().and_then(canonical) else {
+        return canonical(trimmed).map(|c| (c, None, None));
+    };
     let mut script = None;
     let mut country = None;
     for part in parts {
@@ -149,4 +155,33 @@ pub fn for_opf<'a>(original: impl Iterator<Item = &'a str>, requested: &str) -> 
             format_bcp47(code2, script, country)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hyphenated_language_names_and_bcp47_split_precedence() {
+        assert_eq!(canonical("aka-BO"), Some("aka"));
+        assert_eq!(locale("aka-BO"), Some(("aka", None, Some("BO"))));
+        assert_eq!(bcp47("aka-BO").as_deref(), Some("ak-BO"));
+
+        assert_eq!(canonical("serbo-croatian"), Some("hbs"));
+        assert_eq!(canonical("  Judeo-Arabic  "), Some("jrb"));
+        assert_eq!(locale("serbo-croatian"), Some(("hbs", None, None)));
+        assert_eq!(locale("  Judeo-Arabic  "), Some(("jrb", None, None)));
+        assert_eq!(bcp47("serbo-croatian").as_deref(), Some("sh"));
+        assert_eq!(bcp47("judeo-arabic").as_deref(), Some("jrb"));
+        assert_eq!(
+            for_opf(std::iter::empty(), "serbo-croatian, judeo-arabic"),
+            vec!["sh", "jrb"]
+        );
+        assert_eq!(
+            for_opf(["sh-HR"].into_iter(), "serbo-croatian"),
+            vec!["sh-HR"]
+        );
+        assert_eq!(canonical("unknown-lang"), None);
+        assert_eq!(locale("unknown-lang"), None);
+    }
 }

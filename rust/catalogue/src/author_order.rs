@@ -99,7 +99,7 @@ impl AuthorOrder {
         };
         let normalized = if self.method == "comma" && stripped.contains(',') {
             let suffix_comma = stripped.split_once(',').and_then(|(left, right)| {
-                if left.contains(',') || left.split_whitespace().count() < 2 {
+                if left.split_whitespace().count() < 2 {
                     return None;
                 }
                 let tail: Vec<_> = right.split_whitespace().collect();

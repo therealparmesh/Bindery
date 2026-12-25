@@ -212,7 +212,9 @@ impl Header {
         if raw.get(16..20) != Some(b"MOBI") {
             return Err("Missing Kindle MOBI header".into());
         }
-        let start = 16 + read32(&raw, 20)? as usize;
+        let start = 16usize
+            .checked_add(read32(&raw, 20)? as usize)
+            .ok_or("Unsupported Kindle MOBI header length")?;
         if start < 132 || start > raw.len() {
             return Err("Unsupported Kindle MOBI header length".into());
         }
@@ -328,6 +330,9 @@ impl Header {
         // A DRM table in record zero must move with the bytes it describes.
         let mut drm_offset = None;
         if self.raw.get(12..14) != Some(&[0, 0]) {
+            if self.start < 0xb0 {
+                return Err("Unsupported protected Kindle MOBI header length.".into());
+            }
             if read32(&self.raw, 128)? & 0x40 == 0 {
                 return Err("Cannot safely update protected Kindle metadata without EXTH.".into());
             }
@@ -689,7 +694,7 @@ pub(crate) fn edit(
     }
     let mut db = Database::open(path)?;
     let primary = Header::parse(db.record(0, 16 << 20)?)?;
-    let mut image_base = read32(&primary.raw, 108)? as usize;
+    let image_base = read32(&primary.raw, 108)? as usize;
     let mut changes = BTreeMap::new();
     let secondary = primary.index(121);
     let mut headers = vec![(0, primary)];
@@ -726,12 +731,7 @@ pub(crate) fn edit(
             {
                 slot
             } else {
-                let slot = db.add_image_slot()?;
-                if image_base == 0xffff_ffff || image_base >= old_rec_count {
-                    image_base = slot;
-                    put32(&mut headers[0].1.raw, 108, slot)?;
-                }
-                slot
+                db.add_image_slot()?
             };
             let reader = image::ImageReader::new(Cursor::new(bytes))
                 .with_guessed_format()
@@ -759,6 +759,7 @@ pub(crate) fn edit(
                                 cover_slot: usize|
              -> Result<(), String> {
                 if thumb_slot != cover_slot
+                    && !changes.contains_key(&thumb_slot)
                     && let Some(old) = picture(db, thumb_slot)?
                 {
                     let (w, h) = image::ImageReader::new(Cursor::new(old))
@@ -775,13 +776,6 @@ pub(crate) fn edit(
                 }
                 Ok(())
             };
-            if let Some(thumb) = headers[0]
-                .1
-                .index(202)
-                .and_then(|i| image_base.checked_add(i))
-            {
-                update_thumb(&mut db, &mut changes, thumb, slot)?;
-            }
             let dual = headers.len() > 1;
             for (_, h) in &mut headers {
                 let mut h_base = read32(&h.raw, 108)? as usize;
@@ -809,6 +803,9 @@ pub(crate) fn edit(
                     h_base = slot;
                     put32(&mut h.raw, 108, slot)?;
                 }
+                if !unset && let Some(thumb) = h.index(202).and_then(|i| h_base.checked_add(i)) {
+                    update_thumb(&mut db, &mut changes, thumb, slot)?;
+                }
                 let h_offset = slot - h_base;
                 h.set(201, vec![(h_offset as u32).to_be_bytes().to_vec()]);
                 h.set(203, vec![vec![0; 4]]);
@@ -816,11 +813,19 @@ pub(crate) fn edit(
         } else {
             // A jacket added to an originally imageless book is beyond the terminal
             // control records. Unlist it without removing or shifting any body record.
+            let at_end = image_base.checked_add(2) == Some(db.offsets.len())
+                || (image_base.checked_add(3) == Some(db.offsets.len())
+                    && db
+                        .record(image_base + 1, 4)
+                        .is_ok_and(|r| r == [0xe9, 0x8e, 0x0d, 0x0a]));
             let terminal_jacket = image_base > 0
-                && image_base + 3 == db.offsets.len()
-                && db
-                    .record(image_base + 1, 4)
-                    .is_ok_and(|r| r == [0xe9, 0x8e, 0x0d, 0x0a])
+                && at_end
+                && headers.iter().all(|(_, h)| {
+                    read32(&h.raw, 108).is_ok_and(|b| {
+                        let b = b as usize;
+                        b == image_base || b >= db.offsets.len() - 1
+                    })
+                })
                 && db
                     .record(image_base - 1, 1 << 20)
                     .is_ok_and(|r| r.starts_with(b"FCIS") || r.starts_with(b"FLIS"));
@@ -828,8 +833,13 @@ pub(crate) fn edit(
                 for (_, h) in &mut headers {
                     put32(&mut h.raw, 108, db.offsets.len() - 1)?;
                 }
-            } else if picture(&mut db, image_base)?.is_some() {
-                return Err("Kindle readers use the first image as the cover when no cover is designated. Removing it would also remove book artwork.".into());
+            } else {
+                for (_, h) in &headers {
+                    let h_base = read32(&h.raw, 108)? as usize;
+                    if h_base < db.offsets.len() - 1 && picture(&mut db, h_base)?.is_some() {
+                        return Err("Kindle readers use the first image as the cover when no cover is designated. Removing it would also remove book artwork.".into());
+                    }
+                }
             }
             for (_, h) in &mut headers {
                 for id in [201, 202, 203] {
@@ -842,4 +852,17 @@ pub(crate) fn edit(
         changes.insert(i, h.render(fields)?);
     }
     db.save(path, changes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Header;
+
+    #[test]
+    fn header_parse_rejects_overflowing_mobi_header_length() {
+        let mut raw = vec![0u8; 160];
+        raw[16..20].copy_from_slice(b"MOBI");
+        raw[20..24].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(Header::parse(raw).is_err());
+    }
 }

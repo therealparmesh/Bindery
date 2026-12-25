@@ -237,14 +237,24 @@ impl Batch {
                 continue;
             }
             if !(200..300).contains(&code) {
-                if code == 429
+                let pause = code == 429
                     || (host == "www.googleapis.com" && matches!(code, 401 | 403))
-                    || (host == "www.barnesandnoble.com" && code == 403)
+                    || (host_matches(&host, "barnesandnoble.com") && code == 403)
                     || ((host == "itunes.apple.com" || host_matches(&host, "books.apple.com"))
                         && matches!(code, 403 | 503))
-                    || (code == 503 && res.headers().contains_key("retry-after"))
-                {
+                    || (code == 503 && res.headers().contains_key("retry-after"));
+                if pause {
                     self.paused.insert(host.clone(), code);
+                    let same_store = (host_matches(origin_host, "books.apple.com")
+                        && host_matches(&host, "books.apple.com"))
+                        || (host_matches(origin_host, "barnesandnoble.com")
+                            && host_matches(&host, "barnesandnoble.com"))
+                        || ((origin_host.starts_with("amazon.")
+                            || origin_host.contains(".amazon."))
+                            && (host.starts_with("amazon.") || host.contains(".amazon.")));
+                    if origin_host != &host && same_store {
+                        self.paused.insert(origin_host.clone(), code);
+                    }
                 }
                 return Err(Failure {
                     code,

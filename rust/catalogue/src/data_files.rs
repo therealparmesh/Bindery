@@ -1,6 +1,6 @@
 //! Attached files live below the book's data/ directory, separately from its format slots.
 use crate::{
-    Result, connect,
+    Result,
     journal::{LibraryLock, path_inside},
 };
 use rusqlite::OptionalExtension;
@@ -26,8 +26,9 @@ pub struct BookData {
 impl BookData {
     pub fn open(library: &Path, id: i64) -> Result<Self> {
         crate::journal::recover(library)?;
+        drop(crate::connect_read(library)?);
         let lock = LibraryLock::take(library)?;
-        let rel: String = connect(library)?
+        let rel: String = crate::connect_read(library)?
             .query_row("SELECT path FROM books WHERE id=?", [id], |r| r.get(0))
             .optional()?
             .ok_or_else(|| format!("No book with id: {id}"))?;
@@ -248,5 +249,77 @@ impl BookData {
             export_file(dir, &format!("data/{}", item.name), source)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RestorePerms {
+        path: PathBuf,
+        perms: fs::Permissions,
+    }
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.path, self.perms.clone());
+        }
+    }
+
+    #[test]
+    fn open_reads_readonly_database_and_upgrades_before_locking() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "ReadOnly".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        BookData::open(&root, id)
+            .unwrap()
+            .add("notes.txt", io::Cursor::new(b"hello"), false)
+            .unwrap();
+
+        // Trigger a schema upgrade path on next connect_read without self-deadlock.
+        {
+            let db = crate::connect(&root).unwrap();
+            db.execute("DELETE FROM library_id", []).unwrap();
+        }
+        let entries = BookData::open(&root, id).unwrap().list().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "notes.txt");
+
+        // Now mark metadata.db read-only and verify BookData::open and Save to Disk succeed.
+        let db_path = root.join("metadata.db");
+        let orig = fs::metadata(&db_path).unwrap().permissions();
+        let mut ro = orig.clone();
+        ro.set_readonly(true);
+        fs::set_permissions(&db_path, ro).unwrap();
+        let _restore = RestorePerms {
+            path: db_path,
+            perms: orig,
+        };
+
+        let ro_entries = BookData::open(&root, id).unwrap().list().unwrap();
+        assert_eq!(ro_entries.len(), 1);
+        assert_eq!(ro_entries[0].name, "notes.txt");
+
+        let lib = crate::library::Library::open(&root).unwrap();
+        let out = dir.path().join("export");
+        let opts = crate::export::Options {
+            single_dir: true,
+            template: "{title}".into(),
+            ..Default::default()
+        };
+        opts.save_book(&root, &lib.books[0], &out).unwrap();
+        assert_eq!(fs::read(out.join("data/notes.txt")).unwrap(), b"hello");
     }
 }

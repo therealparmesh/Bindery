@@ -429,7 +429,7 @@ impl Library {
         {
             extra.push((
                 "annotations".into(),
-                "SELECT book, searchable_text FROM annotations WHERE searchable_text <> '' AND COALESCE(json_extract(annot_data, '$.removed'), 0) = 0".into(),
+                "SELECT book, searchable_text FROM annotations WHERE searchable_text <> '' AND LOWER(annot_type) IN ('highlight', 'bookmark', 'note', 'underline') AND CASE WHEN json_valid(annot_data) THEN COALESCE(json_extract(annot_data, '$.removed'), 0) ELSE 0 END = 0".into(),
             ));
         }
         let columns = crate::custom::columns(&tx)?;

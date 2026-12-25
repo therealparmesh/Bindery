@@ -40,6 +40,7 @@ enum Kind {
     Multiple,
     Number(NumberKind),
     Date,
+    CompositeDate,
     Bool,
     Identifiers,
 }
@@ -129,7 +130,16 @@ impl Fields {
         }
         f.tristate = preference(db, "bools_are_tristate")?.unwrap_or(true);
         f.virtual_libraries = preference(db, "virtual_libraries")?.unwrap_or_default();
-        f.groups = preference(db, "grouped_search_terms")?.unwrap_or_default();
+        f.groups = preference::<BTreeMap<String, Vec<String>>>(db, "grouped_search_terms")?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.to_lowercase(),
+                    v.into_iter().map(|c| c.to_lowercase()).collect(),
+                )
+            })
+            .collect();
         f.categories = preference(db, "user_categories")?.unwrap_or_default();
         f.grouped_categories =
             preference(db, "grouped_search_make_user_categories")?.unwrap_or_default();
@@ -159,7 +169,7 @@ impl Fields {
                 "rating" => Kind::Number(NumberKind::CustomRating),
                 "datetime" => Kind::Date,
                 "bool" => Kind::Bool,
-                "composite" if c.display["composite_sort"] == "date" => Kind::Date,
+                "composite" if c.display["composite_sort"] == "date" => Kind::CompositeDate,
                 "composite" if c.display["composite_sort"] == "number" => {
                     Kind::Number(NumberKind::Float)
                 }
@@ -215,6 +225,9 @@ fn values<'a>(book: &'a Book, field: &str) -> Values<'a> {
             .as_deref()
             .map(Values::One)
             .unwrap_or(Values::Empty),
+        "series_index" if book.series.as_deref().is_none_or(|s| s.trim().is_empty()) => {
+            Values::Empty
+        }
         "last_modified" => Values::One(&book.modified),
         _ => book
             .extra
@@ -246,6 +259,7 @@ enum Test {
     Presence(bool, Kind),
     Number(Number),
     Date(Date),
+    CompositeDate(Date),
     Count(Number),
     Bool {
         wanted: String,
@@ -273,6 +287,7 @@ impl Term {
         match &self.test {
             Test::Text(t) => v.any(|s| t.test(s)),
             Test::Date(d) => v.any(|s| d.test(s)),
+            Test::CompositeDate(d) => v.any(|s| d.test_template(s)),
             Test::Number(n) => match field {
                 "id" => n.test(book.id as f64),
                 "cover" => n.test(if v.len() > 0 { 1. } else { 0. }),
@@ -283,6 +298,7 @@ impl Term {
                     == match (field, kind) {
                         ("id", _) => true,
                         (_, Kind::Date) => v.any(predicate::defined_date),
+                        (_, Kind::CompositeDate) => v.any(predicate::defined_template_date),
                         (
                             _,
                             Kind::Number(
@@ -315,8 +331,9 @@ impl Term {
             Test::PairPresence { key, present } => {
                 *present
                     == v.any(|s| {
-                        s.split_once(':')
-                            .is_some_and(|(k, v)| (key.is_empty() || key == k) && !v.is_empty())
+                        s.split_once(':').is_some_and(|(k, v)| {
+                            (key.is_empty() || key.eq_ignore_ascii_case(k)) && !v.is_empty()
+                        })
                     })
             }
             Test::Template(t) => {
@@ -517,12 +534,7 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
         if template_str.trim().is_empty() {
             return Err("Empty template search expression".into());
         }
-        if template_str.trim_start().starts_with("python:") {
-            return Err("Python templates are not supported".into());
-        }
-        if let Some(prog) = template_str.trim_start().strip_prefix("program:") {
-            crate::template::validate_program(prog).map_err(|e| e.to_string())?;
-        }
+        crate::template::validate_template(template_str).map_err(|e| e.to_string())?;
         return Ok(Search::Term(Term {
             field: "template".to_owned(),
             test: Test::Template(Box::new(TemplateTest {
@@ -537,7 +549,7 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
     if let Some(name) = canonical.strip_prefix('@')
         && f.grouped_categories
             .iter()
-            .any(|n| n.eq_ignore_ascii_case(name))
+            .any(|n| n.to_lowercase() == name)
     {
         group = name;
     }
@@ -688,7 +700,7 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
         && matches!(kind, Kind::Identifiers | Kind::Multiple)
         && raw
             .strip_prefix('#')
-            .is_some_and(|n| n.starts_with(['<', '>', '=', '!']))
+            .is_some_and(|n| n.starts_with(['<', '>', '=']) || n.starts_with("!="))
     {
         Test::Count(Number::parse(&raw[1..], NumberKind::Integer)?)
     } else if matches!(kind, Kind::Identifiers) {
@@ -725,6 +737,7 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
         match kind {
             Kind::Number(k) => Test::Number(Number::parse(&normalized, k)?),
             Kind::Date => Test::Date(Date::parse(&normalized)?),
+            Kind::CompositeDate => Test::CompositeDate(Date::parse(&normalized)?),
             _ => {
                 let lang = (canonical == "languages")
                     .then(|| language_pattern(raw))
@@ -807,9 +820,9 @@ fn parse(query: &str) -> Result<Node, String> {
     let mut chars = query.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '\\' if chars
-                .peek()
-                .is_some_and(|c| matches!(c, '\\' | '"' | '(' | ')')) =>
+            '\\' if chars.peek().is_some_and(|c| {
+                matches!(c, '\\' | '"') || (!quoted && matches!(c, '(' | ')'))
+            }) =>
             {
                 word.push(chars.next().unwrap());
                 literal = true;
@@ -999,6 +1012,7 @@ mod tests {
         );
 
         // NaN stored/template values must not match `!=` numeric predicates.
+        book.series = Some("S".into());
         book.extra.insert("series_index".into(), vec!["NaN".into()]);
         assert!(!Search::parse("series_index:!=1").matches(&book));
         assert!(!Search::parse("template:\"NaN#@#:n:!=1\"").matches(&book));
@@ -1009,5 +1023,101 @@ mod tests {
             super::Kind::Number(super::NumberKind::HalfRating),
         );
         assert!(Search::checked("#hr:1e308", &fields, &saved).is_err());
+    }
+
+    #[test]
+    fn series_index_quoted_regex_pair_presence_count_size_suffix_and_template_validation() {
+        let mut book = crate::library::Book {
+            id: 1,
+            title: "Alpha".into(),
+            authors: vec!["Author".into()],
+            tags: vec!["#!important".into()],
+            series: None,
+            modified: "2024-01-01T00:00:00Z".into(),
+            formats: vec![],
+            directory: std::path::PathBuf::from("Author/Alpha (1)"),
+            extra: std::collections::BTreeMap::from([
+                ("series_index".into(), vec!["1".into()]),
+                ("identifiers".into(), vec!["ISBN:9780441172719".into()]),
+                ("size".into(), vec!["2097152".into()]),
+            ]),
+        };
+
+        // (#1) Books without a series must not match series_index queries or unqualified `1`.
+        assert!(!Search::parse("series_index:1").matches(&book));
+        assert!(!Search::parse("series_index:true").matches(&book));
+        assert!(Search::parse("series_index:false").matches(&book));
+        assert!(!Search::parse("1").matches(&book));
+        book.series = Some("Saga".into());
+        assert!(Search::parse("series_index:1").matches(&book));
+        assert!(Search::parse("series_index:true").matches(&book));
+        assert!(Search::parse("1").matches(&book));
+
+        // (#13) Quoted regexes preserve backslash-escaped parens; unquoted parens still unescape.
+        book.title = "Foo (1)".into();
+        assert!(Search::parse(r#"title:"~Foo \(1\)""#).matches(&book));
+        book.title = "Foo 1".into();
+        assert!(!Search::parse(r#"title:"~Foo \(1\)""#).matches(&book));
+        book.title = "a(".into();
+        assert!(Search::parse(r#"title:"~a\(""#).matches(&book));
+        book.title = "Foo(1)".into();
+        assert!(Search::parse(r"title:=Foo\(1\)").matches(&book));
+        book.title = r"Foo\(1\)".into();
+        assert!(!Search::parse(r"title:=Foo\(1\)").matches(&book));
+        book.title = "Foo (1)".into();
+
+        // (#30) Mixed-case identifier keys match PairPresence; tags:#!important is text, #!= is count.
+        assert!(Search::parse("identifiers:isbn:true").matches(&book));
+        assert!(Search::parse("isbn:true").matches(&book));
+        assert!(Search::parse("tags:#!important").matches(&book));
+        assert!(Search::parse("tags:#!=2").matches(&book));
+        assert!(!Search::parse("tags:#!=1").matches(&book));
+
+        // (#33) Fractional k/m/g suffixes work on size (Integer) and are rejected on ratings.
+        assert!(Search::parse("size:>1.5m").matches(&book));
+        assert!(!Search::parse("size:>2.5m").matches(&book));
+        let mut fields = super::Fields::default();
+        fields.types.insert(
+            "#hr".into(),
+            super::Kind::Number(super::NumberKind::HalfRating),
+        );
+        let saved = crate::saved::Searches::new();
+        assert!(Search::checked("rating:1k", &fields, &saved).is_err());
+        assert!(Search::checked("#hr:1k", &fields, &saved).is_err());
+
+        // (#16) Non-program template syntax errors fail at compile time even under negation.
+        for bad in [
+            r#"not template:"{unclosed""#,
+            r#"not template:"broken }""#,
+            r#"not template:"python: 1""#,
+            r#"not template:"{:program: invalid((}""#,
+            r#"not template:"{:program: if 1 then 'x'}""#,
+            r#"not template:"{title:'invalid(('}""#,
+        ] {
+            assert!(Search::checked(bad, &fields, &saved).is_err(), "{bad}");
+        }
+        assert!(
+            Search::checked(r#"template:"{title}#@#:t:=Foo (1)""#, &fields, &saved)
+                .unwrap()
+                .matches(&book)
+        );
+        assert!(
+            Search::checked(
+                r#"template:"{:program: $title}#@#:t:=Foo (1)""#,
+                &fields,
+                &saved
+            )
+            .unwrap()
+            .matches(&book)
+        );
+        assert!(
+            Search::checked(
+                r#"template:"{title:'$title'}#@#:t:=Foo (1)""#,
+                &fields,
+                &saved
+            )
+            .unwrap()
+            .matches(&book)
+        );
     }
 }

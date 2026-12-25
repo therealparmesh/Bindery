@@ -530,7 +530,16 @@ pub fn file_destination(library: Option<&Path>, dest: &Path) -> Result<PathBuf> 
 fn export_directory(path: &Path, library: Option<&Path>) -> Result<PathBuf> {
     if !path.try_exists()? {
         if let Some(root) = library
-            && let Some(parent) = path.ancestors().find(|p| p.exists())
+            && let Some(parent) = path
+                .ancestors()
+                .map(|p| {
+                    if p.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        p
+                    }
+                })
+                .find(|p| p.exists())
             && parent.canonicalize()?.starts_with(root)
         {
             return Err("Choose an export directory outside the library".into());
@@ -942,5 +951,32 @@ mod tests {
             filename_field(&book, "series", 1, "%Y").unwrap(),
             "The Coast"
         );
+    }
+
+    #[test]
+    fn export_directory_rejects_relative_path_inside_library_without_creating_it() {
+        let child = "BINDERY_EXPORT_REL_CHILD";
+        if let Some(root) = std::env::var_os(child) {
+            let root = PathBuf::from(root).canonicalize().unwrap();
+            let rel = Path::new("nested_export/sub");
+            assert!(export_directory(rel, Some(&root)).is_err());
+            assert!(!root.join("nested_export").exists());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        fs::create_dir_all(&root).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "export::tests::export_directory_rejects_relative_path_inside_library_without_creating_it",
+                "--nocapture",
+            ])
+            .current_dir(&root)
+            .env(child, &root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!root.join("nested_export").exists());
     }
 }

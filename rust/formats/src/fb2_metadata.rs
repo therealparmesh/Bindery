@@ -435,7 +435,7 @@ pub(crate) fn edit(
                         .get("series_index")
                         .map(String::as_str)
                         .or_else(|| existing_seq.and_then(|s| s.attribute("number")))
-                        .and_then(|i| i.parse::<f64>().ok())
+                        .and_then(|i| i.trim().parse::<f64>().ok())
                         .filter(|i| i.is_finite())
                         .unwrap_or(1.);
                     format!(
@@ -642,4 +642,40 @@ fn annotation_text(html: &str) -> String {
     let mut out = String::new();
     walk(&dom.root_nodes, &mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_trims_series_index_before_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.fb2");
+        std::fs::write(
+            &path,
+            r#"<?xml version="1.0" encoding="utf-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><book-title>Book</book-title><sequence name="Saga" number=" 3 "/></title-info></description><body><section><p>Hi</p></section></body></FictionBook>"#,
+        )
+        .unwrap();
+
+        edit(
+            &path,
+            &BTreeMap::from([("series".into(), "Renamed Saga".into())]),
+            None,
+        )
+        .unwrap();
+        let meta = read(&path).unwrap();
+        assert_eq!(meta.series.as_deref(), Some("Renamed Saga"));
+        assert_eq!(meta.series_index, Some(3.0));
+
+        edit(
+            &path,
+            &BTreeMap::from([("series_index".into(), " 2.5 ".into())]),
+            None,
+        )
+        .unwrap();
+        let meta = read(&path).unwrap();
+        assert_eq!(meta.series.as_deref(), Some("Renamed Saga"));
+        assert_eq!(meta.series_index, Some(2.5));
+    }
 }

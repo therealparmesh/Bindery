@@ -642,7 +642,7 @@ fn annotations_controls_card(
             },
         ));
 
-    card(p).padding(16.).gap(10.).child(controls).child(io_row)
+    card(p).child(controls).child(io_row)
 }
 
 fn add_annotation_card(pane: &Pane, book: &crate::Book, ready: bool, p: Palette) -> El {

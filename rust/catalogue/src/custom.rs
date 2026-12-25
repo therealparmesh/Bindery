@@ -269,7 +269,9 @@ impl Column {
             return Ok(());
         }
         let text;
-        let values = if let Some(list) = value.as_array() {
+        let values = if self.multiple
+            && let Some(list) = value.as_array()
+        {
             list.iter()
                 .map(|v| v.as_str().ok_or("Invalid custom column text"))
                 .collect::<std::result::Result<Vec<_>, _>>()?
@@ -373,10 +375,10 @@ pub fn create(
     multiple: bool,
     display: Value,
 ) -> Result<i64> {
-    if !label.chars().next().is_some_and(|c| c.is_lowercase())
+    if !label.chars().next().is_some_and(|c| c.is_ascii_lowercase())
         || !label
             .chars()
-            .all(|c| c.is_lowercase() || c.is_numeric() || c == '_')
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
     {
         return Err("Column label must start with a lowercase letter and use lowercase letters, digits or underscores".into());
     }
@@ -568,4 +570,62 @@ pub fn device_fields(
         fields.insert(c.key, entry);
     }
     Ok(fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_rejects_non_ascii_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+
+        for invalid in ["étagere", "shelf²", "shelf½", "shelf١", "1shelf", "Shelf"] {
+            assert!(
+                create(&root, invalid, "Label", "text", false, json!({})).is_err(),
+                "expected invalid label {invalid:?} to be rejected"
+            );
+        }
+        assert!(create(&root, "shelf_1", "Shelf 1", "text", false, json!({})).is_ok());
+    }
+
+    #[test]
+    fn restore_collapses_array_for_single_value_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let col_id = create(&root, "shelf", "Shelf", "text", false, json!({})).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let book_id = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Book".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let db = crate::connect(&root).unwrap();
+        let col = columns(&db)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == col_id)
+            .unwrap();
+        col.restore(&db, book_id, &json!(["Alpha", "Beta"]), &Value::Null)
+            .unwrap();
+        assert_eq!(col.read(&db, book_id).unwrap().0, json!("Alpha, Beta"));
+        let count: i64 = db
+            .query_row(
+                &format!("SELECT COUNT(*) FROM books_custom_column_{col_id}_link WHERE book=?"),
+                [book_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
 }

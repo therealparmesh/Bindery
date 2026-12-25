@@ -397,23 +397,8 @@ fn eject_volume(root: &Path, force_unmount: bool) -> io::Result<()> {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
-        // Fallback 2: language-independent mountvol /P dismount.
-        let dismount = Command::new("mountvol")
-            .args([drive_root.as_str(), "/P"])
-            .output();
-        if let Ok(out) = &dismount
-            && out.status.success()
-            && !Path::new(&drive_root).exists()
-        {
-            crate::diag::record(
-                "mounts",
-                "eject_step",
-                format_args!("os=windows tool=mountvol drive={drive}"),
-            );
-            return Ok(());
-        }
         Err(io::Error::other(format!(
-            "Failed to eject Windows volume {drive}"
+            "Failed to eject Windows volume {drive}. Close any open files on the reader or use Windows Safely Remove Hardware."
         )))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

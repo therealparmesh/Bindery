@@ -94,17 +94,20 @@ impl Book {
         let db =
             crate::folder::open_sqlite(&root.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(io::Error::other)?;
-        if let Some(uuid) = self.uuid.as_ref()
-            && let Some(id) = db
+        if let Some(uuid) = self
+            .uuid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return db
                 .query_row(
                     "SELECT id FROM books WHERE uuid=? COLLATE NOCASE",
                     [uuid],
                     |r| r.get(0),
                 )
                 .optional()
-                .map_err(io::Error::other)?
-        {
-            return Ok(Some(id));
+                .map_err(io::Error::other);
         }
         fn clean(s: &str) -> String {
             s.to_lowercase()
@@ -313,8 +316,9 @@ impl Session {
             .lookup(dir, name)?
             .filter(|e| !e.folder)
             .ok_or_else(|| io::Error::other(format!("Book no longer present at {remote}.")))?;
+        let actual = transport::join(dir, &entry.name);
         let mut tmp = NamedTempFile::new_in(folder::dest_parent(dest)?)?;
-        self.reader.download(remote, entry.size, &mut tmp)?;
+        self.reader.download(&actual, entry.size, &mut tmp)?;
         tmp.as_file().sync_all()?;
         tmp.persist(dest)?;
         crate::diag::record(
@@ -322,7 +326,7 @@ impl Session {
             "download_ok",
             format_args!(
                 "remote={} size={:?}",
-                crate::diag::quote(remote),
+                crate::diag::quote(&actual),
                 entry.size
             ),
         );
@@ -368,4 +372,59 @@ pub fn split_file(path: &str) -> io::Result<(&str, &str)> {
         return Err(io::Error::other("Invalid reader file path"));
     }
     Ok((if dir.is_empty() { "/" } else { dir }, name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_id_does_not_fall_back_across_mismatched_uuid() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
+        let src = dir.path().join("dune.txt");
+        std::fs::write(&src, "body").unwrap();
+        let id = bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let lib_uuid: String = rusqlite::Connection::open(lib.join("metadata.db"))
+            .unwrap()
+            .query_row("SELECT uuid FROM books WHERE id=?", [id], |r| r.get(0))
+            .unwrap();
+
+        let matched = Book {
+            path: "/Dune.txt".into(),
+            title: "Different Title".into(),
+            authors: vec!["Other".into()],
+            uuid: Some(lib_uuid),
+            size: Some(4),
+        };
+        assert_eq!(matched.library_id(&lib).unwrap(), Some(id));
+
+        let other_lib = Book {
+            path: "/Dune.txt".into(),
+            title: "Dune".into(),
+            authors: vec!["Frank Herbert".into()],
+            uuid: Some("00000000-0000-0000-0000-000000000000".into()),
+            size: Some(4),
+        };
+        assert_eq!(other_lib.library_id(&lib).unwrap(), None);
+
+        let no_uuid = Book {
+            path: "/Dune.txt".into(),
+            title: "Dune".into(),
+            authors: vec!["Frank Herbert".into()],
+            uuid: Some("   ".into()),
+            size: Some(4),
+        };
+        assert_eq!(no_uuid.library_id(&lib).unwrap(), Some(id));
+    }
 }

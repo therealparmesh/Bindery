@@ -225,12 +225,12 @@ fn preview(editor: &Editor, p: Palette) -> El {
                 col()
                     .w(128.)
                     .h(192.)
-                    .radius(6.)
+                    .radius(8.)
                     .shadow(2., 10., p.shadow)
                     .child(
                         el().w(128.)
                             .h(192.)
-                            .radius(6.)
+                            .radius(8.)
                             .pixels_fit(img.pixels(), rune::SurfaceFit::Fit),
                     ),
             );

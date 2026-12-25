@@ -210,7 +210,7 @@ pub(crate) fn read_metadata_fields(
         data["pages"] = pages.into();
     }
     if let Ok(ann_count) = db.query_row(
-        "SELECT COUNT(*) FROM annotations WHERE book=? AND COALESCE(json_extract(annot_data, '$.removed'), 0) = 0",
+        "SELECT COUNT(*) FROM annotations WHERE book=? AND LOWER(annot_type) IN ('highlight', 'bookmark', 'note', 'underline') AND CASE WHEN json_valid(annot_data) THEN COALESCE(json_extract(annot_data, '$.removed'), 0) ELSE 0 END = 0",
         [id],
         |r| r.get::<_, i64>(0),
     ) {
@@ -249,7 +249,7 @@ pub(crate) fn read_metadata_fields(
     } else {
         serde_json::Value::String(title_sort_for_language(&series_name, first_lang))
     };
-    let mut stmt = db.prepare("SELECT type,val FROM identifiers WHERE book=?")?;
+    let mut stmt = db.prepare("SELECT lower(type),val FROM identifiers WHERE book=?")?;
     data["identifiers"] = serde_json::to_value(
         stmt.query_map([id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -343,4 +343,117 @@ pub fn backup_opf(root: &Path, id: i64) -> Result<Vec<u8>> {
     let db = db.transaction()?;
     let dir: String = db.query_row("SELECT path FROM books WHERE id=?", [id], |r| r.get(0))?;
     opf::bytes(&db, id, &journal::path_inside(root, Path::new(&dir))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+
+    #[test]
+    fn annotation_count_filters_user_types_and_handles_invalid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+        let id = add(
+            &root,
+            &src,
+            &Import {
+                title: "Notes".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        {
+            let db = connect(&root).unwrap();
+            for (annot_id, annot_type, annot_data) in [
+                ("a1", "highlight", r#"{"removed": false}"#),
+                ("a2", "Bookmark", r#"{}"#),
+                ("a3", "note", "not-valid-json"),
+                ("a4", "underline", r#"{"removed": true}"#),
+                ("a5", "last-read", r#"{"cfi": "/2/4"}"#),
+            ] {
+                db.execute(
+                    "INSERT INTO annotations(book, format, user_type, user, timestamp, annot_id, annot_type, annot_data)
+                     VALUES(?1, 'TXT', 'local', 'viewer', 1.0, ?2, ?3, ?4)",
+                    params![id, annot_id, annot_type, annot_data],
+                )
+                .unwrap();
+            }
+        }
+
+        let meta = metadata(&root, id).unwrap();
+        assert_eq!(meta["annotation_count"], 3);
+    }
+
+    #[test]
+    fn metadata_lowercases_mixed_case_identifier_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+        let id = add(
+            &root,
+            &src,
+            &Import {
+                title: "Book".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        {
+            let db = connect(&root).unwrap();
+            db.execute(
+                "INSERT INTO identifiers(book, type, val) VALUES (?1, 'ISBN', '9780140449136'), (?1, 'DOI', '10.1234/abc')",
+                [id],
+            )
+            .unwrap();
+        }
+
+        let meta = metadata(&root, id).unwrap();
+        assert_eq!(meta["identifiers"]["isbn"], "9780140449136");
+        assert_eq!(meta["identifiers"]["doi"], "10.1234/abc");
+        assert!(meta["identifiers"].get("ISBN").is_none());
+    }
+
+    #[test]
+    fn schema_18_migration_keeps_hyphenated_leading_zero_isbns() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, isbn TEXT);
+             INSERT INTO books(id, isbn) VALUES
+               (1, '0-14-044913-2'),
+               (2, '0140449132'),
+               (3, '978-0-14-044913-6'),
+               (4, ''),
+               (5, '   '),
+               (6, NULL);",
+        )
+        .unwrap();
+        db.execute_batch(include_str!("schema/18.sql")).unwrap();
+
+        let mut stmt = db
+            .prepare("SELECT book, type, val FROM identifiers ORDER BY book")
+            .unwrap();
+        let rows: Vec<(i64, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (1, "isbn".into(), "0-14-044913-2".into()),
+                (2, "isbn".into(), "0140449132".into()),
+                (3, "isbn".into(), "978-0-14-044913-6".into()),
+            ]
+        );
+    }
 }

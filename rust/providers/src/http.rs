@@ -9,6 +9,7 @@ use std::{
 use url::Url;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_COOLDOWN_SECS: f64 = 86_400.0;
 
 pub(crate) struct Reply {
     pub status: u16,
@@ -209,7 +210,7 @@ impl Providers {
             if !public_web_url(&url) {
                 return Err(format!("Invalid retailer URL: {url}").into());
             }
-            let host = url.host_str().unwrap_or_default();
+            let host = url.host_str().unwrap_or_default().trim_end_matches('.');
             if ((host == "google.com" || host.ends_with(".google.com"))
                 && url.path().starts_with("/sorry/"))
                 || ((host.starts_with("amazon.") || host.contains(".amazon."))
@@ -253,19 +254,20 @@ impl Providers {
                 if matches!(reply.status, 429 | 503)
                     && let Some(raw) = reply.retry_after
                 {
+                    let now = self.seconds();
                     let until = raw
                         .trim()
                         .parse::<u64>()
                         .ok()
-                        .map(|v| self.seconds() + v as f64)
+                        .map(|v| now + (v as f64).min(MAX_COOLDOWN_SECS))
                         .or_else(|| {
                             httpdate::parse_http_date(raw.trim())
                                 .ok()?
                                 .duration_since(UNIX_EPOCH)
                                 .ok()
-                                .map(|d| d.as_secs_f64())
+                                .map(|d| d.as_secs_f64().min(now + MAX_COOLDOWN_SECS))
                         });
-                    if let Some(until) = until.filter(|t| *t > self.seconds()) {
+                    if let Some(until) = until.filter(|t| *t > now) {
                         db.execute("INSERT INTO cooldown VALUES (?1,?2,?3) ON CONFLICT(origin) DO UPDATE SET status=excluded.status, until=excluded.until WHERE excluded.until>cooldown.until",
                             params![origin,reply.status,until]).map_err(|e| e.to_string())?;
                     }

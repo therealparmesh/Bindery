@@ -1,6 +1,6 @@
 //! Read and edit public metadata entities in a Kindle CONT (KFX) file without expanding the book.
 use crate::BookMetadata;
-use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
 use ebook_rs::kfx::ion::{ION_BVM, IonValue, decode_stream, encode_stream};
 use regex::Regex;
 use std::{
@@ -96,6 +96,9 @@ fn read_directory(
     index: Option<(u64, u64)>,
 ) -> Result<Vec<DirectoryEntry>, String> {
     let (start, mut remaining) = index.unwrap_or((18, header - 18));
+    if remaining > METADATA_LIMIT {
+        return Err("Kindle entity directory is too large".into());
+    }
     if start.checked_add(remaining).is_none_or(|end| end > len) {
         return Err("Invalid Kindle entity directory bounds".into());
     }
@@ -228,6 +231,7 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
     let mut fallback = BTreeMap::new();
     let mut metadata_bytes = 0u64;
     let mut cover_sym_id: Option<u32> = None;
+    let mut fallback_cover_sym_id: Option<u32> = None;
     let mut ext_by_id: BTreeMap<u32, String> = BTreeMap::new();
     let mut ext_by_name: BTreeMap<String, String> = BTreeMap::new();
     let mut raw_media: Vec<(u32, u64, u64)> = Vec::new();
@@ -284,7 +288,6 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
                     }
                 }
             } else if kind == 258 {
-                fallback.clear();
                 for (key, name) in [
                     (10, "languages"),
                     (153, "title"),
@@ -299,8 +302,10 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
                 if let Some(cov) = v.get_field(SYM_COVER_IMAGE) {
                     if let Some(s) = cov.as_str() {
                         fallback.insert("cover_image".to_owned(), vec![clean(s)]);
+                        fallback_cover_sym_id = None;
                     } else if let Some(sym) = cov.as_symbol().and_then(|s| u32::try_from(s).ok()) {
-                        cover_sym_id = Some(sym);
+                        fallback.remove("cover_image");
+                        fallback_cover_sym_id = Some(sym);
                     }
                 }
             } else {
@@ -351,7 +356,13 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
         }
     }
     for (k, v) in fallback {
+        if k == "cover_image" && cover_sym_id.is_some() {
+            continue;
+        }
         result.values.entry(k).or_insert(v);
+    }
+    if result.first("cover_image").is_none() {
+        cover_sym_id = cover_sym_id.or(fallback_cover_sym_id);
     }
 
     if want_image && !raw_media.is_empty() {
@@ -416,16 +427,13 @@ fn date(s: &str) -> Option<String> {
                     .find_map(|fmt| NaiveDate::parse_from_str(s, fmt).ok())
                     .or_else(|| NaiveDate::parse_from_str(&format!("{s}-15"), "%Y-%m-%d").ok())
                     .or_else(|| {
-                        s.parse().ok().and_then(|year| {
-                            NaiveDate::from_ymd_opt(year, Local::now().month(), 15)
-                        })
+                        s.parse()
+                            .ok()
+                            .and_then(|year| NaiveDate::from_ymd_opt(year, Utc::now().month(), 15))
                     })?;
                 d.and_hms_opt(0, 0, 0)
             })?;
-        Local
-            .from_local_datetime(&time)
-            .earliest()?
-            .with_timezone(&Utc)
+        time.and_utc()
     };
     if dt.checked_add_days(chrono::Days::new(1))?.month() != dt.month() {
         dt = dt.with_day(dt.day() - 1)?;
@@ -462,7 +470,6 @@ pub fn read(path: &Path) -> Result<BookMetadata, String> {
         Ok(r) => {
             let mut m = BookMetadata {
                 title: r.first("title").unwrap_or_default().into(),
-                author_sort: r.first("author").map(str::to_owned),
                 publisher: r
                     .first("publisher")
                     .filter(|p| *p != "Unknown")
@@ -472,13 +479,26 @@ pub fn read(path: &Path) -> Result<BookMetadata, String> {
                 ..Default::default()
             };
             let copy = crate::kindle_authors::copy_authors();
-            for author in r.values.get("author").into_iter().flatten() {
-                let name = crate::kindle_authors::inverted_name(author, copy)
-                    .unwrap_or_else(|| author.clone());
+            let mut sorts = Vec::new();
+            for raw in r.values.get("author").into_iter().flatten() {
+                let author = raw.trim();
+                if author.is_empty() {
+                    continue;
+                }
+                let (name, sort) =
+                    if let Some(display) = crate::kindle_authors::inverted_name(author, copy) {
+                        (display, Some(author))
+                    } else {
+                        (author.to_owned(), None)
+                    };
                 if !m.authors.contains(&name) {
                     m.authors.push(name);
+                    if let Some(s) = sort {
+                        sorts.push(s.to_owned());
+                    }
                 }
             }
+            m.author_sort = (!sorts.is_empty()).then(|| sorts.join(" & "));
             if let Some(asin) = r.first("ASIN").or_else(|| r.first("content_id")) {
                 m.identifiers.insert("mobi-asin".into(), asin.into());
             }
@@ -545,12 +565,13 @@ pub fn on_reader(path: &Path, root: &Path) -> BookMetadata {
         let mut magic = [0; 8];
         File::open(path).ok()?.read_exact(&mut magic).ok()?;
         if magic == DRMION {
+            let root = root.canonicalize().ok()?;
             let sidecar = path
                 .with_extension("sdr")
                 .join("assets/metadata.kfx")
                 .canonicalize()
                 .ok()?;
-            if !sidecar.starts_with(root) {
+            if !sidecar.starts_with(&root) {
                 return None;
             }
             read(&sidecar).ok()
@@ -2107,7 +2128,7 @@ pub(crate) fn edit(
 
 #[cfg(test)]
 mod tests {
-    use super::{Cursor, ION_BVM, normalize_issue_date, read_directory};
+    use super::{Cursor, ION_BVM, METADATA_LIMIT, date, normalize_issue_date, read_directory};
 
     #[test]
     fn directory_requires_complete_records_and_respects_legacy_terminators() {
@@ -2123,6 +2144,53 @@ mod tests {
         for size in [1, 23, 25, 28] {
             assert!(read_directory(&mut file, 46, 46, Some((18, size))).is_err());
         }
+        assert!(
+            read_directory(
+                &mut file,
+                18 + METADATA_LIMIT + 24,
+                18 + METADATA_LIMIT + 24,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            read_directory(
+                &mut file,
+                46,
+                18 + METADATA_LIMIT + 24,
+                Some((18, METADATA_LIMIT + 24)),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn date_parses_naive_timestamps_directly_in_utc() {
+        assert_eq!(
+            date("2024-06-15").as_deref(),
+            Some("2024-06-15T00:00:00+00:00")
+        );
+        assert_eq!(
+            date("2024-06-15T12:30:00").as_deref(),
+            Some("2024-06-15T12:30:00+00:00")
+        );
+        assert_eq!(
+            date("2024-06-01").as_deref(),
+            Some("2024-06-02T00:00:00+00:00")
+        );
+        assert_eq!(
+            date("2024-06-30").as_deref(),
+            Some("2024-06-29T00:00:00+00:00")
+        );
+        assert_eq!(
+            date("2024-06").as_deref(),
+            Some("2024-06-15T00:00:00+00:00")
+        );
+        let year_only = date("2024").unwrap();
+        assert!(
+            year_only.starts_with("2024-") && year_only.ends_with("-15T00:00:00+00:00"),
+            "unexpected year-only date: {year_only}"
+        );
     }
 
     #[test]
@@ -2314,5 +2382,202 @@ mod tests {
         let vals_258_re = decode_stream(body_258_re).unwrap();
         assert!(vals_258_re[0].get_field(SYM_COVER_IMAGE).is_some());
         assert!(vals_258_re[0].get_field(SYM_RESOURCE_WIDTH).is_none());
+    }
+
+    #[test]
+    fn legacy_258_fallback_author_filtering_and_on_reader_canonical_root() {
+        use super::{
+            ContainerLayout, DRMION, ENTY_PREAMBLE, EditableContainer, EditableEntity, IonValue,
+            SYM_COVER_IMAGE, SYM_NULL_EID, YJ_MAX_SYMBOL_ID, encode_stream, on_reader, read,
+            wrap_enty,
+        };
+
+        let cover_490 = tiny_jpeg(210, 30, 30, 4, 6);
+        let cover_258 = tiny_jpeg(30, 30, 210, 6, 4);
+        let sym_base = YJ_MAX_SYMBOL_ID as u32;
+        let sym_490 = sym_base + 1;
+        let sym_258 = sym_base + 2;
+
+        let build_container = |entities: Vec<EditableEntity>| -> Vec<u8> {
+            EditableContainer {
+                version: 2,
+                doc_symbols: vec!["rsrc_490".into(), "rsrc_258".into()],
+                local_sym_base: YJ_MAX_SYMBOL_ID,
+                doc_symbols_modified: true,
+                layout: ContainerLayout::Ion {
+                    info_val: IonValue::Struct(vec![
+                        (409, IonValue::String("FALLBACK258".into())),
+                        (412, IonValue::Int(4096)),
+                        (411, IonValue::Int(0)),
+                    ]),
+                    doc_symbols_raw: None,
+                    doc_symbols_val: None,
+                    fcap_raw: None,
+                    trailer: Vec::new(),
+                },
+                entities,
+            }
+            .serialize()
+            .unwrap()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. 490 cover_sym_id wins over 258's symbol cover; 258 publisher survives both a
+        //    trailing non-bib Ion value in the same entity and a later reading_orders-only 258;
+        //    empty/whitespace author entries are skipped and inverted authors populate author_sort.
+        let ent_490 = encode_stream(&[IonValue::Struct(vec![
+            (SYM_COVER_IMAGE, IonValue::Symbol(u64::from(sym_490))),
+            (
+                491,
+                IonValue::List(vec![IonValue::Struct(vec![
+                    (495, IonValue::String("kindle_title_metadata".into())),
+                    (
+                        258,
+                        IonValue::List(vec![
+                            IonValue::Struct(vec![
+                                (492, IonValue::String("title".into())),
+                                (307, IonValue::String("490 Wins".into())),
+                            ]),
+                            IonValue::Struct(vec![
+                                (492, IonValue::String("author".into())),
+                                (307, IonValue::String("   ".into())),
+                            ]),
+                            IonValue::Struct(vec![
+                                (492, IonValue::String("author".into())),
+                                (307, IonValue::String("  Doe, Jane  ".into())),
+                            ]),
+                            IonValue::Struct(vec![
+                                (492, IonValue::String("author".into())),
+                                (307, IonValue::String("Doe, Jane".into())),
+                            ]),
+                            IonValue::Struct(vec![
+                                (492, IonValue::String("author".into())),
+                                (307, IonValue::String("Smith, John".into())),
+                            ]),
+                        ]),
+                    ),
+                ])]),
+            ),
+        ])]);
+        let ent_258_legacy = encode_stream(&[
+            IonValue::Struct(vec![
+                (153, IonValue::String("Legacy Title".into())),
+                (232, IonValue::String("Legacy Press".into())),
+                (SYM_COVER_IMAGE, IonValue::Symbol(u64::from(sym_258))),
+            ]),
+            IonValue::Struct(vec![(169, IonValue::List(Vec::new()))]),
+        ]);
+        let ent_258_modern =
+            encode_stream(&[IonValue::Struct(vec![(169, IonValue::List(Vec::new()))])]);
+        let p1 = dir.path().join("precedence.kfx");
+        std::fs::write(
+            &p1,
+            build_container(vec![
+                EditableEntity {
+                    entity_id: SYM_NULL_EID,
+                    type_id: 490,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &ent_490),
+                },
+                EditableEntity {
+                    entity_id: SYM_NULL_EID,
+                    type_id: 258,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &ent_258_legacy),
+                },
+                EditableEntity {
+                    entity_id: SYM_NULL_EID,
+                    type_id: 258,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &ent_258_modern),
+                },
+                EditableEntity {
+                    entity_id: sym_490,
+                    type_id: 417,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &cover_490),
+                },
+                EditableEntity {
+                    entity_id: sym_258,
+                    type_id: 417,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &cover_258),
+                },
+            ]),
+        )
+        .unwrap();
+        let m1 = read(&p1).unwrap();
+        assert_eq!(m1.title, "490 Wins");
+        assert_eq!(m1.publisher.as_deref(), Some("Legacy Press"));
+        assert_eq!(m1.authors.len(), 2);
+        assert_eq!(m1.author_sort.as_deref(), Some("Doe, Jane & Smith, John"));
+        assert_eq!(m1.cover.as_deref(), Some(cover_490.as_slice()));
+
+        // 2. Without 490 cover, 258's symbol cover is merged via fallback_cover_sym_id.
+        let p2 = dir.path().join("fallback_sym.kfx");
+        std::fs::write(
+            &p2,
+            build_container(vec![
+                EditableEntity {
+                    entity_id: SYM_NULL_EID,
+                    type_id: 258,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &ent_258_legacy),
+                },
+                EditableEntity {
+                    entity_id: SYM_NULL_EID,
+                    type_id: 258,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &ent_258_modern),
+                },
+                EditableEntity {
+                    entity_id: sym_258,
+                    type_id: 417,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &cover_258),
+                },
+            ]),
+        )
+        .unwrap();
+        let m2 = read(&p2).unwrap();
+        assert_eq!(m2.title, "Legacy Title");
+        assert_eq!(m2.cover.as_deref(), Some(cover_258.as_slice()));
+
+        // 3. When 490 sets cover_image by string, 258's fallback_cover_sym_id is NOT merged.
+        let ent_490_str_cov = encode_stream(&[IonValue::Struct(vec![(
+            SYM_COVER_IMAGE,
+            IonValue::String("missing_cover".into()),
+        )])]);
+        let p3 = dir.path().join("str_cover_blocks_fallback.kfx");
+        std::fs::write(
+            &p3,
+            build_container(vec![
+                EditableEntity {
+                    entity_id: SYM_NULL_EID,
+                    type_id: 490,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &ent_490_str_cov),
+                },
+                EditableEntity {
+                    entity_id: SYM_NULL_EID,
+                    type_id: 258,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &ent_258_legacy),
+                },
+                EditableEntity {
+                    entity_id: sym_258,
+                    type_id: 417,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &cover_258),
+                },
+            ]),
+        )
+        .unwrap();
+        assert!(read(&p3).unwrap().cover.is_none());
+
+        // 4. on_reader canonicalizes root before checking sidecar containment.
+        let reader_root = dir.path().join("reader");
+        let sub = reader_root.join("sub");
+        let assets = reader_root.join("book.sdr/assets");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&assets).unwrap();
+        let drm_book = reader_root.join("book.kfx");
+        let mut drm_bytes = DRMION.to_vec();
+        drm_bytes.extend_from_slice(b"encrypted");
+        std::fs::write(&drm_book, drm_bytes).unwrap();
+        std::fs::copy(&p2, assets.join("metadata.kfx")).unwrap();
+        let non_canonical_root = sub.join("..");
+        let sidecar_meta = on_reader(&drm_book, &non_canonical_root);
+        assert_eq!(sidecar_meta.title, "Legacy Title");
     }
 }

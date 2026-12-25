@@ -455,16 +455,48 @@ impl Default for State {
     }
 }
 
-fn parse_library_arg(
+fn parse_cli_args(
     mut args: impl Iterator<Item = std::ffi::OsString>,
-) -> Option<std::ffi::OsString> {
-    loop {
-        match args.next() {
-            Some(arg) if arg == "--library" => return args.next(),
-            Some(_) => continue,
-            None => return None,
+) -> (Option<std::ffi::OsString>, Vec<PathBuf>) {
+    let mut library = None;
+    let mut files = Vec::new();
+    let mut after_double_dash = false;
+    while let Some(arg) = args.next() {
+        if after_double_dash {
+            if !arg.is_empty() {
+                files.push(PathBuf::from(arg));
+            }
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if arg == "--library" {
+            if let Some(val) = args.next() {
+                library = Some(val);
+            }
+            continue;
+        }
+        if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--library=")) {
+            if !val.is_empty() {
+                library = Some(std::ffi::OsString::from(val));
+            }
+            continue;
+        }
+        if arg.as_encoded_bytes().starts_with(b"--") {
+            continue;
+        }
+        if !arg.is_empty() {
+            files.push(PathBuf::from(arg));
         }
     }
+    (library, files)
+}
+
+#[cfg(test)]
+fn parse_library_arg(args: impl Iterator<Item = std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    parse_cli_args(args).0
 }
 
 impl State {
@@ -475,7 +507,7 @@ impl State {
         );
         state.tools.prefs.output_format = bindery_catalogue::preferences::output_format();
         state.recent_libraries = bindery_catalogue::preferences::recent_libraries();
-        let cli_library = parse_library_arg(std::env::args_os().skip(1));
+        let (cli_library, cli_files) = parse_cli_args(std::env::args_os().skip(1));
         if let Some(path) = cli_library
             .or_else(|| std::env::var_os("BINDERY_LIBRARY"))
             .or_else(|| bindery_catalogue::preferences::last_library().map(PathBuf::into_os_string))
@@ -493,7 +525,15 @@ impl State {
                 Err(e) => state.set_error(e),
             }
         }
+        state.queue_startup_files(cli_files);
         state
+    }
+
+    pub(crate) fn queue_startup_files(&mut self, files: Vec<PathBuf>) {
+        let existing: Vec<PathBuf> = files.into_iter().filter(|p| p.is_file()).collect();
+        if !existing.is_empty() && (self.library.is_some() || self.message.is_empty()) {
+            self.pending_external_files.extend(existing);
+        }
     }
 
     pub(crate) fn attach_ui_state(&mut self, path: PathBuf) {
@@ -661,6 +701,9 @@ impl State {
             {
                 self.active_virtual_library = None;
             }
+            if lib.saved_searches.is_empty() {
+                self.saved_searches_open = false;
+            }
             let valid_custom: BTreeSet<&str> =
                 lib.custom_columns.iter().map(|c| c.key.as_str()).collect();
             let valid_editable_custom: BTreeSet<&str> = lib
@@ -695,6 +738,10 @@ impl State {
             self.tools
                 .bulk
                 .custom_dates
+                .retain(|k, _| valid_editable_custom.contains(k.as_str()));
+            self.tools
+                .bulk
+                .custom_selects
                 .retain(|k, _| valid_editable_custom.contains(k.as_str()));
             self.tools
                 .bulk
@@ -1039,6 +1086,9 @@ impl State {
             Update::ExportPrefsSaved(template, single_dir, restored) => {
                 self.tools.prefs.export_original_template = template;
                 self.tools.prefs.export_single_dir = single_dir;
+                if self.tools.prefs.export_all_formats {
+                    self.tools.prefs.export_formats.clear();
+                }
                 self.tools.prefs.export_layout_dirty = false;
                 self.tools.prefs.export_dirty = false;
                 self.set_success(if restored {

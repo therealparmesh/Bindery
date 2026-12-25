@@ -47,6 +47,11 @@ fn basename(path: &Path) -> String {
 fn is_file_manager_entry(entry: &fs::DirEntry) -> std::io::Result<bool> {
     Ok(crate::config::file_manager_metadata(&entry.file_name()) && entry.file_type()?.is_file())
 }
+fn is_case_alias(sensitive: bool, expected: &Path, actual: &Path) -> bool {
+    !sensitive
+        && expected.to_string_lossy().replace('\\', "/").to_lowercase()
+            == actual.to_string_lossy().replace('\\', "/").to_lowercase()
+}
 
 fn inspect_book(
     root: &Path,
@@ -193,11 +198,12 @@ pub fn library(root: &Path) -> Result<Report> {
                 issue(&mut report, "extra_titles", &title, &dir);
                 continue;
             };
-            let case_alias = !sensitive
-                && book.directory.to_string_lossy().to_lowercase()
-                    == dir.to_string_lossy().to_lowercase();
+            let case_alias = is_case_alias(sensitive, &book.directory, &dir);
             if book.directory != dir && !case_alias {
-                let expected = journal::path_inside(root, &book.directory)?;
+                let Ok(expected) = journal::path_inside(root, &book.directory) else {
+                    issue(&mut report, "malformed_paths", &dir.to_string_lossy(), &dir);
+                    continue;
+                };
                 if sensitive && !expected.exists() {
                     issue(&mut report, "malformed_paths", &dir.to_string_lossy(), &dir);
                 } else {
@@ -265,5 +271,69 @@ mod tests {
         }
         let report = library(&root).unwrap();
         assert!(report.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn case_alias_normalizes_backslashes_on_case_insensitive_fs() {
+        assert!(is_case_alias(
+            false,
+            Path::new("Author/Title (1)"),
+            Path::new(r"author\title (1)"),
+        ));
+        assert!(!is_case_alias(
+            true,
+            Path::new("Author/Title (1)"),
+            Path::new(r"author\title (1)"),
+        ));
+        assert!(!is_case_alias(
+            false,
+            Path::new("Author/Other (1)"),
+            Path::new(r"author\title (1)"),
+        ));
+    }
+
+    #[test]
+    fn malformed_book_path_is_reported_without_aborting_library_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+        let bad_id = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Broken".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Healthy".into(),
+                authors: vec!["Other".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        {
+            let db = crate::connect(&root).unwrap();
+            db.execute("UPDATE books SET path='../escape' WHERE id=?", [bad_id])
+                .unwrap();
+        }
+
+        let report = library(&root).unwrap();
+        assert!(report.contains_key("malformed_paths"), "{report:?}");
+        assert!(
+            !report
+                .values()
+                .flatten()
+                .any(|(label, path)| label.contains("Healthy") || path.contains("Healthy")),
+            "{report:?}"
+        );
     }
 }

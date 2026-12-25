@@ -686,11 +686,22 @@ pub(crate) fn fields<S: Sources>(
             let existing = (!wipe).then(|| previous(original, column)).filter(|prev| {
                 known(prev) && (name != "publisher" || !is_author_publisher(prev, &book_authors))
             });
-            let choice = resolve_with_decider(d, st, name, existing.as_deref(), &candidates, notes);
-            if choice.is_some() {
-                notes.extend(conflict_notes);
+            let preserve_mixed_title = name == "title"
+                && existing.as_deref().is_some_and(|prev| {
+                    prev.chars().any(char::is_uppercase)
+                        && prev.chars().any(char::is_lowercase)
+                        && candidates.iter().all(|c| norm(&c.value) == norm(prev))
+                });
+            if preserve_mixed_title {
+                None
+            } else {
+                let choice =
+                    resolve_with_decider(d, st, name, existing.as_deref(), &candidates, notes);
+                if choice.is_some() {
+                    notes.extend(conflict_notes);
+                }
+                choice
             }
-            choice
         } else {
             None
         };

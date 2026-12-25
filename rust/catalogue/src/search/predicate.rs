@@ -60,24 +60,29 @@ pub(super) struct Number {
 impl Number {
     pub(super) fn parse(s: &str, kind: NumberKind) -> Result<Self, String> {
         let (op, s) = Comparison::split(s);
-        let (s, mult) = match s.as_bytes().last().map(u8::to_ascii_lowercase) {
-            Some(k @ (b'k' | b'm' | b'g')) => (
-                &s[..s.len() - 1],
-                1024_f64.powi(match k {
-                    b'k' => 1,
-                    b'm' => 2,
-                    _ => 3,
-                }),
-            ),
-            _ => (s, 1.),
-        };
-        let wanted = if matches!(
-            kind,
-            NumberKind::Integer | NumberKind::Rating | NumberKind::CustomRating
-        ) {
-            s.parse::<i64>().ok().map(|n| n as f64)
+        let (s, mult) = if matches!(kind, NumberKind::Integer | NumberKind::Float) {
+            match s.as_bytes().last().map(u8::to_ascii_lowercase) {
+                Some(k @ (b'k' | b'm' | b'g')) => (
+                    &s[..s.len() - 1],
+                    1024_f64.powi(match k {
+                        b'k' => 1,
+                        b'm' => 2,
+                        _ => 3,
+                    }),
+                ),
+                _ => (s, 1.),
+            }
         } else {
+            (s, 1.)
+        };
+        let wanted = if mult > 1.
+            || !matches!(
+                kind,
+                NumberKind::Integer | NumberKind::Rating | NumberKind::CustomRating
+            ) {
             s.parse::<f64>().ok().filter(|n| n.is_finite())
+        } else {
+            s.parse::<i64>().ok().map(|n| n as f64)
         }
         .map(|n| n * mult)
         .filter(|n| n.is_finite())
@@ -136,6 +141,9 @@ fn stored_date(s: &str) -> Option<NaiveDate> {
 }
 pub(super) fn defined_date(s: &str) -> bool {
     stored_date(s).is_some_and(|d| d.year() > 101)
+}
+pub(super) fn defined_template_date(s: &str) -> bool {
+    template_date(s).is_some()
 }
 fn shifted_month(date: NaiveDate, delta: i64) -> Option<NaiveDate> {
     let m = Months::new(delta.unsigned_abs().try_into().ok()?);

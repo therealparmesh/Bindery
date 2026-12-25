@@ -275,6 +275,18 @@ fn read_kindle_clippings(path: &Path) -> io::Result<Vec<DeviceAnnotation>> {
         .collect())
 }
 
+fn ignored_sidecar_dir(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.starts_with(".bindery-")
+        || name.starts_with(".Trash-")
+        || matches!(
+            &*name,
+            ".Trashes" | ".Trash" | ".Spotlight-V100" | ".fseventsd" | ".git"
+        )
+        || name.eq_ignore_ascii_case("$RECYCLE.BIN")
+        || name.eq_ignore_ascii_case("System Volume Information")
+}
+
 /// Scan Kindle and KOReader sidecars on a mounted reader without following symlinks.
 fn read_sidecars(
     device_root: &Path,
@@ -296,7 +308,9 @@ fn read_sidecars(
                 continue;
             }
             if ft.is_dir() {
-                stack.push(path);
+                if !ignored_sidecar_dir(&entry.file_name()) {
+                    stack.push(path);
+                }
             } else if ft.is_file()
                 && path.extension().is_some_and(|e| {
                     e.eq_ignore_ascii_case("mbp")
@@ -1195,5 +1209,40 @@ mod tests {
         let stored = bindery_catalogue::annotations::list(&lib, Some(book_id), None, None).unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].highlighted_text, "They all float.");
+    }
+
+    #[test]
+    fn read_sidecars_skips_trash_and_system_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lib, book_id) = dune_library(dir.path());
+        let dev = dir.path().join("Reader");
+        let lua = |quote: &str| {
+            format!(
+                "return {{\n    [\"doc_props\"] = {{\n        [\"title\"] = \"Dune\",\n        [\"authors\"] = \"Frank Herbert\",\n    }},\n    [\"annotations\"] = {{\n        [1] = {{\n            [\"datetime\"] = \"2026-04-03 10:00:00\",\n            [\"drawer\"] = \"lighten\",\n            [\"text\"] = \"{quote}\",\n            [\"page\"] = 12,\n        }},\n    }},\n}}\n"
+            )
+        };
+        for trash in [
+            ".Trashes/501/Dune.sdr",
+            ".Trash-1000/files/Dune.sdr",
+            "$RECYCLE.BIN/Dune.sdr",
+            ".bindery-remove-1/Dune.sdr",
+        ] {
+            let p = dev.join(trash);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("metadata.epub.lua"), lua("Deleted highlight")).unwrap();
+        }
+        fs::create_dir_all(dev.join("Books/Dune.sdr")).unwrap();
+        fs::write(
+            dev.join("Books/Dune.sdr/metadata.epub.lua"),
+            lua("Active highlight"),
+        )
+        .unwrap();
+
+        let (imported, unmatched) = import_from_mounted(&dev, &lib).unwrap();
+        assert_eq!(imported, 1);
+        assert_eq!(unmatched, 0);
+        let stored = bindery_catalogue::annotations::list(&lib, Some(book_id), None, None).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].highlighted_text, "Active highlight");
     }
 }

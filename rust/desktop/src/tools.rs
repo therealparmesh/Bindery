@@ -1019,9 +1019,12 @@ fn duplicate_groups(
                         p,
                         ready,
                         move |s, _| {
+                            if let Some(&first) = ids.first() {
+                                s.reveal_library_book(first);
+                            } else {
+                                s.close_tools();
+                            }
                             s.selected_books = ids.iter().copied().collect();
-                            s.select(ids.first().copied());
-                            s.close_tools();
                             s.bulk_panel = Some(BulkPanel::Merge);
                         },
                     )),
@@ -1296,14 +1299,7 @@ fn trash_card(s: &State, ready: bool, p: Palette) -> El {
         ));
     }
     for &id in &s.tools.removed {
-        let label = match s
-            .library
-            .as_ref()
-            .and_then(|l| l.books.iter().find(|b| b.id == id))
-        {
-            Some(b) if !b.title.trim().is_empty() => format!("Restore {}", b.title),
-            _ => format!("Restore book #{id}"),
-        };
+        let label = format!("Restore book #{id}");
         items = items.child(tonal_button(
             &format!("restore-{id}"),
             &label,

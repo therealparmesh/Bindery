@@ -15,7 +15,7 @@ use rune_kit::{
     Select, SelectAppearance, Toolbar,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -884,13 +884,16 @@ impl Editor {
                 continue;
             }
             match *key {
-                "rating"
-                    if !field
-                        .text
+                "rating" => {
+                    let trimmed = field.text.trim();
+                    if !trimmed
                         .parse::<f64>()
-                        .is_ok_and(|v| (0.0..=5.0).contains(&v)) =>
-                {
-                    return Err("Enter a rating between 0 and 5.".into());
+                        .is_ok_and(|v| (0.0..=5.0).contains(&v))
+                    {
+                        return Err("Enter a rating between 0 and 5.".into());
+                    }
+                    changes.fields.insert((*key).to_owned(), trimmed.to_owned());
+                    continue;
                 }
                 "identifiers" if bindery_formats::split_identifier_pairs(&field.text).is_err() => {
                     return Err(
@@ -1452,6 +1455,7 @@ impl State {
         e.editions = None;
         e.lookup_diff.clear();
         let prev_cover = e.cover_path.clone();
+        let live_series_index = e.series_index_live_text().to_owned();
         for ((key, label), field) in FIELDS.iter().zip(&mut e.fields) {
             if result.preferences.ignored.contains(*key)
                 || (*key == "series_index" && result.preferences.ignored.contains("series"))
@@ -1459,7 +1463,11 @@ impl State {
                 continue;
             }
             if let Some(value) = result.values.get(*key) {
-                let before = field.text.clone();
+                let before = if *key == "series_index" {
+                    live_series_index.clone()
+                } else {
+                    field.text.clone()
+                };
                 if *key == "identifiers" {
                     let mut ids = BTreeMap::new();
                     for (k, v) in bindery_formats::split_identifier_pairs(&field.text)
@@ -1475,21 +1483,19 @@ impl State {
                             .collect::<Vec<_>>()
                             .join(", "),
                     );
-                } else if *key == "tags" && !field.text.is_empty() {
+                } else if *key == "tags" {
                     let existing: Vec<_> = field
                         .text
                         .split(',')
                         .map(str::trim)
                         .filter(|v| !v.is_empty())
                         .collect();
+                    let mut seen: BTreeSet<String> =
+                        existing.iter().map(|v| v.to_lowercase()).collect();
                     let mut combined: Vec<_> = value
                         .split(',')
                         .map(str::trim)
-                        .filter(|t| {
-                            !existing
-                                .iter()
-                                .any(|v| v.to_lowercase() == t.to_lowercase())
-                        })
+                        .filter(|t| !t.is_empty() && seen.insert(t.to_lowercase()))
                         .collect();
                     combined.extend(existing);
                     *field = TextEdit::new(combined.join(", "));
@@ -1567,7 +1573,7 @@ fn suggestion_tray(editor: &Editor, key: &str, p: Palette, ready: bool) -> Optio
     if suggestions.is_empty() {
         return None;
     }
-    let mut chips = row().w_full().gap(6.).flex_wrap();
+    let mut chips = row().w_full().gap(8.).flex_wrap();
     for (idx, val) in suggestions.into_iter().enumerate() {
         let key_owned = key.to_owned();
         let val_owned = val.clone();

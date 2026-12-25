@@ -1,4 +1,6 @@
-use crate::{BulkPanel, Library, PAGE_SIZE, Sort, State, actions, parse_library_arg, ui};
+use crate::{
+    BulkPanel, Library, PAGE_SIZE, Sort, State, actions, parse_cli_args, parse_library_arg, ui,
+};
 use rune::TextEdit;
 use std::{collections::BTreeMap, ffi::OsString, fs, path::PathBuf};
 
@@ -79,6 +81,78 @@ fn parse_library_arg_extracts_path_across_flag_positions() {
     );
     assert_eq!(parse(&["--library"]), None);
     assert_eq!(parse(&["--script", "a.txt"]), None);
+}
+
+#[test]
+fn parse_cli_args_collects_positional_files_and_queues_existing_startup_imports() {
+    let parse = |xs: &[&str]| parse_cli_args(xs.iter().map(OsString::from));
+
+    assert_eq!(
+        parse(&[
+            "--library",
+            "/tmp/lib",
+            "--unknown-flag",
+            "first.epub",
+            "second.pdf",
+        ]),
+        (
+            Some(OsString::from("/tmp/lib")),
+            vec![PathBuf::from("first.epub"), PathBuf::from("second.pdf")]
+        )
+    );
+    assert_eq!(
+        parse(&["--library=/tmp/lib2", "only.epub"]),
+        (
+            Some(OsString::from("/tmp/lib2")),
+            vec![PathBuf::from("only.epub")]
+        )
+    );
+    // `--` ends option parsing so dashed filenames and `--library` are treated as positional paths.
+    assert_eq!(
+        parse(&["--library", "/tmp/lib", "--", "--dashed.epub", "--library"]),
+        (
+            Some(OsString::from("/tmp/lib")),
+            vec![PathBuf::from("--dashed.epub"), PathBuf::from("--library")]
+        )
+    );
+    assert_eq!(
+        parse(&["--", "--library", "/tmp/not-a-flag"]),
+        (
+            None,
+            vec![PathBuf::from("--library"), PathBuf::from("/tmp/not-a-flag")]
+        )
+    );
+
+    // End-to-end startup queueing: ignores non-existent/directory args and imports existing files.
+    let (dir, lib_path) = make_library(0);
+    let book_a = dir.path().join("CliBook.txt");
+    let dashed_book = dir.path().join("--DashedBook.txt");
+    let missing = dir.path().join("missing.epub");
+    fs::write(&book_a, b"opened from cli").unwrap();
+    fs::write(&dashed_book, b"dashed cli book").unwrap();
+
+    let (cli_lib, cli_files) = parse_cli_args(
+        [
+            OsString::from("--library"),
+            lib_path.as_os_str().to_owned(),
+            OsString::from("--ignored-flag"),
+            book_a.as_os_str().to_owned(),
+            missing.as_os_str().to_owned(),
+            dir.path().as_os_str().to_owned(),
+            OsString::from("--"),
+            dashed_book.as_os_str().to_owned(),
+        ]
+        .into_iter(),
+    );
+    assert_eq!(cli_lib, Some(lib_path.as_os_str().to_owned()));
+
+    let mut state = State::default();
+    state.set_library(Library::open(&lib_path).unwrap());
+    state.queue_startup_files(cli_files);
+    assert_eq!(state.pending_external_files, vec![book_a, dashed_book]);
+    assert!(state.poll_background_loads());
+    drain_job(&mut state);
+    assert_eq!(state.library.as_ref().unwrap().books.len(), 2);
 }
 
 #[test]
@@ -7846,5 +7920,248 @@ fn top_bar_respects_titlebar_inset_before_chrome_insets_sync() {
         (brand_left(&rt) - 20.0).abs() < 0.5,
         "full-screen header-brand should return to 20pt padding, got {}",
         brand_left(&rt)
+    );
+}
+
+#[test]
+fn bulk_edit_custom_rating_and_enumeration_controls_and_escape() {
+    let (_dir, lib_path) = make_library(2);
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "score",
+        "Score",
+        "rating",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "status",
+        "Status",
+        "enumeration",
+        false,
+        serde_json::json!({"enum_values": ["Unread", "Reading", "Done"]}),
+    )
+    .unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1200., 900.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let ids: Vec<i64> = rt
+        .state
+        .library
+        .as_ref()
+        .unwrap()
+        .books
+        .iter()
+        .map(|b| b.id)
+        .collect();
+    rt.state.selected_books = ids.iter().copied().collect();
+    rt.state.open_bulk_editor();
+    rt.state.tools.bulk.tab = crate::bulk_edit::BulkTab::Custom;
+    rt.invalidate();
+    rt.frame(0.5);
+
+    // 1. Custom rating renders as Keep/Clear/1..5 star segmented control (0..=10 half-star storage).
+    assert!(rt.find("bulk-custom-rating-#score").is_some());
+    click(&mut rt, "bulk-custom-rating-#score/segment5");
+    assert_eq!(
+        rt.state
+            .tools
+            .bulk
+            .custom_values
+            .get("#score")
+            .map(|t| t.text.as_str()),
+        Some("8")
+    );
+    let cols = rt.state.library.as_ref().unwrap().custom_columns.clone();
+    let (_, summary) = rt.state.tools.bulk.build_spec_with_columns(&cols);
+    assert!(
+        summary.iter().any(|s| s == "Set Score to 4★"),
+        "custom rating summary should show stars: {summary:?}"
+    );
+    click(&mut rt, "bulk-custom-rating-#score/segment1");
+    assert_eq!(
+        rt.state
+            .tools
+            .bulk
+            .custom_values
+            .get("#score")
+            .map(|t| t.text.as_str()),
+        Some("0")
+    );
+    let (_, clear_summary) = rt.state.tools.bulk.build_spec_with_columns(&cols);
+    assert!(
+        clear_summary.iter().any(|s| s == "Clear Score"),
+        "custom rating 0 should summarize as Clear: {clear_summary:?}"
+    );
+    click(&mut rt, "bulk-custom-rating-#score/segment5");
+
+    // 2. Custom enumeration renders as Select with all enum_values; Escape closes popover first.
+    assert!(rt.find("bulk-custom-enum-#status-trigger").is_some());
+    click(&mut rt, "bulk-custom-enum-#status-trigger");
+    assert!(rt.state.tools.bulk.has_open_popover());
+    assert!(
+        rt.find("bulk-custom-enum-#status-option-Reading").is_some(),
+        "unused enumeration option 'Reading' must appear in Select popover"
+    );
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.tools_visible,
+        "Escape must close open custom enum Select popover before closing Tools"
+    );
+    assert!(!rt.state.tools.bulk.has_open_popover());
+
+    // Clicking Clear hides the enum Select and ignores any open custom_selects state; unchecking restores it.
+    click(&mut rt, "bulk-custom-clear-#status");
+    assert!(rt.state.tools.bulk.custom_clears.contains("#status"));
+    assert!(rt.find("bulk-custom-enum-#status-trigger").is_none());
+    assert!(!rt.state.tools.bulk.has_open_popover());
+    click(&mut rt, "bulk-custom-clear-#status");
+    assert!(!rt.state.tools.bulk.custom_clears.contains("#status"));
+    assert!(rt.find("bulk-custom-enum-#status-trigger").is_some());
+
+    // Pick "Reading" and apply both custom rating (8 = 4★) and enum ("Reading") to the DB.
+    click(&mut rt, "bulk-custom-enum-#status-trigger");
+    click(&mut rt, "bulk-custom-enum-#status-option-Reading");
+    assert_eq!(
+        rt.state
+            .tools
+            .bulk
+            .custom_values
+            .get("#status")
+            .map(|t| t.text.as_str()),
+        Some("Reading")
+    );
+
+    rt.state.preview_bulk_edit();
+    rt.state.apply_bulk_edit();
+    drain_job(&mut rt.state);
+    for id in ids {
+        let meta = bindery_catalogue::metadata(&lib_path, id).unwrap();
+        assert_eq!(meta["#score"], serde_json::json!(8));
+        assert_eq!(meta["#status"], serde_json::json!("Reading"));
+    }
+}
+
+#[test]
+fn audit_ui_dup_merge_saved_searches_escape_and_toolbar_padding() {
+    let (dir, lib_path) = make_library(2);
+    let dup_txt = dir.path().join("dup.txt");
+    fs::write(&dup_txt, b"duplicate body").unwrap();
+    let dup1 = bindery_catalogue::add(
+        &lib_path,
+        &dup_txt,
+        &bindery_catalogue::Import {
+            title: "Same Twin".into(),
+            authors: vec!["Twin Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let dup2 = bindery_catalogue::add(
+        &lib_path,
+        &dup_txt,
+        &bindery_catalogue::Import {
+            title: "Same Twin".into(),
+            authors: vec!["Twin Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    bindery_catalogue::saved::update(&lib_path, "Twins", Some("title:Twin")).unwrap();
+
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        ui::view,
+        (1180., 800.),
+        rune::Env::new(false, 1.),
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+
+    // 1. Deleting the last saved search and reloading clears saved_searches_open; stale flag never swallows Escape.
+    rt.state.saved_searches_open = true;
+    bindery_catalogue::saved::update(&lib_path, "Twins", None).unwrap();
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    assert!(
+        !rt.state.saved_searches_open,
+        "reloading with no saved searches must clear saved_searches_open"
+    );
+
+    // Even if saved_searches_open were somehow set with 0 saved searches, Escape must not consume it.
+    rt.state.saved_searches_open = true;
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(
+        rt.state.saved_searches_open,
+        "invisible saved_searches_open must not be treated as a visible Escape target"
+    );
+    rt.state.saved_searches_open = false;
+
+    // 2. "Select to merge" from Duplicate books clears active filters so duplicates are visible & selected.
+    rt.state.query = TextEdit::new("Title 01");
+    rt.state.filter();
+    let visible_ids: Vec<i64> = rt
+        .state
+        .matches
+        .iter()
+        .map(|&i| rt.state.library.as_ref().unwrap().books[i].id)
+        .collect();
+    assert!(!visible_ids.contains(&dup1) && !visible_ids.contains(&dup2));
+
+    rt.state.open_tools();
+    rt.state.tools.duplicate_groups = Some(vec![bindery_catalogue::bulk::DuplicateGroup {
+        reason: "Exact title & author".into(),
+        book_ids: vec![dup1, dup2],
+    }]);
+    rt.invalidate();
+    rt.frame(0.5);
+    click(&mut rt, "dup-select-0");
+    assert!(!rt.state.tools_visible);
+    assert!(rt.state.query.text.is_empty());
+    assert_eq!(rt.state.bulk_panel, Some(BulkPanel::Merge));
+    assert!(rt.state.selected_books.contains(&dup1) && rt.state.selected_books.contains(&dup2));
+    let revealed_ids: Vec<i64> = rt
+        .state
+        .matches
+        .iter()
+        .map(|&i| rt.state.library.as_ref().unwrap().books[i].id)
+        .collect();
+    assert!(
+        revealed_ids.contains(&dup1) && revealed_ids.contains(&dup2),
+        "Select to merge must reveal hidden duplicate books in library matches"
+    );
+
+    // 3. top_bar_toolbar aligns with top_bar's 20pt edge padding when chrome insets are 0.
+    rt.state.full_text = Some(Default::default());
+    rt.invalidate();
+    rt.frame(0.5);
+    let els = rt.elements();
+    let heading_left = els
+        .iter()
+        .find(|e| e.text.as_deref() == Some("Find in book text"))
+        .expect("Find in book text headline")
+        .rect[0];
+    let close_rect = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("book-text-close"))
+        .expect("book-text-close")
+        .rect;
+    assert!(
+        (heading_left - 20.0).abs() < 0.5,
+        "top_bar_toolbar leading control should start at 20pt when insets == 0, got {heading_left}"
+    );
+    assert!(
+        ((close_rect[0] + close_rect[2]) - (1180.0 - 20.0)).abs() < 0.5,
+        "top_bar_toolbar trailing control should end 20pt from right edge when insets == 0, got {:?}",
+        close_rect
     );
 }

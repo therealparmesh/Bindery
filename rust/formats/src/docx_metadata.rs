@@ -197,17 +197,34 @@ fn props(
     if doc.root_element().tag_name().name() != root {
         return Err("Unexpected document properties part".into());
     }
+    let root_ns = doc.root_element().tag_name().namespace();
     let inserted = values
         .iter()
-        .map(|(ns, key, val)| format!("<{key} xmlns=\"{ns}\">{}</{key}>", xml_escape(val)))
+        .map(|(ns, key, val)| {
+            let escaped = xml_escape(val);
+            if kind == APP {
+                match root_ns {
+                    Some(app_ns) => {
+                        format!("<{key} xmlns=\"{}\">{escaped}</{key}>", xml_escape(app_ns))
+                    }
+                    None => format!("<{key}>{escaped}</{key}>"),
+                }
+            } else {
+                format!("<{key} xmlns=\"{ns}\">{escaped}</{key}>")
+            }
+        })
         .collect::<String>();
     let text = children_in_doc(
         source,
         &doc,
         |n| {
-            values
-                .iter()
-                .any(|(ns, key, _)| n.has_tag_name((*ns, *key)))
+            values.iter().any(|(ns, key, _)| {
+                if kind == APP {
+                    n.tag_name().name() == *key
+                } else {
+                    n.has_tag_name((*ns, *key))
+                }
+            })
         },
         &inserted,
     )?;
@@ -458,4 +475,124 @@ pub(crate) fn edit(
             Ok(())
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_docx(path: &Path, app_xml: Option<&str>) {
+        let file = File::create(path).unwrap();
+        let mut z = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        let rels = if app_xml.is_some() {
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/></Relationships>"#
+        } else {
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#
+        };
+        z.start_file(RELS, opts).unwrap();
+        z.write_all(rels.as_bytes()).unwrap();
+        z.start_file(TYPES, opts).unwrap();
+        z.write_all(
+            br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
+        )
+        .unwrap();
+        if let Some(app) = app_xml {
+            z.start_file("docProps/app.xml", opts).unwrap();
+            z.write_all(app.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+    }
+
+    fn read_app_xml(path: &Path) -> String {
+        let mut z = ZipArchive::new(File::open(path).unwrap()).unwrap();
+        metadata::xml(&mut z, "docProps/app.xml").unwrap()
+    }
+
+    #[test]
+    fn edit_publisher_replaces_company_matching_app_root_namespace() {
+        const STRICT_EP: &str = "http://purl.oclc.org/ooxml/officeDocument/extendedProperties";
+        let dir = tempfile::tempdir().unwrap();
+
+        let strict = dir.path().join("strict.docx");
+        write_docx(
+            &strict,
+            Some(&format!(
+                r#"<Properties xmlns="{STRICT_EP}"><Company>Old Strict</Company><Application>Word</Application></Properties>"#
+            )),
+        );
+        edit(
+            &strict,
+            &BTreeMap::from([("publisher".into(), "New Strict".into())]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            read(&strict).unwrap().publisher.as_deref(),
+            Some("New Strict")
+        );
+        let strict_xml = read_app_xml(&strict);
+        let strict_doc = parse_xml_dtd(&strict_xml).unwrap();
+        let companies: Vec<_> = strict_doc
+            .root_element()
+            .children()
+            .filter(|n| n.tag_name().name() == "Company")
+            .collect();
+        assert_eq!(companies.len(), 1);
+        assert_eq!(companies[0].tag_name().namespace(), Some(STRICT_EP));
+        assert!(
+            strict_doc
+                .root_element()
+                .children()
+                .any(|n| n.tag_name().name() == "Application")
+        );
+
+        let plain = dir.path().join("plain.docx");
+        write_docx(
+            &plain,
+            Some("<Properties><Company>Old Plain</Company></Properties>"),
+        );
+        edit(
+            &plain,
+            &BTreeMap::from([("publisher".into(), "New Plain".into())]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            read(&plain).unwrap().publisher.as_deref(),
+            Some("New Plain")
+        );
+        let plain_xml = read_app_xml(&plain);
+        assert!(plain_xml.contains("<Company>New Plain</Company>"));
+        let plain_doc = parse_xml_dtd(&plain_xml).unwrap();
+        let companies: Vec<_> = plain_doc
+            .root_element()
+            .children()
+            .filter(|n| n.tag_name().name() == "Company")
+            .collect();
+        assert_eq!(companies.len(), 1);
+        assert_eq!(companies[0].tag_name().namespace(), None);
+
+        let fresh = dir.path().join("fresh.docx");
+        write_docx(&fresh, None);
+        edit(
+            &fresh,
+            &BTreeMap::from([("publisher".into(), "Fresh Pub".into())]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            read(&fresh).unwrap().publisher.as_deref(),
+            Some("Fresh Pub")
+        );
+        let fresh_xml = read_app_xml(&fresh);
+        let fresh_doc = parse_xml_dtd(&fresh_xml).unwrap();
+        let companies: Vec<_> = fresh_doc
+            .root_element()
+            .children()
+            .filter(|n| n.tag_name().name() == "Company")
+            .collect();
+        assert_eq!(companies.len(), 1);
+        assert_eq!(companies[0].tag_name().namespace(), Some(EP));
+    }
 }

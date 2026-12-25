@@ -654,7 +654,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         let mut connected = col()
             .key("xteink-connected")
             .w_full()
-            .gap(10.)
+            .gap(12.)
             .child(
                 row()
                     .w_full()
@@ -776,7 +776,8 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 let selection = (st.dir.clone(), e.clone());
                 browser = browser.child(
                     line.child(
-                        crate::theme::value_button("Remove…")
+                        rune_kit::Button::new("Remove…")
+                            .control_size(rune_kit::ControlSize::Small)
                             .variant(rune_kit::ButtonVariant::Danger)
                             .skin_with(move |skin| {
                                 skin.fill(p.error_container)

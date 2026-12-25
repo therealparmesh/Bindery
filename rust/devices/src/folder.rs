@@ -583,9 +583,13 @@ impl TransferBook {
         let db = db.transaction().map_err(db_error)?;
         let mut base = Self::load_library_base(&db, &root, id)?;
         base.metadata["user_metadata"] = Value::Object(base.template_fields.clone());
-        let book_dir = verify_no_symlinks_within(&root, &root.join(&base.directory))?;
+        let file = match verify_no_symlinks_within(&root, &root.join(&base.directory)) {
+            Ok(book_dir) => book_dir.join("metadata.opf"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => PathBuf::new(),
+            Err(e) => return Err(e),
+        };
         Ok(Self {
-            file: book_dir.join("metadata.opf"),
+            file,
             plugboards: base.plugboards,
             stored: base.stored,
             template_fields: base.template_fields,

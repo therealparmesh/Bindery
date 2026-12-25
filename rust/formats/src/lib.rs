@@ -1225,8 +1225,9 @@ pub fn edit_library_metadata(
                 )
         });
         if let Some(ids) = fields.get("identifiers").cloned() {
-            let filtered: Vec<String> = edit::split_identifier_pairs(&ids)?
-                .into_iter()
+            let pairs = edit::split_identifier_pairs(&ids)?;
+            let filtered: Vec<String> = pairs
+                .iter()
                 .filter(|(key, val)| {
                     (!val.is_empty() && key == "isbn")
                         || (!for_device && matches!(key.as_str(), "mobi-asin" | "asin" | "amazon"))
@@ -1236,7 +1237,7 @@ pub fn edit_library_metadata(
             if filtered.is_empty() {
                 if for_device {
                     fields.remove("identifiers");
-                } else if ids.trim().is_empty() {
+                } else if pairs.is_empty() {
                     fields.insert("identifiers".into(), String::new());
                 } else {
                     fields.insert("identifiers".into(), "isbn:".into());
@@ -1380,5 +1381,58 @@ mod tests {
             doc.root_element().text(),
             Some("A & B <tag attr=\"1\" o='2'>\t\n\nok café")
         );
+    }
+
+    #[test]
+    fn edit_library_metadata_kindle_empty_json_identifiers_clears_mobi_asin() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, "Hello world.\n").unwrap();
+        let mobi = dir.path().join("book.mobi");
+        convert(&src, &mobi).unwrap();
+
+        edit_library_metadata(
+            &mobi,
+            BTreeMap::from([(
+                "identifiers".into(),
+                "isbn:9780140449136,mobi-asin:B00TEST123".into(),
+            )]),
+            None,
+            MetadataTarget::Library,
+        )
+        .unwrap();
+        let initial = read_metadata(&mobi).unwrap();
+        assert_eq!(
+            initial.identifiers.get("isbn").map(String::as_str),
+            Some("9780140449136")
+        );
+        assert_eq!(
+            initial.identifiers.get("mobi-asin").map(String::as_str),
+            Some("B00TEST123")
+        );
+
+        edit_library_metadata(
+            &mobi,
+            BTreeMap::from([("identifiers".into(), "goodreads:12345".into())]),
+            None,
+            MetadataTarget::Library,
+        )
+        .unwrap();
+        let partial = read_metadata(&mobi).unwrap();
+        assert!(!partial.identifiers.contains_key("isbn"));
+        assert_eq!(
+            partial.identifiers.get("mobi-asin").map(String::as_str),
+            Some("B00TEST123")
+        );
+
+        edit_library_metadata(
+            &mobi,
+            BTreeMap::from([("identifiers".into(), "{}".into())]),
+            None,
+            MetadataTarget::Library,
+        )
+        .unwrap();
+        let cleared = read_metadata(&mobi).unwrap();
+        assert!(cleared.identifiers.is_empty());
     }
 }

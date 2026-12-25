@@ -333,13 +333,23 @@ fn map_matching_items(
     mut transform: impl FnMut(&str) -> Result<String>,
 ) -> Result<String> {
     let re = regex(pattern)?;
+    let joiner = list_joiner(sep);
     let mut out = Vec::new();
+    let mut total = 0usize;
     for item in list_items(src, sep)? {
         if re.is_match(item)? {
-            out.push(transform(item)?);
+            let transformed = transform(item)?;
+            let sep_len = if out.is_empty() { 0 } else { joiner.len() };
+            total = total
+                .saturating_add(sep_len)
+                .saturating_add(transformed.len());
+            if total > 1024 * 1024 {
+                return Err("Template substitution is too long".into());
+            }
+            out.push(transformed);
         }
     }
-    Ok(out.join(list_joiner(sep)))
+    Ok(out.join(joiner))
 }
 
 fn hierarchy_parts(item: &str) -> Vec<&str> {
@@ -405,9 +415,10 @@ fn search_library(ctx: &Context<'_>, query: &str, values: Option<(&str, &str)>) 
     let Some((column, sep)) = values else {
         return Ok(books.count().to_string());
     };
+    let column = column.trim().to_lowercase();
     let mut result = BTreeSet::new();
     for b in books {
-        match column {
+        match column.as_str() {
             "title" => {
                 result.insert(b.title.clone());
             }
@@ -418,6 +429,10 @@ fn search_library(ctx: &Context<'_>, query: &str, values: Option<(&str, &str)>) 
             "tags" => result.extend(b.tags.iter().cloned()),
             "series" => result.extend(b.series.iter().cloned()),
             "formats" => result.extend(b.formats.iter().map(|f| f.name.clone())),
+            "last_modified" => {
+                result.insert(b.modified.clone());
+            }
+            "timestamp" => result.extend(b.extra.get("date").into_iter().flatten().cloned()),
             field => result.extend(b.extra.get(field).into_iter().flatten().cloned()),
         }
     }
@@ -905,7 +920,7 @@ pub(super) fn apply(ctx: &Context<'_>, name: &str, args: &[String]) -> Result<St
     Ok(value)
 }
 
-fn format_number_template(s: &str, fmt: &str) -> String {
+pub(crate) fn format_number_template(s: &str, fmt: &str) -> String {
     let trimmed = s.trim();
     if trimmed.is_empty() || trimmed.parse::<f64>().is_err() {
         return String::new();

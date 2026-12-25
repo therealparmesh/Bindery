@@ -3,6 +3,7 @@ use crate::Result;
 use serde_json::Value;
 use std::{cmp::Ordering, collections::HashMap};
 mod functions;
+pub(crate) use functions::format_number_template;
 mod stored;
 pub use stored::Stored;
 mod syntax;
@@ -36,8 +37,43 @@ impl Drop for TemplateDepthGuard {
     }
 }
 
-pub(crate) fn validate_program(source: &str) -> Result<()> {
-    syntax::parse(source).map(|_| ())
+pub(crate) fn validate_template(template: &str) -> Result<()> {
+    if template.trim_start().starts_with("python:") {
+        return Err("Python templates are not supported".into());
+    }
+    if let Some(program) = template.trim_start().strip_prefix("program:") {
+        return syntax::parse(program).map(|_| ());
+    }
+    let mut rest = template;
+    while let Some(i) = rest.find(['{', '}']) {
+        rest = &rest[i..];
+        if rest.starts_with("{{") || rest.starts_with("}}") {
+            rest = &rest[2..];
+            continue;
+        }
+        if !rest.starts_with('{') {
+            return Err("Unmatched } in template".into());
+        }
+        let close = find_closing_brace(&rest[1..]).ok_or("Unclosed field in template")?;
+        let spec = &rest[1..1 + close];
+        let (_, fmt_spec) = spec.split_once(':').unwrap_or((spec, ""));
+        let (fmt, _, _) = split_prefix_suffix(fmt_spec);
+        if let Some(program) = fmt.trim_start().strip_prefix("program:") {
+            syntax::parse(program)?;
+        } else if fmt.ends_with('\'') && (fmt.starts_with('\'') || fmt.contains(":'")) {
+            let program = if let Some(p) = fmt.strip_prefix('\'') {
+                p
+            } else {
+                fmt.split_once(":'").unwrap().1
+            };
+            let program = program
+                .strip_suffix('\'')
+                .ok_or("Unclosed template expression")?;
+            syntax::parse(program)?;
+        }
+        rest = &rest[1 + close + 1..];
+    }
+    Ok(())
 }
 
 pub struct Context<'a> {
@@ -92,36 +128,56 @@ impl Context<'_> {
         returned(state.eval(&tree))
     }
     /// Simple template mode supplies the current field as the first function parameter.
-    fn simple_call(&self, name: &str, current: &str, args: &str) -> Result<String> {
-        let mut values = vec![current.to_owned()];
-        if matches!(
-            name,
-            "ifempty"
-                | "field"
-                | "list_count"
-                | "list_remove_duplicates"
-                | "count"
-                | "select"
-                | "format_number"
-                | "format_date"
-                | "format_date_field"
-        ) {
-            values.push(args.into());
-        } else if !args.is_empty() || functions::has_empty_argument(name) {
-            let mut text = String::new();
-            let mut chars = args.chars().peekable();
-            while let Some(c) = chars.next() {
-                if c == '\\' && chars.peek() == Some(&',') {
-                    chars.next();
-                    text.push(',');
-                } else if c == ',' {
-                    values.push(std::mem::take(&mut text));
-                } else {
-                    text.push(c);
-                }
+    fn simple_call(&self, name: &str, key: &str, current: &str, args: &str) -> Result<String> {
+        let values = if name == "field" {
+            vec![args.trim().to_owned()]
+        } else if name == "format_date_field" {
+            let has_field = |candidate: &str| {
+                let k = candidate.trim().to_lowercase();
+                let k = if k == "date" { "timestamp" } else { k.as_str() };
+                !k.is_empty()
+                    && (self.metadata.get(k).is_some()
+                        || self.metadata["user_metadata"].get(k).is_some())
+            };
+            if let Some((field_name, fmt)) = args.split_once(',')
+                && (key.trim().is_empty() || has_field(field_name))
+            {
+                vec![field_name.trim().to_owned(), fmt.trim_start().to_owned()]
+            } else if key.trim().is_empty() {
+                vec![args.trim().to_owned()]
+            } else {
+                vec![key.trim().to_owned(), args.to_owned()]
             }
-            values.push(text);
-        }
+        } else {
+            let mut values = vec![current.to_owned()];
+            if matches!(
+                name,
+                "ifempty"
+                    | "list_count"
+                    | "list_remove_duplicates"
+                    | "count"
+                    | "select"
+                    | "format_number"
+                    | "format_date"
+            ) {
+                values.push(args.into());
+            } else if !args.is_empty() || functions::has_empty_argument(name) {
+                let mut text = String::new();
+                let mut chars = args.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '\\' && chars.peek() == Some(&',') {
+                        chars.next();
+                        text.push(',');
+                    } else if c == ',' {
+                        values.push(std::mem::take(&mut text));
+                    } else {
+                        text.push(c);
+                    }
+                }
+                values.push(text);
+            }
+            values
+        };
         if self.stored.and_then(|s| s.get(name)).is_some() {
             let call = Expr::Call(
                 name.to_string(),
@@ -249,8 +305,8 @@ fn test_order(op: &str, order: Option<Ordering>) -> bool {
 #[derive(Debug)]
 enum Flow {
     Return(String),
-    Break(String),
-    Continue(String),
+    Break(Option<String>),
+    Continue(Option<String>),
 }
 impl std::fmt::Display for Flow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -295,8 +351,8 @@ impl State<'_, '_> {
                 String::new()
             }
             Expr::Return(expr) => return Err(Flow::Return(self.eval(expr)?).into()),
-            Expr::Continue => return Err(Flow::Continue(String::new()).into()),
-            Expr::Break => return Err(Flow::Break(String::new()).into()),
+            Expr::Continue => return Err(Flow::Continue(None).into()),
+            Expr::Break => return Err(Flow::Break(None).into()),
             Expr::Field(k, raw) => {
                 if *raw {
                     self.ctx.raw(k, None)
@@ -316,14 +372,18 @@ impl State<'_, '_> {
             }
             Expr::Block(items) => {
                 let mut last = String::new();
+                let mut has_last = false;
                 for x in items {
                     match self.eval(x) {
-                        Ok(v) => last = v,
+                        Ok(v) => {
+                            last = v;
+                            has_last = true;
+                        }
                         Err(e) => {
                             return match e.downcast::<Flow>() {
                                 Ok(flow) => Err(match *flow {
-                                    Flow::Continue(_) => Flow::Continue(last),
-                                    Flow::Break(_) => Flow::Break(last),
+                                    Flow::Continue(None) if has_last => Flow::Continue(Some(last)),
+                                    Flow::Break(None) if has_last => Flow::Break(Some(last)),
                                     f => f,
                                 }
                                 .into()),
@@ -518,8 +578,8 @@ impl State<'_, '_> {
             match self.eval(body) {
                 Ok(v) => result = v,
                 Err(e) => match *e.downcast::<Flow>()? {
-                    Flow::Continue(v) => result = v,
-                    Flow::Break(v) => return Ok(v),
+                    Flow::Continue(v) => result = v.unwrap_or_default(),
+                    Flow::Break(v) => return Ok(v.unwrap_or_default()),
                     f => return Err(f.into()),
                 },
             }
@@ -650,6 +710,13 @@ impl State<'_, '_> {
                 } else {
                     list_val.split(&sep).map(str::trim).collect()
                 };
+                self.steps = self.steps.saturating_add(parts.len());
+                if self.steps > 100_000 {
+                    return Err("Template evaluation exceeded the operation limit".into());
+                }
+                if self.vars.len().saturating_add(parts.len()) > 10_000 {
+                    return Err("Too many template variables".into());
+                }
                 for (idx, item) in parts.iter().enumerate() {
                     self.vars
                         .insert(format!("{prefix}_{idx}"), (*item).to_owned());
@@ -752,15 +819,33 @@ fn find_matching_single_quote(s: &str) -> Option<usize> {
     None
 }
 
+fn is_non_comment_hash(body: &str, pos: usize) -> bool {
+    let before = &body[..pos];
+    let after = &body[pos + 1..];
+    (before.ends_with('$')
+        && after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_'))
+        || before.ends_with("==")
+        || before.ends_with("!=")
+        || before.ends_with("<=")
+        || before.ends_with(">=")
+        || before.ends_with('<')
+        || before.ends_with('>')
+}
+
 fn find_closing_brace(s: &str) -> Option<usize> {
     if let Some((before_colon, after_colon)) = s.split_once(':')
         && !before_colon.contains(['{', '}'])
-        && after_colon.trim_start().starts_with("program:")
+        && let Some(after_program) = after_colon.trim_start().strip_prefix("program:")
     {
+        let body_start = s.len() - after_program.len();
+        let body = &s[body_start..];
         let mut quote: Option<char> = None;
         let mut parens = 0usize;
         let mut brace_depth = 0usize;
-        let mut chars = s.char_indices();
+        let mut chars = body.char_indices();
         while let Some((i, c)) = chars.next() {
             if let Some(q) = quote {
                 if c == '\\' {
@@ -770,6 +855,13 @@ fn find_closing_brace(s: &str) -> Option<usize> {
                 }
             } else {
                 match c {
+                    '#' if !is_non_comment_hash(body, i) => {
+                        for (_, ch) in chars.by_ref() {
+                            if ch == '\n' {
+                                break;
+                            }
+                        }
+                    }
                     '\'' | '"' => quote = Some(c),
                     '(' => parens += 1,
                     ')' => parens = parens.saturating_sub(1),
@@ -778,7 +870,7 @@ fn find_closing_brace(s: &str) -> Option<usize> {
                         if brace_depth > 0 {
                             brace_depth -= 1;
                         } else if parens == 0 {
-                            return Some(i);
+                            return Some(body_start + i);
                         }
                     }
                     _ => {}
@@ -845,7 +937,7 @@ fn find_closing_brace(s: &str) -> Option<usize> {
 }
 
 impl Context<'_> {
-    fn formatted(&self, spec: &str, current: &str) -> Result<String> {
+    fn formatted(&self, key: &str, spec: &str, current: &str) -> Result<String> {
         // The first top-level bar begins literal prefix, and the next bar begins literal suffix.
         let (fmt, prefix, suffix) = split_prefix_suffix(spec);
         let (display, value) = if let Some(program) = fmt.trim_start().strip_prefix("program:") {
@@ -875,7 +967,7 @@ impl Context<'_> {
         {
             (
                 display,
-                self.simple_call(name.trim(), current, &rest[..rest.len() - 1])?
+                self.simple_call(name.trim(), key, current, &rest[..rest.len() - 1])?
                     .trim()
                     .to_owned(),
             )
@@ -918,7 +1010,7 @@ impl Context<'_> {
             let remaining = &rest[1 + close + 1..];
             let (key, fmt) = spec.split_once(':').unwrap_or((spec, ""));
             let current = (self.field)(key)?;
-            output.push_str(&self.formatted(fmt, &current)?);
+            output.push_str(&self.formatted(key, fmt, &current)?);
             rest = remaining;
         }
         output.push_str(rest);
@@ -1256,6 +1348,128 @@ mod tests {
         assert_eq!(
             ctx.render("program: raw_field('identifiers')").unwrap(),
             r#"{"isbn":"9780441172719"}"#
+        );
+    }
+
+    #[test]
+    fn sfm_field_and_format_date_field_nested_break_continue_comments_and_dos_caps() {
+        let meta = json!({
+            "title": "Dune",
+            "authors": ["Frank Herbert"],
+            "pubdate": "1965-08-01T12:00:00+00:00",
+            "#score": "5",
+        });
+        let lookup = |k: &str| {
+            Ok(match k {
+                "title" => "Dune".into(),
+                "authors" => "Frank Herbert".into(),
+                "pubdate" => "01 Aug 1965".into(),
+                "#score" => "5".into(),
+                _ => String::new(),
+            })
+        };
+        let ctx = Context {
+            metadata: &meta,
+            field: &lookup,
+            stored: None,
+        };
+
+        // (#17) SFM field() and format_date_field() do not pass rendered field values as field names.
+        assert_eq!(
+            ctx.render("{title:field(authors)}").unwrap(),
+            "Frank Herbert"
+        );
+        assert_eq!(ctx.render("{:field(authors)}").unwrap(), "Frank Herbert");
+        assert_eq!(
+            ctx.render("{pubdate:format_date_field(yyyy)}").unwrap(),
+            "1965"
+        );
+        assert_eq!(
+            ctx.render("{pubdate:format_date_field(MMMM dd, yyyy)}")
+                .unwrap(),
+            "August 01, 1965"
+        );
+        assert_eq!(
+            ctx.render("{:format_date_field(pubdate, yyyy)}").unwrap(),
+            "1965"
+        );
+        assert_eq!(
+            ctx.render("{title:format_date_field(pubdate, yyyy)}")
+                .unwrap(),
+            "1965"
+        );
+
+        // (#18) Nested Flow::Break / Flow::Continue values survive enclosing blocks.
+        assert_eq!(
+            ctx.program(
+                "for i in range(5): if i ==# 2 then 'found'; break fi rof",
+                ""
+            )
+            .unwrap(),
+            "found"
+        );
+        assert_eq!(
+            ctx.program(
+                "for i in range(5): 'before'; if i ==# 2 then break fi rof",
+                ""
+            )
+            .unwrap(),
+            "before"
+        );
+        assert_eq!(
+            ctx.program(
+                "for i in range(3): if i ==# 2 then 'last'; continue fi; 'other' rof",
+                ""
+            )
+            .unwrap(),
+            "last"
+        );
+        assert_eq!(ctx.program("for i in range(2): break rof", "").unwrap(), "");
+
+        // (#36) Comments with `'` or `}` inside `{:program:...}` don't break brace matching,
+        // while `#` in custom column names and numeric ops (`==#`) remain intact.
+        assert_eq!(
+            ctx.render("{:program:\n# it's a } comment\n'ok'}").unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            ctx.render("{#score:program: if $#score ==# 5 then 'top' else 'low' fi}")
+                .unwrap(),
+            "top"
+        );
+
+        // (#3) list_split variable/step caps and map_matching_items 1 MiB cap prevent OOM/DoS.
+        let big_list = "a,".repeat(10_005);
+        let split_err = ctx
+            .program(&format!("list_split('{big_list}', ',', 'p')"), "")
+            .unwrap_err();
+        assert!(
+            split_err
+                .to_string()
+                .contains("Too many template variables"),
+            "{split_err}"
+        );
+        let medium_list = "a,".repeat(4_000);
+        let step_err = ctx
+            .program(
+                &format!("for i in range(30): list_split('{medium_list}', ',', 'p') rof"),
+                "",
+            )
+            .unwrap_err();
+        assert!(
+            step_err.to_string().contains("operation limit"),
+            "{step_err}"
+        );
+        let pad = "x".repeat(4096);
+        let many_items = "a,".repeat(300);
+        let map_err = ctx
+            .program(&format!("list_re('{many_items}', ',', 'a', '{pad}')"), "")
+            .unwrap_err();
+        assert!(
+            map_err
+                .to_string()
+                .contains("Template substitution is too long"),
+            "{map_err}"
         );
     }
 }
