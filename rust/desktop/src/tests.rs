@@ -14,6 +14,38 @@ pub(crate) fn drain_job(state: &mut State) {
     panic!("Background job timed out");
 }
 
+pub(crate) fn drain_ui_job(rt: &mut rune::Runtime<State>) {
+    drain_job(&mut rt.state);
+    rt.invalidate();
+    rt.frame(1. / 60.);
+}
+
+pub(crate) fn run_isolated_config(test_name: &str, with_model_dir: bool) -> Option<PathBuf> {
+    const GUARD: &str = "BINDERY_TEST_ISOLATED_CONFIG";
+    if std::env::var_os(GUARD).as_deref() != Some(std::ffi::OsStr::new(test_name)) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", test_name]).env(GUARD, test_name);
+        if with_model_dir {
+            cmd.env("BINDERY_CONFIG_DIRECTORY", temp.path().join("cfg"))
+                .env("BINDERY_MODEL_DIR", temp.path().join("models"));
+        } else {
+            cmd.env("BINDERY_CONFIG_DIRECTORY", temp.path());
+        }
+        let child = cmd.output().unwrap();
+        assert!(
+            child.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+        return None;
+    }
+    Some(PathBuf::from(
+        std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap(),
+    ))
+}
+
 pub(crate) fn wait_cover(state: &mut State) {
     for _ in 0..400 {
         if state.poll_cover_loaders() {
@@ -2992,11 +3024,25 @@ fn wave4_desktop_regression_guards() {
     assert!(!s.tools.prefs.metadata_dirty);
     assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
 
-    // 5. strip_html_description decodes &amp; last (no double-unescaping).
+    // 5. strip_html_description decodes &amp; last (no double-unescaping) and preserves literal `<`.
     assert_eq!(
         ui::strip_html_description("<p>A &amp;lt; B &amp; C &lt;D&gt;</p>"),
         "A &lt; B & C <D>"
     );
+    assert_eq!(
+        ui::strip_html_description("A concise guide (< 150 pages)"),
+        "A concise guide (< 150 pages)"
+    );
+    assert_eq!(
+        ui::strip_html_description("<p>Price < $10</p>"),
+        "Price < $10"
+    );
+    assert_eq!(
+        ui::strip_html_description("x < 5 and y > 2"),
+        "x < 5 and y > 2"
+    );
+    assert_eq!(ui::strip_html_description("a<b"), "a<b");
+    assert_eq!(ui::strip_html_description("a<b <p>hi</p>"), "a<b hi");
 
     // 6. Cmd+, (menu-preferences) works even with no library open.
     let mut rt = rune::Runtime::new(

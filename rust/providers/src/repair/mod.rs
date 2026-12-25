@@ -263,6 +263,11 @@ impl Batch {
                     || (code == 503 && res.headers().contains_key("retry-after"));
                 if pause {
                     self.paused.insert(host.clone(), code);
+                    let is_amazon_cdn = |h: &str| {
+                        host_matches(h, "images-amazon.com")
+                            || host_matches(h, "media-amazon.com")
+                            || host_matches(h, "ssl-images-amazon.com")
+                    };
                     let same_store = (host_matches(origin_host, "books.apple.com")
                         && host_matches(&host, "books.apple.com"))
                         || (is_bn(origin_host) && is_bn(&host))
@@ -270,7 +275,8 @@ impl Batch {
                             && host_matches(&host, "google.com"))
                         || ((origin_host.starts_with("amazon.")
                             || origin_host.contains(".amazon."))
-                            && (host.starts_with("amazon.") || host.contains(".amazon.")));
+                            && (host.starts_with("amazon.") || host.contains(".amazon.")))
+                        || (is_amazon_cdn(origin_host) && is_amazon_cdn(&host));
                     if origin_host != &host && same_store {
                         self.paused.insert(origin_host.clone(), code);
                     }
@@ -313,7 +319,7 @@ impl Batch {
                 return Err(reason);
             }
             let bytes = self.fetch(url, limit).map_err(|e| {
-                if matches!(e.code, 403 | 503) {
+                if matches!(e.code, 403 | 429 | 503) {
                     self.paused.insert(cdn.to_owned(), e.code);
                 }
                 e.message

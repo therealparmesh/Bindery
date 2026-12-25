@@ -9,12 +9,32 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
+
+fn run_isolated(test_name: &str) -> Option<PathBuf> {
+    const GUARD: &str = "BINDERY_TRANSFER_ISOLATED_TEST";
+    if std::env::var(GUARD).ok().as_deref() != Some(test_name) {
+        let cfg = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env(GUARD, test_name)
+            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "child test {test_name} failed");
+        return None;
+    }
+    Some(PathBuf::from(
+        std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap(),
+    ))
+}
 
 fn add_txt_book(
     lib: &Path,
@@ -214,24 +234,11 @@ fn driveinfo_and_metadata_calibre_schema_and_device_book_ids() {
 
 #[test]
 fn title_sort_and_authors_ampersand_and_send_prefs_and_update_metadata() {
-    let child = "BINDERY_TRANSFER_TEMPLATE_PREFS_CHILD";
-    if std::env::var_os(child).is_none() {
-        let cfg = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "title_sort_and_authors_ampersand_and_send_prefs_and_update_metadata",
-                "--nocapture",
-            ])
-            .env(child, "1")
-            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+    let Some(cfg) =
+        run_isolated("title_sort_and_authors_ampersand_and_send_prefs_and_update_metadata")
+    else {
         return;
-    }
-
-    let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    };
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("Library");
     let dev = dir.path().join("Device");
@@ -401,26 +408,11 @@ fn wireless_stops_accepting_handshakes_after_five_failures() {
 
 #[test]
 fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
-    let child = "BINDERY_TRANSFER_WIRELESS_CHILD";
-    if std::env::var_os(child).is_none() {
-        let cfg = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "wireless_protocol_parity_prefs_new_book_batch_collections_and_eject",
-                "--nocapture",
-            ])
-            .env(child, "1")
-            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+    let Some(cfg) =
+        run_isolated("wireless_protocol_parity_prefs_new_book_batch_collections_and_eject")
+    else {
         return;
-    }
-
-    let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    };
     fs::write(cfg.join(wireless::preferences::FILE), "[]").unwrap();
     assert!(wireless::preferences::set_autostart(true).is_err());
     fs::write(
@@ -882,20 +874,7 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
 
 #[test]
 fn xteink_supports_txt_and_replaces_modified_file_cleanly() {
-    let child = "BINDERY_TRANSFER_XTEINK_CHILD";
-    if std::env::var_os(child).is_none() {
-        let cfg = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "xteink_supports_txt_and_replaces_modified_file_cleanly",
-                "--nocapture",
-            ])
-            .env(child, "1")
-            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+    if run_isolated("xteink_supports_txt_and_replaces_modified_file_cleanly").is_none() {
         return;
     }
 
@@ -1031,26 +1010,10 @@ fn xteink_supports_txt_and_replaces_modified_file_cleanly() {
 
 #[test]
 fn wireless_upload_batch_mid_batch_refusal_finalizes_earlier_books() {
-    let child = "BINDERY_TRANSFER_WIRELESS_REFUSAL_CHILD";
-    if std::env::var_os(child).is_none() {
-        let cfg = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "wireless_upload_batch_mid_batch_refusal_finalizes_earlier_books",
-                "--nocapture",
-            ])
-            .env(child, "1")
-            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+    let Some(cfg) = run_isolated("wireless_upload_batch_mid_batch_refusal_finalizes_earlier_books")
+    else {
         return;
-    }
-
-    let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    };
     fs::write(
         cfg.join(wireless::preferences::FILE),
         serde_json::to_vec(&json!({
@@ -1199,20 +1162,11 @@ fn wireless_upload_batch_mid_batch_refusal_finalizes_earlier_books() {
 
 #[test]
 fn xteink_preserves_existing_file_on_upload_failure_skips_malformed_list_and_null_authors() {
-    let child = "BINDERY_TRANSFER_XTEINK_SAFETY_CHILD";
-    if std::env::var_os(child).is_none() {
-        let cfg = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "xteink_preserves_existing_file_on_upload_failure_skips_malformed_list_and_null_authors",
-                "--nocapture",
-            ])
-            .env(child, "1")
-            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+    if run_isolated(
+        "xteink_preserves_existing_file_on_upload_failure_skips_malformed_list_and_null_authors",
+    )
+    .is_none()
+    {
         return;
     }
 
@@ -1630,20 +1584,8 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
 
 #[test]
 fn xteink_session_preserves_catalog_uuid_across_fat32_case_only_rename() {
-    let child = "BINDERY_TRANSFER_XTEINK_FAT32_RENAME_CHILD";
-    if std::env::var_os(child).is_none() {
-        let cfg = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "xteink_session_preserves_catalog_uuid_across_fat32_case_only_rename",
-                "--nocapture",
-            ])
-            .env(child, "1")
-            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+    if run_isolated("xteink_session_preserves_catalog_uuid_across_fat32_case_only_rename").is_none()
+    {
         return;
     }
 
@@ -1806,26 +1748,11 @@ fn send_mounted_rebases_parent_directory_casing_and_allows_resends() {
 
 #[test]
 fn wireless_format_refresh_preserves_read_state_and_date_in_metadata() {
-    let child = "BINDERY_TRANSFER_WIRELESS_REFRESH_READ_CHILD";
-    if std::env::var_os(child).is_none() {
-        let cfg = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "wireless_format_refresh_preserves_read_state_and_date_in_metadata",
-                "--nocapture",
-            ])
-            .env(child, "1")
-            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+    let Some(cfg) =
+        run_isolated("wireless_format_refresh_preserves_read_state_and_date_in_metadata")
+    else {
         return;
-    }
-
-    let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    };
     fs::write(
         cfg.join(wireless::preferences::FILE),
         serde_json::to_vec(&json!({
@@ -2020,22 +1947,9 @@ fn wireless_format_refresh_preserves_read_state_and_date_in_metadata() {
 
 #[test]
 fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved() {
-    let child = "BINDERY_TRANSFER_WIRELESS_CACHE_HANDSHAKE_CHILD";
-    if std::env::var_os(child).is_none() {
-        let cfg = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved",
-                "--nocapture",
-            ])
-            .env(child, "1")
-            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+    if run_isolated("wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved")
+        .is_none()
+    {
         return;
     }
 
@@ -2201,26 +2115,11 @@ fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved()
 
 #[test]
 fn wireless_on_send_updates_device_collections_across_sync_refresh_and_update_metadata() {
-    let child = "BINDERY_TRANSFER_WIRELESS_COLLECTIONS_ON_SEND_CHILD";
-    if std::env::var_os(child).is_none() {
-        let cfg = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "wireless_on_send_updates_device_collections_across_sync_refresh_and_update_metadata",
-                "--nocapture",
-            ])
-            .env(child, "1")
-            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+    let Some(cfg) = run_isolated(
+        "wireless_on_send_updates_device_collections_across_sync_refresh_and_update_metadata",
+    ) else {
         return;
-    }
-
-    let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    };
     fs::write(
         cfg.join("global.py.json"),
         serde_json::to_vec(&json!({"manage_device_metadata": "on_send"})).unwrap(),
@@ -2471,22 +2370,7 @@ fn wireless_on_send_updates_device_collections_across_sync_refresh_and_update_me
 
 #[test]
 fn wireless_update_metadata_failure_does_not_mutate_cached_inventory() {
-    let child = "BINDERY_TRANSFER_WIRELESS_STAGE_UPDATE_CHILD";
-    if std::env::var_os(child).is_none() {
-        let cfg = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "wireless_update_metadata_failure_does_not_mutate_cached_inventory",
-                "--nocapture",
-            ])
-            .env(child, "1")
-            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+    if run_isolated("wireless_update_metadata_failure_does_not_mutate_cached_inventory").is_none() {
         return;
     }
 
@@ -2654,22 +2538,8 @@ fn wireless_update_metadata_failure_does_not_mutate_cached_inventory() {
 
 #[test]
 fn wireless_cover_changed_skips_unchanged_small_and_unreadable_covers() {
-    let child = "BINDERY_TRANSFER_WIRELESS_COVER_LOOP_CHILD";
-    if std::env::var_os(child).is_none() {
-        let cfg = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "wireless_cover_changed_skips_unchanged_small_and_unreadable_covers",
-                "--nocapture",
-            ])
-            .env(child, "1")
-            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+    if run_isolated("wireless_cover_changed_skips_unchanged_small_and_unreadable_covers").is_none()
+    {
         return;
     }
 
@@ -2854,26 +2724,11 @@ fn wireless_cover_changed_skips_unchanged_small_and_unreadable_covers() {
 
 #[test]
 fn wireless_on_connect_zero_count_and_resolve_new_books_update_device_collections() {
-    let child = "BINDERY_TRANSFER_WIRELESS_ON_CONNECT_COLLECTIONS_CHILD";
-    if std::env::var_os(child).is_none() {
-        let cfg = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "wireless_on_connect_zero_count_and_resolve_new_books_update_device_collections",
-                "--nocapture",
-            ])
-            .env(child, "1")
-            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+    let Some(cfg) = run_isolated(
+        "wireless_on_connect_zero_count_and_resolve_new_books_update_device_collections",
+    ) else {
         return;
-    }
-
-    let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    };
     fs::write(
         cfg.join("global.py.json"),
         serde_json::to_vec(&json!({"manage_device_metadata": "on_connect"})).unwrap(),
@@ -3055,24 +2910,10 @@ fn wireless_on_connect_zero_count_and_resolve_new_books_update_device_collection
 
 #[test]
 fn wireless_metadata_only_bind_pref_and_xteink_nested_dir_casing() {
-    let child = "BINDERY_TRANSFER_REGRESSION_AUDIT_CHILD";
-    if std::env::var_os(child).is_none() {
-        let cfg = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "wireless_metadata_only_bind_pref_and_xteink_nested_dir_casing",
-                "--nocapture",
-            ])
-            .env(child, "1")
-            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+    let Some(cfg) = run_isolated("wireless_metadata_only_bind_pref_and_xteink_nested_dir_casing")
+    else {
         return;
-    }
-
-    let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    };
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("Library");
     bindery_catalogue::create(&lib).unwrap();
@@ -3217,7 +3058,7 @@ fn wireless_metadata_only_bind_pref_and_xteink_nested_dir_casing() {
     assert_eq!(saved["extra_customization"][11], "");
 
     // 3. XTEINK nested directory check resolves FAT32 casing, rejects missing nested dirs,
-    // and skips Windows $RECYCLE.BIN during listing.
+    // and skips Windows $RECYCLE.BIN and macOS AppleDouble (._*) files during listing.
     let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let server_files = files.clone();
     let server = MockXteinkServer::spawn(move |method, target, body| {
@@ -3240,7 +3081,10 @@ fn wireless_metadata_only_bind_pref_and_xteink_nested_dir_casing() {
             } else if dir_norm.eq_ignore_ascii_case("/$RECYCLE.BIN") {
                 vec![json!({"name": "Deleted.txt", "type": "file", "size": 5})]
             } else if dir_norm.eq_ignore_ascii_case("/Books") {
-                vec![json!({"name": "SciFi", "type": "dir"})]
+                vec![
+                    json!({"name": "SciFi", "type": "dir"}),
+                    json!({"name": "._Dune - Frank.txt", "type": "file", "size": 4096}),
+                ]
             } else if dir_norm.eq_ignore_ascii_case("/Books/SciFi") {
                 server_files
                     .lock()

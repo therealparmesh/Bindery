@@ -196,6 +196,9 @@ impl Session {
                     }
                     continue;
                 }
+                if e.name.starts_with("._") {
+                    continue;
+                }
                 let Some((stem, ext)) = e.name.rsplit_once('.') else {
                     continue;
                 };

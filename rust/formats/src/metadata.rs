@@ -163,6 +163,8 @@ pub(crate) fn attr<'a>(n: Node<'a, 'a>, name: &str) -> Option<&'a str> {
     n.attribute((OPF, name))
         .or_else(|| n.attribute((OPF12, name)))
         .or_else(|| n.attribute(name))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 pub(crate) fn node_text(node: Node<'_, '_>) -> String {
@@ -387,7 +389,11 @@ fn collect_epub3_authors(metadata: Node<'_, '_>) -> Vec<Epub3AuthorRow> {
                     editors.push(row);
                 }
             }
-        } else if let Some(role) = n.attribute((OPF, "role")).filter(|s| !s.is_empty()) {
+        } else if let Some(role) = n
+            .attribute((OPF, "role"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if role.eq_ignore_ascii_case("aut") {
                 authors.push(row);
             }
@@ -538,8 +544,6 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                         m.title = val;
                         if !explicit_title_sort {
                             m.title_sort = attr(n, "file-as")
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
                                 .map(str::to_owned)
                                 .or_else(|| refined(node, n, "file-as"));
                         }
@@ -553,8 +557,6 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                 {
                     if m.author_sort.is_none() {
                         m.author_sort = attr(n, "file-as")
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
                             .map(str::to_owned)
                             .or_else(|| refined(node, n, "file-as"));
                     }
@@ -1268,7 +1270,10 @@ mod tests {
                 <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
                     <meta name="calibre:title_sort" content="   "/>
                     <dc:title id="t1" opf:file-as="  Title, The  ">The Title</dc:title>
-                    <dc:creator id="a1" opf:file-as="   ">Jane Doe</dc:creator>
+                    <dc:creator id="a1" opf:role="" opf:file-as="   ">Jane Doe</dc:creator>
+                    <dc:creator opf:role="   ">Grace Hopper</dc:creator>
+                    <dc:date opf:event="modification">2025-01-01</dc:date>
+                    <dc:date opf:event="">2024-06-15</dc:date>
                     <meta refines="#a1" property="role">   </meta>
                     <meta refines="#a1" property="file-as">Doe, Jane</meta>
                     <meta name="calibre:author_sort" content=""/>
@@ -1279,7 +1284,8 @@ mod tests {
             </package>"##,
         );
         assert_eq!(epub2.title_sort.as_deref(), Some("Title, The"));
-        assert_eq!(epub2.authors, vec!["Jane Doe"]);
+        assert_eq!(epub2.authors, vec!["Jane Doe", "Grace Hopper"]);
+        assert_eq!(epub2.pubdate.as_deref(), Some("2024-06-15"));
         assert_eq!(epub2.author_sort.as_deref(), Some("Doe, Jane"));
         assert_eq!(epub2.rating, Some(8.5));
         assert_eq!(epub2.series.as_deref(), Some("Foundation"));
@@ -1287,8 +1293,9 @@ mod tests {
 
         let epub3 = parse_opf_meta(
             r##"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
-                <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
                     <dc:title id="t1">The Book</dc:title>
+                    <dc:creator opf:role="   ">Ada Lovelace</dc:creator>
                     <meta refines="#t1" property="file-as">   </meta>
                     <meta name="calibre:series" content=""/>
                     <meta property="belongs-to-collection" id="s1">Culture</meta>
@@ -1298,6 +1305,7 @@ mod tests {
             </package>"##,
         );
         assert_eq!(epub3.title_sort, None);
+        assert_eq!(epub3.authors, vec!["Ada Lovelace"]);
         assert_eq!(epub3.series.as_deref(), Some("Culture"));
         assert_eq!(epub3.series_index, Some(3.0));
     }

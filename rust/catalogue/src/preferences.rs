@@ -790,20 +790,10 @@ mod tests {
 
     #[test]
     fn adding_books_and_input_format_order_roundtrip() {
-        let child = "BINDERY_PREFS_ROUNDTRIP_CHILD";
-        if env::var_os(child).is_none() {
-            let cfg = tempfile::tempdir().unwrap();
-            let status = Command::new(env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "preferences::tests::adding_books_and_input_format_order_roundtrip",
-                    "--nocapture",
-                ])
-                .env(child, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
+        if !crate::run_with_isolated_config(
+            "preferences::tests::adding_books_and_input_format_order_roundtrip",
+            "BINDERY_PREFS_ROUNDTRIP_CHILD",
+        ) {
             return;
         }
         let dir = config_dir().unwrap();
@@ -993,20 +983,10 @@ save_template_title_series_sorting = "strictly_alphabetic"
 
     #[test]
     fn output_format_roundtrip_validates_and_preserves_other_global_keys() {
-        let child = "BINDERY_OUTPUT_FMT_CHILD";
-        if env::var_os(child).is_none() {
-            let cfg = tempfile::tempdir().unwrap();
-            let status = Command::new(env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "preferences::tests::output_format_roundtrip_validates_and_preserves_other_global_keys",
-                    "--nocapture",
-                ])
-                .env(child, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
+        if !crate::run_with_isolated_config(
+            "preferences::tests::output_format_roundtrip_validates_and_preserves_other_global_keys",
+            "BINDERY_OUTPUT_FMT_CHILD",
+        ) {
             return;
         }
         let dir = config_dir().unwrap();
@@ -1056,21 +1036,10 @@ save_template_title_series_sorting = "strictly_alphabetic"
     #[test]
     fn migrate_calibre_preferences_copies_all_configs_converts_legacy_tweaks_and_discovers_libraries()
      {
-        let child = "BINDERY_MIGRATE_CALIBRE_CHILD";
-        if env::var_os(child).is_none() {
-            let root = tempfile::tempdir().unwrap();
-            let dst = root.path().join("bindery-cfg");
-            let status = Command::new(env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "preferences::tests::migrate_calibre_preferences_copies_all_configs_converts_legacy_tweaks_and_discovers_libraries",
-                    "--nocapture",
-                ])
-                .env(child, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", &dst)
-                .status()
-                .unwrap();
-            assert!(status.success());
+        if !crate::run_with_isolated_config(
+            "preferences::tests::migrate_calibre_preferences_copies_all_configs_converts_legacy_tweaks_and_discovers_libraries",
+            "BINDERY_MIGRATE_CALIBRE_CHILD",
+        ) {
             return;
         }
         let work = tempfile::tempdir().unwrap();

@@ -231,6 +231,7 @@ fn write_epub3_authors(
                 .filter(|n| {
                     n.has_tag_name((DC, "creator"))
                         && n.attribute((OPF, "role"))
+                            .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .is_none_or(|s| s.eq_ignore_ascii_case(role))
                         && (!epub3_creator_has_role(metadata, *n)

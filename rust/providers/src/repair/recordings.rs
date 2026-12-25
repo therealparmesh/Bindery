@@ -759,3 +759,78 @@ fn google_feed_skips_404_entry_and_redirected_store_pause_blocks_origin_host() {
     assert!(err.contains("paused"), "{err}");
     assert_eq!(*calls.lock().unwrap(), 2);
 }
+
+#[test]
+fn kindle_cdn_redirected_429_pauses_origin_cdn_and_skips_pacing() {
+    // 1. Canonical Kindle cover redirect ec2.images-amazon.com -> m.media-amazon.com (429)
+    // pauses ec2.images-amazon.com so later cover downloads skip pace_search and HTTP.
+    let (_dir, providers, waits) = test_providers();
+    let calls = Arc::new(Mutex::new(0usize));
+    let c = calls.clone();
+    let mut batch = Batch::with_providers(Some(providers));
+    batch.captured_http = Some(Box::new(move |url, _| {
+        *c.lock().unwrap() += 1;
+        if url.domain() == Some(crate::kindle_covers::CDN) {
+            ureq::http::Response::builder()
+                .status(302)
+                .header(
+                    "Location",
+                    "https://m.media-amazon.com/images/I/51cover.jpg",
+                )
+                .body(ureq::Body::builder().data(Vec::<u8>::new()))
+                .unwrap()
+        } else {
+            ureq::http::Response::builder()
+                .status(429)
+                .body(ureq::Body::builder().data(Vec::<u8>::new()))
+                .unwrap()
+        }
+    }));
+    let first = crate::kindle_covers::image_url("B000000051");
+    let second = crate::kindle_covers::image_url("B000000052");
+    assert!(batch.download(&first, 12_000_000).is_err());
+    let err = batch.download(&second, 12_000_000).unwrap_err();
+    assert!(err.contains("paused"), "{err}");
+    assert_eq!(*calls.lock().unwrap(), 2);
+    assert!(waits.lock().unwrap().is_empty());
+
+    // 2. Non-canonical Amazon CDN redirect images-na.ssl-images-amazon.com -> m.media-amazon.com (429)
+    // pauses both CDN hosts.
+    let calls = Arc::new(Mutex::new(0usize));
+    let c = calls.clone();
+    let mut batch = Batch::with_providers(None);
+    batch.captured_http = Some(Box::new(move |url, _| {
+        *c.lock().unwrap() += 1;
+        if url.domain() == Some("images-na.ssl-images-amazon.com") {
+            ureq::http::Response::builder()
+                .status(302)
+                .header(
+                    "Location",
+                    "https://m.media-amazon.com/images/I/51cover.jpg",
+                )
+                .body(ureq::Body::builder().data(Vec::<u8>::new()))
+                .unwrap()
+        } else {
+            ureq::http::Response::builder()
+                .status(429)
+                .body(ureq::Body::builder().data(Vec::<u8>::new()))
+                .unwrap()
+        }
+    }));
+    assert!(
+        batch
+            .download(
+                "https://images-na.ssl-images-amazon.com/images/I/first.jpg",
+                12_000_000,
+            )
+            .is_err()
+    );
+    let err = batch
+        .download(
+            "https://images-na.ssl-images-amazon.com/images/I/second.jpg",
+            12_000_000,
+        )
+        .unwrap_err();
+    assert!(err.contains("paused"), "{err}");
+    assert_eq!(*calls.lock().unwrap(), 2);
+}

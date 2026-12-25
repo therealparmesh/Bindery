@@ -241,6 +241,7 @@ fn values<'a>(book: &'a Book, field: &str) -> Values<'a> {
 enum TemplateMatch {
     Truthy,
     Presence(bool),
+    NumberPresence(bool),
     DatePresence(bool),
     Text(Text),
     Number(Number),
@@ -354,6 +355,9 @@ impl Term {
                 match &t.matcher {
                     TemplateMatch::Truthy => !trimmed.is_empty(),
                     TemplateMatch::Presence(wanted) => *wanted == !trimmed.is_empty(),
+                    TemplateMatch::NumberPresence(wanted) => {
+                        *wanted == trimmed.parse::<f64>().is_ok_and(f64::is_finite)
+                    }
                     TemplateMatch::DatePresence(wanted) => {
                         *wanted == predicate::defined_template_date(trimmed)
                     }
@@ -362,11 +366,11 @@ impl Term {
                     TemplateMatch::Date(d) => d.test_template(trimmed),
                     TemplateMatch::Bool(wanted) => {
                         let low = trimmed.to_ascii_lowercase();
-                        let is_true =
-                            !trimmed.is_empty() && !matches!(low.as_str(), "false" | "no" | "0");
+                        let is_blank = trimmed.is_empty() || low == "none";
+                        let is_true = !is_blank && !matches!(low.as_str(), "false" | "no" | "0");
                         match wanted.as_str() {
                             "true" | "yes" | "checked" => is_true,
-                            "blank" | "empty" => trimmed.is_empty(),
+                            "blank" | "empty" => is_blank,
                             _ => !is_true,
                         }
                     }
@@ -498,7 +502,7 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
                 match ty.to_ascii_lowercase().as_str() {
                     "n" => {
                         if let Some(b) = bool_word(&val_lower) {
-                            TemplateMatch::Presence(b)
+                            TemplateMatch::NumberPresence(b)
                         } else {
                             TemplateMatch::Number(Number::parse(&val_lower, NumberKind::Float)?)
                         }
@@ -1215,5 +1219,33 @@ mod tests {
             .unwrap()
             .matches(&book)
         );
+
+        // Template numeric presence requires a finite number (rejecting "None"/NaN/inf/text),
+        // and template bool treats "None" from unset raw fields as blank/false.
+        for non_num in [
+            r#"template:"program: $$rating#@#:n:true""#,
+            r#"template:"program: 'None'#@#:n:true""#,
+            r#"template:"program: 'NaN'#@#:n:true""#,
+            r#"template:"program: 'inf'#@#:n:true""#,
+            r#"template:"{title}#@#:n:true""#,
+        ] {
+            assert!(!Search::parse(non_num).matches(&book), "{non_num}");
+            let neg = non_num.replace(":n:true", ":n:false");
+            assert!(Search::parse(&neg).matches(&book), "{neg}");
+        }
+        book.extra.insert("rating".into(), vec!["4.5".into()]);
+        assert!(Search::parse(r#"template:"program: $$rating#@#:n:true""#).matches(&book));
+        assert!(!Search::parse(r#"template:"program: $$rating#@#:n:false""#).matches(&book));
+        assert!(Search::parse(r#"template:"0#@#:n:true""#).matches(&book));
+        assert!(!Search::parse(r#"template:"0#@#:n:false""#).matches(&book));
+
+        assert!(!Search::parse(r#"template:"program: 'None'#@#:b:true""#).matches(&book));
+        assert!(Search::parse(r#"template:"program: 'None'#@#:b:false""#).matches(&book));
+        assert!(Search::parse(r#"template:"program: 'None'#@#:b:blank""#).matches(&book));
+        assert!(Search::parse(r#"template:"program: 'None'#@#:b:empty""#).matches(&book));
+        assert!(Search::parse(r#"template:"program: 'True'#@#:b:true""#).matches(&book));
+        assert!(!Search::parse(r#"template:"program: 'True'#@#:b:blank""#).matches(&book));
+        assert!(!Search::parse(r#"template:"program: 'False'#@#:b:true""#).matches(&book));
+        assert!(!Search::parse(r#"template:"program: 'False'#@#:b:blank""#).matches(&book));
     }
 }

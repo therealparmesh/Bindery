@@ -2800,42 +2800,18 @@ pub(crate) fn view(s: &State, p: Palette, width: f32, overlays: &mut Vec<El>) ->
 #[cfg(test)]
 mod reading_app_and_kobo_tests {
     use super::*;
+    use crate::tests::{click, drain_ui_job, run_isolated_config};
     use rune::{Env, Runtime};
-    use std::{env, fs, process::Command};
-
-    fn drain(ui: &mut Runtime<State>) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut tx = crate::Tx::default();
-        while ui.state.busy && std::time::Instant::now() < deadline {
-            if ui.state.poll_job(&mut tx) {
-                ui.invalidate();
-                ui.frame(1. / 60.);
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(!ui.state.busy, "Device UI job timed out");
-    }
-
-    use crate::tests::click;
+    use std::fs;
 
     #[test]
     fn reading_app_segmented_controls_update_only_the_selected_driver() {
-        let child = "BINDERY_RUNE_READING_APPS";
-        if env::var_os(child).is_none() {
-            let cfg = tempfile::tempdir().unwrap();
-            let status = Command::new(env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "device::reading_app_and_kobo_tests::reading_app_segmented_controls_update_only_the_selected_driver",
-                ])
-                .env(child, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
+        let Some(_) = run_isolated_config(
+            "device::reading_app_and_kobo_tests::reading_app_segmented_controls_update_only_the_selected_driver",
+            false,
+        ) else {
             return;
-        }
+        };
         let mut ui = Runtime::new(
             State::default(),
             |s, cx| {
@@ -2855,7 +2831,7 @@ mod reading_app_and_kobo_tests {
             ("reading-app-mtp/segment0", false, false),
         ] {
             click(&mut ui, segment);
-            drain(&mut ui);
+            drain_ui_job(&mut ui);
             for (file, expected) in [
                 ("device_drivers_ANDROID.py.json", usb),
                 ("mtp_devices.json", mtp),
@@ -2879,28 +2855,18 @@ mod reading_app_and_kobo_tests {
 
     #[test]
     fn unified_transfer_settings_saves_kobo_options_without_clobbering_other_keys() {
-        let child = "BINDERY_UNIFIED_KOBO_TRANSFER_TEST";
-        if env::var_os(child).is_none() {
-            let cfg = tempfile::tempdir().unwrap();
-            let status = Command::new(env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "device::reading_app_and_kobo_tests::unified_transfer_settings_saves_kobo_options_without_clobbering_other_keys",
-                ])
-                .env(child, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
+        let Some(cfg) = run_isolated_config(
+            "device::reading_app_and_kobo_tests::unified_transfer_settings_saves_kobo_options_without_clobbering_other_keys",
+            false,
+        ) else {
             return;
-        }
-        let cfg = PathBuf::from(env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+        };
         let path = cfg.join("device_drivers_KOBOTOUCH.py.json");
         fs::write(
-            &path,
-            br##"{"save_template":"Books/{title}","modify_css":true,"letterbox_fs_covers_color":"#123abc","read_metadata":false,"use_subdirs":false}"##,
-        )
-        .unwrap();
+                    &path,
+                    br##"{"save_template":"Books/{title}","modify_css":true,"letterbox_fs_covers_color":"#123abc","read_metadata":false,"use_subdirs":false}"##,
+                )
+                .unwrap();
 
         let profile = bindery_devices::drivers()
             .into_iter()
@@ -2932,7 +2898,7 @@ mod reading_app_and_kobo_tests {
         click(&mut ui, "driver-kobo-kepubify");
         click(&mut ui, "driver-kobo-covers");
         click(&mut ui, "driver-save");
-        drain(&mut ui);
+        drain_ui_job(&mut ui);
 
         assert!(ui.state.devices.driver_editor.is_none());
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -2948,7 +2914,7 @@ mod reading_app_and_kobo_tests {
         click(&mut ui, "driver-settings-open");
         click(&mut ui, "driver-layout/segment0");
         click(&mut ui, "driver-save");
-        drain(&mut ui);
+        drain_ui_job(&mut ui);
         let saved2: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved2["save_template"], "{author_sort}/{title} - {authors}");
         assert_eq!(saved2["use_subdirs"], true);
@@ -3366,23 +3332,12 @@ mod transfer_tests {
     #[test]
     fn wireless_fixed_port_zero_blank_and_reload_never_leave_port_empty() {
         use bindery_devices::wireless::preferences::FILE;
-        use std::{env, process::Command};
-        let child = "BINDERY_WIRELESS_PORT_INIT_CHILD";
-        if env::var_os(child).is_none() {
-            let cfg = tempfile::tempdir().unwrap();
-            let status = Command::new(env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "device::transfer_tests::wireless_fixed_port_zero_blank_and_reload_never_leave_port_empty",
-                ])
-                .env(child, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
+        let Some(cfg) = crate::tests::run_isolated_config(
+            "device::transfer_tests::wireless_fixed_port_zero_blank_and_reload_never_leave_port_empty",
+            false,
+        ) else {
             return;
-        }
-        let cfg = PathBuf::from(env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+        };
         let write_profile = |use_fixed: bool, port: serde_json::Value| {
             let profile = serde_json::json!({
                 "extra_customization": [true, "", "", "", use_fixed, port, false, "", "", "", false, "127.0.0.1"]

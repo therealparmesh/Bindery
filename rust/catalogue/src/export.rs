@@ -870,20 +870,10 @@ mod tests {
 
     #[test]
     fn desktop_options_single_dir_asciiize_default_and_save_template_sorting_tweak() {
-        let child = "BINDERY_EXPORT_PARITY_CHILD";
-        if std::env::var_os(child).is_none() {
-            let cfg = tempfile::tempdir().unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "export::tests::desktop_options_single_dir_asciiize_default_and_save_template_sorting_tweak",
-                    "--nocapture",
-                ])
-                .env(child, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
+        if !crate::run_with_isolated_config(
+            "export::tests::desktop_options_single_dir_asciiize_default_and_save_template_sorting_tweak",
+            "BINDERY_EXPORT_PARITY_CHILD",
+        ) {
             return;
         }
         assert!(!Options::default().asciiize);

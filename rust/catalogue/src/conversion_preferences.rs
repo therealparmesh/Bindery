@@ -481,20 +481,10 @@ mod tests {
 
     #[test]
     fn save_preferences_writes_calibre_keys_and_preserves_other_settings() {
-        let child = "BINDERY_CONV_PREFS_CHILD";
-        if std::env::var_os(child).is_none() {
-            let cfg = tempfile::tempdir().unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "conversion_preferences::tests::save_preferences_writes_calibre_keys_and_preserves_other_settings",
-                    "--nocapture",
-                ])
-                .env(child, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
+        if !crate::run_with_isolated_config(
+            "conversion_preferences::tests::save_preferences_writes_calibre_keys_and_preserves_other_settings",
+            "BINDERY_CONV_PREFS_CHILD",
+        ) {
             return;
         }
         let conv = crate::preferences::config_dir().unwrap().join("conversion");

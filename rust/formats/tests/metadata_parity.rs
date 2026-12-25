@@ -3994,3 +3994,62 @@ fn kindle_short_encrypted_header_dual_thumbs_and_cover_removal_edge_cases() {
     assert!(edit_metadata(&kf8_only_path, &BTreeMap::new(), Some(None)).is_err());
     assert_eq!(fs::read(&kf8_only_path).unwrap(), kf8_only_pdb);
 }
+
+#[test]
+fn epub2_empty_role_and_event_attributes_read_and_edit_without_duplicating() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("blank_role_event.epub");
+    let container = br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+    let opf = br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:identifier id="uid">urn:uuid:11111111-2222-3333-4444-555555555555</dc:identifier>
+    <dc:title>Book</dc:title>
+    <dc:creator opf:role="">Ada Lovelace</dc:creator>
+    <dc:creator opf:role="   ">Grace Hopper</dc:creator>
+    <dc:creator opf:role="edt">Editor Person</dc:creator>
+    <dc:date opf:event="modification">2025-01-01</dc:date>
+    <dc:date opf:event="">2024-06-15</dc:date>
+  </metadata>
+  <manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#;
+    write_zip(
+        &path,
+        &[
+            ("META-INF/container.xml", container),
+            ("content.opf", opf),
+            (
+                "ch1.xhtml",
+                b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Hi</p></body></html>",
+            ),
+        ],
+    );
+
+    let before = read_metadata(&path).unwrap();
+    assert_eq!(before.authors, vec!["Ada Lovelace", "Grace Hopper"]);
+    assert_eq!(before.pubdate.as_deref(), Some("2024-06-15"));
+
+    edit_epub(
+        &path,
+        &BTreeMap::from([
+            ("authors".into(), "Margaret Hamilton".into()),
+            ("pubdate".into(), "2026-03-01".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+    let after = read_metadata(&path).unwrap();
+    assert_eq!(after.authors, vec!["Margaret Hamilton"]);
+    assert_eq!(after.pubdate.as_deref(), Some("2026-03-01"));
+
+    let updated_opf = read_zip_string(&path, "content.opf");
+    assert!(!updated_opf.contains("Ada Lovelace"));
+    assert!(!updated_opf.contains("Grace Hopper"));
+    assert!(updated_opf.contains("Editor Person"));
+    assert!(updated_opf.contains("2025-01-01"));
+    assert!(!updated_opf.contains("2024-06-15"));
+}

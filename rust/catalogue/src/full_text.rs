@@ -143,20 +143,10 @@ mod tests {
 
     #[test]
     fn search_preserves_only_matching_cached_books_and_reports_index_errors() {
-        let child = "BINDERY_FTS_TRANSIENT_CHILD";
-        if std::env::var_os(child).is_none() {
-            let cfg = tempfile::tempdir().unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "full_text::tests::search_preserves_only_matching_cached_books_and_reports_index_errors",
-                    "--nocapture",
-                ])
-                .env(child, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
+        if !crate::run_with_isolated_config(
+            "full_text::tests::search_preserves_only_matching_cached_books_and_reports_index_errors",
+            "BINDERY_FTS_TRANSIENT_CHILD",
+        ) {
             return;
         }
 

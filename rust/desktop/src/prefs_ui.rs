@@ -1122,35 +1122,19 @@ mod tests {
     use super::*;
     use crate::{
         Library,
-        tests::{click, drain_job},
+        tests::{click, drain_job, run_isolated_config},
         ui,
     };
     use rune::{Env, Runtime};
 
     #[test]
     fn restore_defaults_resets_and_persists_all_prefs_sections() {
-        const CHILD: &str = "BINDERY_TEST_ISOLATED_PREFS_DEFAULTS";
-        if std::env::var_os(CHILD).is_none() {
-            let temp = tempfile::tempdir().unwrap();
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "prefs_ui::tests::restore_defaults_resets_and_persists_all_prefs_sections",
-                ])
-                .env(CHILD, "yes")
-                .env("BINDERY_CONFIG_DIRECTORY", temp.path())
-                .output()
-                .unwrap();
-            assert!(
-                child.status.success(),
-                "stdout:\n{}\nstderr:\n{}",
-                String::from_utf8_lossy(&child.stdout),
-                String::from_utf8_lossy(&child.stderr),
-            );
+        let Some(config) = run_isolated_config(
+            "prefs_ui::tests::restore_defaults_resets_and_persists_all_prefs_sections",
+            false,
+        ) else {
             return;
-        }
-
-        let config = PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+        };
         let root = config.join("Empty library");
         bindery_catalogue::create(&root).unwrap();
         let mut state = State::default();

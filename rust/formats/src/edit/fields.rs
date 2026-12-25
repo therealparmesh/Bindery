@@ -431,7 +431,7 @@ impl<'a> FieldEditor<'a> {
                 .get(..4)
                 .filter(|s| s.eq_ignore_ascii_case("urn:"))
                 .and_then(|_| text[4..].split_once(':'));
-            let scheme = opf_attr(node, "scheme").filter(|s| !s.is_empty());
+            let scheme = opf_attr(node, "scheme");
             let bare = if urn.is_none() && scheme.is_none() {
                 parse_bare_identifier(text)
             } else {

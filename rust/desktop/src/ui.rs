@@ -1304,21 +1304,39 @@ pub(crate) fn strip_html_description(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut in_tag = false;
     let mut tag = String::new();
-    for ch in raw.chars() {
-        if ch == '<' {
+    let mut chars = raw.chars().peekable();
+    let starts_tag = |next: Option<&char>| {
+        next.is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'))
+    };
+    while let Some(ch) = chars.next() {
+        if in_tag {
+            if ch == '>' {
+                in_tag = false;
+                let t = tag.trim().to_ascii_lowercase();
+                if t.starts_with("br") || t == "/p" || t == "/div" || t == "/li" {
+                    out.push('\n');
+                }
+            } else if ch == '<' {
+                out.push('<');
+                out.push_str(&tag);
+                tag.clear();
+                if !starts_tag(chars.peek()) {
+                    out.push('<');
+                    in_tag = false;
+                }
+            } else {
+                tag.push(ch);
+            }
+        } else if ch == '<' && starts_tag(chars.peek()) {
             in_tag = true;
             tag.clear();
-        } else if ch == '>' && in_tag {
-            in_tag = false;
-            let t = tag.trim().to_ascii_lowercase();
-            if t.starts_with("br") || t == "/p" || t == "/div" || t == "/li" {
-                out.push('\n');
-            }
-        } else if in_tag {
-            tag.push(ch);
         } else {
             out.push(ch);
         }
+    }
+    if in_tag {
+        out.push('<');
+        out.push_str(&tag);
     }
     let decoded = out
         .replace("&lt;", "<")

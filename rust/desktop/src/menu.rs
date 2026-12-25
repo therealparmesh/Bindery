@@ -3,7 +3,7 @@ use crate::State;
 use rune::Tx;
 
 impl State {
-    // Open, refresh and embed leave the current workspace in place.
+    // Refresh and embed leave the current workspace in place.
     fn dismiss_editor(&mut self) -> bool {
         if self.busy || !self.can_leave_editor() {
             return false;

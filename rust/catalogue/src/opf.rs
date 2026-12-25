@@ -121,6 +121,8 @@ fn managed(n: Node<'_, '_>) -> bool {
         return match n.tag_name().name() {
             "creator" => n
                 .attribute((OPF, "role"))
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
                 .is_none_or(|v| v.eq_ignore_ascii_case("aut")),
             "title" | "identifier" | "subject" | "publisher" | "language" | "description"
             | "date" => true,
@@ -426,6 +428,8 @@ mod tests {
 <package xmlns="{OPF}" unique-identifier="uuid_id" version="2.0">
   <metadata xmlns:dc="{DC}" xmlns:opf="{OPF}">
     <dc:creator opf:role="AUT">Alice</dc:creator>
+    <dc:creator opf:role="">Blank</dc:creator>
+    <dc:creator opf:role="   ">Spaces</dc:creator>
     <dc:creator opf:role="edt">Editor</dc:creator>
   </metadata>
 </package>"#

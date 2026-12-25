@@ -350,6 +350,22 @@ pub fn backup_opf(root: &Path, id: i64) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
+pub(crate) fn run_with_isolated_config(test_name: &str, child_env: &str) -> bool {
+    if std::env::var_os(child_env).is_some() {
+        return true;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env(child_env, "1")
+        .env("BINDERY_CONFIG_DIRECTORY", root.path().join("cfg"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "{test_name} failed in isolated child");
+    false
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rusqlite::params;

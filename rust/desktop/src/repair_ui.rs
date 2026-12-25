@@ -1210,7 +1210,7 @@ mod tests {
         )
         .unwrap()
     }
-    use crate::tests::click;
+    use crate::tests::{click, drain_job, drain_ui_job, run_isolated_config};
     #[test]
     fn review_discard_page_and_apply_from_rune() {
         let work = tempfile::tempdir().unwrap();
@@ -1348,27 +1348,12 @@ mod tests {
     }
     #[test]
     fn repair_settings_add_replace_cancel_and_clear() {
-        const CHILD: &str = "BINDERY_TEST_ISOLATED_REPAIR_PREFS";
-        if std::env::var_os(CHILD).is_none() {
-            let temp = tempfile::tempdir().unwrap();
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "tools::repair_ui::tests::repair_settings_add_replace_cancel_and_clear",
-                ])
-                .env(CHILD, "yes")
-                .env("BINDERY_CONFIG_DIRECTORY", temp.path())
-                .output()
-                .unwrap();
-            assert!(
-                child.status.success(),
-                "stdout:\n{}\nstderr:\n{}",
-                String::from_utf8_lossy(&child.stdout),
-                String::from_utf8_lossy(&child.stderr),
-            );
+        let Some(config) = run_isolated_config(
+            "tools::repair_ui::tests::repair_settings_add_replace_cancel_and_clear",
+            false,
+        ) else {
             return;
-        }
-        let config = PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+        };
         let root = config.join("Empty library");
         bindery_catalogue::create(&root).unwrap();
         let mut state = State::default();
@@ -1386,23 +1371,15 @@ mod tests {
         click(&mut rt, "edition-repair");
         let prefs = config.join("plugins/ebook_metadata_repair.json");
         let value = || {
-            serde_json::from_slice::<serde_json::Value>(&fs::read(&prefs).unwrap()).unwrap()["google_key"].as_str().unwrap().to_owned()
-        };
-        let wait = |rt: &mut Runtime<State>| {
-            let mut tx = crate::Tx::default();
-            for _ in 0..200 {
-                if rt.state.poll_job(&mut tx) {
-                    rt.invalidate();
-                    rt.frame(1. / 60.);
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            panic!("Repair job did not finish");
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&prefs).unwrap()).unwrap()
+                        ["google_key"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
         };
         let enter = |rt: &mut Runtime<State>, text: &str| {
             click(rt, "repair-settings");
-            wait(rt);
+            drain_ui_job(rt);
             let settings = rt.state.tools.repair.settings.as_mut().unwrap();
             assert!(settings.key.is_secure() && settings.key.is_masked());
             assert!(settings.key.text.is_empty());
@@ -1411,18 +1388,18 @@ mod tests {
         };
         enter(&mut rt, "example-1");
         click(&mut rt, "repair-key-save");
-        wait(&mut rt);
+        drain_ui_job(&mut rt);
         assert_eq!(value(), "example-1");
         enter(&mut rt, "canceled-draft");
         click(&mut rt, "repair-key-cancel");
         assert_eq!(value(), "example-1");
         enter(&mut rt, "example-2");
         click(&mut rt, "repair-key-save");
-        wait(&mut rt);
+        drain_ui_job(&mut rt);
         assert_eq!(value(), "example-2");
         enter(&mut rt, "");
         click(&mut rt, "repair-key-clear");
-        wait(&mut rt);
+        drain_ui_job(&mut rt);
         assert_eq!(value(), "");
         assert!(!bindery_providers::repair::google_key_configured().unwrap());
     }
@@ -1618,13 +1595,7 @@ mod tests {
         rt.invalidate();
         click(&mut rt, "repair-apply");
         assert_eq!(rt.state.message, "Saving 2 repairs…");
-
-        let mut tx = crate::Tx::default();
-        let until = Instant::now() + Duration::from_secs(15);
-        while !rt.state.poll_job(&mut tx) {
-            assert!(Instant::now() < until, "Timed out applying partial repair");
-            thread::sleep(Duration::from_millis(10));
-        }
+        drain_job(&mut rt.state);
         assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
         assert!(
             rt.state
@@ -1746,39 +1717,19 @@ mod tests {
 
         // Committing while excluded leaves the book untouched.
         rt.state.test_commit_repair();
-        let mut tx = crate::Tx::default();
-        let until = Instant::now() + Duration::from_secs(15);
-        while !rt.state.poll_job(&mut tx) {
-            assert!(Instant::now() < until, "Timed out applying excluded repair");
-            thread::sleep(Duration::from_millis(10));
-        }
+        drain_job(&mut rt.state);
         let meta = bindery_catalogue::metadata(&root, 1).unwrap();
         assert_eq!(meta["publisher"], "");
     }
 
     #[test]
     fn local_decision_model_settings_not_installed_and_remove() {
-        const CHILD: &str = "BINDERY_TEST_ISOLATED_REPAIR_MODEL";
-        if std::env::var_os(CHILD).is_none() {
-            let temp = tempfile::tempdir().unwrap();
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "tools::repair_ui::tests::local_decision_model_settings_not_installed_and_remove",
-                ])
-                .env(CHILD, "yes")
-                .env("BINDERY_CONFIG_DIRECTORY", temp.path().join("cfg"))
-                .env("BINDERY_MODEL_DIR", temp.path().join("models"))
-                .output()
-                .unwrap();
-            assert!(
-                child.status.success(),
-                "stdout:\n{}\nstderr:\n{}",
-                String::from_utf8_lossy(&child.stdout),
-                String::from_utf8_lossy(&child.stderr),
-            );
+        let Some(_) = run_isolated_config(
+            "tools::repair_ui::tests::local_decision_model_settings_not_installed_and_remove",
+            true,
+        ) else {
             return;
-        }
+        };
         let work = tempfile::tempdir().unwrap();
         let root = make_book_library(work.path(), "ModelLib", 1);
         let mut state = State::default();
@@ -1794,22 +1745,10 @@ mod tests {
         );
         click(&mut rt, "primary-nav/segments/#0/segment2");
         click(&mut rt, "edition-repair");
-        let wait = |rt: &mut Runtime<State>| {
-            let mut tx = crate::Tx::default();
-            for _ in 0..200 {
-                if rt.state.poll_job(&mut tx) {
-                    rt.invalidate();
-                    rt.frame(1. / 60.);
-                    return;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            panic!("Repair settings job did not finish");
-        };
 
         // 1. Not installed state on opening Repair settings.
         click(&mut rt, "repair-settings");
-        wait(&mut rt);
+        drain_ui_job(&mut rt);
         assert!(rt.find("repair-model-section").is_some());
         assert!(rt.find("repair-model-download").is_some());
         assert!(rt.find("repair-model-remove").is_none());
@@ -1850,7 +1789,7 @@ mod tests {
 
         click(&mut rt, "repair-key-cancel");
         click(&mut rt, "repair-settings");
-        wait(&mut rt);
+        drain_ui_job(&mut rt);
         assert!(rt.find("repair-model-remove").is_some());
         assert!(rt.find("repair-model-download").is_none());
         assert!(
@@ -1861,7 +1800,7 @@ mod tests {
 
         // 3. Remove model cleans up files, reports freed MB, and switches UI back to Not installed.
         click(&mut rt, "repair-model-remove");
-        wait(&mut rt);
+        drain_ui_job(&mut rt);
         assert_eq!(
             rt.state.message,
             "Local decision model removed (~408 MB cached files deleted)."
@@ -2124,27 +2063,12 @@ mod tests {
 
     #[test]
     fn conflict_resolution_toggle_tracks_model_install_and_remove() {
-        const CHILD: &str = "BINDERY_TEST_ISOLATED_RESOLVER_TOGGLE";
-        if std::env::var_os(CHILD).is_none() {
-            let temp = tempfile::tempdir().unwrap();
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "tools::repair_ui::tests::conflict_resolution_toggle_tracks_model_install_and_remove",
-                ])
-                .env(CHILD, "yes")
-                .env("BINDERY_CONFIG_DIRECTORY", temp.path().join("cfg"))
-                .env("BINDERY_MODEL_DIR", temp.path().join("models"))
-                .output()
-                .unwrap();
-            assert!(
-                child.status.success(),
-                "stdout:\n{}\nstderr:\n{}",
-                String::from_utf8_lossy(&child.stdout),
-                String::from_utf8_lossy(&child.stderr),
-            );
+        let Some(_) = run_isolated_config(
+            "tools::repair_ui::tests::conflict_resolution_toggle_tracks_model_install_and_remove",
+            true,
+        ) else {
             return;
-        }
+        };
         let work = tempfile::tempdir().unwrap();
         let root = make_book_library(work.path(), "ResolverLib", 1);
         let mut state = State::default();
@@ -2160,18 +2084,6 @@ mod tests {
         );
         click(&mut rt, "primary-nav/segments/#0/segment2");
         click(&mut rt, "edition-repair");
-        let wait = |rt: &mut Runtime<State>| {
-            let mut tx = crate::Tx::default();
-            for _ in 0..200 {
-                if rt.state.poll_job(&mut tx) {
-                    rt.invalidate();
-                    rt.frame(1. / 60.);
-                    return;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            panic!("Repair job did not finish");
-        };
 
         // 1. Not installed: disabled at "Deterministic rules" (clicking "Local model" is a no-op).
         assert!(!rt.state.tools.repair.model_installed);
@@ -2182,11 +2094,11 @@ mod tests {
             "Conflict resolution toggle must be disabled when model is not installed"
         );
         assert!(rt.elements().into_iter().any(|e| {
-            e.text.as_deref()
-                == Some(
-                    "Using deterministic 4-store rules. Download the optional local model in Repair settings… to enable on-device tie-breaking.",
-                )
-        }));
+                    e.text.as_deref()
+                        == Some(
+                            "Using deterministic 4-store rules. Download the optional local model in Repair settings… to enable on-device tie-breaking.",
+                        )
+                }));
 
         // 2. Install model files into isolated BINDERY_MODEL_DIR and complete download.
         let model_dir = decision::model_dir().unwrap();
@@ -2209,11 +2121,11 @@ mod tests {
         assert!(rt.state.tools.repair.model_installed);
         assert!(rt.state.tools.repair.use_local_model);
         assert!(rt.elements().into_iter().any(|e| {
-            e.text.as_deref()
-                == Some(
-                    "Uses the local model (~408 MB) to resolve conflicting titles, publishers, and promotional subtitles; falls back to deterministic rules below 80% confidence.",
-                )
-        }));
+                    e.text.as_deref()
+                        == Some(
+                            "Uses the local model (~408 MB) to resolve conflicting titles, publishers, and promotional subtitles; falls back to deterministic rules below 80% confidence.",
+                        )
+                }));
 
         // 3. Toggle to "Deterministic rules" and back to "Local model".
         click(&mut rt, "repair-resolver/segment0");
@@ -2228,17 +2140,17 @@ mod tests {
         click(&mut rt, "repair-resolver/segment1");
         assert!(rt.state.tools.repair.use_local_model);
         assert!(rt.elements().into_iter().any(|e| {
-            e.text.as_deref()
-                == Some(
-                    "Uses the local model (~408 MB) to resolve conflicting titles, publishers, and promotional subtitles; falls back to deterministic rules below 80% confidence.",
-                )
-        }));
+                    e.text.as_deref()
+                        == Some(
+                            "Uses the local model (~408 MB) to resolve conflicting titles, publishers, and promotional subtitles; falls back to deterministic rules below 80% confidence.",
+                        )
+                }));
 
         // 4. Remove model via Repair settings resets toggle back to disabled "Deterministic rules".
         click(&mut rt, "repair-settings");
-        wait(&mut rt);
+        drain_ui_job(&mut rt);
         click(&mut rt, "repair-model-remove");
-        wait(&mut rt);
+        drain_ui_job(&mut rt);
         click(&mut rt, "repair-key-cancel");
         assert!(!rt.state.tools.repair.model_installed);
         assert!(!rt.state.tools.repair.use_local_model);
@@ -2248,10 +2160,10 @@ mod tests {
             "Conflict resolution toggle must disable again after removing model"
         );
         assert!(rt.elements().into_iter().any(|e| {
-            e.text.as_deref()
-                == Some(
-                    "Using deterministic 4-store rules. Download the optional local model in Repair settings… to enable on-device tie-breaking.",
-                )
-        }));
+                    e.text.as_deref()
+                        == Some(
+                            "Using deterministic 4-store rules. Download the optional local model in Repair settings… to enable on-device tie-breaking.",
+                        )
+                }));
     }
 }
