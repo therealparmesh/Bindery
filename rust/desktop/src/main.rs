@@ -509,7 +509,8 @@ fn parse_cli_args(
             }
             continue;
         }
-        if arg.as_encoded_bytes().starts_with(b"--") {
+        if arg.as_encoded_bytes().starts_with(b"--") || arg.as_encoded_bytes().starts_with(b"-psn_")
+        {
             continue;
         }
         if !arg.is_empty() {
@@ -527,7 +528,13 @@ impl State {
         );
         state.tools.prefs.output_format = bindery_catalogue::preferences::output_format();
         state.recent_libraries = bindery_catalogue::preferences::recent_libraries();
-        let (cli_library, cli_files) = parse_cli_args(std::env::args_os().skip(1));
+        let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let extra = rune::extra_args();
+        let (cli_library, cli_files) = if extra.len() < raw_args.len() {
+            parse_cli_args(extra.iter().map(std::ffi::OsString::from))
+        } else {
+            parse_cli_args(raw_args.into_iter())
+        };
         if let Some(path) = cli_library
             .or_else(|| std::env::var_os("BINDERY_LIBRARY"))
             .or_else(|| bindery_catalogue::preferences::last_library().map(PathBuf::into_os_string))

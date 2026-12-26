@@ -3,7 +3,7 @@ use crate::{
     theme::Palette,
     ui::{
         BadgeTone, badge, button, danger_button, filled_button, heading, muted, section,
-        segmented_control, tonal_button,
+        segmented_control, text_field, tonal_button,
     },
 };
 use bindery_repair::{
@@ -645,10 +645,12 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     .child(google_badge),
             )
             .child(muted(status, p))
-            .child(super::tool_field(
+            .child(text_field(
+                &settings.key,
                 "tools-google-api-key",
                 "Google Books API key",
-                &settings.key,
+                "Paste Google Books API key…",
+                p,
                 ready,
                 |s| {
                     if let Some(st) = s.tools.repair.settings.as_mut() {
@@ -657,7 +659,6 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         &mut s.scratch_edit
                     }
                 },
-                p,
             ))
             .child(
                 row()
