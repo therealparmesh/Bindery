@@ -804,8 +804,15 @@ pub(crate) fn sync_updated_metadata(
     storage: Storage,
     library: &Path,
     updated_paths: &std::collections::BTreeSet<String>,
+    updated_records: &[Value],
 ) -> io::Result<()> {
-    sync_inner(root, profile, storage, Some(library), Some(updated_paths))
+    sync_inner(
+        root,
+        profile,
+        storage,
+        Some(library),
+        Some((updated_paths, updated_records)),
+    )
 }
 
 fn sync_inner(
@@ -813,7 +820,7 @@ fn sync_inner(
     profile: &crate::folder::Profile,
     storage: Storage,
     library: Option<&Path>,
-    force_paths: Option<&std::collections::BTreeSet<String>>,
+    force_updates: Option<(&std::collections::BTreeSet<String>, &[Value])>,
 ) -> io::Result<()> {
     let cache = root.join(&profile.cache);
     let _lock = crate::folder::device_lock(root)?;
@@ -827,8 +834,8 @@ fn sync_inner(
     let previous = rows.clone();
     let settings =
         crate::folder::config_file(&format!("device_drivers_{}.py.json", profile.config))?;
-    let target = match force_paths {
-        Some(paths) => collections::SyncTarget::Updated(paths),
+    let target = match force_updates {
+        Some((paths, records)) => collections::SyncTarget::Updated { paths, records },
         None => collections::SyncTarget::Reconnect,
     };
     let plan = collections::plan_for(
@@ -875,6 +882,31 @@ fn sync_inner(
             &plan,
             plan.covers.iter().map(|(path, art)| (path.as_str(), art)),
         )?;
+    }
+    if let Some((updated_paths, updated_records)) = force_updates {
+        let by_path: BTreeMap<String, &Value> = updated_records
+            .iter()
+            .filter_map(|rec| {
+                let path = crate::normalize_lpath(rec["lpath"].as_str()?);
+                updated_paths.contains(&path).then_some((path, rec))
+            })
+            .collect();
+        for row in &mut rows {
+            let Some(lpath) = row["lpath"].as_str() else {
+                continue;
+            };
+            let norm = crate::normalize_lpath(lpath);
+            let Some(updated) = by_path.get(&norm) else {
+                continue;
+            };
+            if let (Some(dst), Some(src)) = (row.as_object_mut(), updated.as_object()) {
+                for (k, v) in src {
+                    if !matches!(k.as_str(), "device_collections" | "_rune_sony_collections") {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
     }
     if previous != rows {
         crate::folder::save_json(&cache, &rows)?;

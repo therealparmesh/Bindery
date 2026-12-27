@@ -92,7 +92,10 @@ pub(crate) struct Incoming<'a> {
 pub(crate) enum SyncTarget<'a> {
     Reconnect,
     Incoming(Incoming<'a>),
-    Updated(&'a BTreeSet<String>),
+    Updated {
+        paths: &'a BTreeSet<String>,
+        records: &'a [Value],
+    },
 }
 
 /// Keep firmware-only books and shelves; only this reader's previously derived
@@ -122,10 +125,19 @@ pub(crate) fn plan_for(
     cache: &mut Vec<Value>,
     target: SyncTarget<'_>,
 ) -> io::Result<Plan> {
-    let (incoming, force_paths) = match target {
-        SyncTarget::Reconnect => (None, None),
-        SyncTarget::Incoming(inc) => (Some(inc), None),
-        SyncTarget::Updated(paths) => (None, Some(paths)),
+    let (incoming, force_paths, updated_by_path) = match target {
+        SyncTarget::Reconnect => (None, None, BTreeMap::new()),
+        SyncTarget::Incoming(inc) => (Some(inc), None, BTreeMap::new()),
+        SyncTarget::Updated { paths, records } => {
+            let map: BTreeMap<String, &Value> = records
+                .iter()
+                .filter_map(|rec| {
+                    let path = crate::normalize_lpath(rec["lpath"].as_str()?);
+                    paths.contains(&path).then_some((path, rec))
+                })
+                .collect();
+            (None, Some(paths), map)
+        }
     };
     let mode = folder::config_file("global.py.json")?;
     let rules = Rules::new(
@@ -253,6 +265,15 @@ pub(crate) fn plan_for(
                 refresh = true;
             }
         } else if forced {
+            if let Some(updated) = updated_by_path.get(&b.path)
+                && let (Some(dst), Some(src)) = (m.as_object_mut(), updated.as_object())
+            {
+                for (k, v) in src {
+                    if !matches!(k.as_str(), "device_collections" | "_rune_sony_collections") {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+            }
             refresh = true;
         }
         let (pb_sorts, pb_meta) = if let Some((base, pb)) = incoming_pb {

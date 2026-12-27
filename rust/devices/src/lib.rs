@@ -25,7 +25,7 @@ mod reader_covers;
 mod sony;
 pub mod wireless;
 pub mod xteink;
-pub use folder::{TransferBook, folder_books, send_to_folder};
+pub use folder::{TransferBook, folder_books, folder_books_for_library, send_to_folder};
 pub use mounts::eject_mounted;
 
 pub(crate) const CALIBRE_COMPAT_VERSION: &str = "9.21.0";

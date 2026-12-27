@@ -1471,6 +1471,13 @@ pub fn folder_books(root: &Path) -> io::Result<Vec<DeviceBook>> {
     mounted_books(root, &Profile::folder(), Storage::Main)
 }
 
+pub fn folder_books_for_library(
+    root: &Path,
+    library: Option<&Path>,
+) -> io::Result<Vec<DeviceBook>> {
+    open_mounted_for_library(root, &Profile::folder(), Storage::Main, library)
+}
+
 fn scan_metadata(path: &Path, root: &Path, model: &str) -> bindery_formats::BookMetadata {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let mut metadata = if crate::kindle::newer(model)
@@ -2151,7 +2158,14 @@ pub fn update_mounted_metadata(
     let library = library.canonicalize()?;
     let settings = config_file(&format!("device_drivers_{}.py.json", profile.config))?;
     let profile = profile.configured(&settings);
-    let (updated, updated_paths) = {
+    let sony_storage = matches!(profile.config.as_str(), "PRST1" | "PRS505")
+        .then(|| infer_sony_storage(&root, &profile))
+        .filter(|&storage| match profile.config.as_str() {
+            "PRST1" => root.join("Sony_Reader/database/books.db").is_file(),
+            "PRS505" => storage != Storage::Main || root.join("database/cache/media.xml").is_file(),
+            _ => false,
+        });
+    let (updated, updated_paths, records) = {
         let _lock = device_lock(&root)?;
         let mut records = metadata_cache_for(&root, &profile)?;
         if records.is_empty() {
@@ -2159,21 +2173,25 @@ pub fn update_mounted_metadata(
         }
         let (updated, updated_paths) =
             apply_library_updates_to_records(&mut records, &library, Some(book_ids), false)?;
-        if updated > 0 {
+        // Defer saving metadata.calibre for Sony readers with a firmware index
+        // until sony::sync_updated_metadata has read the pre-update cache and
+        // derived previous collections for Calibre-sent books without `_rune_sony_collections`.
+        if updated > 0 && sony_storage.is_none() {
             save_json(&root.join(profile.mounted_cache()), &records)?;
         }
-        (updated, updated_paths)
+        (updated, updated_paths, records)
     };
-    if updated > 0 && matches!(profile.config.as_str(), "PRST1" | "PRS505") {
-        let storage = infer_sony_storage(&root, &profile);
-        let has_firmware_index = match profile.config.as_str() {
-            "PRST1" => root.join("Sony_Reader/database/books.db").is_file(),
-            "PRS505" => storage != Storage::Main || root.join("database/cache/media.xml").is_file(),
-            _ => false,
-        };
-        if has_firmware_index {
-            crate::sony::sync_updated_metadata(&root, &profile, storage, &library, &updated_paths)?;
-        }
+    if updated > 0
+        && let Some(storage) = sony_storage
+    {
+        crate::sony::sync_updated_metadata(
+            &root,
+            &profile,
+            storage,
+            &library,
+            &updated_paths,
+            &records,
+        )?;
     }
     crate::diag::record(
         "folder",
@@ -4592,6 +4610,204 @@ mod driver_prefs_tests {
                     .unwrap();
                 assert_eq!(title, "Updated Sony Title");
                 assert_eq!(author, "Grace Hopper");
+            },
+        );
+    }
+
+    #[test]
+    fn update_mounted_metadata_prunes_removed_tag_for_calibre_sent_sony_book() {
+        run_in_isolated_config(
+            "folder::driver_prefs_tests::update_mounted_metadata_prunes_removed_tag_for_calibre_sent_sony_book",
+            "BINDERY_SONY_PRUNE_TAG_CHILD",
+            |cfg| {
+                fs::write(
+                    cfg.join("global.py.json"),
+                    br#"{"manage_device_metadata":"on_send"}"#,
+                )
+                .unwrap();
+
+                let tmp = tempfile::tempdir().unwrap();
+                let lib = tmp.path().join("Lib");
+                let sony_dev = tmp.path().join("SonyT1");
+                fs::create_dir_all(sony_dev.join("Sony_Reader/database")).unwrap();
+                bindery_catalogue::create(&lib).unwrap();
+                let epub_src = tmp.path().join("book.epub");
+                fs::write(
+                    &epub_src,
+                    include_bytes!("../../formats/tests/fixtures/harbour.epub"),
+                )
+                .unwrap();
+                let id = bindery_catalogue::add(
+                    &lib,
+                    &epub_src,
+                    &bindery_catalogue::Import {
+                        title: "Dune".into(),
+                        authors: vec!["Frank Herbert".into()],
+                        fields: [("tags".into(), "OldTag, KeepTag".into())].into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+
+                let db = Connection::open(sony_dev.join("Sony_Reader/database/books.db")).unwrap();
+                db.execute_batch(
+                    "CREATE TABLE books (
+                        _id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        title TEXT, author TEXT, source_id INTEGER,
+                        added_date INTEGER, modified_date INTEGER,
+                        file_path TEXT, file_name TEXT, file_size INTEGER,
+                        mime_type TEXT, corrupted INTEGER, prevent_delete INTEGER,
+                        thumbnail TEXT
+                    );
+                    CREATE TABLE collection (_id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, source_id INTEGER);
+                    CREATE TABLE collections (_id INTEGER PRIMARY KEY AUTOINCREMENT, collection_id INTEGER, content_id INTEGER, added_order INTEGER);",
+                )
+                .unwrap();
+                drop(db);
+
+                let prst1 = crate::DRIVERS
+                    .iter()
+                    .find_map(|d| d.profile.as_ref().filter(|p| p.config == "PRST1"))
+                    .unwrap();
+                let sent = send_mounted(&sony_dev, &lib, id, prst1, Storage::Main).unwrap();
+
+                // Simulate a Calibre-sent book: remove `_rune_sony_collections` from metadata.calibre,
+                // and add a manual device shelf that must survive pruning.
+                let mut cache: Vec<Value> =
+                    read_device_json(&sony_dev, prst1.mounted_cache(), None).unwrap();
+                cache[0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("_rune_sony_collections");
+                save_json(&sony_dev.join(prst1.mounted_cache()), &cache).unwrap();
+
+                let db = Connection::open(sony_dev.join("Sony_Reader/database/books.db")).unwrap();
+                let book_row_id: i64 = db
+                    .query_row(
+                        "SELECT _id FROM books WHERE file_path = ?",
+                        [&sent.path],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                db.execute(
+                    "INSERT INTO collection(title, source_id) VALUES('ManualShelf', 0)",
+                    [],
+                )
+                .unwrap();
+                let manual_id = db.last_insert_rowid();
+                db.execute(
+                    "INSERT INTO collections(collection_id, content_id, added_order) VALUES(?, ?, 0)",
+                    rusqlite::params![manual_id, book_row_id],
+                )
+                .unwrap();
+                drop(db);
+
+                // Remove OldTag and add NewTag in the library.
+                let mut edits = std::collections::BTreeMap::new();
+                edits.insert("tags".into(), "KeepTag, NewTag".into());
+                bindery_catalogue::edit(&lib, id, &edits, None).unwrap();
+
+                let updated = update_mounted_metadata(&sony_dev, &lib, prst1, &[id]).unwrap();
+                assert_eq!(updated, 1);
+
+                let db = Connection::open(sony_dev.join("Sony_Reader/database/books.db")).unwrap();
+                let mut stmt = db
+                    .prepare(
+                        "SELECT c.title FROM collection c
+                         JOIN collections m ON m.collection_id = c._id
+                         WHERE m.content_id = ?
+                         ORDER BY c.title",
+                    )
+                    .unwrap();
+                let member_collections: Vec<String> = stmt
+                    .query_map([book_row_id], |r| r.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                assert_eq!(
+                    member_collections,
+                    vec!["KeepTag", "ManualShelf", "NewTag"],
+                    "OldTag must be pruned while KeepTag, NewTag, and ManualShelf remain"
+                );
+                let remaining_old: i64 = db
+                    .query_row(
+                        "SELECT count(*) FROM collection WHERE title = 'OldTag'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(remaining_old, 0, "empty OldTag collection must be removed");
+
+                let after_cache: Vec<Value> =
+                    read_device_json(&sony_dev, prst1.mounted_cache(), None).unwrap();
+                assert_eq!(after_cache[0]["tags"], json!(["KeepTag", "NewTag"]));
+                assert_eq!(
+                    after_cache[0]["_rune_sony_collections"],
+                    json!(["KeepTag", "NewTag"])
+                );
+                assert_eq!(
+                    after_cache[0]["device_collections"],
+                    json!(["KeepTag", "ManualShelf", "NewTag"])
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn folder_books_for_library_syncs_metadata_on_connect() {
+        run_in_isolated_config(
+            "folder::driver_prefs_tests::folder_books_for_library_syncs_metadata_on_connect",
+            "BINDERY_FOLDER_ON_CONNECT_CHILD",
+            |cfg| {
+                let tmp = tempfile::tempdir().unwrap();
+                let lib = tmp.path().join("Lib");
+                let dev = tmp.path().join("FolderDev");
+                fs::create_dir_all(&dev).unwrap();
+                bindery_catalogue::create(&lib).unwrap();
+                let epub_src = tmp.path().join("dune.epub");
+                fs::write(
+                    &epub_src,
+                    include_bytes!("../../formats/tests/fixtures/harbour.epub"),
+                )
+                .unwrap();
+                let id = bindery_catalogue::add(
+                    &lib,
+                    &epub_src,
+                    &bindery_catalogue::Import {
+                        title: "Dune".into(),
+                        authors: vec!["Frank Herbert".into()],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+
+                let sent = send_to_folder(&dev, &lib, id).unwrap();
+                assert_eq!(sent.title, "Dune");
+
+                let mut edits = std::collections::BTreeMap::new();
+                edits.insert("title".into(), "Dune (Updated)".into());
+                edits.insert("publisher".into(), "Ace Books".into());
+                bindery_catalogue::edit(&lib, id, &edits, None).unwrap();
+
+                fs::write(
+                    cfg.join("global.py.json"),
+                    br#"{"manage_device_metadata":"manual"}"#,
+                )
+                .unwrap();
+                let manual = folder_books_for_library(&dev, Some(&lib)).unwrap();
+                assert_eq!(manual[0].title, "Dune");
+
+                fs::write(
+                    cfg.join("global.py.json"),
+                    br#"{"manage_device_metadata":"on_connect"}"#,
+                )
+                .unwrap();
+                let synced = folder_books_for_library(&dev, Some(&lib)).unwrap();
+                assert_eq!(synced[0].title, "Dune (Updated)");
+                let cache: Vec<Value> =
+                    read_device_json(&dev, Profile::folder().mounted_cache(), None).unwrap();
+                assert_eq!(cache[0]["title"], "Dune (Updated)");
+                assert_eq!(cache[0]["publisher"], "Ace Books");
             },
         );
     }
