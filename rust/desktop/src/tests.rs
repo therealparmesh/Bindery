@@ -8984,8 +8984,20 @@ fn calibre_921_url_scheme_parsing_cli_and_dispatch() {
     assert_eq!(state.matches.len(), 1);
 
     // switch-library-by-path opens Lib Two.
-    let encoded_lib2 = lib2_canon.to_string_lossy().replace(' ', "%20");
-    state.handle_calibre_url(&format!("calibre://switch-library-by-path/{encoded_lib2}"));
+    // Encode the entire native path as one segment, including the question
+    // mark in Windows verbatim paths, so it cannot start a URL query.
+    let mut switch = url::Url::parse("calibre://switch-library-by-path/").unwrap();
+    switch
+        .path_segments_mut()
+        .unwrap()
+        .push(lib2_canon.to_str().unwrap());
+    assert_eq!(
+        parse_calibre_url(switch.as_str()).unwrap(),
+        CalibreUrlAction::SwitchLibraryByPath {
+            path: lib2_canon.clone(),
+        }
+    );
+    state.handle_calibre_url(switch.as_str());
     assert!(state.busy);
     drain_job(&mut state);
     assert_eq!(
@@ -9063,28 +9075,17 @@ fn desktop_bugfix_file_uri_decoding_in_startup_and_open_files() {
     fs::write(&book_b, b"book b").unwrap();
     fs::write(&book_c, b"book c").unwrap();
 
-    let encode_uri_path = |p: &std::path::Path| -> String {
-        let mut out = String::new();
-        for b in p.to_string_lossy().as_bytes() {
-            match *b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
-                    out.push(*b as char);
-                }
-                other => out.push_str(&format!("%{other:02X}")),
-            }
-        }
-        out
-    };
-    let uri_a = format!("file://{}", encode_uri_path(&book_a));
-    let uri_b = format!("file://localhost{}", encode_uri_path(&book_b));
-    let uri_remote = format!("file://remote.example{}", encode_uri_path(&book_a));
-    let uri_c = format!("file://{}", encode_uri_path(&book_c));
+    let uri_a = url::Url::from_file_path(&book_a).unwrap();
+    let uri_b = url::Url::from_file_path(&book_b).unwrap();
+    let uri_remote = format!("file://remote.example{}", uri_a.path());
+    let uri_c = url::Url::from_file_path(&book_c).unwrap();
+    let uri_b = format!("file://localhost{}", uri_b.path());
 
     // Startup queueing decodes local file:// URIs, queues calibre:// URLs, and drops remote hosts.
     let mut state = State::default();
     state.set_library(Library::open(&lib_path).unwrap());
     state.queue_startup_files(vec![
-        PathBuf::from(&uri_a),
+        PathBuf::from(uri_a.as_str()),
         PathBuf::from(&uri_b),
         PathBuf::from(&uri_remote),
         PathBuf::from("calibre://search/_?q=title:test"),
@@ -9116,7 +9117,7 @@ fn desktop_bugfix_file_uri_decoding_in_startup_and_open_files() {
     state.editor = None;
 
     // on_open_files decodes local percent-encoded file:// URIs and imports them.
-    state.handle_open_files(&[PathBuf::from(&uri_c), PathBuf::from(&uri_remote)]);
+    state.handle_open_files(&[PathBuf::from(uri_c.as_str()), PathBuf::from(&uri_remote)]);
     assert!(state.busy);
     drain_job(&mut state);
     assert_eq!(state.library.as_ref().unwrap().books.len(), 3);
