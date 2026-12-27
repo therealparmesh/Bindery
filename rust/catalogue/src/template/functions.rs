@@ -2461,7 +2461,7 @@ fn sort_key_for_field(
             "series" => SortVal::Series(String::new(), 0.0),
             "timestamp" | "pubdate" | "last_modified" => SortVal::Date(i64::MIN),
             "has_cover" | "cover" => SortVal::Bool(0),
-            "tags" | "formats" | "languages" => SortVal::List(Vec::new()),
+            "tags" | "formats" | "languages" | "identifiers" => SortVal::List(Vec::new()),
             _ if custom_series_index
                 || custom_col.is_some_and(|c| {
                     matches!(c.kind.as_str(), "int" | "float" | "rating")
@@ -2576,6 +2576,14 @@ fn sort_key_for_field(
             items.sort_by(|a, b| compare_with(col, a, b));
             SortVal::List(items)
         }
+        "identifiers" => {
+            let mut items: Vec<String> = m["identifiers"]
+                .as_object()
+                .map(|obj| obj.keys().cloned().collect())
+                .unwrap_or_default();
+            items.sort_by(|a, b| compare_with(col, a, b));
+            SortVal::List(items)
+        }
         _ if custom_col.is_some_and(|c| composite_sort_kind(c) == Some("number")) => {
             SortVal::Number(parse_composite_sort_number(&m[key]))
         }
@@ -2592,7 +2600,11 @@ fn sort_key_for_field(
             } else {
                 m[format!("{key}_index")].as_f64().unwrap_or(1.0)
             };
-            SortVal::Series(crate::title_sort(s), idx)
+            let first_lang = m["languages"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(serde_json::Value::as_str);
+            SortVal::Series(crate::title_sort_for_language(s, first_lang), idx)
         }
         _ if custom_col
             .is_some_and(|c| c.kind == "datetime" || composite_sort_kind(c) == Some("date")) =>

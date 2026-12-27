@@ -66,9 +66,10 @@ impl Evaluator<'_> {
                 format!("RECURSIVE_COMPOSITE FIELD (Metadata) {key}"),
             );
             let lookup = |field: &str| self.field(field, depth + 1);
+            let composite_stored = self.stored.map(crate::template::Stored::for_composite);
             let value = Context {
                 metadata: self.data,
-                stored: self.stored,
+                stored: composite_stored.as_ref(),
                 field: &lookup,
             }
             .render_with_db(

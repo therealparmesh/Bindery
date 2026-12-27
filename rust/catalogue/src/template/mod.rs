@@ -4568,4 +4568,81 @@ mod tests {
             format!("{b1}, {b2}")
         );
     }
+
+    #[test]
+    fn pass13_sort_book_ids_identifiers_and_custom_series_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        crate::custom::create(&root, "arc", "Arc", "series", false, serde_json::json!({})).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+
+        // Book 1: identifiers {isbn}, French custom series "Le Cycle" -> "Cycle, Le"
+        let b1 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "B1".into(),
+                authors: vec!["Ada".into()],
+                fields: std::collections::BTreeMap::from([
+                    ("identifiers".into(), "isbn:9780441172719".into()),
+                    ("languages".into(), "fra".into()),
+                    ("#arc".into(), "Le Cycle".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Book 2: identifiers {amazon, goodreads}, English custom series "Foundation" -> "Foundation"
+        let b2 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "B2".into(),
+                authors: vec!["Ada".into()],
+                fields: std::collections::BTreeMap::from([
+                    ("identifiers".into(), "amazon:B001, goodreads:42".into()),
+                    ("languages".into(), "eng".into()),
+                    ("#arc".into(), "Foundation".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let stored = Stored::for_library(&root).unwrap();
+        let db = crate::connect_read(&root).unwrap();
+        let cols = crate::custom::columns(&db).unwrap();
+        let meta = crate::metadata_with_definitions(&root, b1, true).unwrap();
+        let lookup = |k: &str| {
+            crate::composite::format_metadata_field(&meta, &cols, Some(&stored), Some(&db), k)
+        };
+        let ctx = Context {
+            metadata: &meta,
+            stored: Some(&stored),
+            field: &lookup,
+        };
+        let missing_id = 999_999;
+
+        // Identifiers sort by sorted keys: () < ("amazon", "goodreads") < ("isbn",).
+        assert_eq!(
+            ctx.render_with_db(
+                &format!("program: sort_book_ids('{b1}, {missing_id}, {b2}', 'identifiers', 1)"),
+                Some(&db)
+            )
+            .unwrap(),
+            format!("{missing_id}, {b2}, {b1}")
+        );
+
+        // French custom series "Le Cycle" sorts as "Cycle, Le" < "Foundation".
+        assert_eq!(
+            ctx.render_with_db(
+                &format!("program: sort_book_ids('{b2}, {b1}', '#arc', 1)"),
+                Some(&db)
+            )
+            .unwrap(),
+            format!("{b1}, {b2}")
+        );
+    }
 }

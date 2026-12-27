@@ -1044,16 +1044,41 @@ fn metadata_with_pending_fields(meta: &Value, fields: &BTreeMap<String, String>)
             }
         }
     }
+    let first_lang = updated["languages"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if (fields.contains_key("title") || fields.contains_key("languages"))
+        && !fields.contains_key("title_sort")
+    {
+        let title_str = updated["title"].as_str().unwrap_or_default();
+        updated["title_sort"] = Value::String(crate::title_sort_for_language(
+            title_str,
+            first_lang.as_deref(),
+        ));
+    }
+    if fields.contains_key("authors") && !fields.contains_key("author_sort") {
+        let authors_vec: Vec<String> = updated["authors"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        updated["author_sort"] = Value::String(crate::default_author_sort(&authors_vec));
+    }
     if fields.contains_key("series") || fields.contains_key("languages") {
         let series_name = updated["series"].as_str().unwrap_or_default().trim();
         updated["series_sort"] = if series_name.is_empty() {
             Value::String(String::new())
         } else {
-            let first_lang = updated["languages"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(Value::as_str);
-            Value::String(crate::title_sort_for_language(series_name, first_lang))
+            Value::String(crate::title_sort_for_language(
+                series_name,
+                first_lang.as_deref(),
+            ))
         };
     }
     // Invalidate pre-rendered composite columns so template S&R re-evaluates them against
@@ -1205,6 +1230,17 @@ fn evaluate_sr_step(
     stored: Option<&crate::template::Stored>,
 ) -> Result<(String, String)> {
     let dest = sr_step_target_field(step);
+    let dest_is_composite = meta["user_metadata"]
+        .get(dest)
+        .and_then(|d| d.get("datatype"))
+        .and_then(Value::as_str)
+        == Some("composite")
+        || columns
+            .iter()
+            .any(|c| c.key == dest && c.kind == "composite");
+    if dest_is_composite {
+        return Err(format!("Custom column '{dest}' is read-only.").into());
+    }
     let dest_before = fields
         .get(dest)
         .cloned()
@@ -1434,10 +1470,19 @@ fn evaluate_sr_step(
         return Ok((dest_before, after));
     }
 
-    let src_val = fields
-        .get(&step.field)
-        .cloned()
-        .unwrap_or_else(|| read_field_text(meta, &step.field));
+    let src_val = fields.get(&step.field).cloned().unwrap_or_else(|| {
+        if !fields.is_empty()
+            && matches!(
+                step.field.as_str(),
+                "title_sort" | "author_sort" | "series_sort"
+            )
+        {
+            let overlay = metadata_with_pending_fields(meta, fields);
+            read_field_text(&overlay, &step.field)
+        } else {
+            read_field_text(meta, &step.field)
+        }
+    });
     let after = if should_apply(&src_val) {
         let produced = apply_sr_step_value(re, &src_val, step);
         finalize(apply_to_dest(&produced))
@@ -5560,5 +5605,145 @@ mod tests {
         let overlay =
             metadata_with_pending_fields(&m, &BTreeMap::from([("series".into(), String::new())]));
         assert_eq!(overlay["series_sort"], "");
+    }
+
+    #[test]
+    fn pass13_composite_dest_rejected_pending_title_author_sort_and_composite_db_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        crate::custom::create(
+            &lib,
+            "sorts",
+            "Sorts",
+            "composite",
+            false,
+            serde_json::json!({"composite_template": "{title_sort}|{author_sort}"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &lib,
+            "db_comp",
+            "DbComp",
+            "composite",
+            false,
+            serde_json::json!({"composite_template": "program: book_count('all', 0)"}),
+        )
+        .unwrap();
+        crate::custom::create(&lib, "out", "Out", "text", false, serde_json::json!({})).unwrap();
+
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "The Old Book".into(),
+                authors: vec!["Ada Lovelace".into()],
+                fields: BTreeMap::from([("languages".into(), "eng".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Composite destination is rejected in preview (not only on apply).
+        let bad_spec = BulkEdit {
+            search_replace_steps: vec![SearchReplaceStep {
+                field: "#sorts".into(),
+                destination: None,
+                search: "Old".into(),
+                replace: "New".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = preview_search_replace_for_edit(&lib, &[id], &bad_spec, 10).unwrap_err();
+        assert!(
+            err.to_string().contains("read-only"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Pending title/authors edits update title_sort/author_sort for subsequent direct
+        // and composite S&R steps.
+        let sort_spec = BulkEdit {
+            authors: Some("Frank Herbert".into()),
+            search_replace_steps: vec![
+                SearchReplaceStep {
+                    field: "title".into(),
+                    search: "The Old Book".into(),
+                    replace: "The Dune".into(),
+                    ..Default::default()
+                },
+                SearchReplaceStep {
+                    field: "#sorts".into(),
+                    destination: Some("#out".into()),
+                    search: r"^(.+)$".into(),
+                    replace: r"\1".into(),
+                    regex: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let preview = preview_search_replace_for_edit(&lib, &[id], &sort_spec, 10).unwrap();
+        assert_eq!(
+            preview,
+            vec![(id, String::new(), "Dune, The|Herbert, Frank".into())]
+        );
+
+        // Direct S&R reading title_sort sees freshly recomputed title_sort too.
+        let direct_sort_spec = BulkEdit {
+            search_replace_steps: vec![
+                SearchReplaceStep {
+                    field: "title".into(),
+                    search: "The Old Book".into(),
+                    replace: "The Dune".into(),
+                    ..Default::default()
+                },
+                SearchReplaceStep {
+                    field: "title_sort".into(),
+                    destination: Some("#out".into()),
+                    search: r"^(.+)$".into(),
+                    replace: r"\1".into(),
+                    regex: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let direct_preview =
+            preview_search_replace_for_edit(&lib, &[id], &direct_sort_spec, 10).unwrap();
+        assert_eq!(
+            direct_preview,
+            vec![(id, String::new(), "Dune, The".into())]
+        );
+
+        // 3. Re-evaluating a composite with pending edits still enforces Stored::for_composite()
+        // so book_count() fails with TEMPLATE ERROR under default tweaks.
+        let db_comp_spec = BulkEdit {
+            search_replace_steps: vec![
+                SearchReplaceStep {
+                    field: "title".into(),
+                    search: "Old".into(),
+                    replace: "New".into(),
+                    ..Default::default()
+                },
+                SearchReplaceStep {
+                    field: "#db_comp".into(),
+                    destination: Some("#out".into()),
+                    search: r"^(.+)$".into(),
+                    replace: r"\1".into(),
+                    regex: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let db_preview = preview_search_replace_for_edit(&lib, &[id], &db_comp_spec, 10).unwrap();
+        assert!(
+            db_preview[0].2.starts_with("TEMPLATE ERROR"),
+            "composite re-evaluation must keep in_composite=true guard, got: {:?}",
+            db_preview
+        );
     }
 }
