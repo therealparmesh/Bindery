@@ -619,9 +619,12 @@ pub(crate) fn is_undefined_pubdate(raw: &str) -> bool {
     if year_part.len() == 4 {
         return matches!(rest.as_bytes().first(), None | Some(b'-' | b'T' | b' '));
     }
-    // For 1–3 digit leading years (e.g. `101-01-01`), require an explicit `-MM` or `-MM-DD`
-    // suffix so non-ISO dates like `15 May 2020`, `1 January 2024`, or `05-15-2020` are not
-    // misclassified as low-year sentinels.
+    // For unpadded 3-digit leading years (e.g. `101-01-01`), require an explicit `-MM` or
+    // `-MM-DD` suffix so 2-digit-year and day/month-first dates (`15 May 2020`, `05-15-2020`,
+    // `15-05-24`, `24-05-15`, `05-12`) are not misclassified as low-year sentinels.
+    if year_part.len() != 3 {
+        return false;
+    }
     let Some(after_dash) = rest.strip_prefix('-') else {
         return false;
     };
@@ -2695,6 +2698,13 @@ mod tests {
             "05-15-2020",
             "15-05-2020",
             "31-12-2023",
+            "15-05-24",
+            "31-12-23",
+            "24-05-15",
+            "99-12-31",
+            "05-12-24",
+            "1-12-24",
+            "05-12",
             "05-2020",
             "2020-05-15",
             "2020",

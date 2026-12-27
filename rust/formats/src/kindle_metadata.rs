@@ -459,7 +459,17 @@ impl Header {
                 }
                 "authors" => (100, crate::split_authors(value)),
                 "uuid" => (112, vec![format!("calibre:{value}")]),
-                "publisher" => (101, vec![value.clone()]),
+                "publisher" => {
+                    let trimmed = value.trim();
+                    (
+                        101,
+                        if trimmed.is_empty() {
+                            vec![]
+                        } else {
+                            vec![trimmed.to_owned()]
+                        },
+                    )
+                }
                 "comments" => {
                     let cleaned = strip_calibre_annotations(value);
                     if cleaned.trim().is_empty() {
@@ -805,8 +815,16 @@ fn read_header_metadata(db: &mut Database, header: &Header) -> Result<BookMetada
         languages,
         identifiers,
         cover,
-        publisher: first(101),
-        comments: first(103),
+        publisher: header
+            .strings(101)
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .find(|s| !s.is_empty() && s != "Unknown"),
+        comments: header
+            .strings(103)
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .find(|s| !s.is_empty()),
         pubdate: header
             .strings(106)
             .into_iter()
@@ -1814,5 +1832,51 @@ mod tests {
                 parsed.strings(106)
             );
         }
+    }
+
+    #[test]
+    fn mobi_filters_blank_and_unknown_publisher_and_blank_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let eof = [0xe9, 0x8e, 0x0d, 0x0a];
+
+        // 1. Standalone "Unknown" / whitespace EXTH 101 and whitespace EXTH 103 read as None.
+        let path_unknown = dir.path().join("unknown_pub_blank_cmt.mobi");
+        let rec0 = build_header(&[(101, b"  Unknown  "), (103, b"   \t\n  ")], 9).raw;
+        std::fs::write(
+            &path_unknown,
+            build_bookmobi_pdb(b"Book", &[&rec0, b"body", &eof]),
+        )
+        .unwrap();
+        let meta = read(&path_unknown).unwrap();
+        assert_eq!(meta.publisher, None);
+        assert_eq!(meta.comments, None);
+
+        // 2. Dual MOBI6+KF8 falls back to KF8 publisher/comments when MOBI6 has "Unknown"/blank.
+        let path_dual = dir.path().join("dual_unknown_pub.mobi");
+        let mobi6 = build_header(
+            &[(101, b"Unknown"), (103, b"   "), (121, &3u32.to_be_bytes())],
+            9,
+        )
+        .raw;
+        let kf8 = build_header(&[(101, b"  Orbit  "), (103, b"  Real blurb.  ")], 9).raw;
+        std::fs::write(
+            &path_dual,
+            build_bookmobi_pdb(b"Book", &[&mobi6, b"body", b"BOUNDARY", &kf8, &eof]),
+        )
+        .unwrap();
+        let dual = read(&path_dual).unwrap();
+        assert_eq!(dual.publisher.as_deref(), Some("Orbit"));
+        assert_eq!(dual.comments.as_deref(), Some("Real blurb."));
+
+        // 3. Writing whitespace-only publisher clears EXTH 101 instead of storing a blank record.
+        let defaults = MobiOutputSettings::default();
+        let rendered = build_header(&[(101, b"Orbit")], 9)
+            .render(
+                &Fields::from([("publisher".into(), "   ".into())]),
+                &defaults,
+            )
+            .unwrap();
+        let parsed = Header::parse(rendered).unwrap();
+        assert!(parsed.strings(101).is_empty());
     }
 }
