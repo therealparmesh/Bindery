@@ -46,7 +46,7 @@ fn locale(language: &str) -> u32 {
         .find(|(code, _)| code.eq_ignore_ascii_case(prefix))
         .map_or(0, |row| row.1)
 }
-fn strip_calibre_annotations(mut comments: &str) -> &str {
+pub(crate) fn strip_calibre_annotations(mut comments: &str) -> &str {
     for marker in [
         r#"<div class="user_annotations">"#,
         r#"<hr class="annotations_divider" />"#,
@@ -56,6 +56,11 @@ fn strip_calibre_annotations(mut comments: &str) -> &str {
         }
     }
     comments
+}
+
+pub(crate) fn primary_language(langs: &str) -> Option<&str> {
+    crate::metadata::split_comma_tags(langs)
+        .find(|s| crate::languages::canonical(s).is_some_and(|c| c != "und"))
 }
 
 fn generate_uuid4() -> String {
@@ -102,15 +107,6 @@ fn read32(data: &[u8], at: usize) -> Result<u32, String> {
     crate::be_u32(data, at).ok_or_else(|| "Truncated Kindle header".into())
 }
 
-fn clean_isbn_for_exth(raw: &str) -> String {
-    let candidate = crate::metadata::strip_isbn_prefix(raw);
-    crate::metadata::normalize_isbn(candidate).unwrap_or_else(|| {
-        candidate
-            .chars()
-            .filter(|&c| c != '-' && c != ' ')
-            .collect()
-    })
-}
 fn put32(data: &mut [u8], at: usize, value: usize) -> Result<(), String> {
     let value = u32::try_from(value).map_err(|_| "Kindle records exceed 4 GiB")?;
     data.get_mut(at..at + 4)
@@ -445,17 +441,8 @@ impl Header {
             }
         }
         if let Some(langs) = fields.get("languages") {
-            match crate::metadata::split_comma_tags(langs)
-                .find(|s| crate::languages::canonical(s) != Some("und"))
-            {
-                None => put32(&mut self.raw, 92, 0)?,
-                Some(primary) => {
-                    let value = locale(primary);
-                    if value != 0 {
-                        put32(&mut self.raw, 92, value as usize)?;
-                    }
-                }
-            }
+            let value = primary_language(langs).map_or(0, locale);
+            put32(&mut self.raw, 92, value as usize)?;
         }
         let mut title = self.raw[self.title.clone()].to_vec();
         let mut wrote_asin = false;
@@ -481,7 +468,12 @@ impl Header {
                         (103, vec![cleaned.to_owned()])
                     }
                 }
-                "isbn" => (104, vec![clean_isbn_for_exth(value)]),
+                "isbn" => (
+                    104,
+                    crate::metadata::normalize_isbn_value(value)
+                        .into_iter()
+                        .collect(),
+                ),
                 "tags" => {
                     let parsed: Vec<String> = crate::metadata::split_comma_tags(value)
                         .map(str::to_owned)
@@ -500,12 +492,9 @@ impl Header {
                 "pubdate" => (106, vec![value.clone()]),
                 "languages" => (
                     524,
-                    crate::metadata::split_comma_tags(value)
-                        .filter(|s| crate::languages::canonical(s) != Some("und"))
-                        .take(1)
-                        .map(|trimmed| {
-                            crate::languages::bcp47(trimmed).unwrap_or_else(|| trimmed.to_owned())
-                        })
+                    primary_language(value)
+                        .and_then(crate::languages::bcp47)
+                        .into_iter()
                         .collect(),
                 ),
                 "identifiers" => {
@@ -523,12 +512,10 @@ impl Header {
                     for (kind, val) in pairs {
                         match kind.as_str() {
                             "isbn" => {
-                                let encoded_val = clean_isbn_for_exth(&val);
-                                let values = if encoded_val.is_empty() {
-                                    vec![]
-                                } else {
-                                    vec![self.encode(&encoded_val)]
-                                };
+                                let values = crate::metadata::normalize_isbn_value(&val)
+                                    .map(|isbn| self.encode(&isbn))
+                                    .into_iter()
+                                    .collect();
                                 self.set(104, values);
                             }
                             "mobi-asin" | "asin" | "amazon" => {
@@ -1273,9 +1260,9 @@ mod tests {
         .unwrap();
         assert!(unsynced.strings(113).is_empty());
 
-        // 4. Clearing languages via "" or "und" zeros offset 92 & omits EXTH 524;
-        //    non-empty unknown language preserves existing offset 92.
-        for clear_val in ["", "und"] {
+        // 4. Clearing languages via "", "und", or unrecognized tokens zeros offset 92 & omits EXTH 524;
+        //    mixed lists skip unrecognized entries; recognized languages without a MOBI locale reset offset 92 to 0.
+        for clear_val in ["", "und", "xyz", "xx-garbage"] {
             let cleared_lang = Header::parse(
                 build_header(&[(524, b"fr")], 12)
                     .render(
@@ -1288,17 +1275,29 @@ mod tests {
             assert_eq!(read32(&cleared_lang.raw, 92).unwrap(), 0);
             assert!(cleared_lang.strings(524).is_empty());
         }
-        let unknown_lang = Header::parse(
-            build_header(&[(524, b"fr")], 12)
+        let mixed_lang = Header::parse(
+            build_header(&[(524, b"de")], 7)
                 .render(
-                    &Fields::from([("languages".into(), "xyz".into())]),
+                    &Fields::from([("languages".into(), "xx-garbage, fr".into())]),
                     &defaults,
                 )
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(read32(&unknown_lang.raw, 92).unwrap(), 12);
-        assert_eq!(unknown_lang.strings(524), vec!["xyz"]);
+        assert_eq!(read32(&mixed_lang.raw, 92).unwrap(), 12);
+        assert_eq!(mixed_lang.strings(524), vec!["fr"]);
+
+        let unmapped_mobi_lang = Header::parse(
+            build_header(&[(524, b"fr")], 12)
+                .render(
+                    &Fields::from([("languages".into(), "haw".into())]),
+                    &defaults,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read32(&unmapped_mobi_lang.raw, 92).unwrap(), 0);
+        assert_eq!(unmapped_mobi_lang.strings(524), vec!["haw"]);
 
         // 5. Comments with only user_annotations / annotations_divider clear EXTH 103;
         //    comments preceding markers keep only the pre-marker content.
@@ -1350,7 +1349,7 @@ mod tests {
         .unwrap();
         assert_eq!(via_ids.strings(104), vec!["9780140449136"]);
 
-        // 2. Direct "isbn" field also strips urn:isbn: and hyphens (including fallback on non-checksum ISBN).
+        // 2. Direct "isbn" field also strips urn:isbn: and hyphens; invalid ISBNs are treated as null.
         let via_isbn = Header::parse(
             build_header(&[], 9)
                 .render(
@@ -1362,16 +1361,26 @@ mod tests {
         .unwrap();
         assert_eq!(via_isbn.strings(104), vec!["0306406152"]);
 
-        let via_fallback = Header::parse(
-            build_header(&[], 9)
-                .render(
-                    &Fields::from([("isbn".into(), "urn:isbn:978-0-14-044913-0".into())]),
-                    &defaults,
-                )
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(via_fallback.strings(104), vec!["9780140449130"]);
+        for invalid in ["1234", "urn:isbn:978-0-14-044913-0"] {
+            let via_invalid_isbn = Header::parse(
+                build_header(&[(104, b"9780261102217")], 9)
+                    .render(&Fields::from([("isbn".into(), invalid.into())]), &defaults)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(via_invalid_isbn.strings(104).is_empty());
+
+            let via_invalid_id = Header::parse(
+                build_header(&[(104, b"9780261102217")], 9)
+                    .render(
+                        &Fields::from([("identifiers".into(), format!("isbn:{invalid}"))]),
+                        &defaults,
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(via_invalid_id.strings(104).is_empty());
+        }
 
         // 3. Tags join with "; " into a single EXTH 105 record.
         let tagged = Header::parse(

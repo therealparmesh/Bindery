@@ -3154,7 +3154,7 @@ fn kindle_clears_mobi_asin_on_empty_or_library_clear_and_preserves_otherwise() {
     // Explicit empty mobi-asin alongside isbn via edit_library_metadata(Library) sets isbn and clears mobi-asin.
     edit_library_metadata(
         &mobi,
-        BTreeMap::from([("identifiers".into(), "isbn:9780000000011,mobi-asin:".into())]),
+        BTreeMap::from([("identifiers".into(), "isbn:9780306406157,mobi-asin:".into())]),
         None,
         MetadataTarget::Library,
     )
@@ -3163,7 +3163,7 @@ fn kindle_clears_mobi_asin_on_empty_or_library_clear_and_preserves_otherwise() {
     assert!(!after_explicit.identifiers.contains_key("mobi-asin"));
     assert_eq!(
         after_explicit.identifiers.get("isbn").map(String::as_str),
-        Some("9780000000011")
+        Some("9780306406157")
     );
 
     // Re-seed mobi-asin, then clear all identifiers via edit_library_metadata(Library) with "".
@@ -3587,8 +3587,8 @@ fn epub_xml_id_comment_nodes_and_tab_prefix_and_docx_odt_pdf_rtf_fb2_edge_cases(
     .unwrap();
     assert_eq!(read_metadata(&fb2).unwrap().series, None);
 
-    // 7. Kindle: unknown language preserves offset 92 locale; empty edit is no-op;
-    //    PDB empty edit is no-op.
+    // 7. Kindle: unrecognized language clears EXTH 524 and offset 92 locale to 0 (matching Calibre v9.21.0);
+    //    empty edit is no-op; PDB empty edit is no-op.
     let txt = dir.path().join("src.txt");
     fs::write(&txt, "Body text.").unwrap();
     let mobi = dir.path().join("locale_keep.mobi");
@@ -3601,14 +3601,15 @@ fn epub_xml_id_comment_nodes_and_tab_prefix_and_docx_odt_pdf_rtf_fb2_edge_cases(
     .unwrap();
     edit_metadata(
         &mobi,
-        &BTreeMap::from([("languages".into(), "not_a_real_lang".into())]),
+        &BTreeMap::from([("languages".into(), "xx-garbage".into())]),
         None,
     )
     .unwrap();
     let mobi_raw = fs::read(&mobi).unwrap();
     let rec0_off = u32::from_be_bytes(mobi_raw[78..82].try_into().unwrap()) as usize;
     let loc = u32::from_be_bytes(mobi_raw[rec0_off + 92..rec0_off + 96].try_into().unwrap());
-    assert_eq!(loc, 12, "French locale 12 must not be clobbered to 0");
+    assert_eq!(loc, 0, "unrecognized language must clear MOBI locale to 0");
+    assert!(read_metadata(&mobi).unwrap().languages.is_empty());
     edit_metadata(&mobi, &BTreeMap::new(), None).unwrap();
     assert_eq!(fs::read(&mobi).unwrap(), mobi_raw);
 

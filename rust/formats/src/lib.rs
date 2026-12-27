@@ -2209,13 +2209,26 @@ pub fn edit_library_metadata(
         });
         if for_device {
             retain_non_empty_for_device(&mut fields);
+            if fields.get("comments").is_some_and(|c| {
+                kindle_metadata::strip_calibre_annotations(c)
+                    .trim()
+                    .is_empty()
+            }) {
+                fields.remove("comments");
+            }
+            if fields
+                .get("languages")
+                .is_some_and(|l| kindle_metadata::primary_language(l).is_none())
+            {
+                fields.remove("languages");
+            }
         }
         if let Some(ids) = fields.get("identifiers").cloned() {
             let pairs = edit::split_identifier_pairs(&ids)?;
             let filtered: Vec<String> = pairs
                 .iter()
                 .filter(|(key, val)| {
-                    (!val.is_empty() && key == "isbn")
+                    (key == "isbn" && metadata::normalize_isbn_value(val).is_some())
                         || (!for_device && matches!(key.as_str(), "mobi-asin" | "asin" | "amazon"))
                 })
                 .map(|(key, val)| format!("{key}:{val}"))
@@ -2544,6 +2557,160 @@ mod tests {
         .unwrap();
         let cleared = read_metadata(&mobi).unwrap();
         assert!(cleared.identifiers.is_empty());
+    }
+
+    #[test]
+    fn edit_library_metadata_kindle_null_edge_cases_match_calibre() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, "Hello world.\n").unwrap();
+
+        for ext in ["mobi", "azw3"] {
+            let book = dir.path().join(format!("book.{ext}"));
+            convert(&src, &book).unwrap();
+
+            let seed = || {
+                edit_library_metadata(
+                    &book,
+                    BTreeMap::from([
+                        ("title".into(), "Old title".into()),
+                        ("comments".into(), "Old comments".into()),
+                        ("languages".into(), "fr".into()),
+                        (
+                            "identifiers".into(),
+                            "isbn:9780261102217,mobi-asin:B00KEEP123".into(),
+                        ),
+                    ]),
+                    None,
+                    MetadataTarget::Library,
+                )
+                .unwrap();
+            };
+
+            // 1. Annotation-only comments preserve EXTH 103 on Device and clear it on Library.
+            for ann_only in [
+                r#"<div class="user_annotations">Note</div>"#,
+                r#"  <hr class="annotations_divider" /><div class="user_annotations">Note</div>"#,
+            ] {
+                seed();
+                edit_library_metadata(
+                    &book,
+                    BTreeMap::from([
+                        ("title".into(), "New title".into()),
+                        ("comments".into(), ann_only.into()),
+                    ]),
+                    None,
+                    MetadataTarget::Device,
+                )
+                .unwrap();
+                assert_eq!(
+                    read_metadata(&book).unwrap().comments.as_deref(),
+                    Some("Old comments"),
+                    "{ext}: annotation-only comments must preserve EXTH 103 on Device"
+                );
+
+                edit_library_metadata(
+                    &book,
+                    BTreeMap::from([
+                        ("title".into(), "New title".into()),
+                        ("comments".into(), ann_only.into()),
+                    ]),
+                    None,
+                    MetadataTarget::Library,
+                )
+                .unwrap();
+                assert_eq!(
+                    read_metadata(&book).unwrap().comments,
+                    None,
+                    "{ext}: annotation-only comments must clear EXTH 103 on Library"
+                );
+            }
+
+            // 2. Unrecognized language preserves fra on Device, clears to [] on Library;
+            //    "xx-garbage, fr" picks fr; "haw" writes haw and resets header locale offset 92 to 0.
+            seed();
+            edit_library_metadata(
+                &book,
+                BTreeMap::from([("languages".into(), "xx-garbage".into())]),
+                None,
+                MetadataTarget::Device,
+            )
+            .unwrap();
+            assert_eq!(read_metadata(&book).unwrap().languages, vec!["fra"]);
+
+            edit_library_metadata(
+                &book,
+                BTreeMap::from([("languages".into(), "xx-garbage".into())]),
+                None,
+                MetadataTarget::Library,
+            )
+            .unwrap();
+            assert!(read_metadata(&book).unwrap().languages.is_empty());
+
+            edit_library_metadata(
+                &book,
+                BTreeMap::from([("languages".into(), "xx-garbage, fr".into())]),
+                None,
+                MetadataTarget::Library,
+            )
+            .unwrap();
+            assert_eq!(read_metadata(&book).unwrap().languages, vec!["fra"]);
+
+            edit_library_metadata(
+                &book,
+                BTreeMap::from([("languages".into(), "haw".into())]),
+                None,
+                MetadataTarget::Library,
+            )
+            .unwrap();
+            assert_eq!(read_metadata(&book).unwrap().languages, vec!["haw"]);
+            let raw = fs::read(&book).unwrap();
+            let rec0_off = crate::be_u32(&raw, 78).unwrap() as usize;
+            assert_eq!(
+                crate::be_u32(&raw, rec0_off + 92),
+                Some(0),
+                "{ext}: MOBI header locale offset 92 must reset to 0 for haw"
+            );
+
+            // 3. Invalid ISBN preserves valid EXTH 104 on Device and clears EXTH 104 on Library
+            //    while keeping mobi-asin.
+            seed();
+            edit_library_metadata(
+                &book,
+                BTreeMap::from([("identifiers".into(), "isbn:1234".into())]),
+                None,
+                MetadataTarget::Device,
+            )
+            .unwrap();
+            let dev_meta = read_metadata(&book).unwrap();
+            assert_eq!(
+                dev_meta.identifiers.get("isbn").map(String::as_str),
+                Some("9780261102217"),
+                "{ext}: invalid ISBN must preserve valid EXTH 104 on Device"
+            );
+            assert_eq!(
+                dev_meta.identifiers.get("mobi-asin").map(String::as_str),
+                Some("B00KEEP123")
+            );
+
+            edit_library_metadata(
+                &book,
+                BTreeMap::from([("identifiers".into(), "isbn:1234".into())]),
+                None,
+                MetadataTarget::Library,
+            )
+            .unwrap();
+            let lib_meta = read_metadata(&book).unwrap();
+            assert_eq!(
+                lib_meta.identifiers.get("isbn"),
+                None,
+                "{ext}: invalid ISBN must clear EXTH 104 on Library"
+            );
+            assert_eq!(
+                lib_meta.identifiers.get("mobi-asin").map(String::as_str),
+                Some("B00KEEP123")
+            );
+        }
     }
 
     #[test]
