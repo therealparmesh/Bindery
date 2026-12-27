@@ -69,6 +69,32 @@ pub(crate) fn text_excluding_class(e: ElementRef<'_>, excluded_class: &str) -> S
     parts.join(" ")
 }
 
+fn is_non_content_tag(name: &str) -> bool {
+    name.eq_ignore_ascii_case("noscript")
+        || name.eq_ignore_ascii_case("script")
+        || name.eq_ignore_ascii_case("style")
+}
+
+fn collect_visible_text<'a>(node: ElementRef<'a>, out: &mut Vec<&'a str>) {
+    for child in node.children() {
+        match child.value() {
+            scraper::Node::Text(t) => out.extend(t.split_whitespace()),
+            scraper::Node::Element(el_data) if !is_non_content_tag(el_data.name()) => {
+                if let Some(el) = ElementRef::wrap(child) {
+                    collect_visible_text(el, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn visible_text(e: ElementRef<'_>) -> String {
+    let mut parts = Vec::new();
+    collect_visible_text(e, &mut parts);
+    parts.join(" ")
+}
+
 fn element_text(e: ElementRef<'_>) -> String {
     if e.value().name().eq_ignore_ascii_case("noscript")
         && e.children().all(|c| !c.value().is_element())
@@ -76,11 +102,11 @@ fn element_text(e: ElementRef<'_>) -> String {
         let raw = text(e);
         if raw.contains('<') || raw.contains('&') {
             let frag = Html::parse_fragment(&raw);
-            return text(frag.root_element());
+            return visible_text(frag.root_element());
         }
         return raw;
     }
-    text(e)
+    visible_text(e)
 }
 
 pub(crate) fn first(e: ElementRef<'_>, css: &str) -> String {

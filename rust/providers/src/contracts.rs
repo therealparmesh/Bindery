@@ -2160,3 +2160,31 @@ fn amazon_details_parses_feature_bullets_and_decodes_tagless_noscript_entities()
     assert_eq!(m.identifiers["isbn"], "9780743273565");
     assert_eq!(m.values["comments"], "Tom & Jerry\u{2019}s tale.");
 }
+
+#[test]
+fn amazon_comments_skip_descendant_noscript_and_script_and_fall_back_to_product_description() {
+    // 1. Empty markup inside <noscript> must not leak raw tags or block #productDescription fallback.
+    let fallback_html = br#"<html><head><link rel="canonical" href="https://www.amazon.com/dp/B0NOSCR001" /></head><body>
+        <span id="productTitle">Harbor Mystery</span>
+        <div id="bookDescription_feature_div"><noscript><div></div></noscript></div>
+        <div id="productDescription">A thrilling harbor mystery.</div>
+    </body></html>"#;
+    let r = run(vec![ok(fallback_html)]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[("asin", "B0NOSCR001")]), false)
+        .unwrap();
+    assert_eq!(m.values["comments"], "A thrilling harbor mystery.");
+
+    // 2. Descendant <noscript>, <script>, and <style> subtrees inside .a-expander-content are skipped.
+    let inline_html = br#"<html><head><link rel="canonical" href="https://www.amazon.com/dp/B0NOSCR002" /></head><body>
+        <span id="productTitle">Harbor Mystery</span>
+        <div id="bookDescription_feature_div"><div class="a-expander-content">Real blurb.<noscript><img src="x"/></noscript><script>bad()</script><style>.x{display:none}</style></div></div>
+    </body></html>"#;
+    let r = run(vec![ok(inline_html)]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[("asin", "B0NOSCR002")]), false)
+        .unwrap();
+    assert_eq!(m.values["comments"], "Real blurb.");
+}
