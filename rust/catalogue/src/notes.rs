@@ -229,13 +229,18 @@ fn extract_calres_hashes(html: &str) -> BTreeSet<String> {
     hashes
 }
 
-fn reconcile_note_resources(db: &Connection, note_id: i64, html: &str) -> Result<()> {
-    let referenced = extract_calres_hashes(html);
-    let existing: Vec<String> = db
-        .prepare("SELECT resource FROM notes_db.notes_resources_link WHERE note = ?1")?
-        .query_map([note_id], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for resource in existing {
+fn reconcile_note_resources(
+    db: &Connection,
+    note_id: i64,
+    old_html: Option<&str>,
+    new_html: &str,
+) -> Result<()> {
+    let old_referenced = old_html.map(extract_calres_hashes).unwrap_or_default();
+    let referenced = extract_calres_hashes(new_html);
+    // Only unlink resources that were referenced inline in `old_html` via `calres://`
+    // and removed in `new_html`; preserve external attachments Calibre linked directly
+    // via `set_notes_for(..., resource_hashes=...)` that do not appear in the HTML.
+    for resource in old_referenced {
         if !referenced.contains(&resource) {
             db.execute(
                 "DELETE FROM notes_db.notes_resources_link WHERE note = ?1 AND resource = ?2",
@@ -616,6 +621,13 @@ pub fn set(
         _ => format!("{name}\n{}", html_to_plain_text(trimmed_html)),
     };
     ensure_writable_fts(&tx)?;
+    let old_doc: Option<String> = tx
+        .query_row(
+            "SELECT doc FROM notes_db.notes WHERE colname = ?1 AND item = ?2",
+            params![&cat.colname, item_id],
+            |r| r.get(0),
+        )
+        .optional()?;
     tx.execute(
         "INSERT INTO notes_db.notes(item, colname, doc, searchable_text)
          VALUES (?1, ?2, ?3, ?4)
@@ -629,7 +641,7 @@ pub fn set(
         params![&cat.colname, item_id],
         |r| r.get(0),
     )?;
-    reconcile_note_resources(&tx, note_id, trimmed_html)?;
+    reconcile_note_resources(&tx, note_id, old_doc.as_deref(), trimmed_html)?;
     let mut backups = Backups::default();
     backups.stage(&tx, root, &cat.colname, item_id, &name)?;
     tx.commit()?;
