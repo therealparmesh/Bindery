@@ -709,10 +709,11 @@ fn read_header_metadata(db: &mut Database, header: &Header) -> Result<BookMetada
                 .into_owned()
         });
     let mut identifiers = BTreeMap::new();
-    if let Some(s) = first(104).filter(|s| !s.trim().is_empty()) {
-        let trimmed = s.trim();
-        let val =
-            crate::metadata::normalize_isbn_value(trimmed).unwrap_or_else(|| trimmed.to_owned());
+    if let Some(val) = header
+        .strings(104)
+        .into_iter()
+        .find_map(|s| crate::metadata::normalize_isbn_value(&s))
+    {
         identifiers.insert("isbn".into(), val);
     }
     if let Some(s) = header
@@ -736,12 +737,14 @@ fn read_header_metadata(db: &mut Database, header: &Header) -> Result<BookMetada
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
-    let mut languages: Vec<_> = header
-        .strings(524)
-        .into_iter()
-        .map(|s| crate::metadata::language(&s))
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("und"))
-        .collect();
+    let mut languages = Vec::new();
+    for s in header.strings(524) {
+        if let Some(code) = crate::languages::canonical(&s).filter(|&c| c != "und")
+            && !languages.iter().any(|existing| existing == code)
+        {
+            languages.push(code.to_owned());
+        }
+    }
     if languages.is_empty() && header.start >= 96 {
         let code = read32(&header.raw, 92)?;
         if code != 0 {
@@ -1662,5 +1665,89 @@ mod tests {
             meta.identifiers.get("mobi-asin").map(String::as_str),
             Some("B00FALLBACK")
         );
+    }
+
+    #[test]
+    fn mobi_read_ignores_invalid_exth_104_and_picks_subsequent_valid_isbn() {
+        let dir = tempfile::tempdir().unwrap();
+        let eof = [0xe9, 0x8e, 0x0d, 0x0a];
+
+        for (name, entries) in [
+            ("short", &[(104u32, b"1234".as_slice())][..]),
+            ("bad_checksum", &[(104u32, b"9780140449130".as_slice())][..]),
+        ] {
+            let path = dir.path().join(format!("invalid_isbn_{name}.mobi"));
+            let rec0 = build_header(entries, 9).raw;
+            std::fs::write(&path, build_bookmobi_pdb(b"Book", &[&rec0, b"body", &eof])).unwrap();
+            let meta = read(&path).unwrap();
+            assert!(
+                !meta.identifiers.contains_key("isbn"),
+                "invalid EXTH 104 ({name}) must be omitted on read: {:?}",
+                meta.identifiers
+            );
+        }
+
+        let path = dir.path().join("invalid_then_valid_isbn.mobi");
+        let rec0 = build_header(
+            &[
+                (104, b"1234"),
+                (104, b"9780140449130"),
+                (104, b"urn:isbn:978-0-14-044913-6"),
+            ],
+            9,
+        )
+        .raw;
+        std::fs::write(&path, build_bookmobi_pdb(b"Book", &[&rec0, b"body", &eof])).unwrap();
+        let meta = read(&path).unwrap();
+        assert_eq!(
+            meta.identifiers.get("isbn").map(String::as_str),
+            Some("9780140449136")
+        );
+    }
+
+    #[test]
+    fn mobi_read_ignores_unrecognized_exth_524_and_falls_back_to_header_locale() {
+        let dir = tempfile::tempdir().unwrap();
+        let eof = [0xe9, 0x8e, 0x0d, 0x0a];
+
+        // Unrecognized EXTH 524 with offset 92 = 12 (French) falls back to ["fra"].
+        let path_fallback = dir.path().join("garbage_524_locale12.mobi");
+        let rec0 = build_header(&[(524, b"xx-garbage")], 12).raw;
+        std::fs::write(
+            &path_fallback,
+            build_bookmobi_pdb(b"Book", &[&rec0, b"body", &eof]),
+        )
+        .unwrap();
+        assert_eq!(read(&path_fallback).unwrap().languages, vec!["fra"]);
+
+        // Unrecognized EXTH 524 with offset 92 = 0 returns [].
+        let path_empty = dir.path().join("garbage_524_locale0.mobi");
+        let rec0 = build_header(&[(524, b"xx-garbage")], 0).raw;
+        std::fs::write(
+            &path_empty,
+            build_bookmobi_pdb(b"Book", &[&rec0, b"body", &eof]),
+        )
+        .unwrap();
+        assert!(read(&path_empty).unwrap().languages.is_empty());
+
+        // Valid EXTH 524 entries are canonicalized, deduplicated, and ignore garbage/und entries.
+        let path_dedup = dir.path().join("dedup_524.mobi");
+        let rec0 = build_header(
+            &[
+                (524, b"xx-garbage"),
+                (524, b"und"),
+                (524, b"fr"),
+                (524, b"fra"),
+                (524, b"en-US"),
+            ],
+            7,
+        )
+        .raw;
+        std::fs::write(
+            &path_dedup,
+            build_bookmobi_pdb(b"Book", &[&rec0, b"body", &eof]),
+        )
+        .unwrap();
+        assert_eq!(read(&path_dedup).unwrap().languages, vec!["fra", "eng"]);
     }
 }
