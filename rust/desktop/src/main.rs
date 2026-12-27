@@ -548,6 +548,7 @@ pub(crate) enum CalibreUrlAction {
     ShowBook {
         library: Option<String>,
         book_ids: Vec<i64>,
+        virtual_library: Option<String>,
     },
     BookDetails {
         library: Option<String>,
@@ -693,14 +694,83 @@ fn hex_decode_utf8(hex: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn decode_calibre_segment(raw: &str) -> String {
-    let decoded = percent_decode(raw, false);
-    if let Some(hex) = decoded.strip_prefix("_hex_")
+fn decode_calibre_hex_prefixed(raw: &str) -> Option<String> {
+    if let Some(hex) = raw.strip_prefix("_hex_-")
         && let Some(val) = hex_decode_utf8(hex)
     {
-        return val;
+        return Some(val);
     }
-    decoded
+    if let Some(hex) = raw.strip_prefix("_hex_")
+        && let Some(val) = hex_decode_utf8(hex)
+    {
+        return Some(val);
+    }
+    None
+}
+
+fn decode_calibre_segment(raw: &str) -> String {
+    let decoded = percent_decode(raw, false);
+    decode_calibre_hex_prefixed(&decoded).unwrap_or(decoded)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ResolvedVirtualLibrary {
+    Clear,
+    Preserve,
+    Select(String),
+}
+
+fn parse_virtual_library_param(
+    params: &[(String, String)],
+    action: &str,
+) -> std::result::Result<Option<String>, String> {
+    let mut encoded: Option<String> = None;
+    let mut plain: Option<String> = None;
+    for (k, v) in params {
+        match k.to_ascii_lowercase().as_str() {
+            "encoded_virtual_library" | "evl" => {
+                if v.is_empty() {
+                    encoded = Some(String::new());
+                } else if let Some(decoded) = hex_decode_utf8(v) {
+                    encoded = Some(decoded);
+                } else {
+                    return Err(format!(
+                        "Invalid hex-encoded virtual library in calibre://{action} URL."
+                    ));
+                }
+            }
+            "virtual_library" | "vl" if plain.is_none() => {
+                plain = Some(v.clone());
+            }
+            _ => {}
+        }
+    }
+    Ok(encoded.or(plain))
+}
+
+fn resolve_calibre_virtual_library(
+    lib: &Library,
+    requested: Option<&str>,
+    preserve_when_absent: bool,
+) -> std::result::Result<ResolvedVirtualLibrary, String> {
+    match requested.map(str::trim) {
+        None => Ok(if preserve_when_absent {
+            ResolvedVirtualLibrary::Preserve
+        } else {
+            ResolvedVirtualLibrary::Clear
+        }),
+        Some("") | Some("-") => Ok(ResolvedVirtualLibrary::Clear),
+        Some("_") => Ok(ResolvedVirtualLibrary::Preserve),
+        Some(vl) => {
+            let lower = vl.to_lowercase();
+            lib.virtual_libraries
+                .keys()
+                .find(|k| k.to_lowercase() == lower)
+                .cloned()
+                .map(ResolvedVirtualLibrary::Select)
+                .ok_or_else(|| format!("Virtual library “{vl}” was not found in this library."))
+        }
+    }
 }
 
 fn normalize_calibre_lib_id(raw: &str) -> Option<String> {
@@ -789,15 +859,7 @@ pub(crate) fn parse_calibre_url(raw: &str) -> std::result::Result<CalibreUrlActi
                 params
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case("path"))
-                    .map(|(_, v)| {
-                        if let Some(hex) = v.strip_prefix("_hex_")
-                            && let Some(decoded) = hex_decode_utf8(hex)
-                        {
-                            decoded
-                        } else {
-                            v.clone()
-                        }
-                    })
+                    .map(|(_, v)| decode_calibre_hex_prefixed(v).unwrap_or_else(|| v.clone()))
                     .unwrap_or_default()
             };
             let cleaned = raw_path.trim();
@@ -824,7 +886,12 @@ pub(crate) fn parse_calibre_url(raw: &str) -> std::result::Result<CalibreUrlActi
                 (normalize_calibre_lib_id(segments[0]), &segments[1..])
             };
             let book_ids = parse_book_id_list(id_segments)?;
-            Ok(CalibreUrlAction::ShowBook { library, book_ids })
+            let virtual_library = parse_virtual_library_param(&params, "show-book")?;
+            Ok(CalibreUrlAction::ShowBook {
+                library,
+                book_ids,
+                virtual_library,
+            })
         }
         "book-details" => {
             let segments: Vec<&str> = rest_raw.split('/').filter(|s| !s.is_empty()).collect();
@@ -900,7 +967,10 @@ pub(crate) fn parse_calibre_url(raw: &str) -> std::result::Result<CalibreUrlActi
                 }
                 CalibreNoteItem::Value(value)
             } else if let Some(rest) = decoded_item.strip_prefix("val_") {
-                let value = if let Some(hex) = rest.strip_prefix("_hex_") {
+                let value = if let Some(hex) = rest
+                    .strip_prefix("_hex_-")
+                    .or_else(|| rest.strip_prefix("_hex_"))
+                {
                     hex_decode_utf8(hex).ok_or_else(|| {
                         "Invalid hex-encoded item in calibre://show-note URL.".to_string()
                     })?
@@ -939,7 +1009,6 @@ pub(crate) fn parse_calibre_url(raw: &str) -> std::result::Result<CalibreUrlActi
                 .first()
                 .and_then(|seg| normalize_calibre_lib_id(seg));
             let mut query = None;
-            let mut virtual_library = None;
             for (k, v) in &params {
                 match k.to_ascii_lowercase().as_str() {
                     "eq" => {
@@ -954,24 +1023,10 @@ pub(crate) fn parse_calibre_url(raw: &str) -> std::result::Result<CalibreUrlActi
                     "q" if query.is_none() => {
                         query = Some(v.clone());
                     }
-                    "evl" => {
-                        if v.is_empty() {
-                            virtual_library = Some(String::new());
-                        } else if let Some(decoded) = hex_decode_utf8(v) {
-                            virtual_library = Some(decoded);
-                        } else {
-                            return Err(
-                                "Invalid hex-encoded virtual library in calibre://search URL."
-                                    .into(),
-                            );
-                        }
-                    }
-                    "vl" if virtual_library.is_none() => {
-                        virtual_library = Some(v.clone());
-                    }
                     _ => {}
                 }
             }
+            let virtual_library = parse_virtual_library_param(&params, "search")?;
             let query = query.unwrap_or_else(|| {
                 if segments.len() > 1 {
                     segments[1..]
@@ -1302,6 +1357,7 @@ impl State {
             CalibreUrlAction::ShowBook {
                 library: _,
                 book_ids,
+                virtual_library,
             } => {
                 let Some(lib) = &self.library else {
                     self.set_error("Open a library before opening a calibre:// book link.");
@@ -1319,11 +1375,51 @@ impl State {
                     ));
                     return;
                 }
-                self.reveal_library_book(valid_ids[0]);
+                let resolved_vl =
+                    match resolve_calibre_virtual_library(lib, virtual_library.as_deref(), true) {
+                        Ok(vl) => vl,
+                        Err(err) => {
+                            self.set_error(err);
+                            return;
+                        }
+                    };
+                let all_visible = |state: &Self, ids: &[i64]| -> bool {
+                    let Some(lib) = &state.library else {
+                        return false;
+                    };
+                    ids.iter()
+                        .all(|id| state.matches.iter().any(|&i| lib.books[i].id == *id))
+                };
+                self.leave_transient_screens();
+                self.close_devices();
+                self.close_tools();
+                self.bulk_panel = None;
+                match resolved_vl {
+                    ResolvedVirtualLibrary::Clear => self.active_virtual_library = None,
+                    ResolvedVirtualLibrary::Preserve => {}
+                    ResolvedVirtualLibrary::Select(name) => {
+                        self.active_virtual_library = Some(name);
+                    }
+                }
+                self.select(Some(valid_ids[0]));
+                self.filter();
+                if !all_visible(self, &valid_ids) {
+                    self.query = TextEdit::new("");
+                    self.tag_filters.clear();
+                    self.on_device_only = false;
+                    self.select(Some(valid_ids[0]));
+                    self.filter();
+                }
+                if !all_visible(self, &valid_ids) && self.active_virtual_library.is_some() {
+                    self.active_virtual_library = None;
+                    self.select(Some(valid_ids[0]));
+                    self.filter();
+                }
                 if valid_ids.len() > 1 {
                     self.set_selected_books(valid_ids.iter().copied());
                     self.last_checked = valid_ids.last().copied();
                 }
+                self.clear_message();
             }
             CalibreUrlAction::BookDetails {
                 library: _,
@@ -1456,30 +1552,26 @@ impl State {
                     self.set_error("Open a library before running a calibre:// search link.");
                     return;
                 };
-                let resolved_vl = match virtual_library.as_deref().map(str::trim) {
-                    None | Some("") => None,
-                    Some(vl) => {
-                        let lower = vl.to_lowercase();
-                        let Some(found) = lib
-                            .virtual_libraries
-                            .keys()
-                            .find(|k| k.to_lowercase() == lower)
-                            .cloned()
-                        else {
-                            self.set_error(format!(
-                                "Virtual library “{vl}” was not found in this library."
-                            ));
+                let resolved_vl =
+                    match resolve_calibre_virtual_library(lib, virtual_library.as_deref(), false) {
+                        Ok(vl) => vl,
+                        Err(err) => {
+                            self.set_error(err);
                             return;
-                        };
-                        Some(found)
-                    }
-                };
+                        }
+                    };
                 self.leave_transient_screens();
                 self.close_devices();
                 self.close_tools();
                 self.tag_filters.clear();
                 self.on_device_only = false;
-                self.active_virtual_library = resolved_vl;
+                match resolved_vl {
+                    ResolvedVirtualLibrary::Clear => self.active_virtual_library = None,
+                    ResolvedVirtualLibrary::Preserve => {}
+                    ResolvedVirtualLibrary::Select(name) => {
+                        self.active_virtual_library = Some(name);
+                    }
+                }
                 self.query = TextEdit::new(query);
                 self.filter();
                 self.clear_message();
@@ -2307,8 +2399,11 @@ impl State {
                 self.duplicate_review = (!batch.pending.is_empty()).then_some(batch);
             }
             Update::Catalogue(lib, message, level) => {
+                let ran_calibre_action = self.pending_calibre_action.is_some();
                 self.set_library(lib);
-                if !(message.is_empty() && self.busy) {
+                let calibre_action_owns_status = ran_calibre_action
+                    && (message.is_empty() || !self.message.is_empty() || self.busy);
+                if !(message.is_empty() && self.busy) && !calibre_action_owns_status {
                     self.set_status(message, level);
                 }
             }

@@ -8870,6 +8870,7 @@ fn calibre_921_url_scheme_parsing_cli_and_dispatch() {
         CalibreUrlAction::ShowBook {
             library: None,
             book_ids: vec![42],
+            virtual_library: None,
         }
     );
     assert_eq!(
@@ -8877,6 +8878,7 @@ fn calibre_921_url_scheme_parsing_cli_and_dispatch() {
         CalibreUrlAction::ShowBook {
             library: Some("My Lib".into()),
             book_ids: vec![42, 43],
+            virtual_library: None,
         }
     );
     assert_eq!(
@@ -8884,6 +8886,7 @@ fn calibre_921_url_scheme_parsing_cli_and_dispatch() {
         CalibreUrlAction::ShowBook {
             library: None,
             book_ids: vec![7],
+            virtual_library: None,
         }
     );
     assert_eq!(
@@ -11843,4 +11846,283 @@ fn tag_browser_custom_rating_omits_manage_link() {
         rt.resolve_popup(None).unwrap();
         rt.frame(0.5);
     }
+}
+
+#[test]
+fn pass4_calibre_url_hex_ids_virtual_library_sentinels_and_cross_library_errors() {
+    use crate::{CalibreNoteItem, CalibreUrlAction, Update, parse_calibre_url};
+
+    // 1. Calibre v9.21.0 `_hex_-<hex>` library IDs and paths decode across all URL actions.
+    // "My Lib" -> 4d79204c6962, "/tmp/Lib" -> 2f746d702f4c6962, "Sci-Fi" -> 5363692d4669.
+    assert_eq!(
+        parse_calibre_url("calibre://switch-library/_hex_-4d79204c6962").unwrap(),
+        CalibreUrlAction::SwitchLibrary {
+            library: "My Lib".into(),
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://switch-library-by-path/_hex_-2f746d702f4c6962").unwrap(),
+        CalibreUrlAction::SwitchLibraryByPath {
+            path: PathBuf::from("/tmp/Lib"),
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://switch-library-by-path/?path=_hex_-2f746d702f4c6962").unwrap(),
+        CalibreUrlAction::SwitchLibraryByPath {
+            path: PathBuf::from("/tmp/Lib"),
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://book-details/_hex_-4d79204c6962/15").unwrap(),
+        CalibreUrlAction::BookDetails {
+            library: Some("My Lib".into()),
+            book_id: 15,
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://view-book/_hex_-4d79204c6962/15/EPUB").unwrap(),
+        CalibreUrlAction::ViewBook {
+            library: Some("My Lib".into()),
+            book_id: 15,
+            format: Some("EPUB".into()),
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://show-note/_hex_-4d79204c6962/tags/val_SciFi").unwrap(),
+        CalibreUrlAction::ShowNote {
+            library: Some("My Lib".into()),
+            category: "tags".into(),
+            item: CalibreNoteItem::Value("SciFi".into()),
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://show-book/_hex_-4d79204c6962/42?virtual_library=Sci-Fi")
+            .unwrap(),
+        CalibreUrlAction::ShowBook {
+            library: Some("My Lib".into()),
+            book_ids: vec![42],
+            virtual_library: Some("Sci-Fi".into()),
+        }
+    );
+    assert_eq!(
+        parse_calibre_url(
+            "calibre://show-book/_/42?encoded_virtual_library=5363692d4669&virtual_library=Other"
+        )
+        .unwrap(),
+        CalibreUrlAction::ShowBook {
+            library: None,
+            book_ids: vec![42],
+            virtual_library: Some("Sci-Fi".into()),
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://search/_hex_-4d79204c6962?q=dune&virtual_library=_").unwrap(),
+        CalibreUrlAction::Search {
+            library: Some("My Lib".into()),
+            query: "dune".into(),
+            virtual_library: Some("_".into()),
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://search/_?q=dune&encoded_virtual_library=5363692d4669")
+            .unwrap(),
+        CalibreUrlAction::Search {
+            library: None,
+            query: "dune".into(),
+            virtual_library: Some("Sci-Fi".into()),
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://search/_?q=dune&virtual_library=-").unwrap(),
+        CalibreUrlAction::Search {
+            library: None,
+            query: "dune".into(),
+            virtual_library: Some("-".into()),
+        }
+    );
+    assert!(parse_calibre_url("calibre://show-book/_/42?encoded_virtual_library=zz").is_err());
+    assert!(parse_calibre_url("calibre://search/_?encoded_virtual_library=zz").is_err());
+
+    // 2. End-to-end `search` & `show-book` virtual_library / encoded_virtual_library / `_` / `-`.
+    let work = tempfile::tempdir().unwrap();
+    let lib_a = work.path().join("LibA");
+    let lib_b = work.path().join("LibB");
+    bindery_catalogue::create(&lib_a).unwrap();
+    bindery_catalogue::create(&lib_b).unwrap();
+
+    let add = |root: &std::path::Path, file: &str, title: &str, tags: &str| {
+        let p = work.path().join(file);
+        fs::write(&p, title).unwrap();
+        bindery_catalogue::add(
+            root,
+            &p,
+            &bindery_catalogue::Import {
+                title: title.into(),
+                authors: vec!["Author".into()],
+                fields: [("tags".into(), tags.into())].into_iter().collect(),
+                cover: None,
+            },
+        )
+        .unwrap()
+    };
+    let id_scifi = add(&lib_a, "dune.txt", "Dune", "SciFi");
+    let id_classic = add(&lib_a, "pride.txt", "Pride", "Classic");
+    let _id_b = add(&lib_b, "odyssey.txt", "Odyssey", "Epic");
+    bindery_catalogue::saved::update_virtual_library(&lib_a, "Sci-Fi", Some("tags:=SciFi"))
+        .unwrap();
+    bindery_catalogue::saved::update_virtual_library(&lib_a, "Classic", Some("tags:=Classic"))
+        .unwrap();
+
+    let lib_a_canon = lib_a.canonicalize().unwrap();
+    let lib_b_canon = lib_b.canonicalize().unwrap();
+
+    let mut state = State::default();
+    state.set_library(Library::open(&lib_b_canon).unwrap());
+    state.set_library(Library::open(&lib_a_canon).unwrap());
+
+    // `search` with `virtual_library=...` and `encoded_virtual_library=...`
+    state.handle_calibre_url("calibre://search/_?q=&virtual_library=Sci-Fi");
+    assert_eq!(state.active_virtual_library.as_deref(), Some("Sci-Fi"));
+    assert_eq!(state.matches.len(), 1);
+    assert_eq!(
+        state.library.as_ref().unwrap().books[state.matches[0]].id,
+        id_scifi
+    );
+
+    // "Classic" -> 436c6173736963
+    state.handle_calibre_url("calibre://search/_?q=&encoded_virtual_library=436c6173736963");
+    assert_eq!(state.active_virtual_library.as_deref(), Some("Classic"));
+    assert_eq!(state.matches.len(), 1);
+    assert_eq!(
+        state.library.as_ref().unwrap().books[state.matches[0]].id,
+        id_classic
+    );
+
+    // `search` with `virtual_library=_` preserves currently active VL without looking up "_".
+    state.handle_calibre_url("calibre://search/_?q=Pride&virtual_library=_");
+    assert_eq!(state.active_virtual_library.as_deref(), Some("Classic"));
+    assert_eq!(state.message_level, crate::theme::StatusLevel::Info);
+    assert!(state.message.is_empty());
+    assert_eq!(state.matches.len(), 1);
+
+    // `search` with `virtual_library=-` clears currently active VL.
+    state.handle_calibre_url("calibre://search/_?q=Dune&virtual_library=-");
+    assert_eq!(state.active_virtual_library, None);
+    assert_eq!(state.matches.len(), 1);
+    assert_eq!(
+        state.library.as_ref().unwrap().books[state.matches[0]].id,
+        id_scifi
+    );
+
+    // `show-book` with `virtual_library=...` activates the VL and selects the book.
+    state.handle_calibre_url(&format!(
+        "calibre://show-book/_/{id_scifi}?virtual_library=Sci-Fi"
+    ));
+    assert_eq!(state.active_virtual_library.as_deref(), Some("Sci-Fi"));
+    assert_eq!(state.selected, Some(id_scifi));
+
+    // `show-book` with `encoded_virtual_library=...` ("Classic" -> 436c6173736963).
+    state.handle_calibre_url(&format!(
+        "calibre://show-book/_/{id_classic}?encoded_virtual_library=436c6173736963"
+    ));
+    assert_eq!(state.active_virtual_library.as_deref(), Some("Classic"));
+    assert_eq!(state.selected, Some(id_classic));
+
+    // `show-book` with `virtual_library=_` preserves the active VL when the book matches.
+    state.handle_calibre_url(&format!(
+        "calibre://show-book/_/{id_classic}?virtual_library=_"
+    ));
+    assert_eq!(state.active_virtual_library.as_deref(), Some("Classic"));
+    assert_eq!(state.selected, Some(id_classic));
+    assert!(state.message.is_empty());
+
+    // `show-book` with `virtual_library=-` clears the active VL.
+    state.handle_calibre_url(&format!(
+        "calibre://show-book/_/{id_classic}?virtual_library=-"
+    ));
+    assert_eq!(state.active_virtual_library, None);
+    assert_eq!(state.selected, Some(id_classic));
+
+    // `show-book` with a VL that excludes the target book clears the VL so the book is revealed.
+    state.handle_calibre_url(&format!(
+        "calibre://show-book/_/{id_scifi}?virtual_library=Classic"
+    ));
+    assert_eq!(state.active_virtual_library, None);
+    assert_eq!(state.selected, Some(id_scifi));
+
+    // `show-book` with an unknown VL reports an error without mutating active VL or selection.
+    state.handle_calibre_url("calibre://search/_?q=&virtual_library=Sci-Fi");
+    state.handle_calibre_url(&format!(
+        "calibre://show-book/_/{id_classic}?virtual_library=NoSuchVL"
+    ));
+    assert_eq!(state.message_level, crate::theme::StatusLevel::Error);
+    assert!(state.message.contains("NoSuchVL"));
+    assert_eq!(state.active_virtual_library.as_deref(), Some("Sci-Fi"));
+    assert_eq!(state.selected, Some(id_scifi));
+
+    // 3. Cross-library `calibre://` URL errors are preserved when `Update::Catalogue` arrives,
+    //    and `_hex_-<hex>` library IDs resolve cross-library targets ("LibB" -> 4c696242).
+    state.clear_message();
+    state.handle_calibre_url("calibre://show-book/_hex_-4c696242/999999");
+    assert!(state.busy);
+    state.busy = false;
+    state.job.cancel();
+    state.apply_update(
+        Ok(Update::Catalogue(
+            Library::open(&lib_b_canon).unwrap(),
+            String::new(),
+            crate::theme::StatusLevel::Info,
+        )),
+        None,
+    );
+    assert_eq!(
+        state.library.as_ref().map(|l| l.root.as_path()),
+        Some(lib_b_canon.as_path())
+    );
+    assert_eq!(state.message_level, crate::theme::StatusLevel::Error);
+    assert!(
+        state.message.contains("#999999"),
+        "expected cross-library show-book error to be preserved, got: {:?}",
+        state.message
+    );
+
+    // Normal library switch without a pending calibre action still clears stale error status.
+    state.apply_update(
+        Ok(Update::Catalogue(
+            Library::open(&lib_a_canon).unwrap(),
+            String::new(),
+            crate::theme::StatusLevel::Info,
+        )),
+        None,
+    );
+    assert_eq!(
+        state.library.as_ref().map(|l| l.root.as_path()),
+        Some(lib_a_canon.as_path())
+    );
+    assert!(state.message.is_empty());
+    assert_eq!(state.message_level, crate::theme::StatusLevel::Info);
+
+    // Failing cross-library `calibre://show-note` preserves its error when LibB finishes opening.
+    state.handle_calibre_url("calibre://show-note/LibB/tags/id_99999");
+    assert!(state.busy);
+    state.busy = false;
+    state.job.cancel();
+    state.apply_update(
+        Ok(Update::Catalogue(
+            Library::open(&lib_b_canon).unwrap(),
+            String::new(),
+            crate::theme::StatusLevel::Info,
+        )),
+        None,
+    );
+    assert_eq!(
+        state.library.as_ref().map(|l| l.root.as_path()),
+        Some(lib_b_canon.as_path())
+    );
+    assert_eq!(state.message_level, crate::theme::StatusLevel::Error);
+    assert!(
+        state.message.contains("#99999"),
+        "expected cross-library show-note error to be preserved, got: {:?}",
+        state.message
+    );
 }
