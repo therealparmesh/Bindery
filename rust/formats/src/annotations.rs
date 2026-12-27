@@ -2068,7 +2068,7 @@ fn koreader_entry_page(entry: &LuaValue, fallback_page: Option<&str>) -> String 
     String::new()
 }
 
-/// KOReader encodes the source book format in metadata.<format>.lua.
+/// KOReader encodes the source book format in `metadata.<format>.lua`.
 pub fn koreader_sidecar_format(name: &str) -> Option<&str> {
     name.strip_prefix("metadata.")?
         .strip_suffix(".lua")
