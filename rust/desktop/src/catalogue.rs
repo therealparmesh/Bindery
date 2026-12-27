@@ -955,7 +955,8 @@ pub(crate) enum PartitionMethod {
     Disable,
 }
 
-/// Calibre 9.21.0 Tag Browser partitioning settings loaded from `gui.json` / tweaks.
+/// Calibre 9.21.0 Tag Browser partitioning settings loaded from `metadata.db` (`db.prefs`),
+/// `gui.json` / `gui.py.json`, and tweaks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TagBrowserPartitionConfig {
     pub(crate) method: PartitionMethod,
@@ -1000,15 +1001,16 @@ fn normalize_dont_collapse_key(raw: &str) -> String {
 }
 
 impl TagBrowserPartitionConfig {
-    pub(crate) fn load() -> Self {
+    pub(crate) fn load(db_dont_collapse: Option<&[String]>) -> Self {
         let gui = read_gui_json_object();
         let tweaks = bindery_catalogue::preferences::read_tweaks();
-        Self::from_maps(&gui, &tweaks)
+        Self::from_maps(&gui, &tweaks, db_dont_collapse)
     }
 
     fn from_maps(
         gui: &serde_json::Map<String, serde_json::Value>,
         tweaks: &serde_json::Map<String, serde_json::Value>,
+        db_dont_collapse: Option<&[String]>,
     ) -> Self {
         let get = |key: &str| gui.get(key).or_else(|| tweaks.get(key));
         let mut cfg = Self::default();
@@ -1027,7 +1029,16 @@ impl TagBrowserPartitionConfig {
         if let Some(n) = get("tags_browser_collapse_fl_at").and_then(serde_json::Value::as_u64) {
             cfg.collapse_fl_at = usize::try_from(n).unwrap_or(usize::MAX);
         }
-        if let Some(arr) = get("tag_browser_dont_collapse").and_then(serde_json::Value::as_array) {
+        if let Some(items) = db_dont_collapse {
+            for s in items {
+                let norm = normalize_dont_collapse_key(s);
+                if !norm.is_empty() {
+                    cfg.dont_collapse.insert(norm);
+                }
+            }
+        } else if let Some(arr) =
+            get("tag_browser_dont_collapse").and_then(serde_json::Value::as_array)
+        {
             for val in arr {
                 if let Some(s) = val.as_str() {
                     let norm = normalize_dont_collapse_key(s);
@@ -1107,6 +1118,7 @@ pub(crate) fn partition_ranges(
     }
 
     if config.method == PartitionMethod::FirstLetter && !sort_by_count {
+        #[derive(Clone)]
         struct FlInterval {
             first: String,
             last: String,
@@ -1129,36 +1141,39 @@ pub(crate) fn partition_ranges(
                 });
             }
         }
-        if config.collapse_fl_at > 0 {
-            while intervals.len() > 1 {
-                let Some(idx) = intervals
-                    .iter()
-                    .position(|iv| iv.len < config.collapse_fl_at)
-                else {
+        if config.collapse_fl_at > 1 && intervals.len() > 1 {
+            let mut merged = intervals.clone();
+            while merged.len() > 1 {
+                let Some(idx) = merged.iter().position(|iv| iv.len < config.collapse_fl_at) else {
                     break;
                 };
                 let prev_len = if idx > 0 {
-                    intervals[idx - 1].len
+                    merged[idx - 1].len
                 } else {
                     usize::MAX
                 };
-                let next_len = if idx + 1 < intervals.len() {
-                    intervals[idx + 1].len
+                let next_len = if idx + 1 < merged.len() {
+                    merged[idx + 1].len
                 } else {
                     usize::MAX
                 };
                 if prev_len < next_len {
-                    let cur = intervals.remove(idx);
-                    let prev = &mut intervals[idx - 1];
+                    let cur = merged.remove(idx);
+                    let prev = &mut merged[idx - 1];
                     prev.last = cur.last;
                     prev.len += cur.len;
                 } else {
-                    let cur = intervals.remove(idx);
-                    let next = &mut intervals[idx];
+                    let cur = merged.remove(idx);
+                    let next = &mut merged[idx];
                     next.first = cur.first;
                     next.start = cur.start;
                     next.len += cur.len;
                 }
+            }
+            // Calibre `TagsModel`: if combining letters reduced the category to a
+            // single bucket, discard the merge and revert to unmerged first-letter buckets.
+            if merged.len() > 1 {
+                intervals = merged;
             }
         }
         let buckets = intervals
@@ -1269,12 +1284,59 @@ mod partition_tests {
             }"#,
         )
         .unwrap();
-        let cfg = TagBrowserPartitionConfig::from_maps(&gui, &tweaks);
+        let cfg = TagBrowserPartitionConfig::from_maps(&gui, &tweaks, None);
         assert_eq!(cfg.method, PartitionMethod::Partition);
         assert_eq!(cfg.collapse_at, 25);
         assert_eq!(cfg.collapse_fl_at, 8);
         assert!(cfg.dont_collapse.contains("publisher"));
         assert!(cfg.dont_collapse.contains("#genre"));
+
+        // Per-library metadata.db list overrides gui.json / tweaks.
+        let db_list = vec!["Tags".to_owned(), "Series".to_owned()];
+        let cfg_db = TagBrowserPartitionConfig::from_maps(&gui, &tweaks, Some(&db_list));
+        assert!(cfg_db.dont_collapse.contains("tags"));
+        assert!(cfg_db.dont_collapse.contains("series"));
+        assert!(!cfg_db.dont_collapse.contains("publisher"));
+        assert!(!cfg_db.dont_collapse.contains("#genre"));
+
+        // Explicit empty `[]` in metadata.db overrides non-empty gui.json list.
+        let cfg_empty_db = TagBrowserPartitionConfig::from_maps(&gui, &tweaks, Some(&[]));
+        assert!(cfg_empty_db.dont_collapse.is_empty());
+    }
+
+    #[test]
+    fn first_letter_partition_reverts_when_merging_collapses_to_single_bucket() {
+        let labels = ["Alpha", "Beta", "Delta", "Gamma"];
+        let cfg = TagBrowserPartitionConfig {
+            method: PartitionMethod::FirstLetter,
+            collapse_at: 3,
+            collapse_fl_at: 5,
+            dont_collapse: BTreeSet::new(),
+        };
+        let buckets = partition_ranges("tags", &labels, false, &cfg).unwrap();
+        let summary: Vec<(&str, std::ops::Range<usize>)> = buckets
+            .iter()
+            .map(|b| (b.label.as_str(), b.range.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("A", 0..1), ("B", 1..2), ("D", 2..3), ("G", 3..4)]
+        );
+
+        // When merging still leaves >= 2 buckets, merged ranges are preserved.
+        let six_labels = ["Alpha", "Beta", "Cinder", "Delta", "Echo", "Foxtrot"];
+        let merge_cfg = TagBrowserPartitionConfig {
+            method: PartitionMethod::FirstLetter,
+            collapse_at: 3,
+            collapse_fl_at: 3,
+            dont_collapse: BTreeSet::new(),
+        };
+        let merged_buckets = partition_ranges("tags", &six_labels, false, &merge_cfg).unwrap();
+        let merged_summary: Vec<(&str, std::ops::Range<usize>)> = merged_buckets
+            .iter()
+            .map(|b| (b.label.as_str(), b.range.clone()))
+            .collect();
+        assert_eq!(merged_summary, vec![("A – C", 0..3), ("D – F", 3..6)]);
     }
 
     #[test]

@@ -10084,6 +10084,48 @@ fn tag_browser_filters_non_category_columns_and_partitions_per_gui_prefs() {
     assert!(rt.find("tb-item-tags-0").is_some());
     rt.state.tag_browser_filter = TextEdit::new("");
 
+    // Per-library `tag_browser_dont_collapse` in metadata.db overrides gui.json.
+    {
+        let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES ('tag_browser_dont_collapse', '[\"tags\"]')",
+            [],
+        )
+        .unwrap();
+    }
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        rt.find("tb-part-tags-0").is_none() && rt.find("tb-item-tags-0").is_some(),
+        "per-library metadata.db tag_browser_dont_collapse must keep tags flat"
+    );
+    assert!(
+        rt.find("tb-part-publisher-0").is_some() && rt.find("tb-item-publisher-0").is_none(),
+        "per-library metadata.db tag_browser_dont_collapse must override gui.json publisher entry"
+    );
+
+    // Explicit `[]` in metadata.db overrides non-empty gui.json tag_browser_dont_collapse list.
+    {
+        let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES ('tag_browser_dont_collapse', '[]')",
+            [],
+        )
+        .unwrap();
+    }
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        rt.find("tb-part-tags-0").is_some() && rt.find("tb-item-tags-0").is_none(),
+        "explicit [] in metadata.db must partition tags"
+    );
+    assert!(
+        rt.find("tb-part-publisher-0").is_some() && rt.find("tb-item-publisher-0").is_none(),
+        "explicit [] in metadata.db must override non-empty gui.json list and partition publisher"
+    );
+
     // Switch gui.json to "disable" and reload -> tags render flat without partitions.
     fs::write(
         cfg.join("gui.json"),

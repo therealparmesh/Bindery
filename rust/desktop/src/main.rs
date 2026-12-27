@@ -1829,7 +1829,8 @@ impl State {
             .sync_half_star_ratings(&lib.root, &lib.custom_columns);
         self.pending_refresh = false;
         self.record_recent_library(&lib.root);
-        self.tag_browser_partition = catalogue::TagBrowserPartitionConfig::load();
+        self.tag_browser_partition =
+            catalogue::TagBrowserPartitionConfig::load(lib.tag_browser_dont_collapse.as_deref());
         self.all_categories = cats;
         self.scoped_categories = None;
         self.all_extra_categories = extra_cats;
