@@ -89,6 +89,12 @@ pub(crate) struct Incoming<'a> {
     pub device_db: &'a Value,
 }
 
+pub(crate) enum SyncTarget<'a> {
+    Reconnect,
+    Incoming(Incoming<'a>),
+    Updated(&'a BTreeSet<String>),
+}
+
 /// Keep firmware-only books and shelves; only this reader's previously derived
 /// assignments are candidates for removal. Track those in the ordinary device cache.
 pub(crate) fn plan(
@@ -100,6 +106,27 @@ pub(crate) fn plan(
     cache: &mut Vec<Value>,
     incoming: Option<Incoming<'_>>,
 ) -> io::Result<Plan> {
+    let target = match incoming {
+        Some(inc) => SyncTarget::Incoming(inc),
+        None => SyncTarget::Reconnect,
+    };
+    plan_for(root, profile, storage, settings, library, cache, target)
+}
+
+pub(crate) fn plan_for(
+    root: &Path,
+    profile: &Profile,
+    storage: Storage,
+    settings: &Value,
+    library: Option<&Path>,
+    cache: &mut Vec<Value>,
+    target: SyncTarget<'_>,
+) -> io::Result<Plan> {
+    let (incoming, force_paths) = match target {
+        SyncTarget::Reconnect => (None, None),
+        SyncTarget::Incoming(inc) => (Some(inc), None),
+        SyncTarget::Updated(paths) => (None, Some(paths)),
+    };
     let mode = folder::config_file("global.py.json")?;
     let rules = Rules::new(
         settings["extra_customization"][0]
@@ -125,7 +152,7 @@ pub(crate) fn plan(
         actual.push(DeviceBook::from_metadata(inc.cached)?);
     }
     let refresh_covers = incoming.is_none() && settings["extra_customization"][2] == true;
-    let db = if rules.auto {
+    let db = if rules.auto || force_paths.is_some() {
         library
             .map(|p| {
                 crate::folder::open_sqlite(
@@ -194,13 +221,14 @@ pub(crate) fn plan(
         let mut m = old.clone();
         let mut refresh = false;
         let mut incoming_pb: Option<(&Value, &Value)> = None;
+        let forced = force_paths.is_some_and(|paths| paths.contains(&b.path));
         if let Some(inc) = incoming.as_ref()
             && new_path.as_deref() == Some(b.path.as_str())
         {
             m = inc.cached.clone();
             incoming_pb = Some((inc.library, inc.device_db));
             refresh = true;
-        } else if rules.auto
+        } else if (rules.auto || forced)
             && let (Some(db), Some(lib), Some(uuid)) =
                 (&db, library, old["uuid"].as_str().filter(|s| !s.is_empty()))
         {
@@ -224,6 +252,8 @@ pub(crate) fn plan(
                 folder::apply_library_metadata(&mut m, &fields, lib, id)?;
                 refresh = true;
             }
+        } else if forced {
+            refresh = true;
         }
         let (pb_sorts, pb_meta) = if let Some((base, pb)) = incoming_pb {
             // Use the pre-computed device_db plugboard evaluated against untransformed
@@ -290,7 +320,7 @@ pub(crate) fn plan(
             }
             let generated = rules.groups(&m, &[], true);
             m["_rune_sony_collections"] = json!(generated.keys().collect::<Vec<_>>());
-            if rules.auto && new_path.as_deref() != Some(b.path.as_str()) {
+            if (rules.auto || forced) && new_path.as_deref() != Some(b.path.as_str()) {
                 let file = root.join(&b.path).metadata()?;
                 let pb = pb_meta.as_ref().unwrap_or(&m);
                 let title = pb["title"]

@@ -386,25 +386,6 @@ fn image_hash(name: &str) -> u32 {
     })
 }
 
-fn flatten_rgb(img: &DynamicImage) -> RgbImage {
-    if !img.color().has_alpha() {
-        return img.to_rgb8();
-    }
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let mut out = RgbImage::new(w, h);
-    for (src, dst) in rgba.pixels().zip(out.pixels_mut()) {
-        let a = u16::from(src[3]);
-        let inv = 255 - a;
-        dst.0 = [
-            ((u16::from(src[0]) * a + 255 * inv + 127) / 255) as u8,
-            ((u16::from(src[1]) * a + 255 * inv + 127) / 255) as u8,
-            ((u16::from(src[2]) * a + 255 * inv + 127) / 255) as u8,
-        ];
-    }
-    out
-}
-
 fn gray(p: Rgb<u8>) -> u8 {
     ((11 * u32::from(p[0]) + 16 * u32::from(p[1]) + 5 * u32::from(p[2])) / 32) as u8
 }
@@ -721,7 +702,7 @@ pub(crate) fn write(
         if picture.is_none() {
             let raw_cover = fs::read(cover)?;
             let decoded = bindery_formats::cover::decode_oriented(&raw_cover)?;
-            picture = Some(flatten_rgb(&decoded));
+            picture = Some(crate::covers::flatten_alpha_white(&decoded));
         }
         write_at(
             &path,

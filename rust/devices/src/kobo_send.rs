@@ -158,6 +158,7 @@ h1, h2, h3, h4, h5, h6, td {{ {disable} }}"
 }
 
 // Calibre selects CSS independently of the marketing name and screen size.
+#[doc(hidden)]
 pub fn effective_product(product: u16, main: Option<&Path>) -> u16 {
     css_product(product, main).0
 }

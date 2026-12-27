@@ -59,14 +59,13 @@ fn parse_ignore_names(prefs: &Value) -> BTreeSet<String> {
 }
 
 fn collection_columns(prefs: &Value, legacy: bool) -> &str {
-    prefs["collections_columns"]
-        .as_str()
-        .or_else(|| {
-            legacy
-                .then(|| prefs["extra_customization"][0].as_str())
-                .flatten()
-        })
-        .unwrap_or_default()
+    if let Some(cols) = prefs["collections_columns"].as_str() {
+        return cols;
+    }
+    if legacy {
+        return prefs["extra_customization"][0].as_str().unwrap_or("tags");
+    }
+    ""
 }
 
 fn reading_status(name: &str) -> Option<i64> {
@@ -533,7 +532,30 @@ fn apply(
             tx.execute("INSERT INTO Shelf(CreationDate,InternalName,LastModified,Name,_IsDeleted,_IsVisible,_IsSynced) VALUES(?1,?2,?1,?2,?3,?4,?3)",params![time,name,f,t]).map_err(crate::kobo_db::map_error)?;
         }
         None => {
-            tx.execute("INSERT INTO Shelf(CreationDate,InternalName,LastModified,Name,_IsDeleted,_IsVisible,_IsSynced,Id,Type) VALUES(?1,?2,?1,?2,?3,?4,?3,?2,'UserTag')",params![time,name,f,t]).map_err(crate::kobo_db::map_error)?;
+            let id_exists = tx
+                .query_row("SELECT 1 FROM Shelf WHERE Id=?", [name], |_| Ok(()))
+                .optional()
+                .map_err(crate::kobo_db::map_error)?
+                .is_some();
+            let shelf_id = if id_exists {
+                let mut candidate = uuid::Uuid::new_v4().to_string();
+                while tx
+                    .query_row("SELECT 1 FROM Shelf WHERE Id=?", [&candidate], |_| Ok(()))
+                    .optional()
+                    .map_err(crate::kobo_db::map_error)?
+                    .is_some()
+                {
+                    candidate = uuid::Uuid::new_v4().to_string();
+                }
+                candidate
+            } else {
+                name.to_owned()
+            };
+            tx.execute(
+                "INSERT INTO Shelf(CreationDate,InternalName,LastModified,Name,_IsDeleted,_IsVisible,_IsSynced,Id,Type) VALUES(?1,?2,?1,?2,?3,?4,?3,?5,'UserTag')",
+                params![time, name, f, t, shelf_id],
+            )
+            .map_err(crate::kobo_db::map_error)?;
         }
         Some((_, _, true)) if allow_create => {
             tx.execute(
@@ -2021,5 +2043,79 @@ mod tests {
                 .contains("Kobo database version 0 does not support bookshelves"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn apply_allocates_non_colliding_shelf_id_when_renamed_on_device() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE Shelf (
+                CreationDate TEXT, Id TEXT PRIMARY KEY, InternalName TEXT,
+                LastModified TEXT, Name TEXT, Type TEXT,
+                _IsDeleted TEXT, _IsVisible TEXT, _IsSynced TEXT
+             );
+             CREATE TABLE ShelfContent (
+                ShelfName TEXT, ContentId TEXT, DateModified TEXT,
+                _IsDeleted TEXT, _IsSynced TEXT,
+                PRIMARY KEY (ShelfName, ContentId)
+             );
+             INSERT INTO Shelf VALUES (
+                '2025-01-01T00:00:00Z', 'SciFi', 'SciFi', '2025-01-01T00:00:00Z',
+                'Science Fiction', 'UserTag', 'false', 'true', 'true'
+             );",
+        )
+        .unwrap();
+
+        let tx = conn.transaction().unwrap();
+        let opts = ShelfValues {
+            version: 170,
+            f: Sql::Text("false".into()),
+            t: Sql::Text("true".into()),
+            time: "2026-01-01T00:00:00Z".into(),
+        };
+        assert!(
+            apply(
+                &tx,
+                "file:///mnt/onboard/Dune.epub",
+                "SciFi",
+                Action::CreateAndAdd,
+                &opts
+            )
+            .unwrap()
+        );
+        tx.commit().unwrap();
+
+        let ids: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT Id, Name FROM Shelf ORDER BY Name")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0].1, "SciFi");
+        assert_ne!(ids[0].0, "SciFi");
+        assert_eq!(ids[1], ("SciFi".into(), "Science Fiction".into()));
+    }
+
+    #[test]
+    fn legacy_kobo_defaults_collection_columns_to_tags_when_unset() {
+        assert_eq!(collection_columns(&Value::Null, true), "tags");
+        assert_eq!(collection_columns(&json!({}), true), "tags");
+        assert_eq!(
+            collection_columns(&json!({"extra_customization": [null, true]}), true),
+            "tags"
+        );
+        assert_eq!(
+            collection_columns(&json!({"extra_customization": ["", true]}), true),
+            ""
+        );
+        assert_eq!(
+            collection_columns(&json!({"extra_customization": ["series, tags"]}), true),
+            "series, tags"
+        );
+        assert_eq!(collection_columns(&Value::Null, false), "");
     }
 }

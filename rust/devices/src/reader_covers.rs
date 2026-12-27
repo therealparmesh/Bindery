@@ -23,25 +23,6 @@ fn generated(book: &TransferBook) -> io::Result<DynamicImage> {
         .map_err(io::Error::other)
 }
 
-fn flatten_alpha_white(image: &DynamicImage) -> DynamicImage {
-    if !image.color().has_alpha() {
-        return image.clone();
-    }
-    let rgba = image.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let mut out = image::RgbImage::new(w, h);
-    for (src, dst) in rgba.pixels().zip(out.pixels_mut()) {
-        let a = u16::from(src[3]);
-        let inv = 255 - a;
-        dst.0 = [
-            ((u16::from(src[0]) * a + 255 * inv + 127) / 255) as u8,
-            ((u16::from(src[1]) * a + 255 * inv + 127) / 255) as u8,
-            ((u16::from(src[2]) * a + 255 * inv + 127) / 255) as u8,
-        ];
-    }
-    DynamicImage::ImageRgb8(out)
-}
-
 fn encode(image: &DynamicImage, format: ImageFormat) -> io::Result<Vec<u8>> {
     if format == ImageFormat::Jpeg {
         return bindery_formats::cover::encode_jpeg(image, 75).map_err(io::Error::other);
@@ -66,7 +47,7 @@ fn bookeen(img: Option<DynamicImage>, four: bool) -> io::Result<Vec<u8>> {
     } else {
         img
     };
-    let img = flatten_alpha_white(&img).to_luma8();
+    let img = DynamicImage::ImageRgb8(covers::flatten_alpha_white(&img)).to_luma8();
     let mut gray = GrayImage::from_pixel(96, 144, Luma([255]));
     gray.copy_from(&img, (96 - img.width()) / 2, (144 - img.height()) / 2)
         .map_err(io::Error::other)?;

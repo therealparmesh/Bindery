@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::{self, Write},
+    path::Path,
     sync::{Arc, Mutex},
 };
 
@@ -332,6 +333,14 @@ impl Reader {
     }
 
     pub fn connect_catalogue(&self, library_uuid: Option<&str>) -> io::Result<()> {
+        self.connect_catalogue_for_library(library_uuid, None)
+    }
+
+    pub fn connect_catalogue_for_library(
+        &self,
+        library_uuid: Option<&str>,
+        library: Option<&Path>,
+    ) -> io::Result<()> {
         let _operation = self.operation()?;
         *self
             .catalogue
@@ -348,9 +357,90 @@ impl Reader {
             {
                 self.update_drive_info(storage, location, library_uuid, None)
                     .await?;
-                self.sync_catalogue(storage, None).await?;
+                self.sync_catalogue_with_library(storage, None, library)
+                    .await?;
             }
             Ok(())
+        })
+    }
+
+    pub fn update_metadata(
+        &self,
+        volume: u64,
+        library: &Path,
+        book_ids: &[i64],
+    ) -> io::Result<usize> {
+        if book_ids.is_empty() {
+            return Ok(0);
+        }
+        let library = library.canonicalize()?;
+        let _operation = self.operation()?;
+        block_on(async {
+            let storage = self
+                .device
+                .storage(StorageId(volume))
+                .await
+                .map_err(io::Error::other)?;
+            if !storage.info().is_writable {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Reader storage is read-only",
+                ));
+            }
+            let parent = self.cache_parent(&storage).await?;
+            let cache = json_file(&storage, parent, "metadata.calibre").await?;
+            let Some(mut records) = cache.as_array().cloned() else {
+                return Ok(0);
+            };
+            if records.is_empty() {
+                return Ok(0);
+            }
+            let (updated, _) = crate::folder::apply_library_updates_to_records(
+                &mut records,
+                &library,
+                Some(book_ids),
+                false,
+            )?;
+            if updated > 0 {
+                self.put_catalogue_file(
+                    &storage,
+                    parent,
+                    "metadata.calibre",
+                    serde_json::to_vec(&records)?,
+                )
+                .await?;
+                let by_lpath: HashMap<String, (String, Vec<String>)> = records
+                    .iter()
+                    .filter_map(|row| {
+                        let lpath =
+                            crate::normalize_lpath(row["lpath"].as_str()?).to_ascii_lowercase();
+                        let title = row["title"].as_str().unwrap_or("Unknown").to_owned();
+                        let authors =
+                            serde_json::from_value(row["authors"].clone()).unwrap_or_default();
+                        Some((lpath, (title, authors)))
+                    })
+                    .collect();
+                if let Some(cached_books) = self
+                    .catalogue
+                    .books
+                    .lock()
+                    .map_err(|_| io::Error::other("MTP catalogue session was interrupted"))?
+                    .get_mut(&volume)
+                {
+                    for book in cached_books.iter_mut() {
+                        let mut parts: Vec<&str> =
+                            book.folders.iter().map(|(_, s)| s.as_str()).collect();
+                        parts.push(&book.filename);
+                        let key = parts.join("/").to_ascii_lowercase();
+                        if let Some((title, authors)) = by_lpath.get(&key) {
+                            book.title.clone_from(title);
+                            book.authors.clone_from(authors);
+                        }
+                    }
+                    cached_books.sort_by_cached_key(|b| b.title.to_lowercase());
+                }
+            }
+            Ok(updated)
         })
     }
     pub fn refresh_catalogue(&self, volume: u64) -> io::Result<Vec<CatalogueBook>> {
@@ -390,6 +480,15 @@ impl Reader {
         &self,
         storage: &Storage,
         sent: Option<(&str, &TransferBook)>,
+    ) -> io::Result<()> {
+        self.sync_catalogue_with_library(storage, sent, None).await
+    }
+
+    async fn sync_catalogue_with_library(
+        &self,
+        storage: &Storage,
+        sent: Option<(&str, &TransferBook)>,
+        library: Option<&Path>,
     ) -> io::Result<()> {
         let parent = self.cache_parent(storage).await?;
         let missing_subfolder = parent.is_none()
@@ -532,6 +631,27 @@ impl Reader {
                     application_id,
                 });
                 records.push(row);
+            }
+        }
+        if sent.is_none()
+            && let Some(lib) = library
+            && lib.join("metadata.db").is_file()
+            && crate::folder::config_file("global.py.json")
+                .ok()
+                .and_then(|g| g["manage_device_metadata"].as_str().map(str::to_owned))
+                .as_deref()
+                == Some("on_connect")
+        {
+            let lib = lib.canonicalize()?;
+            let (updated, _) =
+                crate::folder::apply_library_updates_to_records(&mut records, &lib, None, true)?;
+            if updated > 0 {
+                dirty = true;
+                for (book, row) in books.iter_mut().zip(records.iter()) {
+                    book.title = row["title"].as_str().unwrap_or("Unknown").into();
+                    book.authors =
+                        serde_json::from_value(row["authors"].clone()).unwrap_or_default();
+                }
             }
         }
         if storage.info().is_writable && (dirty || !previous.is_empty()) {
@@ -766,5 +886,83 @@ mod tests {
                 .unwrap();
         assert_eq!(drive["device_name"], "Renamed");
         assert_eq!(drive["last_library_uuid"], "keep-uuid");
+    }
+
+    #[test]
+    fn mtp_on_connect_and_manual_update_metadata_sync_catalogue() {
+        crate::folder::run_in_isolated_config(
+            "mtp::catalogue::tests::mtp_on_connect_and_manual_update_metadata_sync_catalogue",
+            "BINDERY_MTP_META_SYNC_CHILD",
+            |cfg| {
+                let tmp = tempfile::tempdir().unwrap();
+                let lib = tmp.path().join("Lib");
+                let mtp_dir = tmp.path().join("MtpRoot");
+                std::fs::create_dir_all(mtp_dir.join("Books")).unwrap();
+                bindery_catalogue::create(&lib).unwrap();
+                let src = tmp.path().join("dune.txt");
+                std::fs::write(&src, b"dune text body").unwrap();
+                let id = bindery_catalogue::add(
+                    &lib,
+                    &src,
+                    &bindery_catalogue::Import {
+                        title: "Dune".into(),
+                        authors: vec!["Frank Herbert".into()],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+
+                let reader = super::super::tests::virtual_reader(
+                    &mtp_dir,
+                    "Reader",
+                    10_000_000,
+                    (0x1234, 0x5678),
+                );
+                let vol = reader.volumes().unwrap()[0].id;
+                let folder_id = reader
+                    .list(vol, None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|e| e.name == "Books")
+                    .unwrap()
+                    .id;
+                let book = TransferBook::from_library(&lib, id, &["txt".into()]).unwrap();
+                reader.send(vol, Some(folder_id), &book).unwrap();
+
+                // Edit library metadata and verify manual update_metadata updates metadata.calibre.
+                let mut edits = BTreeMap::new();
+                edits.insert("title".into(), "Dune (Manual Sync)".into());
+                edits.insert("publisher".into(), "Chilton".into());
+                bindery_catalogue::edit(&lib, id, &edits, None).unwrap();
+
+                assert_eq!(reader.update_metadata(vol, &lib, &[id]).unwrap(), 1);
+                let rows: Vec<Value> = serde_json::from_slice(
+                    &std::fs::read(mtp_dir.join("metadata.calibre")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(rows[0]["title"], "Dune (Manual Sync)");
+                assert_eq!(rows[0]["publisher"], "Chilton");
+
+                // Edit again and verify connect_catalogue_for_library syncs in on_connect mode.
+                edits.insert("title".into(), "Dune (On Connect)".into());
+                bindery_catalogue::edit(&lib, id, &edits, None).unwrap();
+                std::fs::write(
+                    cfg.join("global.py.json"),
+                    br#"{"manage_device_metadata":"on_connect"}"#,
+                )
+                .unwrap();
+
+                reader
+                    .connect_catalogue_for_library(Some("lib-uuid"), Some(&lib))
+                    .unwrap();
+                let rows: Vec<Value> = serde_json::from_slice(
+                    &std::fs::read(mtp_dir.join("metadata.calibre")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(rows[0]["title"], "Dune (On Connect)");
+                let cached = reader.catalogue.books.lock().unwrap()[&vol].clone();
+                assert_eq!(cached[0].title, "Dune (On Connect)");
+            },
+        );
     }
 }

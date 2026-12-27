@@ -66,6 +66,11 @@ impl Peer {
         sent_sideloads: bool,
     ) -> io::Result<()> {
         let Some(root) = self.sync.root.clone() else {
+            if !sent_sideloads
+                && let Some(collections) = self.send_metadata(&[], inventory.iter(), true)?
+            {
+                super::cache::remember_collections_in_slice(inventory, &collections);
+            }
             return Ok(());
         };
         let now = Utc::now();

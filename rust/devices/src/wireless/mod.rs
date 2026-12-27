@@ -804,6 +804,13 @@ mod tests {
             write_ok(reader.get_mut(), serde_json::json!({}));
             assert_eq!(read_frame(&mut reader).0, 6);
             write_ok(reader.get_mut(), serde_json::json!({"count": 0}));
+            // Closing SEND_BOOKLISTS (opcode 7) terminates inventory exchange even without library root.
+            let (op, body) = read_frame(&mut reader);
+            assert_eq!(op, 7);
+            assert_eq!(body["count"], 0);
+            let (op, _) = read_frame(&mut reader);
+            assert_eq!(op, 12);
+            write_ok(reader.get_mut(), serde_json::json!({}));
             // Wait for graceful eject NOOP when Wireless drops.
             let (op, body) = read_frame(&mut reader);
             assert_eq!(op, 12);
@@ -877,6 +884,12 @@ mod tests {
             write_frame(reader.get_mut(), 0, serde_json::json!({}));
             assert_eq!(read_frame(&mut reader).0, 6);
             write_frame(reader.get_mut(), 0, serde_json::json!({"count": 0}));
+            let (op, body) = read_frame(&mut reader);
+            assert_eq!(op, 7);
+            assert_eq!(body["count"], 0);
+            let (op, _) = read_frame(&mut reader);
+            assert_eq!(op, 12);
+            write_frame(reader.get_mut(), 0, serde_json::json!({}));
 
             // 1. Accepted SET_CALIBRE_DEVICE_NAME (opcode 2)
             let (op, body) = read_frame(&mut reader);
@@ -1013,6 +1026,12 @@ mod tests {
                     "uuid": "u-dune"
                 }),
             );
+            let (op, body) = read_frame(&mut reader);
+            assert_eq!(op, 7);
+            assert_eq!(body["count"], 0);
+            let (op, _) = read_frame(&mut reader);
+            assert_eq!(op, 12);
+            write_ok(reader.get_mut(), serde_json::json!({}));
 
             // 1. Cached book: opcode 14 must carry the peer's exact wire lpath (backslashes).
             let (op, req) = read_frame(&mut reader);

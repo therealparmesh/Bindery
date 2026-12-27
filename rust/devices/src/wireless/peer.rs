@@ -60,7 +60,8 @@ impl std::error::Error for TransferRefused {}
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 
 // A reader can change the destination in its SEND_BOOK acknowledgement.
-// Keep both requested and acknowledged names reserved until the batch ends.
+// Track staged and acknowledged names until each upload completes, then
+// release redirected source paths and keep the final destination reserved.
 #[derive(Default)]
 struct UploadTargets(std::collections::HashMap<unicase::UniCase<String>, (String, Option<String>)>);
 
@@ -123,6 +124,12 @@ impl UploadTargets {
         let (_, (previous, uuid)) = self.0.remove_entry(&actual)?;
         self.0.insert(actual, (normalized, uuid));
         Some(previous)
+    }
+
+    fn release(&mut self, path: &str) -> Option<String> {
+        let normalized = crate::normalize_lpath(path);
+        let key = unicase::UniCase::new(normalized.trim_start_matches('/').to_owned());
+        self.0.remove(&key).map(|(previous, _)| previous)
     }
 }
 
@@ -1068,7 +1075,7 @@ impl Peer {
         batch: Vec<(T, StagedPayload)>,
         total_bytes: u64,
         targets: &mut UploadTargets,
-        mut on_sent: impl FnMut(T, Value, &mut UploadTargets) -> Value,
+        mut on_sent: impl FnMut(T, &str, Value, &mut UploadTargets) -> Value,
     ) -> io::Result<(Vec<Value>, Option<io::Error>)> {
         if !batch.is_empty() {
             self.check_space(total_bytes)?;
@@ -1077,8 +1084,9 @@ impl Peer {
         let mut sent = Vec::with_capacity(total);
         let mut refused = None;
         for (pos, (tag, payload)) in batch.into_iter().enumerate() {
+            let requested = payload.path.clone();
             match self.send_payload(payload, targets, (pos, total)) {
-                Ok(meta) => sent.push(on_sent(tag, meta, targets)),
+                Ok(meta) => sent.push(on_sent(tag, &requested, meta, targets)),
                 Err(e)
                     if e.get_ref()
                         .is_some_and(|inner| inner.is::<TransferRefused>()) =>
@@ -1127,13 +1135,27 @@ impl Peer {
             batch,
             total_bytes,
             &mut targets,
-            |(), mut meta, targets| {
+            |(), requested, mut meta, targets| {
                 if let Some(path) = meta["lpath"].as_str().map(str::to_owned) {
+                    let norm_req = crate::normalize_lpath(requested);
+                    let norm_act = crate::normalize_lpath(&path);
+                    let redirected = unicase::UniCase::new(norm_req.trim_start_matches('/'))
+                        != unicase::UniCase::new(norm_act.trim_start_matches('/'));
+                    let mut shelves = None;
+                    if redirected
+                        && let Some(prev_req) = targets.release(requested)
+                        && let Some(existing) = cache.remove(&prev_req)
+                    {
+                        shelves = existing.get("device_collections").cloned();
+                    }
                     if let Some(previous) = targets.acknowledge(&path)
                         && let Some(existing) = cache.remove(&previous)
-                        && let Some(shelves) = existing.get("device_collections")
+                        && shelves.is_none()
                     {
-                        meta["device_collections"] = shelves.clone();
+                        shelves = existing.get("device_collections").cloned();
+                    }
+                    if let Some(shelves) = shelves {
+                        meta["device_collections"] = shelves;
                     }
                     cache.insert(&path, meta.clone());
                 }
@@ -1180,11 +1202,25 @@ impl Peer {
                 batch.push(staged);
             }
         }
-        let (refreshed, refused) =
-            self.execute_staged_batch(batch, total_bytes, &mut targets, |index, meta, _| {
+        let (refreshed, refused) = self.execute_staged_batch(
+            batch,
+            total_bytes,
+            &mut targets,
+            |index, requested, meta, targets| {
+                if let Some(path) = meta["lpath"].as_str() {
+                    let norm_req = crate::normalize_lpath(requested);
+                    let norm_act = crate::normalize_lpath(path);
+                    if unicase::UniCase::new(norm_req.trim_start_matches('/'))
+                        != unicase::UniCase::new(norm_act.trim_start_matches('/'))
+                    {
+                        targets.release(requested);
+                    }
+                    targets.acknowledge(path);
+                }
                 inventory[index] = meta.clone();
                 meta
-            })?;
+            },
+        )?;
         if !refreshed.is_empty()
             && let Some(collections) = self.send_metadata(&refreshed, inventory.iter(), true)?
         {
@@ -1589,6 +1625,11 @@ mod tests {
                 json!({"lpath": "book.epub", "title": "Second", "authors": ["B"], "uuid": "u2"}),
             )
             .unwrap();
+            let (op, header) = read_frame(&mut reader);
+            assert_eq!(op, 7);
+            assert_eq!(header["count"], 0);
+            assert_eq!(read_frame(&mut reader).0, 12);
+            Peer::write_frame(&mut server, 0, json!({})).unwrap();
         });
         let mut cache = BookCache::default();
         cache.select_in_memory(&peer.device_id, &peer.library);
@@ -1626,7 +1667,14 @@ mod tests {
                     }),
                 )
                 .unwrap();
-                // Next command must be keepalive (not a stray cached-mode NOOP {"count": 0}).
+                // Next command must be closing SEND_BOOKLISTS (not a stray cached-mode NOOP {"count": 0}).
+                let (op, header) = read_frame(&mut reader);
+                assert_eq!(op, 7);
+                assert_eq!(header["count"], 0);
+                let (op, sync_noop) = read_frame(&mut reader);
+                assert_eq!(op, 12);
+                assert!(sync_noop.get("count").is_none());
+                Peer::write_frame(&mut server, 0, json!({})).unwrap();
                 let (op, ka) = read_frame(&mut reader);
                 assert_eq!(op, 12);
                 assert!(ka.get("count").is_none());
@@ -1726,6 +1774,11 @@ mod tests {
                 }),
             )
             .unwrap();
+            let (op, header) = read_frame(&mut reader);
+            assert_eq!(op, 7);
+            assert_eq!(header["count"], 0);
+            assert_eq!(read_frame(&mut reader).0, 12);
+            Peer::write_frame(&mut server, 0, json!({})).unwrap();
         });
 
         let books = peer.books(&mut cache).unwrap();
@@ -2141,6 +2194,166 @@ mod tests {
                     cache.books["Dune.epub"]["device_collections"],
                     json!(["NewTag"])
                 );
+            },
+        );
+    }
+
+    #[test]
+    fn upload_batch_lpath_redirect_removes_old_cache_entry_and_preserves_collections() {
+        folder::run_in_isolated_config(
+            "wireless::peer::tests::upload_batch_lpath_redirect_removes_old_cache_entry_and_preserves_collections",
+            "BINDERY_PEER_LPATH_REDIRECT_CHILD",
+            |cfg| {
+                std::fs::write(
+                    cfg.join("global.py.json"),
+                    r#"{"manage_device_metadata":"manual"}"#,
+                )
+                .unwrap();
+                let mut extras = vec![Value::Null; 18];
+                extras[17] = json!(true); // ignore free space
+                std::fs::write(
+                    cfg.join(super::super::preferences::FILE),
+                    serde_json::to_vec(&json!({"extra_customization": extras})).unwrap(),
+                )
+                .unwrap();
+
+                let dir = tempfile::tempdir().unwrap();
+                let file1 = dir.path().join("dune.epub");
+                std::fs::write(&file1, b"dune-bytes").unwrap();
+                let file2 = dir.path().join("other.epub");
+                std::fs::write(&file2, b"other-bytes").unwrap();
+
+                let (mut peer, mut server) = spawn_peer_pair();
+                peer.ack = true;
+                let reader_thread = std::thread::spawn(move || {
+                    let mut reader = BufReader::new(server.try_clone().unwrap());
+                    // Book 1: requested at Books/Dune.epub -> reader redirects to Shelf/Dune-Renamed.epub
+                    let (op, b1) = read_frame(&mut reader);
+                    assert_eq!(op, 8);
+                    assert_eq!(b1["lpath"], "Books/Dune.epub");
+                    Peer::write_frame(&mut server, 0, json!({"lpath": "Shelf/Dune-Renamed.epub"}))
+                        .unwrap();
+                    let mut buf = vec![0u8; b1["length"].as_u64().unwrap() as usize];
+                    reader.read_exact(&mut buf).unwrap();
+
+                    // Book 2: reader redirects onto the now-freed Books/Dune.epub path!
+                    let (op, b2) = read_frame(&mut reader);
+                    assert_eq!(op, 8);
+                    Peer::write_frame(&mut server, 0, json!({"lpath": "Books/Dune.epub"})).unwrap();
+                    let mut buf2 = vec![0u8; b2["length"].as_u64().unwrap() as usize];
+                    reader.read_exact(&mut buf2).unwrap();
+
+                    // SEND_BOOKLISTS (7) + 2 metadata frames (16) + NOOP (12)
+                    let (op, header) = read_frame(&mut reader);
+                    assert_eq!(op, 7);
+                    assert_eq!(header["count"], 2);
+                    for _ in 0..2 {
+                        let (op, _) = read_frame(&mut reader);
+                        assert_eq!(op, 16);
+                    }
+                    let (op, _) = read_frame(&mut reader);
+                    assert_eq!(op, 12);
+                    Peer::write_frame(&mut server, 0, json!({})).unwrap();
+                });
+
+                let mut cache = BookCache::default();
+                cache.insert(
+                    "Books/Dune.epub",
+                    json!({
+                        "lpath": "Books/Dune.epub",
+                        "title": "Dune",
+                        "authors": ["Frank Herbert"],
+                        "uuid": "u-dune",
+                        "device_collections": ["Favorites"]
+                    }),
+                );
+
+                let book1 = TransferBook {
+                    file: file1,
+                    format: "epub".into(),
+                    metadata: json!({
+                        "title": "Dune",
+                        "authors": ["Frank Herbert"],
+                        "uuid": "u-dune"
+                    }),
+                    plugboards: Value::Null,
+                    stored: Default::default(),
+                    template_fields: Default::default(),
+                };
+                let book2 = TransferBook {
+                    file: file2,
+                    format: "epub".into(),
+                    metadata: json!({
+                        "title": "Other",
+                        "authors": ["Author Two"],
+                        "uuid": "u-other"
+                    }),
+                    plugboards: Value::Null,
+                    stored: Default::default(),
+                    template_fields: Default::default(),
+                };
+
+                let listed = peer.upload_batch(vec![book1, book2], &mut cache).unwrap();
+                reader_thread.join().unwrap();
+
+                assert_eq!(listed.len(), 2);
+                assert_eq!(cache.books.len(), 2);
+                assert_eq!(
+                    cache.books["Shelf/Dune-Renamed.epub"]["uuid"],
+                    json!("u-dune")
+                );
+                assert_eq!(
+                    cache.books["Shelf/Dune-Renamed.epub"]["device_collections"],
+                    json!(["Favorites"])
+                );
+                assert_eq!(cache.books["Books/Dune.epub"]["uuid"], json!("u-other"));
+            },
+        );
+    }
+
+    #[test]
+    fn synchronize_without_library_root_still_sends_closing_booklists_and_collections() {
+        folder::run_in_isolated_config(
+            "wireless::peer::tests::synchronize_without_library_root_still_sends_closing_booklists_and_collections",
+            "BINDERY_PEER_NO_ROOT_SYNC_CHILD",
+            |cfg| {
+                std::fs::write(
+                    cfg.join("global.py.json"),
+                    r#"{"manage_device_metadata":"manual"}"#,
+                )
+                .unwrap();
+                let mut extras = vec![Value::Null; 18];
+                extras[8] = json!("tags");
+                std::fs::write(
+                    cfg.join(super::super::preferences::FILE),
+                    serde_json::to_vec(&json!({"extra_customization": extras})).unwrap(),
+                )
+                .unwrap();
+
+                let (mut peer, mut server) = spawn_peer_pair();
+                assert!(peer.sync.root.is_none());
+                let reader_thread = std::thread::spawn(move || {
+                    let mut reader = BufReader::new(server.try_clone().unwrap());
+                    let (op, header) = read_frame(&mut reader);
+                    assert_eq!(op, 7);
+                    assert_eq!(header["count"], 0);
+                    let (op, _) = read_frame(&mut reader);
+                    assert_eq!(op, 12);
+                    Peer::write_frame(&mut server, 0, json!({})).unwrap();
+                    header["collections"].clone()
+                });
+
+                let mut inventory = vec![json!({
+                    "lpath": "Dune.epub",
+                    "title": "Dune",
+                    "authors": ["Frank Herbert"],
+                    "uuid": "u-dune",
+                    "tags": ["SciFi"],
+                    "device_collections": ["SciFi"]
+                })];
+                peer.synchronize(&mut inventory, false).unwrap();
+                let collections = reader_thread.join().unwrap();
+                assert_eq!(collections["SciFi"], json!(["Dune.epub"]));
             },
         );
     }

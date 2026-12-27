@@ -795,6 +795,26 @@ pub(crate) fn reconnect(
     storage: Storage,
     library: Option<&Path>,
 ) -> io::Result<()> {
+    sync_inner(root, profile, storage, library, None)
+}
+
+pub(crate) fn sync_updated_metadata(
+    root: &Path,
+    profile: &crate::folder::Profile,
+    storage: Storage,
+    library: &Path,
+    updated_paths: &std::collections::BTreeSet<String>,
+) -> io::Result<()> {
+    sync_inner(root, profile, storage, Some(library), Some(updated_paths))
+}
+
+fn sync_inner(
+    root: &Path,
+    profile: &crate::folder::Profile,
+    storage: Storage,
+    library: Option<&Path>,
+    force_paths: Option<&std::collections::BTreeSet<String>>,
+) -> io::Result<()> {
     let cache = root.join(&profile.cache);
     let _lock = crate::folder::device_lock(root)?;
     let mut rows = match crate::folder::read_device_json::<Vec<Value>>(root, &profile.cache, None) {
@@ -807,7 +827,13 @@ pub(crate) fn reconnect(
     let previous = rows.clone();
     let settings =
         crate::folder::config_file(&format!("device_drivers_{}.py.json", profile.config))?;
-    let plan = plan(root, profile, storage, &settings, library, &mut rows, None)?;
+    let target = match force_paths {
+        Some(paths) => collections::SyncTarget::Updated(paths),
+        None => collections::SyncTarget::Reconnect,
+    };
+    let plan = collections::plan_for(
+        root, profile, storage, &settings, library, &mut rows, target,
+    )?;
     if profile.config == "PRST1" {
         let path = crate::folder::verify_no_symlinks_within(
             root,
