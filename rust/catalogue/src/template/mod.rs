@@ -169,7 +169,8 @@ impl Context<'_> {
     fn has_book_field(&self, normalized_key: &str) -> bool {
         !normalized_key.is_empty()
             && normalized_key != "user_metadata"
-            && (self.metadata.get(normalized_key).is_some()
+            && (normalized_key == "isbn"
+                || self.metadata.get(normalized_key).is_some()
                 || self.metadata["user_metadata"].get(normalized_key).is_some())
     }
     fn value_normalized(&self, key: &str) -> &Value {
@@ -181,48 +182,59 @@ impl Context<'_> {
         let key = normalize_field_key(key);
         self.value_normalized(&key)
     }
-    fn raw(&self, key: &str, default: Option<&str>) -> String {
-        let key = normalize_field_key(key);
-        let key = key.as_str();
-        if key == "series_index"
-            && self
-                .value_normalized("series")
-                .as_str()
-                .is_none_or(|s| s.trim().is_empty())
-        {
-            return default.unwrap_or("None").into();
-        }
-        if key == "rating" {
-            let stars = match self.value_normalized(key) {
-                Value::Number(n) => n.as_f64(),
-                Value::String(s) => s.trim().parse::<f64>().ok(),
-                _ => None,
-            };
-            return match stars.filter(|v| v.is_finite() && *v > 0.0) {
-                Some(s) => ((s * 2.0).round() as i64).to_string(),
-                None => default.unwrap_or("None").into(),
-            };
-        }
-        if key.starts_with('#')
+    fn series_is_unset(&self) -> bool {
+        self.value_normalized("series")
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+    }
+    fn isbn_value(&self) -> Option<&str> {
+        self.value_normalized("isbn")
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.metadata["identifiers"]["isbn"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+            })
+    }
+    fn rating_raw_value(&self, key: &str, scale: f64) -> Option<String> {
+        let raw = match self.value_normalized(key) {
+            Value::Number(n) => n.as_f64(),
+            Value::String(s) => s.trim().parse::<f64>().ok(),
+            _ => None,
+        };
+        raw.filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| ((v * scale).round() as i64).to_string())
+    }
+    fn is_custom_rating(&self, key: &str) -> bool {
+        key.starts_with('#')
             && self.metadata["user_metadata"]
                 .get(key)
                 .is_some_and(|d| d["datatype"] == "rating")
-        {
-            let raw = match self.value_normalized(key) {
-                Value::Number(n) => n.as_f64(),
-                Value::String(s) => s.trim().parse::<f64>().ok(),
-                _ => None,
-            };
-            return match raw.filter(|v| v.is_finite() && *v > 0.0) {
-                Some(v) => (v.round() as i64).to_string(),
-                None => default.unwrap_or("None").into(),
-            };
+    }
+    fn raw(&self, key: &str, default: Option<&str>) -> String {
+        let key = normalize_field_key(key);
+        let key = key.as_str();
+        if key == "series_index" && self.series_is_unset() {
+            return default.unwrap_or("None").into();
+        }
+        if key == "rating" {
+            return self
+                .rating_raw_value(key, 2.0)
+                .unwrap_or_else(|| default.unwrap_or("None").into());
+        }
+        if self.is_custom_rating(key) {
+            return self
+                .rating_raw_value(key, 1.0)
+                .unwrap_or_else(|| default.unwrap_or("None").into());
+        }
+        if key == "isbn" {
+            return self
+                .isbn_value()
+                .map(str::to_owned)
+                .unwrap_or_else(|| default.unwrap_or("None").into());
         }
         match self.value_normalized(key) {
-            Value::Null if key == "isbn" => self.metadata["identifiers"]["isbn"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| default.unwrap_or("None").into()),
             Value::Null if key.starts_with('#') && self.metadata.get(key).is_some() => {
                 (self.field)(key)
                     .ok()
@@ -230,6 +242,11 @@ impl Context<'_> {
                     .unwrap_or_else(|| default.unwrap_or("None").into())
             }
             Value::Null => default.unwrap_or("None").into(),
+            Value::String(s)
+                if s.is_empty() && matches!(key, "series" | "publisher" | "comments") =>
+            {
+                default.unwrap_or("None").into()
+            }
             Value::Array(items) => {
                 let is_names = key == "authors"
                     || self.metadata["user_metadata"]
@@ -658,6 +675,26 @@ impl State<'_, '_> {
                         .collect()
                 };
                 let field_items = |field_key: &str| -> Result<Vec<String>> {
+                    if field_key == "isbn" {
+                        return Ok(self.ctx.isbn_value().map(split_list).unwrap_or_default());
+                    }
+                    if field_key == "series_index" && self.ctx.series_is_unset() {
+                        return Ok(Vec::new());
+                    }
+                    if field_key == "rating" {
+                        return Ok(self
+                            .ctx
+                            .rating_raw_value(field_key, 2.0)
+                            .map(|s| split_list(&s))
+                            .unwrap_or_default());
+                    }
+                    if self.ctx.is_custom_rating(field_key) {
+                        return Ok(self
+                            .ctx
+                            .rating_raw_value(field_key, 1.0)
+                            .map(|s| split_list(&s))
+                            .unwrap_or_default());
+                    }
                     match self.ctx.value_normalized(field_key) {
                         Value::Null => {
                             if field_key.starts_with('#')
@@ -3909,6 +3946,144 @@ mod tests {
                 "program: raw_field('series_index', '0')"
             ),
             "0"
+        );
+    }
+
+    #[test]
+    fn pass8_raw_field_unset_strings_for_loop_fields_and_field_exists_isbn() {
+        let eval_on = |m: &Value, tmpl: &str| {
+            let lookup = |k: &str| crate::composite::format_metadata_field(m, &[], None, None, k);
+            let ctx = Context {
+                metadata: m,
+                stored: None,
+                field: &lookup,
+            };
+            ctx.render(tmpl).unwrap()
+        };
+
+        let meta_set = serde_json::json!({
+            "title": "Dune",
+            "series": "Dune",
+            "series_index": 2.5,
+            "publisher": "Chilton",
+            "comments": "<p>Spice</p>",
+            "rating": 4.0,
+            "identifiers": {"isbn": "9780441172719"},
+        });
+        for (field, expected) in [
+            ("series", "Dune"),
+            ("publisher", "Chilton"),
+            ("comments", "<p>Spice</p>"),
+        ] {
+            assert_eq!(
+                eval_on(&meta_set, &format!("program: raw_field('{field}')")),
+                expected
+            );
+            assert_eq!(eval_on(&meta_set, &format!("program: $${field}")), expected);
+            assert_eq!(
+                eval_on(
+                    &meta_set,
+                    &format!("program: raw_field('{field}', 'MISSING')")
+                ),
+                expected
+            );
+        }
+        assert_eq!(
+            eval_on(&meta_set, "program: for x in 'isbn': x rof"),
+            "9780441172719"
+        );
+        assert_eq!(
+            eval_on(&meta_set, "program: for x in isbn: x rof"),
+            "9780441172719"
+        );
+        assert_eq!(
+            eval_on(&meta_set, "program: for x in 'Isbn': x rof"),
+            "Isbn"
+        );
+        assert_eq!(eval_on(&meta_set, "program: field_exists('isbn')"), "");
+        assert_eq!(eval_on(&meta_set, "program: field_exists('ISBN')"), "");
+        assert_eq!(
+            eval_on(&meta_set, "program: for x in 'series_index': x rof"),
+            "2.5"
+        );
+        assert_eq!(eval_on(&meta_set, "program: for x in 'rating': x rof"), "8");
+
+        // Unset shapes matching read_metadata_fields ("" / 0.0 / 1.0 / no top-level isbn),
+        // book_value (null / null / 1.0 / isbn: null), and unknown_book_metadata.
+        let unset_read = serde_json::json!({
+            "title": "Standalone",
+            "series": "",
+            "series_index": 1.0,
+            "publisher": "",
+            "comments": "",
+            "rating": 0.0,
+            "identifiers": {},
+        });
+        let unset_book = serde_json::json!({
+            "title": "Standalone",
+            "series": Value::Null,
+            "series_index": 1.0,
+            "publisher": Value::Null,
+            "comments": Value::Null,
+            "rating": Value::Null,
+            "isbn": Value::Null,
+            "identifiers": {},
+        });
+        let unset_unknown = unknown_book_metadata(999);
+
+        for meta_unset in [&unset_read, &unset_book, &unset_unknown] {
+            for field in ["series", "publisher", "comments"] {
+                assert_eq!(
+                    eval_on(meta_unset, &format!("program: raw_field('{field}')")),
+                    "None"
+                );
+                assert_eq!(eval_on(meta_unset, &format!("program: $${field}")), "None");
+                assert_eq!(
+                    eval_on(
+                        meta_unset,
+                        &format!("program: raw_field('{field}', 'MISSING')")
+                    ),
+                    "MISSING"
+                );
+            }
+            assert_eq!(eval_on(meta_unset, "program: for x in 'isbn': x rof"), "");
+            assert_eq!(eval_on(meta_unset, "program: for x in isbn: x rof"), "");
+            assert_eq!(
+                eval_on(meta_unset, "program: for x in 'Isbn': x rof"),
+                "Isbn"
+            );
+            assert_eq!(eval_on(meta_unset, "program: field_exists('isbn')"), "");
+            assert_eq!(
+                eval_on(meta_unset, "program: for x in 'series_index': x rof"),
+                ""
+            );
+            assert_eq!(eval_on(meta_unset, "program: for x in 'rating': x rof"), "");
+        }
+
+        // Top-level isbn (book_value shape) still resolves in for-loops while field_exists stays "".
+        let book_with_isbn = serde_json::json!({
+            "title": "Dune",
+            "isbn": "9780441172719",
+            "identifiers": {"isbn": "9780441172719"},
+            "rating": 4.0,
+            "series": "Dune",
+            "series_index": 2.5,
+        });
+        assert_eq!(
+            eval_on(&book_with_isbn, "program: for x in 'isbn': x rof"),
+            "9780441172719"
+        );
+        assert_eq!(
+            eval_on(&book_with_isbn, "program: field_exists('isbn')"),
+            ""
+        );
+        assert_eq!(
+            eval_on(&book_with_isbn, "program: for x in 'rating': x rof"),
+            "8"
+        );
+        assert_eq!(
+            eval_on(&book_with_isbn, "program: for x in 'series_index': x rof"),
+            "2.5"
         );
     }
 }

@@ -2626,7 +2626,7 @@ pub(super) fn apply(
         ("field_exists", [key]) => {
             let k = super::normalize_field_key(key);
             truth(
-                !k.is_empty()
+                !matches!(k.as_str(), "" | "isbn" | "user_metadata")
                     && (ctx.metadata.get(&k).is_some()
                         || ctx.metadata["user_metadata"].get(&k).is_some()),
             )

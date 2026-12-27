@@ -1243,4 +1243,134 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn pass8_raw_field_unset_strings_for_loop_fields_and_field_exists_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, "hello").unwrap();
+
+        let id_full = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                fields: BTreeMap::from([
+                    ("series".into(), "Dune".into()),
+                    ("series_index".into(), "2.5".into()),
+                    ("publisher".into(), "Chilton".into()),
+                    ("comments".into(), "<p>Spice</p>".into()),
+                    ("rating".into(), "4".into()),
+                    ("identifiers".into(), "isbn:9780441172719".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id_empty = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Standalone".into(),
+                authors: vec!["Ada Lovelace".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for (label, template) in [
+            (
+                "raw_series",
+                "program: strcat(raw_field('series'), '|', $$series, '|', raw_field('series', 'MISSING'))",
+            ),
+            (
+                "raw_publisher",
+                "program: strcat(raw_field('publisher'), '|', $$publisher, '|', raw_field('publisher', 'MISSING'))",
+            ),
+            (
+                "raw_comments",
+                "program: strcat(raw_field('comments'), '|', $$comments, '|', raw_field('comments', 'MISSING'))",
+            ),
+            ("for_isbn", "program: for x in 'isbn': x rof"),
+            ("for_isbn_lit", "program: for x in 'Isbn': x rof"),
+            ("exists_isbn", "program: field_exists('isbn')"),
+            ("for_sidx", "program: for x in 'series_index': x rof"),
+            ("for_rating", "program: for x in 'rating': x rof"),
+        ] {
+            crate::custom::create(
+                &root,
+                label,
+                label,
+                "composite",
+                false,
+                json!({"composite_template": template}),
+            )
+            .unwrap();
+        }
+
+        let meta_full = crate::metadata(&root, id_full).unwrap();
+        let meta_full_defs = crate::metadata_with_definitions(&root, id_full, true).unwrap();
+        let meta_empty = crate::metadata(&root, id_empty).unwrap();
+        let meta_empty_defs = crate::metadata_with_definitions(&root, id_empty, true).unwrap();
+        let lib = crate::library::Library::open(&root).unwrap();
+        let book_full = lib.books.iter().find(|b| b.id == id_full).unwrap();
+        let book_empty = lib.books.iter().find(|b| b.id == id_empty).unwrap();
+
+        for (key, expected) in [
+            ("#raw_series", "Dune|Dune|Dune"),
+            ("#raw_publisher", "Chilton|Chilton|Chilton"),
+            ("#raw_comments", "<p>Spice</p>|<p>Spice</p>|<p>Spice</p>"),
+            ("#for_isbn", "9780441172719"),
+            ("#for_isbn_lit", "Isbn"),
+            ("#exists_isbn", ""),
+            ("#for_sidx", "2.5"),
+            ("#for_rating", "8"),
+        ] {
+            assert_eq!(meta_full[key], expected, "metadata(full)[{key}]");
+            assert_eq!(
+                meta_full_defs[key], expected,
+                "metadata_with_definitions(full)[{key}]"
+            );
+            assert_eq!(
+                book_full
+                    .extra
+                    .get(key)
+                    .and_then(|v| v.first())
+                    .map(String::as_str)
+                    .unwrap_or(""),
+                expected,
+                "Library::open(full)[{key}]"
+            );
+        }
+
+        for (key, expected) in [
+            ("#raw_series", "None|None|MISSING"),
+            ("#raw_publisher", "None|None|MISSING"),
+            ("#raw_comments", "None|None|MISSING"),
+            ("#for_isbn", ""),
+            ("#for_isbn_lit", "Isbn"),
+            ("#exists_isbn", ""),
+            ("#for_sidx", ""),
+            ("#for_rating", ""),
+        ] {
+            assert_eq!(meta_empty[key], expected, "metadata(empty)[{key}]");
+            assert_eq!(
+                meta_empty_defs[key], expected,
+                "metadata_with_definitions(empty)[{key}]"
+            );
+            assert_eq!(
+                book_empty
+                    .extra
+                    .get(key)
+                    .and_then(|v| v.first())
+                    .map(String::as_str)
+                    .unwrap_or(""),
+                expected,
+                "Library::open(empty)[{key}]"
+            );
+        }
+    }
 }
