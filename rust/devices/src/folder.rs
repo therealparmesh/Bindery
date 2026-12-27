@@ -1,4 +1,4 @@
-use crate::{DeviceBook, EXTENSIONS, preferred_format};
+use crate::{DeviceBook, EXTENSIONS, transfer_formats};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -640,13 +640,12 @@ impl TransferBook {
         };
         crate::kindle::read_page_columns(&db, id, opts, &mut base.metadata)?;
         let formats = query("SELECT format FROM data WHERE book=?")?;
-        let format = preferred_format(accepted, &formats)
-            .ok_or_else(|| io::Error::other("No book format accepted by this reader"))?
-            .to_lowercase();
+        let (stored, sent) = transfer_formats(accepted, &formats)
+            .ok_or_else(|| io::Error::other("No book format accepted by this reader"))?;
         let stem: String = db
             .query_row(
                 "SELECT name FROM data WHERE book=? AND format=? COLLATE NOCASE",
-                rusqlite::params![id, format],
+                rusqlite::params![id, stored],
                 |r| r.get(0),
             )
             .map_err(db_error)?;
@@ -655,13 +654,14 @@ impl TransferBook {
             Path::new(&base.directory),
             base.metadata["title"].as_str().unwrap_or("Unknown"),
             &bindery_catalogue::library::Format {
-                name: format.clone(),
+                name: stored.to_ascii_lowercase(),
                 stem,
             },
         )?;
         base.metadata["size"] = json!(file.metadata()?.len());
+        let format = sent.to_ascii_lowercase();
         base.metadata["mime"] = json!(
-            mime_guess::from_path(&file)
+            mime_guess::from_ext(&format)
                 .first_or_octet_stream()
                 .essence_str()
         );

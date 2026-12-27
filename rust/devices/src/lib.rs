@@ -546,19 +546,26 @@ fn scan_usb(_allow_mount: bool) -> io::Result<Vec<UsbReader>> {
 }
 
 pub fn preferred_format<'a>(preferred: &'a [String], available: &[String]) -> Option<&'a str> {
+    transfer_formats(preferred, available).map(|(_, sent)| sent)
+}
+
+// Return the library slot and the extension the reader accepts, in reader priority order.
+fn transfer_formats<'a>(
+    preferred: &'a [String],
+    available: &[String],
+) -> Option<(&'a str, &'a str)> {
+    let has = |ext: &str| available.iter().any(|f| f.eq_ignore_ascii_case(ext));
     for want in preferred {
-        if available
-            .iter()
-            .any(|other| other.eq_ignore_ascii_case(want))
-        {
-            return Some(want.as_str());
+        if has(want) {
+            return Some((want, want));
         }
         if let Some(canon) = bindery_formats::canonical_output_format(want)
-            && available
-                .iter()
-                .any(|other| other.eq_ignore_ascii_case(canon))
+            && has(canon)
         {
-            return Some(canon);
+            return Some((canon, canon));
+        }
+        if want.eq_ignore_ascii_case("epub") && has("epub3") {
+            return Some(("epub3", "epub"));
         }
     }
     None

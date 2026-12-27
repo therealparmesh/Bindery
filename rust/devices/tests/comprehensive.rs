@@ -73,6 +73,46 @@ fn preferred_format_selects_highest_priority_available_case_insensitively() {
 }
 
 #[test]
+fn epub3_alias_sends_as_epub_without_converting_or_changing_the_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let txt = dir.path().join("original.txt");
+    fs::write(&txt, "A brass lantern on the harbour pier.").unwrap();
+    let src = txt.with_extension("epub3");
+    bindery_formats::convert(&txt, &src).unwrap();
+    let (id, _) = bindery_catalogue::import_file(&lib, &src).unwrap();
+    let accepted = ["epub".to_owned()];
+    let library = bindery_catalogue::library::Library::open(&lib).unwrap();
+    assert!(
+        bindery_devices::conversion::Offer::for_book(&lib, &library.books[0], &accepted)
+            .unwrap()
+            .is_none()
+    );
+    let wireless =
+        bindery_devices::TransferBook::from_wireless_library(&lib, id, &accepted).unwrap();
+    assert_eq!(wireless.format, "epub");
+    assert_eq!(wireless.metadata["mime"], "application/epub+zip");
+    assert_eq!(wireless.file.extension().unwrap(), "epub3");
+
+    let device = dir.path().join("Reader");
+    fs::create_dir(&device).unwrap();
+    let sent = send_to_folder(&device, &lib, id).unwrap();
+    assert!(sent.path.ends_with(".epub"), "{}", sent.path);
+    assert!(
+        bindery_formats::searchable_text(&device.join(sent.path))
+            .unwrap()
+            .contains("brass lantern")
+    );
+    assert_eq!(fs::read(&wireless.file).unwrap(), fs::read(&src).unwrap());
+    let epub = txt.with_extension("epub");
+    fs::copy(&src, &epub).unwrap();
+    bindery_catalogue::attach_format(&lib, id, &epub, false).unwrap();
+    let exact = bindery_devices::TransferBook::from_library(&lib, id, &accepted).unwrap();
+    assert_eq!(exact.file.extension().unwrap(), "epub");
+}
+
+#[test]
 fn folder_send_list_reopen_and_remove_preserves_library_bytes() {
     let (dir, lib, id) = setup_library();
     let device = dir.path().join("Reader");
