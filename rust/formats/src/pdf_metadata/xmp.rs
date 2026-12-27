@@ -405,12 +405,7 @@ fn read_doc(doc: &Document<'_>, m: &mut BookMetadata) -> Option<chrono::DateTime
         if trimmed.is_empty() || is_nitro_corrupt(trimmed) {
             continue;
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("urn:isbn:") || lower.starts_with("isbn:") {
-            if let Some(normalized) = crate::metadata::normalize_isbn_value(trimmed) {
-                m.identifiers.entry("isbn".to_owned()).or_insert(normalized);
-            }
-        } else if let Some(doi) = normalize_doi_value(trimmed) {
+        if let Some(doi) = normalize_doi_value(trimmed) {
             m.identifiers.entry("doi".to_owned()).or_insert(doi);
         } else if let Some(isbn) = crate::metadata::normalize_isbn_value(trimmed) {
             m.identifiers.entry("isbn".to_owned()).or_insert(isbn);
@@ -1213,5 +1208,21 @@ mod tests {
         let mut meta_alone = BookMetadata::default();
         read(alone.as_bytes(), &mut meta_alone);
         assert_eq!(meta_alone.identifiers.get("isbn"), None);
+
+        assert_eq!(normalize_doi_value("urn:isbn:978-0-14-044913-6"), None);
+        assert_eq!(normalize_doi_value("ISBN:0-306-40615-2"), None);
+        let valid_prefixed = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:identifier>URN:ISBN:978-0-14-044913-6</dc:identifier>
+                </rdf:Description>
+            </rdf:RDF>
+        </x:xmpmeta>"#;
+        let mut meta_valid = BookMetadata::default();
+        read(valid_prefixed.as_bytes(), &mut meta_valid);
+        assert_eq!(
+            meta_valid.identifiers.get("isbn").map(String::as_str),
+            Some("9780140449136")
+        );
     }
 }

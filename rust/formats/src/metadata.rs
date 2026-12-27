@@ -601,15 +601,54 @@ pub(crate) fn is_undefined_pubdate(raw: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    let year_part = trimmed.split(['-', 'T', ' ']).next().unwrap_or("");
-    if !year_part.is_empty()
-        && year_part.len() <= 4
-        && year_part.bytes().all(|b| b.is_ascii_digit())
-        && let Ok(year) = year_part.parse::<u32>()
-    {
-        return year <= 101;
+    let digit_end = trimmed
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let year_part = &trimmed[..digit_end];
+    if year_part.is_empty() || year_part.len() > 4 {
+        return false;
     }
-    false
+    let Ok(year) = year_part.parse::<u32>() else {
+        return false;
+    };
+    if year > 101 {
+        return false;
+    }
+    let rest = &trimmed[digit_end..];
+    if year_part.len() == 4 {
+        return matches!(rest.as_bytes().first(), None | Some(b'-' | b'T' | b' '));
+    }
+    // For 1–3 digit leading years (e.g. `101-01-01`), require an explicit `-MM` or `-MM-DD`
+    // suffix so non-ISO dates like `15 May 2020`, `1 January 2024`, or `05-15-2020` are not
+    // misclassified as low-year sentinels.
+    let Some(after_dash) = rest.strip_prefix('-') else {
+        return false;
+    };
+    let (date_tail, valid_suffix) = match after_dash.find(['T', ' ']) {
+        Some(idx) => {
+            let sep = after_dash.as_bytes()[idx];
+            let suffix = &after_dash[idx + 1..];
+            (&after_dash[..idx], sep == b'T' || suffix.contains(':'))
+        }
+        None => (after_dash, true),
+    };
+    if !valid_suffix {
+        return false;
+    }
+    let is_bounded_digits = |s: &str, max: u32| {
+        (1..=2).contains(&s.len())
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && s.parse::<u32>().is_ok_and(|n| (1..=max).contains(&n))
+    };
+    let mut parts = date_tail.split('-');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(month), None, None) => is_bounded_digits(month, 12),
+        (Some(month), Some(day), None) => {
+            is_bounded_digits(month, 12) && is_bounded_digits(day, 31)
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn identifier(result: &mut BTreeMap<String, String>, scheme: Option<&str>, val: &str) {
@@ -2625,6 +2664,150 @@ mod tests {
             assert!(
                 !opf.contains("<dc:date") && !opf.contains("0101"),
                 "undefined pubdate {sentinel} must remove dc:date: {opf}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_undefined_pubdate_preserves_valid_non_iso_dates_and_round_trips_epub_and_mobi() {
+        for sentinel in [
+            "",
+            "   ",
+            "0101-01-01T00:00:00+00:00",
+            "0101-01-01",
+            "0101",
+            "0100-12-31",
+            "0001-01-01",
+            "101-01-01",
+            "101-01",
+            "101-01-01T00:00:00+00:00",
+            "101-01-01 00:00:00",
+        ] {
+            assert!(
+                is_undefined_pubdate(sentinel),
+                "expected sentinel {sentinel:?} to be treated as undefined"
+            );
+        }
+
+        for valid in [
+            "15 May 2020",
+            "1 January 2024",
+            "05-15-2020",
+            "15-05-2020",
+            "31-12-2023",
+            "05-2020",
+            "2020-05-15",
+            "2020",
+            "0102-01-01",
+        ] {
+            assert!(
+                !is_undefined_pubdate(valid),
+                "expected valid date {valid:?} not to be treated as undefined"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_epub = |name: &str| {
+            let path = dir.path().join(name);
+            let mut z = ZipWriter::new(File::create(&path).unwrap());
+            let opts = SimpleFileOptions::default();
+            z.start_file("META-INF/container.xml", opts).unwrap();
+            z.write_all(br#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("content.opf", opts).unwrap();
+            z.write_all(
+                br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="pkg">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Book</dc:title>
+    <dc:identifier id="pkg">urn:uuid:1111-2222</dc:identifier>
+  </metadata>
+  <manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#,
+            )
+            .unwrap();
+            z.start_file("c1.xhtml", opts).unwrap();
+            z.write_all(b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>Hi</body></html>")
+                .unwrap();
+            z.finish().unwrap();
+            path
+        };
+
+        let make_mobi = |name: &str| {
+            let path = dir.path().join(name);
+            let mobi_len: u32 = 132;
+            let mut rec0 = vec![0u8; 16 + mobi_len as usize];
+            rec0[16..20].copy_from_slice(b"MOBI");
+            rec0[20..24].copy_from_slice(&mobi_len.to_be_bytes());
+            rec0[28..32].copy_from_slice(&65001u32.to_be_bytes());
+            rec0[92..96].copy_from_slice(&9u32.to_be_bytes());
+            rec0[108..112].copy_from_slice(&0xffff_ffffu32.to_be_bytes());
+            let title_pos = rec0.len() as u32;
+            rec0.extend_from_slice(b"Book");
+            rec0[84..88].copy_from_slice(&title_pos.to_be_bytes());
+            rec0[88..92].copy_from_slice(&4u32.to_be_bytes());
+
+            let eof = [0xe9, 0x8e, 0x0d, 0x0a];
+            let records: [&[u8]; 3] = [&rec0, b"body", &eof];
+            let mut pdb = vec![0u8; 78 + records.len() * 8];
+            pdb[..4].copy_from_slice(b"Book");
+            pdb[60..68].copy_from_slice(b"BOOKMOBI");
+            pdb[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
+            for (i, rec) in records.iter().enumerate() {
+                let off = pdb.len() as u32;
+                pdb[78 + i * 8..82 + i * 8].copy_from_slice(&off.to_be_bytes());
+                pdb[82 + i * 8..86 + i * 8].copy_from_slice(&((i as u32) + 1).to_be_bytes());
+                pdb.extend_from_slice(rec);
+            }
+            std::fs::write(&path, pdb).unwrap();
+            path
+        };
+
+        for (idx, date) in ["15 May 2020", "1 January 2024", "05-15-2020"]
+            .into_iter()
+            .enumerate()
+        {
+            // Direct OPF read.
+            let opf = format!(
+                r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                    <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                        <dc:title>Book</dc:title>
+                        <dc:date>{date}</dc:date>
+                    </metadata>
+                </package>"#
+            );
+            assert_eq!(
+                parse_opf_meta(&opf).pubdate.as_deref(),
+                Some(date),
+                "OPF read must preserve non-ISO date {date:?}"
+            );
+
+            // EPUB edit + read round-trip.
+            let epub_path = make_epub(&format!("non_iso_{idx}.epub"));
+            crate::edit_metadata(
+                &epub_path,
+                &BTreeMap::from([("pubdate".into(), date.into())]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                crate::read_metadata(&epub_path).unwrap().pubdate.as_deref(),
+                Some(date),
+                "EPUB round-trip must preserve non-ISO date {date:?}"
+            );
+
+            // MOBI edit + read round-trip.
+            let mobi_path = make_mobi(&format!("non_iso_{idx}.mobi"));
+            crate::edit_metadata(
+                &mobi_path,
+                &BTreeMap::from([("pubdate".into(), date.into())]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                crate::read_metadata(&mobi_path).unwrap().pubdate.as_deref(),
+                Some(date),
+                "MOBI round-trip must preserve non-ISO date {date:?}"
             );
         }
     }
