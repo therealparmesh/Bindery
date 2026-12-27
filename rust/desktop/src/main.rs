@@ -766,8 +766,7 @@ pub(crate) fn parse_calibre_url(raw: &str) -> std::result::Result<CalibreUrlActi
                 return Err("Missing path in calibre://switch-library-by-path URL.".into());
             }
             let mut path = PathBuf::from(cleaned);
-            #[cfg(unix)]
-            if !path.is_absolute() && !path.join("metadata.db").is_file() {
+            if cfg!(unix) && !path.is_absolute() && !path.join("metadata.db").is_file() {
                 let rooted = PathBuf::from(format!("/{cleaned}"));
                 if rooted.exists() {
                     path = rooted;
