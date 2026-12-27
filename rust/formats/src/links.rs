@@ -29,8 +29,8 @@ pub(super) fn flatten(book: &mut Book, markdown: bool) {
         };
         targets.insert((i, String::new()), start);
         for node in body.descendants().filter(|n| n.is_element()) {
-            let anchor = node.tag_name().name() == "a";
-            let pos = node.range().start.max(start);
+            let anchor = node.tag_name().name().eq_ignore_ascii_case("a");
+            let pos = anchor_pos(&sec.raw_html, start, node, markdown);
             if let Some(id) = node.attribute("id") {
                 targets.insert((i, id.to_owned()), pos);
             }
@@ -113,4 +113,43 @@ pub(super) fn flatten(book: &mut Book, markdown: bool) {
         section.raw_html = html;
         section.processed_html.clone_from(&section.raw_html);
     }
+}
+
+fn anchor_pos(
+    html: &str,
+    body_start: usize,
+    node: roxmltree::Node<'_, '_>,
+    markdown: bool,
+) -> usize {
+    if !markdown {
+        return node.range().start.max(body_start);
+    }
+    if let Some(outer) = node
+        .ancestors()
+        .filter(|n| {
+            n.is_element()
+                && matches!(
+                    n.tag_name().name().to_ascii_lowercase().as_str(),
+                    "table" | "pre" | "code"
+                )
+        })
+        .last()
+    {
+        return outer.range().start.max(body_start);
+    }
+    if node.tag_name().name().eq_ignore_ascii_case("li") {
+        if let Some(inner) = metadata::element_inner_range(html, node) {
+            return inner.start.max(body_start);
+        }
+        if let Some(list) = node.ancestors().find(|n| {
+            n.is_element()
+                && matches!(
+                    n.tag_name().name().to_ascii_lowercase().as_str(),
+                    "ul" | "ol"
+                )
+        }) {
+            return list.range().start.max(body_start);
+        }
+    }
+    node.range().start.max(body_start)
 }

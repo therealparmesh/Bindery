@@ -3215,3 +3215,101 @@ fn shared_exports_patch_epub_css_normalize_isbn_and_cbz_prc_parity() {
     let prc_meta = read_metadata(&prc).unwrap();
     assert_eq!(prc_meta.title, "Café_Doc");
 }
+
+#[test]
+fn markdown_links_preserve_list_table_code_and_kepub_patches_non_spine_xhtml() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Markdown link flattening keeps <li> list items valid, preserves anchors targeting
+    //    table rows/cells, and keeps <pre>/<code> blocks free of injected anchor markup.
+    let epub = dir.path().join("md_links.epub");
+    let opf = r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>MD Links</dc:title><dc:identifier id="u">urn:uuid:md-links-1</dc:identifier><meta property="dcterms:modified">2026-01-01T00:00:00Z</meta></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/><item id="notes" href="notes.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>"#;
+    write_epub(
+        &epub,
+        opf,
+        &[
+            (
+                "ch1.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>1</title></head><body><p>See <a href="ch2.xhtml#fn1">note</a>, <a href="ch2.xhtml#r1">row</a>, and <a href="ch2.xhtml#code1">snippet</a>.</p></body></html>"#,
+            ),
+            (
+                "ch2.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>2</title></head><body><ol><li id="fn1">Footnote body</li></ol><table><tr id="r1"><td>Cell A</td></tr></table><pre><code id="code1">a &lt; b</code></pre></body></html>"#,
+            ),
+            (
+                "notes.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Notes</title></head><body><p>Fish &amp; Chips</p></body></html>"#,
+            ),
+        ],
+    );
+
+    let md = dir.path().join("md_links.md");
+    convert(&epub, &md).unwrap();
+    let md_text = fs::read_to_string(&md).unwrap();
+    for (label, target) in [
+        ("note", "- <a id=\""),
+        ("row", "| Cell A |"),
+        ("snippet", "```\na < b\n```"),
+    ] {
+        let needle = format!("[{label}](#");
+        let start = md_text
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing markdown link {needle}: {md_text}"));
+        let rest = &md_text[start + needle.len()..];
+        let id = rest.split_once(')').unwrap().0;
+        let anchor = format!(r#"<a id="{id}"></a>"#);
+        assert!(
+            md_text.contains(&anchor),
+            "missing anchor {anchor} for {label}: {md_text}"
+        );
+        assert!(
+            md_text.contains(target),
+            "expected preserved {label} structure {target:?}: {md_text}"
+        );
+    }
+    assert!(
+        !md_text.contains("</a>- Footnote body"),
+        "anchor must not precede list bullet: {md_text}"
+    );
+    assert!(
+        md_text.contains("- <a id=\"bindery-") && md_text.contains("</a>Footnote body"),
+        "list item anchor must sit inside list item: {md_text}"
+    );
+    assert!(
+        md_text.contains("```\na < b\n```"),
+        "code block must not contain injected anchor markup: {md_text}"
+    );
+
+    // 2. KEPUB conversion undoes double-escaping on non-spine XHTML entries even when
+    //    spine sections themselves contain no '&'.
+    let kepub_src = dir.path().join("non_spine.epub");
+    write_epub(
+        &kepub_src,
+        opf,
+        &[
+            (
+                "ch1.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>1</title></head><body><p>Plain chapter one.</p></body></html>"#,
+            ),
+            (
+                "ch2.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>2</title></head><body><p>Plain chapter two.</p></body></html>"#,
+            ),
+            (
+                "notes.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Notes</title></head><body><p>Fish &amp; Chips</p></body></html>"#,
+            ),
+        ],
+    );
+    let kepub_out = dir.path().join("non_spine.kepub.epub");
+    convert(&kepub_src, &kepub_out).unwrap();
+    let notes_xhtml = read_zip_string(&kepub_out, "OEBPS/notes.xhtml");
+    assert!(
+        notes_xhtml.contains("Fish &amp; Chips"),
+        "non-spine KEPUB XHTML must keep single-escaped '&': {notes_xhtml}"
+    );
+    assert!(
+        !notes_xhtml.contains("&amp;amp;"),
+        "non-spine KEPUB XHTML must not stay double-escaped: {notes_xhtml}"
+    );
+}

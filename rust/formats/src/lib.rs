@@ -1010,6 +1010,13 @@ fn patch_kobo_body(xhtml: &str) -> Option<String> {
     Some(format!("{head}{OPEN}{body}</div></div>{tail}"))
 }
 
+fn is_kepub_instrumented_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.ends_with(".xhtml") || lower.ends_with(".html"))
+        && !lower.ends_with("nav.xhtml")
+        && !lower.ends_with("toc.xhtml")
+}
+
 fn patch_epub_export(bytes: Vec<u8>, instrumented: bool) -> zip::result::ZipResult<Vec<u8>> {
     let mut archive = zip::ZipArchive::new(io::Cursor::new(&bytes))?;
     let package = if archive.index_for_name("OEBPS/content.opf").is_some() {
@@ -1027,18 +1034,23 @@ fn patch_epub_export(bytes: Vec<u8>, instrumented: bool) -> zip::result::ZipResu
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         let name = entry.name()?.into_owned();
-        let replacement = if name == package {
-            series.take()
-        } else if instrumented && name.starts_with("OEBPS/sec_") && name.ends_with(".xhtml") {
-            let mut xhtml = String::new();
-            entry.read_to_string(&mut xhtml)?;
-            Some(patch_kobo_body(&xhtml).unwrap_or(xhtml))
-        } else {
-            None
-        };
-        if let Some(text) = replacement {
-            writer.start_file(name, entry.options())?;
-            writer.write_all(text.as_bytes())?;
+        if name == package {
+            if let Some(text) = series.take() {
+                writer.start_file(name, entry.options())?;
+                writer.write_all(text.as_bytes())?;
+            } else {
+                writer.raw_copy_file(entry)?;
+            }
+        } else if instrumented && is_kepub_instrumented_entry(&name) {
+            let options = entry.options();
+            let mut raw = Vec::new();
+            entry.read_to_end(&mut raw)?;
+            let out = std::str::from_utf8(&raw)
+                .ok()
+                .and_then(patch_kobo_body)
+                .map_or(raw, String::into_bytes);
+            writer.start_file(name, options)?;
+            writer.write_all(&out)?;
         } else {
             writer.raw_copy_file(entry)?;
         }
@@ -2105,9 +2117,7 @@ pub fn convert_with_options(
         .export_format_bytes_with_options(export_fmt, &conv_opts)
         .map_err(|e| e.to_string())?;
     if matches!(output, "epub" | "kepub" | "oeb" | "oebzip") {
-        let escaped_body =
-            export_fmt == "kepub" && book.sections().iter().any(|sec| sec.raw_html.contains('&'));
-        bytes = patch_epub_export(bytes, escaped_body).map_err(|e| e.to_string())?;
+        bytes = patch_epub_export(bytes, export_fmt == "kepub").map_err(|e| e.to_string())?;
     }
     if output == "oeb" {
         return extract_oeb_zip_atomic(&bytes, destination);
