@@ -20,18 +20,75 @@ mod state;
 pub use http::Providers;
 pub use metadata::{BookMetadata, Lookup};
 
+fn iso_639_2b(code: &str) -> Option<&'static str> {
+    match code {
+        "alb" => Some("sqi"),
+        "arm" => Some("hye"),
+        "baq" => Some("eus"),
+        "bur" => Some("mya"),
+        "chi" => Some("zho"),
+        "cze" => Some("ces"),
+        "dut" => Some("nld"),
+        "fre" => Some("fra"),
+        "geo" => Some("kat"),
+        "ger" => Some("deu"),
+        "gre" => Some("ell"),
+        "ice" => Some("isl"),
+        "mac" => Some("mkd"),
+        "mao" => Some("mri"),
+        "may" => Some("msa"),
+        "per" => Some("fas"),
+        "rum" => Some("ron"),
+        "scc" => Some("srp"),
+        "scr" => Some("hrv"),
+        "slo" => Some("slk"),
+        "tib" => Some("bod"),
+        "wel" => Some("cym"),
+        _ => None,
+    }
+}
+
 pub(crate) fn canonical_language(s: &str, split_on: &[char]) -> Option<&'static str> {
     let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
     let code = trimmed
         .split(split_on)
         .next()
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    isolang::Language::from_639_1(&code)
-        .or_else(|| isolang::Language::from_639_3(&code))
-        .or_else(|| isolang::Language::from_name_lowercase(&trimmed.to_ascii_lowercase()))
-        .map(|l| l.to_639_3())
+    iso_639_2b(&code).or_else(|| {
+        isolang::Language::from_639_1(&code)
+            .or_else(|| isolang::Language::from_639_3(&code))
+            .or_else(|| isolang::Language::from_name_lowercase(&trimmed.to_ascii_lowercase()))
+            .map(|l| l.to_639_3())
+    })
+}
+
+pub(crate) fn canonical_languages(s: &str) -> String {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = canonical_language(trimmed, &['_', '-', '.'])
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                trimmed
+                    .split(['_', '-', '.'])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase()
+            });
+        if !norm.is_empty() && !out.iter().any(|existing| existing == &norm) {
+            out.push(norm);
+        }
+    }
+    out.join(", ")
 }
 
 fn clean_date_tokens(raw: &str) -> String {

@@ -92,9 +92,13 @@ fn native_kindle_search_limits_detail_requests_and_pauses_after_challenge() {
         captured_http: Some(Box::new(move |url, _| {
             logs.lock().unwrap().push(url.to_string());
             let html = if url.path() == "/s" {
-                ids.iter()
-                    .map(|k| format!(r#"<div data-asin="{k}"></div>"#))
-                    .collect::<String>()
+                let mut markup = String::from(r#"<div data-asin="B000000999"></div>"#);
+                for k in &ids {
+                    markup.push_str(&format!(
+                        r#"<div data-component-type="s-search-result" data-asin="{k}"></div>"#
+                    ));
+                }
+                markup
             } else {
                 let id = url.path().rsplit('/').next().unwrap();
                 originals.replace(ids[0], id)

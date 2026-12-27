@@ -319,9 +319,13 @@ pub(crate) fn public_web_url(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
         && url.username().is_empty()
         && url.password().is_none()
+        && url.port().is_none()
         && url.domain().is_some_and(|raw| {
-            let host = raw.trim_end_matches('.');
-            host.contains('.') && !host.ends_with(".local") && !host.ends_with(".localhost")
+            let host = raw.trim_end_matches('.').to_ascii_lowercase();
+            host.contains('.')
+                && !host.ends_with(".local")
+                && !host.ends_with(".localhost")
+                && !host.ends_with(".internal")
         })
 }
 
@@ -482,6 +486,18 @@ mod tests {
         ));
         assert!(!public_web_url(
             &Url::parse("https://127.0.0.1/book").unwrap()
+        ));
+        assert!(!public_web_url(
+            &Url::parse("https://metadata.google.internal/book").unwrap()
+        ));
+        assert!(!public_web_url(
+            &Url::parse("https://intranet/book").unwrap()
+        ));
+        assert!(!public_web_url(
+            &Url::parse("https://example.com:8443/book").unwrap()
+        ));
+        assert!(public_web_url(
+            &Url::parse("https://example.com:443/book").unwrap()
         ));
     }
 }

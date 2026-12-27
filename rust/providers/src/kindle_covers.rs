@@ -2,10 +2,10 @@
 use crate::{
     Lookup, Providers,
     http::{FetchError, public_web_url},
-    listings::{parse_page, sel},
+    listings::{asin as parse_asin, parse_page, sel, strict_kindle_asin},
 };
 use rusqlite::{OptionalExtension, params};
-use std::{collections::BTreeSet, io::Cursor, path::Path};
+use std::{collections::BTreeSet, path::Path};
 use url::Url;
 
 pub const KINDLE_COVERS: &str = "Kindle hi-res covers";
@@ -25,19 +25,13 @@ pub(crate) struct KindleCovers {
     pub notices: Vec<String>,
 }
 
-fn asin(s: &str) -> bool {
-    s.len() == 10
-        && s.starts_with('B')
-        && s.bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-}
 pub(crate) fn image_url(id: &str) -> String {
     format!("https://{CDN}/images/P/{id}.01.MAIN._SCRM_.jpg")
 }
 
 pub(crate) fn image_asin(url: &str) -> Option<&str> {
     let id = url.rsplit_once('/')?.1.split_once('.')?.0;
-    (asin(id) && url == image_url(id)).then_some(id)
+    (strict_kindle_asin(id) && url == image_url(id)).then_some(id)
 }
 
 fn goodreads_url(url: &Url) -> bool {
@@ -59,17 +53,12 @@ fn edition_ids(bytes: &[u8]) -> Result<BTreeSet<String>, FetchError> {
         .select(&sel(".dataValue"))
         .flat_map(|e| e.text())
         .map(str::trim)
-        .filter(|s| asin(s))
+        .filter(|s| strict_kindle_asin(s))
         .map(str::to_owned)
         .collect())
 }
 pub(crate) fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    let size = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()?;
-    (size.0 > 1 && size.1 > 1).then_some(size)
+    crate::metadata::image_dimensions(bytes).filter(|&(w, h)| w > 1 && h > 1)
 }
 pub(crate) fn check_image_challenge(bytes: &[u8]) -> Result<(), FetchError> {
     if bytes.iter().copied().find(|v| !v.is_ascii_whitespace()) == Some(b'<') {
@@ -115,11 +104,14 @@ impl Providers {
         let direct: BTreeSet<_> = q
             .identifiers
             .iter()
-            .filter(|(k, v)| {
-                (matches!(k.as_str(), "asin" | "amazon" | "mobi-asin") || k.starts_with("amazon_"))
-                    && asin(v.trim())
+            .filter_map(|(k, v)| {
+                let lower = k.to_ascii_lowercase();
+                (matches!(lower.as_str(), "asin" | "amazon" | "mobi-asin")
+                    || lower.starts_with("amazon_"))
+                .then(|| parse_asin(v))
+                .flatten()
+                .filter(|id| id.starts_with('B'))
             })
-            .map(|(_, v)| v.trim().to_owned())
             .collect();
         if !direct.is_empty() {
             return Ok(direct);
@@ -163,7 +155,10 @@ impl Providers {
         }
         let mut ids = BTreeSet::new();
         if let Some(id) = goodreads {
-            let link = if id.bytes().all(|b| b.is_ascii_digit()) {
+            let link = if id.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                && !id.contains(['/', '\\', '?', '#'])
+                && !id.chars().any(char::is_whitespace)
+            {
                 format!("/book/show/{id}")
             } else {
                 id.to_owned()
@@ -264,12 +259,10 @@ impl Providers {
         if limit == 0 {
             return Ok(result);
         }
-        for id in self
-            .find_editions(query)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .take(limit)
-        {
+        for id in self.find_editions(query).map_err(|e| e.to_string())? {
+            if result.editions.len() >= limit {
+                break;
+            }
             match self.kindle_image(&id) {
                 Ok(Some(image)) => result.editions.push(image),
                 Ok(None) => (),
@@ -293,14 +286,14 @@ mod tests {
 
     #[test]
     fn asin_rejects_lowercase_words_and_accepts_uppercase_asins() {
-        assert!(asin("B008474UT8"));
-        assert!(asin("B012345678"));
-        assert!(!asin("Bloomsbury"));
-        assert!(!asin("Blackstone"));
-        assert!(!asin("Belarusian"));
-        assert!(!asin("b008474ut8"));
-        assert!(!asin("A008474UT8"));
-        assert!(!asin("B008474UT"));
+        assert!(strict_kindle_asin("B008474UT8"));
+        assert!(strict_kindle_asin("B012345678"));
+        assert!(!strict_kindle_asin("Bloomsbury"));
+        assert!(!strict_kindle_asin("Blackstone"));
+        assert!(!strict_kindle_asin("Belarusian"));
+        assert!(!strict_kindle_asin("b008474ut8"));
+        assert!(!strict_kindle_asin("A008474UT8"));
+        assert!(!strict_kindle_asin("B008474UT"));
 
         let html = br#"<html><body>
             <div class="dataValue">Bloomsbury</div>

@@ -97,7 +97,11 @@ fn edition(
             if !is_ebook(edition) {
                 continue;
             }
-            let Some(link) = edition["url"].as_str().and_then(product) else {
+            let Some(link) = edition["url"]
+                .as_str()
+                .and_then(|raw| base.join(raw.trim()).ok())
+                .and_then(|resolved| product(resolved.as_str()))
+            else {
                 continue;
             };
             if link.path() != base.path() || base.query().is_some_and(|q| link.query() != Some(q)) {
@@ -124,7 +128,13 @@ fn edition(
                 if let Some(value) =
                     extract(&edition[source], source).or_else(|| extract(&group[source], source))
                 {
-                    metadata.insert(key, value.into())
+                    if key == "pubdate" {
+                        if let Some(iso) = crate::parse_iso_date(value) {
+                            metadata.insert(key, iso);
+                        }
+                    } else {
+                        metadata.insert(key, value.into());
+                    }
                 }
             }
             metadata.identifiers.insert("nook".into(), link.to_string());

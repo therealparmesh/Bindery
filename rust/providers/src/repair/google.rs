@@ -1,5 +1,5 @@
 use super::{Batch, Edition, language, normalize_isbn};
-use roxmltree::Node;
+use crate::listings::xml_children as children;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use url::Url;
@@ -69,10 +69,6 @@ fn keyed(bytes: &[u8], key: &str) -> Result<Vec<Edition>, String> {
         })
     }
     Ok(out)
-}
-fn children<'a>(n: Node<'a, 'a>, name: &'a str) -> impl Iterator<Item = Node<'a, 'a>> {
-    n.children()
-        .filter(move |c| c.is_element() && c.tag_name().name() == name)
 }
 fn feed_detail(bytes: &[u8], gid: &str, key: &str) -> Result<Option<Edition>, String> {
     let doc = roxmltree::Document::parse(std::str::from_utf8(bytes).map_err(|e| e.to_string())?)

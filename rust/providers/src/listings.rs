@@ -1,9 +1,27 @@
 use crate::http::FetchError;
+use regex::Regex;
+use roxmltree::Node;
 use scraper::{ElementRef, Html, Selector};
 use std::{
     collections::HashMap,
     sync::{LazyLock, RwLock},
 };
+
+static AMAZON_SERIES_WIDGET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:Book|Part)\s+(\d+(?:\.\d+)?)\s+(?:of\s+\d+\s*(?::|in)?|in)\s*:?\s*(.+)")
+        .unwrap()
+});
+static AMAZON_BOOK_NUM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:Book|Part)\s+(\d+(?:\.\d+)?)").unwrap());
+static AMAZON_SERIES_TRAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\s*\(\d+(?:\s+books?|\s+part\s+series|-book\s+series)\)\s*$").unwrap()
+});
+static AMAZON_TITLE_SERIES_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(.+?)\s*\(([^()]+?)(?:,\s*|\s+)(?:(?:Book|Vol\.?|Volume)\s+|#)(\d+(?:\.\d+)?)\)\s*$",
+    )
+    .unwrap()
+});
 
 pub(crate) fn sel(css: &str) -> Selector {
     static CACHE: LazyLock<RwLock<HashMap<String, Selector>>> =
@@ -62,17 +80,121 @@ pub fn amazon_suffix(region: &str) -> Option<&str> {
     }
 }
 
-pub(crate) fn asin(value: &str) -> Option<&str> {
-    (value.len() == 10
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
-    .then_some(value)
+pub(crate) fn asin(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (trimmed.len() == 10 && trimmed.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| trimmed.to_ascii_uppercase())
 }
 
-pub(crate) fn dp_asin(link: &str) -> Option<&str> {
+pub(crate) fn strict_kindle_asin(value: &str) -> bool {
+    value.len() == 10
+        && value.starts_with('B')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+pub(crate) fn dp_asin(link: &str) -> Option<String> {
     let id = link.split("/dp/").nth(1)?.split(['/', '?', '#']).next()?;
     asin(id)
+}
+
+pub(crate) fn clean_amazon_series(raw: &str) -> String {
+    AMAZON_SERIES_TRAIL_RE
+        .replace(raw.trim(), "")
+        .trim()
+        .to_owned()
+}
+
+pub(crate) fn parse_series_index(raw: &str) -> Option<f64> {
+    let val = raw.trim().parse::<f64>().ok()?;
+    (val.is_finite() && val >= 0.0).then_some(val)
+}
+
+pub(crate) fn amazon_series_from_dom(root: ElementRef<'_>) -> (Option<String>, Option<f64>) {
+    for node in root.select(&sel(
+        "#seriesBulletWidget_feature_div, #rpi-attribute-book_details-series",
+    )) {
+        let full = text(node);
+        if let Some(cap) = AMAZON_SERIES_WIDGET_RE.captures(&full) {
+            let series = clean_amazon_series(&cap[2]);
+            if !series.is_empty() {
+                return (Some(series), parse_series_index(&cap[1]));
+            }
+        }
+        let label = first(node, "[class*='rpi-attribute-label']");
+        let value = first(node, "[class*='rpi-attribute-value']");
+        if !value.is_empty() {
+            let series = clean_amazon_series(&value);
+            if !series.is_empty() {
+                let idx = AMAZON_BOOK_NUM_RE
+                    .captures(&label)
+                    .and_then(|c| parse_series_index(&c[1]));
+                return (Some(series), idx);
+            }
+        }
+        if let Some((_, rest)) = full
+            .split_once("Part of:")
+            .or_else(|| full.split_once("part of:"))
+        {
+            let series = clean_amazon_series(rest);
+            if !series.is_empty() {
+                return (Some(series), None);
+            }
+        }
+    }
+    (None, None)
+}
+
+pub(crate) fn amazon_title_series(title: &str) -> Option<(String, String, f64)> {
+    let cap = AMAZON_TITLE_SERIES_RE.captures(title)?;
+    let idx = parse_series_index(&cap[3])?;
+    let cleaned_title = cap[1].trim().to_owned();
+    let cleaned_series = clean_amazon_series(&cap[2]);
+    (!cleaned_title.is_empty() && !cleaned_series.is_empty()).then_some((
+        cleaned_title,
+        cleaned_series,
+        idx,
+    ))
+}
+
+pub(crate) fn clean_amazon_publisher(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    let embedded_date = trimmed.rfind('(').and_then(|open| {
+        let close = trimmed[open + 1..].find(')')?;
+        crate::parse_iso_date(&trimmed[open + 1..open + 1 + close])
+    });
+    let clean = trimmed
+        .split(';')
+        .next()
+        .unwrap_or(trimmed)
+        .split('(')
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    let publisher = if clean.is_empty() {
+        trimmed.to_owned()
+    } else {
+        clean.to_owned()
+    };
+    (publisher, embedded_date)
+}
+
+pub(crate) fn xml_children<'a>(
+    n: Node<'a, 'a>,
+    name: &'a str,
+) -> impl Iterator<Item = Node<'a, 'a>> {
+    n.children()
+        .filter(move |c| c.is_element() && c.tag_name().name() == name)
+}
+
+pub(crate) fn xml_child_texts(n: Node<'_, '_>, name: &str) -> Vec<String> {
+    xml_children(n, name)
+        .filter_map(|x| x.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 pub(crate) fn strip_amazon_series_suffix(title: &mut String, series: &str, idx: &str) {
@@ -129,5 +251,17 @@ mod tests {
         let (region, id) = Providers::amazon_id(&q_id, &json!({"domain": "com"}));
         assert_eq!(region, "mx");
         assert_eq!(id.as_deref(), Some("B012345678"));
+
+        // Case-insensitive mobi-asin and trimmed/lowercased ASIN normalization.
+        assert_eq!(asin(" b012345678 ").as_deref(), Some("B012345678"));
+        assert_eq!(asin("short"), None);
+        let mut q_mobi = Lookup::default();
+        q_mobi
+            .identifiers
+            .insert("MOBI-ASIN".into(), " b0abcdef12 ".into());
+        let (region, id) =
+            Providers::amazon_id(&q_mobi, &json!({"domain": "uk", "use_mobi_asin": true}));
+        assert_eq!(region, "uk");
+        assert_eq!(id.as_deref(), Some("B0ABCDEF12"));
     }
 }

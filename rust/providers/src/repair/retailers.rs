@@ -1,6 +1,9 @@
 use super::{Batch, Edition, Failure, language, normalize_isbn, trusted};
 use crate::http::FetchError;
-use crate::listings::{asin, first, parse_page, sel, strip_amazon_series_suffix, text};
+use crate::listings::{
+    amazon_series_from_dom, asin, clean_amazon_publisher, first, parse_page, sel,
+    strip_amazon_series_suffix, text,
+};
 use regex::Regex;
 use scraper::Html;
 use serde_json::Value;
@@ -12,8 +15,6 @@ use url::Url;
 
 static BN_STREAM_ARG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"streamController\.enqueue\(("(?:\\.|[^"\\])*")\)"#).unwrap());
-static AMAZON_SERIES_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bBook\s+(\d+(?:\.\d+)?)\s+of\s+\d+\s*:\s*(.+)").unwrap());
 
 fn string(v: &Value) -> String {
     v.as_str().unwrap_or("").into()
@@ -63,7 +64,7 @@ fn bn_product(doc: &Html, key: &str) -> Option<Edition> {
                     source: "Barnes & Noble".into(),
                     title: title.into(),
                     publisher: publisher.into(),
-                    pubdate: nested("publicationDate").chars().take(10).collect(),
+                    pubdate: crate::parse_iso_date(nested("publicationDate")).unwrap_or_default(),
                     language: language(nested("language")),
                     series: nested("seriesTitle").into(),
                     ..Default::default()
@@ -157,6 +158,12 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
             .collect();
         if chunks.len() >= 2 {
             fields.insert(chunks[0].to_lowercase(), chunks[1..].join(" "));
+        } else if let Some((k, v)) = chunks.first().and_then(|s| s.split_once(':')) {
+            let k = k.trim();
+            let v = v.trim();
+            if !k.is_empty() && !v.is_empty() {
+                fields.insert(k.to_lowercase(), v.to_owned());
+            }
         }
     }
     for n in doc.select(&sel("[data-rpi-attribute-name]")) {
@@ -192,16 +199,8 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
             }
         }
     }
-    let mut series = String::new();
-    let mut number = None;
-    for n in doc.select(&sel(
-        "#seriesBulletWidget_feature_div, #rpi-attribute-book_details-series",
-    )) {
-        if let Some(c) = AMAZON_SERIES_RE.captures(&text(n)) {
-            number = c[1].parse::<f64>().ok().filter(|n| n.is_finite());
-            series = c[2].trim().into()
-        }
-    }
+    let (series_opt, number) = amazon_series_from_dom(doc.root_element());
+    let series = series_opt.unwrap_or_default();
     if let Some(num) = number {
         strip_amazon_series_suffix(&mut title, &series, &num.to_string());
     }
@@ -216,13 +215,20 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
             }
         }
     }
+    let raw_publisher = fields.remove("publisher").unwrap_or_default();
+    let (publisher, embedded_date) = clean_amazon_publisher(&raw_publisher);
     let date = fields.remove("publication date").unwrap_or_default();
+    let pubdate = if date.is_empty() {
+        embedded_date.unwrap_or_default()
+    } else {
+        crate::parse_iso_date(&date).unwrap_or(date)
+    };
     Some(Edition {
         source: "Amazon Kindle".into(),
         title,
         authors,
-        publisher: fields.remove("publisher").unwrap_or_default(),
-        pubdate: crate::parse_iso_date(&date).unwrap_or(date),
+        publisher,
+        pubdate,
         language: language(fields.get("language").map(String::as_str).unwrap_or("")),
         series,
         number,
@@ -260,21 +266,21 @@ impl Batch {
                 .append_pair("i", "digital-text")
                 .append_pair("k", key);
             let doc = self.kindle_page(url.as_str()).map_err(|e| e.message)?;
-            for n in doc.select(&sel("[data-asin]")) {
+            for n in doc.select(&sel("[data-component-type='s-search-result'][data-asin]")) {
                 if let Some(id) = n
                     .attr("data-asin")
                     .and_then(asin)
                     .filter(|s| s.starts_with('B'))
-                    && !ids.iter().any(|existing| existing == id)
+                    && !ids.iter().any(|existing| existing == &id)
                 {
-                    ids.push(id.to_owned());
+                    ids.push(id);
                     if ids.len() == 3 {
                         break;
                     }
                 }
             }
-        } else if asin(key).is_some() && key.starts_with('B') {
-            ids.push(key.into())
+        } else if let Some(id) = asin(key).filter(|s| s.starts_with('B')) {
+            ids.push(id)
         }
         let mut out = Vec::new();
         let mut error = None;
@@ -506,5 +512,53 @@ mod tests {
             let edition = amazon_detail(&doc, "B000000001", None).unwrap();
             assert_eq!(edition.pubdate, expected, "raw date {raw:?}");
         }
+    }
+
+    #[test]
+    fn amazon_detail_cleans_publisher_edition_and_bn_validates_iso_date_and_by_isbn() {
+        let html = br#"<html><input name="ASIN" value="B000000001"><strong id="binding">Kindle Edition</strong>
+            <h1 id="productTitle">Night Harbor</h1>
+            <div id="detailBullets_feature_div"><ul>
+                <li>Publisher : Orbit; 1st edition (25 Aug. 2020)</li>
+            </ul></div></html>"#;
+        let doc = parse_page(html, "Amazon").unwrap();
+        let edition = amazon_detail(&doc, "B000000001", None).unwrap();
+        assert_eq!(edition.publisher, "Orbit");
+        assert_eq!(edition.pubdate, "2020-08-25");
+
+        let table = serde_json::json!([
+            { "_1": 2, "_3": 4, "_5": 6, "_7": 8, "_9": 10, "_11": 12 },
+            "productType", "eBook",
+            "handle", "9780743273565",
+            "ean", { "_13": 4 },
+            "vendor", "Scribner",
+            "title", "Night Harbor",
+            "publicationDate", { "_13": 14 },
+            "value", "not-a-date"
+        ])
+        .to_string();
+        let arg = serde_json::to_string(&table).unwrap();
+        let bn_html = format!(
+            "<html><head><script>streamController.enqueue({arg});</script></head><body></body></html>"
+        );
+        let bn = barnes(bn_html.as_bytes(), "9780743273565").unwrap();
+        assert_eq!(bn[0].pubdate, "");
+
+        let mut batch = Batch {
+            captured_http: Some(Box::new(|_, _| panic!("must not fetch when by_isbn=false"))),
+            ..Default::default()
+        };
+        assert!(
+            batch
+                .lookup("Google Books", "B000000001", false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            batch
+                .lookup("Barnes & Noble", "B000000001", false)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

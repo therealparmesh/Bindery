@@ -311,9 +311,14 @@ fn retry_after_date_and_redirect_scope() {
             .unwrap(),
         b"other"
     );
-    assert_eq!(
+    assert!(
         r.api
             .get(Url::parse("https://images.example:8443/ok").unwrap())
+            .is_err()
+    );
+    assert_eq!(
+        r.api
+            .get(Url::parse("https://other.example/ok").unwrap())
             .unwrap(),
         b"port"
     );
@@ -361,7 +366,12 @@ fn kindle_covers_unescapes_ampersands_in_first_author_query() {
 }
 #[test]
 fn thumbnail_variants_and_abort_on_refusal() {
-    let r = run(vec![ok(b""), ok(b"cover"), response(429, b"", Some("12"))]);
+    let cover = png_bytes(80, 120);
+    let r = run(vec![
+        ok(b"<html>not an image</html>"),
+        ok(&cover),
+        response(429, b"", Some("12")),
+    ]);
     let isbn = "9780743273565".to_string();
     r.api
         .remember_cover(
@@ -372,10 +382,7 @@ fn thumbnail_variants_and_abort_on_refusal() {
         )
         .unwrap();
     let ids = BTreeMap::from([("isbn".to_string(), isbn)]);
-    assert_eq!(
-        r.api.cached_cover("Google", &ids).unwrap().unwrap(),
-        b"cover"
-    );
+    assert_eq!(r.api.cached_cover("Google", &ids).unwrap().unwrap(), cover);
     assert!(r.api.cached_cover("Google", &ids).is_err());
     assert!(r.api.cached_cover("Google", &ids).is_err());
     let calls = r.calls.lock().unwrap();
@@ -1064,8 +1071,9 @@ fn corrupt_http_200_cover_never_beats_valid_lower_priority_cover() {
         ok(&fixture("amazon.html")),
         // Amazon.com (priority 1) returns HTTP 200 HTML error page instead of an image.
         ok(b"<html><body>Not an image</body></html>"),
-        // Google (priority 2) returns corrupt bytes.
+        // Google (priority 2) returns corrupt bytes on zoom=0 and zoom=1.
         ok(b"not-a-valid-image"),
+        ok(b"still-not-an-image"),
         // Open Library (priority 2) returns a real PNG image.
         ok(&valid_open_library),
     ]);
@@ -1594,7 +1602,7 @@ fn amazon_details_extracts_pubdate_rating_series_and_tags() {
     assert_eq!(m.values["series_index"], "3.5");
     assert_eq!(m.values["publisher"], "Orbit");
     assert_eq!(m.values["pubdate"], "2020-08-25");
-    assert_eq!(m.values["rating"], "4.7");
+    assert_eq!(m.values["rating"], "5");
     assert_eq!(m.values["languages"], "jpn");
 }
 
@@ -1635,5 +1643,196 @@ fn per_source_ignore_fields_skips_cover_and_identifiers() {
         !calls
             .iter()
             .any(|u| u.as_str() == "https://images.example/cover.jpg")
+    );
+}
+
+#[test]
+fn google_images_continues_after_third_party_refusal_and_uses_resolved_metadata() {
+    let page = br#"<div data-tbnid="a"></div><div data-tbnid="b"></div><script>["a",["https://thumb.example/1",20,30],["https://blocked.example/cover.jpg",800,1000]];["b",["https://thumb.example/2",20,30],["https://good.example/cover.jpg",800,1000]]</script>"#;
+    let cover = png_bytes(100, 150);
+    // 1. Direct image_cover continues past 403/429/503 on first third-party host.
+    let r = run(vec![ok(page), response(403, b"", None), ok(&cover)]);
+    let q = query("Google Images", &[]);
+    assert_eq!(
+        r.api.image_cover(&q).unwrap().as_deref(),
+        Some(cover.as_slice())
+    );
+
+    // 2. ISBN-only lookup resolves title/authors via Google Books and then queries Google Images.
+    let r = run(vec![
+        ok(&fixture("google.xml")),
+        ok(page),
+        response(429, b"", None),
+        ok(&cover),
+    ]);
+    fs::create_dir_all(r.api.config.join("metadata_sources")).unwrap();
+    fs::write(
+        r.api.config.join("customize.py.json"),
+        br#"{"disabled_plugins":["Amazon.com","Open Library","Kindle hi-res covers"],"enabled_plugins":["Google Images"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        r.api.config.join("metadata_sources/Google.json"),
+        br#"{"ignore_fields":["cover"]}"#,
+    )
+    .unwrap();
+    let isbn_only = Lookup {
+        identifiers: BTreeMap::from([("google".into(), "harbor123".into())]),
+        ..Default::default()
+    };
+    let m = r.api.lookup(&isbn_only).unwrap();
+    assert_eq!(m.values["title"], "Night Harbor");
+    assert_eq!(m.cover.as_deref(), Some(cover.as_slice()));
+}
+
+#[test]
+fn global_ignore_cover_and_nook_identify_map_relative_url_and_iso_date() {
+    let link = "https://www.barnesandnoble.com/w/night-harbor/10001?ean=9780743273565";
+    let doc = r#"<div class='product__contributor'><a href='/authors/iris'>Iris Park</a></div><script type='application/ld+json'>{"@graph":[{"publisher":"Shelf Press","datePublished":"May 14, 2024","description":"\u003cp\u003eA \u003cb\u003egreat\u003c/b\u003e book.\u003c/p\u003e","hasVariant":[{"url":"/w/night-harbor/10001?ean=9780743273565","sku":"9780743273565","bookFormat":"https://schema.org/EBook","name":"Night Harbor","image":"https://images.barnesandnoble.com/cover.jpg"}]}]}</script>"#;
+    let r = run(vec![ok(doc.as_bytes())]);
+    fs::create_dir_all(r.api.config.join("metadata_sources")).unwrap();
+    fs::write(
+        r.api.config.join("metadata_sources/global.json"),
+        br#"{
+            "ignore_fields": ["cover"],
+            "swap_author_names": true,
+            "txt_comments": true,
+            "publisher_map_rules": [{"match_type":"one_of","query":"Shelf Press","action":"replace","replace":"Mapped Press"}]
+        }"#,
+    )
+    .unwrap();
+    let q = Lookup {
+        identifiers: [("nook".into(), link.into())].into(),
+        ..Default::default()
+    };
+    let editions = r.api.desktop_editions(&q).unwrap();
+    assert_eq!(editions.len(), 1);
+    let m = &editions[0];
+    assert!(
+        m.cover.is_none(),
+        "global ignore_fields cover must skip cover fetch"
+    );
+    assert_eq!(r.calls.lock().unwrap().len(), 1);
+    assert_eq!(m.values["pubdate"], "2024-05-14");
+    assert_eq!(m.values["authors"], "Park, Iris");
+    assert_eq!(m.values["publisher"], "Mapped Press");
+    assert_eq!(m.values["comments"], "A **great** book.\n");
+}
+
+#[test]
+fn edelweiss_keeps_metadata_when_detail_fetch_fails() {
+    let html = br#"<section><div><div id="priority-SKU123" data-priority="1"></div></div><span id="title_SKU123">Resilient Book</span><span class="headerPublisher">Pub</span><span class="pev_shipDate">05/14/2024</span><span class="pev_sku">9780743273565</span><span class="pev_contributor" title="Ada Lovelace"></span></section>"#;
+    let r = run(vec![ok(html), response(500, b"", None)]);
+    fs::create_dir_all(&r.api.config).unwrap();
+    fs::write(
+        r.api.config.join("customize.py.json"),
+        br#"{"enabled_plugins":["Edelweiss"],"disabled_plugins":["Amazon.com","Google","Open Library","Kindle hi-res covers"]}"#,
+    )
+    .unwrap();
+    let q = Lookup {
+        sources: vec!["Edelweiss".into()],
+        identifiers: BTreeMap::from([("edelweiss".into(), "SKU123".into())]),
+        ..Default::default()
+    };
+    let m = r.api.lookup_with_cover(&q, false).unwrap();
+    assert_eq!(m.values["title"], "Resilient Book");
+    assert_eq!(m.values["publisher"], "Pub");
+    assert!(!m.notices.is_empty());
+}
+
+#[test]
+fn amazon_regional_publisher_dynamic_image_and_cached_cover_fallbacks() {
+    let cover = png_bytes(120, 180);
+    let de_html = br#"<html><head><link rel="canonical" href="https://www.amazon.de/dp/B077777777" /></head><body>
+        <span id="productTitle">Nachthafen</span>
+        <div id="bylineInfo"><span class="author"><a class="a-link-normal">A. Autor</a></span></div>
+        <img id="landingImage" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-a-dynamic-image='{"https://images.example/small.jpg":[200,300],"https://images.example/large.jpg":[1000,1500]}' />
+        <div id="detailBullets_feature_div"><ul>
+            <li>Verlag : Suhrkamp Verlag; 2. Edition (14. Mai 2024)</li>
+            <li>ISBN-13 : 978-0-7432-7356-5</li>
+        </ul></div>
+    </body></html>"#;
+    let r = run(vec![ok(de_html), ok(&cover)]);
+    fs::create_dir_all(r.api.config.join("metadata_sources")).unwrap();
+    fs::write(
+        r.api.config.join("customize.py.json"),
+        br#"{"disabled_plugins":["Google","Open Library","Kindle hi-res covers"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        r.api.config.join("metadata_sources/Amazon.com.json"),
+        br#"{"domain":"de","use_mobi_asin":true}"#,
+    )
+    .unwrap();
+    let q = Lookup {
+        identifiers: BTreeMap::from([
+            ("amazon".into(), "B011111111".into()),
+            ("amazon_de".into(), " b077777777 ".into()),
+        ]),
+        ..Default::default()
+    };
+    let m = r.api.lookup(&q).unwrap();
+    assert_eq!(m.values["publisher"], "Suhrkamp Verlag");
+    assert_eq!(m.cover.as_deref(), Some(cover.as_slice()));
+    let calls = r.calls.lock().unwrap();
+    assert_eq!(calls[0].as_str(), "https://www.amazon.de/dp/B077777777");
+    assert_eq!(calls[1].as_str(), "https://images.example/large.jpg");
+
+    // cached_cover falls back across Amazon keys and ISBN-10 -> ISBN-13.
+    let r2 = run(vec![ok(&cover)]);
+    r2.api
+        .remember_cover(
+            "Amazon.com",
+            "B077777777",
+            Some(&"9780743273565".into()),
+            "https://images.example/large.jpg",
+        )
+        .unwrap();
+    let ids = BTreeMap::from([
+        ("amazon".into(), "B099999999".into()),
+        ("isbn".into(), "0-7432-7356-7".into()),
+    ]);
+    assert_eq!(
+        r2.api.cached_cover("Amazon.com", &ids).unwrap().as_deref(),
+        Some(cover.as_slice())
+    );
+}
+
+#[test]
+fn kindle_covers_slugged_goodreads_and_limit_counts_valid_covers() {
+    let detail = br#"<html><a class="otherEditionsLink" href="/work/editions/999">All</a></html>"#;
+    let editions = br#"<html>
+        <div class="dataValue">B000000001</div>
+        <div class="dataValue">B000000002</div>
+        <div class="dataValue">B000000003</div>
+    </html>"#;
+    let one_by_one = png_bytes(1, 1);
+    let real_cover = png_bytes(200, 300);
+    let r = run(vec![
+        ok(detail),
+        ok(editions),
+        // First ASIN is 1x1 placeholder, second is 404, third is real cover.
+        ok(&one_by_one),
+        response(404, b"", None),
+        ok(&real_cover),
+    ]);
+    fs::create_dir_all(r.api.config.join("metadata_sources")).unwrap();
+    fs::write(
+        r.api
+            .config
+            .join("metadata_sources/Kindle hi-res covers.json"),
+        br#"{"max_covers": 1}"#,
+    )
+    .unwrap();
+    let q = Lookup {
+        identifiers: BTreeMap::from([("goodreads".into(), "12345-night-harbor".into())]),
+        ..Default::default()
+    };
+    let found = r.api.kindle_covers(&q).unwrap();
+    assert_eq!(found.editions.len(), 1);
+    assert_eq!(found.editions[0].asin, "B000000003");
+    assert_eq!(
+        r.calls.lock().unwrap()[0].as_str(),
+        "https://www.goodreads.com/book/show/12345-night-harbor"
     );
 }

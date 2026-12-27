@@ -249,127 +249,129 @@ fn swap(s: &str) -> String {
     )
 }
 fn map(input: Vec<String>, rules: &Value, separator: Option<char>, authors: bool) -> Vec<String> {
-    let Some(rules) = rules.as_array().filter(|r| !r.is_empty()) else {
-        return input;
-    };
-    const MAX_DEPTH: usize = 20;
-    const MAX_ITER: usize = 1000;
-    let mut output = Vec::new();
-    for initial in input {
-        let mut queue = VecDeque::from([(initial, 0usize)]);
-        let mut remaining = MAX_ITER;
-        while remaining > 0
-            && let Some((value, depth)) = queue.pop_front()
-        {
-            if depth >= MAX_DEPTH {
-                output.push(value);
-                continue;
-            }
-            remaining -= 1;
-            let lower = value.to_lowercase();
-            let mut matched = false;
-            for rule in rules {
-                let get = |key: &str| rule[key].as_str().unwrap_or("");
-                let query = get("query");
-                let kind = get("match_type");
-                let pattern = if matches!(kind, "matches" | "not_matches") {
-                    Regex::new(&format!("(?i:{query})")).ok()
-                } else {
-                    None
-                };
-                let matches = match kind {
-                    "one_of" | "not_one_of" => {
-                        let hit = separator.map_or_else(
-                            || lower == query.trim().to_lowercase(),
-                            |c| query.split(c).any(|s| s.trim().to_lowercase() == lower),
-                        );
-                        hit == (kind == "one_of")
-                    }
-                    "matches" | "not_matches" => pattern.as_ref().is_some_and(|p| {
-                        p.find(&lower)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|m| m.start() == 0)
-                            == (kind == "matches")
-                    }),
-                    "has" => lower.contains(&query.to_lowercase()),
-                    _ => false,
-                };
-                if !matches {
+    let mut output = if let Some(rules) = rules.as_array().filter(|r| !r.is_empty()) {
+        const MAX_DEPTH: usize = 20;
+        const MAX_ITER: usize = 1000;
+        let mut output = Vec::new();
+        for initial in input {
+            let mut queue = VecDeque::from([(initial, 0usize)]);
+            let mut remaining = MAX_ITER;
+            while remaining > 0
+                && let Some((value, depth)) = queue.pop_front()
+            {
+                if depth >= MAX_DEPTH {
+                    output.push(value);
                     continue;
                 }
-                matched = true;
-                match get("action") {
-                    "replace" => {
-                        let raw = get("replace");
-                        let replacement = if kind == "matches"
-                            && let Some(regex) = pattern
-                        {
-                            // Escape literal '$' before translating Python \1 / \g<name> backreferences.
-                            let escaped = raw.replace('$', "$$");
-                            let replacement =
-                                BACKREFERENCE.replace_all(&escaped, |cap: &regex::Captures| {
-                                    if let Some(group) = cap.get(1).or(cap.get(2)) {
-                                        format!("${{{}}}", group.as_str())
-                                    } else {
-                                        "\\".to_owned()
-                                    }
-                                });
-                            regex.replace_all(&value, replacement.as_ref()).into_owned()
-                        } else {
-                            raw.to_owned()
-                        };
-                        let pieces: Vec<_> = separator.map_or_else(
-                            || vec![replacement.as_str()],
-                            |c| replacement.split(c).map(str::trim).collect(),
-                        );
-                        let mut inserted = false;
-                        let mut others = vec![];
-                        for s in pieces {
-                            if s.to_lowercase() == lower {
-                                if !inserted {
-                                    output.push(s.to_string());
-                                    inserted = true
-                                }
+                remaining -= 1;
+                let lower = value.to_lowercase();
+                let mut matched = false;
+                for rule in rules {
+                    let get = |key: &str| rule[key].as_str().unwrap_or("");
+                    let query = get("query");
+                    let kind = get("match_type");
+                    let pattern = if matches!(kind, "matches" | "not_matches") {
+                        Regex::new(&format!("(?i:{query})")).ok()
+                    } else {
+                        None
+                    };
+                    let matches = match kind {
+                        "one_of" | "not_one_of" => {
+                            let hit = separator.map_or_else(
+                                || lower == query.trim().to_lowercase(),
+                                |c| query.split(c).any(|s| s.trim().to_lowercase() == lower),
+                            );
+                            hit == (kind == "one_of")
+                        }
+                        "matches" | "not_matches" => pattern.as_ref().is_some_and(|p| {
+                            p.find(&lower)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|m| m.start() == 0)
+                                == (kind == "matches")
+                        }),
+                        "has" => lower.contains(&query.to_lowercase()),
+                        _ => false,
+                    };
+                    if !matches {
+                        continue;
+                    }
+                    matched = true;
+                    match get("action") {
+                        "replace" => {
+                            let raw = get("replace");
+                            let replacement = if kind == "matches"
+                                && let Some(regex) = pattern
+                            {
+                                // Escape literal '$' before translating Python \1 / \g<name> backreferences.
+                                let escaped = raw.replace('$', "$$");
+                                let replacement =
+                                    BACKREFERENCE.replace_all(&escaped, |cap: &regex::Captures| {
+                                        if let Some(group) = cap.get(1).or(cap.get(2)) {
+                                            format!("${{{}}}", group.as_str())
+                                        } else {
+                                            "\\".to_owned()
+                                        }
+                                    });
+                                regex.replace_all(&value, replacement.as_ref()).into_owned()
                             } else {
-                                others.push(s.to_string())
+                                raw.to_owned()
+                            };
+                            let pieces: Vec<_> = separator.map_or_else(
+                                || vec![replacement.as_str()],
+                                |c| replacement.split(c).map(str::trim).collect(),
+                            );
+                            let mut inserted = false;
+                            let mut others = vec![];
+                            for s in pieces {
+                                if s.to_lowercase() == lower {
+                                    if !inserted {
+                                        output.push(s.to_string());
+                                        inserted = true
+                                    }
+                                } else {
+                                    others.push(s.to_string())
+                                }
+                            }
+                            for v in others.into_iter().rev() {
+                                queue.push_front((v, depth + 1))
                             }
                         }
-                        for v in others.into_iter().rev() {
-                            queue.push_front((v, depth + 1))
-                        }
-                    }
-                    "capitalize" if authors => output.push(author_cap(&value)),
-                    "capitalize" => output.push(capitalize(&value)),
-                    "titlecase" => output.push(titlecase(&value)),
-                    "lower" => output.push(lower),
-                    "upper" => output.push(value.to_uppercase()),
-                    "keep" => output.push(value.clone()),
-                    "remove" => {}
-                    "split" if !get("replace").is_empty() => {
-                        let pieces: Vec<_> = value
-                            .split(get("replace"))
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        if pieces.first().copied() == Some(value.as_str()) {
-                            output.push(value.clone())
-                        } else {
-                            for v in pieces.into_iter().rev() {
-                                queue.push_front((v.to_string(), depth + 1))
+                        "capitalize" if authors => output.push(author_cap(&value)),
+                        "capitalize" => output.push(capitalize(&value)),
+                        "titlecase" => output.push(titlecase(&value)),
+                        "lower" => output.push(lower),
+                        "upper" => output.push(value.to_uppercase()),
+                        "keep" => output.push(value.clone()),
+                        "remove" => {}
+                        "split" if !get("replace").is_empty() => {
+                            let pieces: Vec<_> = value
+                                .split(get("replace"))
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if pieces.first().copied() == Some(value.as_str()) {
+                                output.push(value.clone())
+                            } else {
+                                for v in pieces.into_iter().rev() {
+                                    queue.push_front((v.to_string(), depth + 1))
+                                }
                             }
                         }
+                        _ => matched = false,
                     }
-                    _ => matched = false,
+                    break;
                 }
-                break;
+                if !matched {
+                    output.push(value);
+                }
             }
-            if !matched {
-                output.push(value);
-            }
+            output.extend(queue.into_iter().map(|(v, _)| v));
         }
-        output.extend(queue.into_iter().map(|(v, _)| v));
-    }
+        output
+    } else {
+        input
+    };
     let mut seen = HashSet::new();
     output.retain(|s| !s.is_empty() && seen.insert(s.to_lowercase()));
     output
@@ -664,6 +666,17 @@ mod tests {
             map(
                 vec!["SciFi".into(), "Fantasy".into(), "Other".into()],
                 &followed_by_remove,
+                Some(','),
+                false
+            ),
+            vec!["SciFi", "Fantasy"]
+        );
+
+        // Deduplicates tags case-insensitively even when tag_map_rules is empty.
+        assert_eq!(
+            map(
+                vec!["SciFi".into(), "scifi".into(), "".into(), "Fantasy".into()],
+                &json!([]),
                 Some(','),
                 false
             ),

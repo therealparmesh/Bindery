@@ -42,13 +42,13 @@ fn parse_edelweiss_rating(row: ElementRef<'_>) -> Option<String> {
 
 fn parse_edelweiss_cover_url(row: ElementRef<'_>, base: &Url) -> String {
     row.select(&sel("img[src]"))
-        .find_map(|e| e.attr("src"))
-        .and_then(|s| s.split('?').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with('/'))
-        .and_then(|s| base.join(s).ok())
-        .filter(public_web_url)
-        .map(|s| s.to_string())
+        .find_map(|e| {
+            let raw = e.attr("src")?.split('?').next()?.trim();
+            if raw.is_empty() || raw.starts_with('/') {
+                return None;
+            }
+            base.join(raw).ok().filter(public_web_url).map(String::from)
+        })
         .unwrap_or_default()
 }
 
@@ -159,22 +159,29 @@ impl Providers {
             .append_pair("sku", sku)
             .append_pair("idPrefix", &format!("content_1_{sku}"))
             .append_pair("mode", "0");
-        let detail = parse_page(&self.get(url)?, "Edelweiss")?;
-        m.insert(
-            "comments",
-            ["summary", "contributorbio", "quotes_reviews"]
-                .iter()
-                .filter_map(|key| {
-                    let target_id = format!("desc_{key}{sku}-content");
-                    detail
-                        .select(&sel("[id]"))
-                        .find(|e| e.attr("id") == Some(target_id.as_str()))
-                        .map(text)
-                        .filter(|s| !s.is_empty())
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
+        match self
+            .get(url)
+            .and_then(|bytes| parse_page(&bytes, "Edelweiss"))
+        {
+            Ok(detail) => {
+                m.insert(
+                    "comments",
+                    ["summary", "contributorbio", "quotes_reviews"]
+                        .iter()
+                        .filter_map(|key| {
+                            let target_id = format!("desc_{key}{sku}-content");
+                            detail
+                                .select(&sel("[id]"))
+                                .find(|e| e.attr("id") == Some(target_id.as_str()))
+                                .map(text)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+            Err(err) => m.notices.push(err.to_string()),
+        }
         Ok(Some(m))
     }
 }
@@ -289,5 +296,11 @@ mod tests {
         assert_eq!(parse(r#"<img src="//images.example/placeholder.png">"#), "");
         assert_eq!(parse(r#"<img src="?small">"#), "");
         assert_eq!(parse(r#"<img src="   ">"#), "");
+        assert_eq!(
+            parse(
+                r#"<img src="/images/badge.png"><img src="https://images.example/real-cover.jpg?w=200">"#
+            ),
+            "https://images.example/real-cover.jpg"
+        );
     }
 }

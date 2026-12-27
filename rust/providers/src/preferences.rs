@@ -303,13 +303,40 @@ impl<'a> PyParser<'a> {
         }
     }
 
-    fn skip_top_separators(&mut self) {
+    fn skip_top_separators(&mut self, at_line_start: &mut bool) -> bool {
         loop {
-            self.skip_ws(true);
-            if self.peek() == Some(';') {
-                self.bump();
+            if *at_line_start {
+                let line_start = self.pos;
+                while matches!(self.peek(), Some(' ' | '\t' | '\r')) {
+                    self.bump();
+                }
+                match self.peek() {
+                    Some('\n') => {
+                        self.bump();
+                        continue;
+                    }
+                    Some('#') => {
+                        self.skip_comment();
+                        if self.peek() == Some('\n') {
+                            self.bump();
+                        }
+                        continue;
+                    }
+                    None => return false,
+                    _ => return self.pos > line_start,
+                }
             } else {
-                break;
+                self.skip_ws(false);
+                match self.peek() {
+                    Some(';') => {
+                        self.bump();
+                    }
+                    Some('\n') => {
+                        self.bump();
+                        *at_line_start = true;
+                    }
+                    _ => return false,
+                }
             }
         }
     }
@@ -824,10 +851,18 @@ fn parse_py_config(source: &str) -> ParsedPyConfig {
     let mut values = Map::new();
     let mut had_unparsed_assignments = false;
     let mut parser = PyParser::new(source);
+    let mut at_line_start = true;
     loop {
-        parser.skip_top_separators();
+        let indented = parser.skip_top_separators(&mut at_line_start);
         if parser.peek().is_none() {
             break;
+        }
+        if indented {
+            if parser.skip_statement() {
+                had_unparsed_assignments = true;
+            }
+            at_line_start = parser.pos == 0 || parser.src.as_bytes()[parser.pos - 1] == b'\n';
+            continue;
         }
         let stmt_start = parser.pos;
         let mut parsed_assignment = false;
@@ -839,8 +874,18 @@ fn parse_py_config(source: &str) -> ParsedPyConfig {
                     parser.skip_ws(false);
                     if matches!(parser.peek(), None | Some('\n' | ';')) {
                         values.insert(key.to_owned(), val);
-                        if parser.peek().is_some() {
-                            parser.bump();
+                        match parser.peek() {
+                            Some('\n') => {
+                                parser.bump();
+                                at_line_start = true;
+                            }
+                            Some(';') => {
+                                parser.bump();
+                                at_line_start = false;
+                            }
+                            _ => {
+                                at_line_start = true;
+                            }
                         }
                         parsed_assignment = true;
                     }
@@ -855,6 +900,7 @@ fn parse_py_config(source: &str) -> ParsedPyConfig {
             if parser.skip_statement() {
                 had_unparsed_assignments = true;
             }
+            at_line_start = parser.pos == 0 || parser.src.as_bytes()[parser.pos - 1] == b'\n';
         }
     }
     ParsedPyConfig {
@@ -1149,6 +1195,20 @@ mod tests {
 
         assert!(parse_py_config("x = 1 + 2\n").had_unparsed_assignments);
         assert!(parse_py_config("plugins['k'] = 'v'\n").had_unparsed_assignments);
+
+        // Indented assignments inside skipped if/def blocks must NOT be parsed as top-level config.
+        let nested = parse_py_config(concat!(
+            "top = 'keep'\n",
+            "if False:\n",
+            "    disabled_plugins = ['Google']\n",
+            "def helper():\n",
+            "    top = 'overwrite'\n",
+            "after = True\n",
+        ));
+        assert!(nested.had_unparsed_assignments);
+        assert_eq!(nested.values["top"], json!("keep"));
+        assert_eq!(nested.values["after"], json!(true));
+        assert!(!nested.values.contains_key("disabled_plugins"));
     }
 
     #[test]

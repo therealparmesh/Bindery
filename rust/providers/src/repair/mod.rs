@@ -89,7 +89,7 @@ fn trusted(url: &Url) -> bool {
             .is_some_and(|h| DOMAINS.iter().any(|d| host_matches(h, d)))
 }
 fn language(s: &str) -> String {
-    crate::canonical_language(s, &['-', '_'])
+    crate::canonical_language(s, &['-', '_', ','])
         .unwrap_or_default()
         .to_owned()
 }
@@ -332,21 +332,31 @@ impl Batch {
             return Ok(result);
         }
         let result = match source {
-            "Google Books" => self.google(key)?,
+            "Google Books" => {
+                if by_isbn {
+                    self.google(key)?
+                } else {
+                    vec![]
+                }
+            }
             "Barnes & Noble" => {
-                let mut url = Url::parse("https://www.barnesandnoble.com/w/").unwrap();
-                url.query_pairs_mut().append_pair("ean", key);
-                match self.fetch(url.as_str(), 7_000_000) {
-                    Ok(html) => match retailers::barnes(&html, key) {
-                        Ok(editions) => editions,
-                        Err(crate::http::FetchError::Refused(msg)) => {
-                            self.paused.insert("www.barnesandnoble.com".into(), 403);
-                            return Err(msg);
-                        }
-                        Err(crate::http::FetchError::Unavailable(msg)) => return Err(msg),
-                    },
-                    Err(e) if e.code == 404 => vec![],
-                    Err(e) => return Err(e.message),
+                if !by_isbn {
+                    vec![]
+                } else {
+                    let mut url = Url::parse("https://www.barnesandnoble.com/w/").unwrap();
+                    url.query_pairs_mut().append_pair("ean", key);
+                    match self.fetch(url.as_str(), 7_000_000) {
+                        Ok(html) => match retailers::barnes(&html, key) {
+                            Ok(editions) => editions,
+                            Err(crate::http::FetchError::Refused(msg)) => {
+                                self.paused.insert("www.barnesandnoble.com".into(), 403);
+                                return Err(msg);
+                            }
+                            Err(crate::http::FetchError::Unavailable(msg)) => return Err(msg),
+                        },
+                        Err(e) if e.code == 404 => vec![],
+                        Err(e) => return Err(e.message),
+                    }
                 }
             }
             "Amazon Kindle" => {

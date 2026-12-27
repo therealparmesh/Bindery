@@ -131,6 +131,48 @@ fn comments_band(comment_len: usize) -> i64 {
     }
 }
 
+fn is_amazon_id_key(k: &str) -> bool {
+    let lower = k.to_ascii_lowercase();
+    matches!(lower.as_str(), "asin" | "mobi-asin" | "amazon")
+        || lower
+            .strip_prefix("amazon_")
+            .is_some_and(|r| crate::listings::amazon_suffix(r).is_some())
+}
+
+fn identifiers_match(
+    query: &BTreeMap<String, String>,
+    candidate: &BTreeMap<String, String>,
+) -> bool {
+    for (qk, qv) in query {
+        let qk_lower = qk.to_ascii_lowercase();
+        if qk_lower == "isbn" {
+            if let Some(q_isbn) = crate::metadata::normalize_isbn(qv)
+                && candidate.iter().any(|(ck, cv)| {
+                    ck.eq_ignore_ascii_case("isbn")
+                        && crate::metadata::normalize_isbn(cv).as_deref() == Some(q_isbn.as_str())
+                })
+            {
+                return true;
+            }
+        } else if is_amazon_id_key(&qk_lower) {
+            if let Some(q_asin) = crate::listings::asin(qv)
+                && candidate.iter().any(|(ck, cv)| {
+                    is_amazon_id_key(ck)
+                        && crate::listings::asin(cv).as_deref() == Some(q_asin.as_str())
+                })
+            {
+                return true;
+            }
+        } else if candidate
+            .iter()
+            .any(|(ck, cv)| ck.eq_ignore_ascii_case(&qk_lower) && cv.trim() == qv.trim())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 struct Scored {
     base: [bool; 5],
     comments_band: i64,
@@ -141,16 +183,17 @@ impl Scored {
     fn new(q: &Lookup, name: &str, item: Candidate, ordinal: usize, ui_lang: &str) -> Self {
         let mut data = item.book;
         if let Some(value) = data.values.get_mut("languages") {
-            *value = lang(value);
+            *value = crate::canonical_languages(value);
         }
-        let language = field(&data, "languages");
+        let langs: Vec<&str> = field(&data, "languages")
+            .split(", ")
+            .filter(|s| !s.is_empty() && *s != "und")
+            .collect();
         let base = [
-            !q.identifiers
-                .iter()
-                .any(|(k, v)| data.identifiers.get(k) == Some(v)),
+            !identifiers_match(&q.identifiers, &data.identifiers),
             name == "Google" || !item.cached_cover,
             !complete(name, &data),
-            !language.is_empty() && language != "und" && language != ui_lang,
+            !langs.is_empty() && !langs.contains(&ui_lang),
             q.title.is_empty() || cleaned_title(&q.title) != cleaned_title(field(&data, "title")),
         ];
         Self {
@@ -224,12 +267,10 @@ fn grouped(items: Vec<Edition>, prefs: &Value) -> Edition {
         .filter(|v| *v > 0. && *v <= 5.)
         .collect();
     if !ratings.is_empty() {
-        book.insert(
-            "rating",
-            (ratings.iter().sum::<f64>() / ratings.len() as f64)
-                .round_ties_even()
-                .to_string(),
-        );
+        let rounded = (ratings.iter().sum::<f64>() / ratings.len() as f64).round_ties_even();
+        if rounded > 0.0 {
+            book.insert("rating", rounded.to_string());
+        }
     }
     if let Some(date) = items
         .iter()
@@ -241,9 +282,19 @@ fn grouped(items: Vec<Edition>, prefs: &Value) -> Edition {
     }
     for item in &items {
         for (k, v) in &item.book.identifiers {
-            book.identifiers
-                .entry(k.clone())
-                .or_insert_with(|| v.clone());
+            if k == "isbn" {
+                if book
+                    .identifiers
+                    .get("isbn")
+                    .is_none_or(|existing| v.len() > existing.len())
+                {
+                    book.identifiers.insert(k.clone(), v.clone());
+                }
+            } else {
+                book.identifiers
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
+            }
         }
     }
     Edition {
@@ -252,24 +303,29 @@ fn grouped(items: Vec<Edition>, prefs: &Value) -> Edition {
         book,
     }
 }
-fn date_sort(s: &str) -> (i64, String) {
-    use chrono::{DateTime, NaiveDate};
+fn date_sort(s: &str) -> (u8, i64, String) {
+    use chrono::NaiveDate;
     let trimmed = s.trim();
-    let t = DateTime::parse_from_rfc3339(trimmed)
-        .ok()
-        .map(|d| d.timestamp())
-        .or_else(|| {
-            ["%Y-%m-%d", "%B %e, %Y", "%b %e, %Y", "%m/%d/%Y"]
-                .iter()
-                .find_map(|fmt| NaiveDate::parse_from_str(trimmed, fmt).ok())
-                .or_else(|| {
-                    let (y, m) = crate::parse_year_or_month(trimmed)?;
-                    NaiveDate::from_ymd_opt(y, m.unwrap_or(1), 1)
-                })
-                .and_then(|d| d.and_hms_opt(0, 0, 0))
-                .map(|d| d.and_utc().timestamp())
-        });
-    (t.unwrap_or(i64::MAX), s.to_string())
+    if let Some(iso) = crate::parse_iso_date(trimmed) {
+        let parsed = match iso.len() {
+            10 => NaiveDate::parse_from_str(&iso, "%Y-%m-%d")
+                .ok()
+                .map(|d| (0u8, d)),
+            7 => crate::parse_year_or_month(&iso)
+                .and_then(|(y, m)| NaiveDate::from_ymd_opt(y, m?, 1))
+                .map(|d| (1u8, d)),
+            4 => crate::parse_year_or_month(&iso)
+                .and_then(|(y, _)| NaiveDate::from_ymd_opt(y, 1, 1))
+                .map(|d| (2u8, d)),
+            _ => None,
+        };
+        if let Some((precision, date)) = parsed
+            && let Some(dt) = date.and_hms_opt(0, 0, 0)
+        {
+            return (precision, dt.and_utc().timestamp(), s.to_owned());
+        }
+    }
+    (3, i64::MAX, s.to_owned())
 }
 fn key(b: &BookMetadata, lower: bool) -> (String, Vec<String>) {
     let fold = |s: &str| {
@@ -358,7 +414,11 @@ pub(crate) fn identify_editions(
             {
                 *comment = crate::identify_map::plain_comments(comment);
             }
-            let isbn = data.identifiers.get("isbn").cloned().unwrap_or_default();
+            let isbn = data
+                .identifiers
+                .get("isbn")
+                .map(|s| crate::metadata::normalize_isbn(s).unwrap_or_else(|| s.clone()))
+                .unwrap_or_default();
             let edition = Edition {
                 book: data,
                 rank: rank as f64,
@@ -403,13 +463,7 @@ pub(crate) fn identify_editions(
     }
     let mut final_editions: Vec<_> = groups
         .into_iter()
-        .filter_map(|mut g| {
-            if g.len() == 1 {
-                g.pop()
-            } else {
-                Some(grouped(g, &prefs.global))
-            }
-        })
+        .map(|g| grouped(g, &prefs.global))
         .collect();
     final_editions.sort_by(|a, b| a.rank.total_cmp(&b.rank));
     final_editions
@@ -1464,5 +1518,94 @@ mod tests {
                 "unexpected link for {rejected}: {urls:?}"
             );
         }
+    }
+
+    #[test]
+    fn identify_normalizes_multi_language_iso639_2b_ids_dates_and_single_item_ratings() {
+        assert_eq!(
+            crate::canonical_languages("English, French, ger, dut, chi, gre, cze, fre"),
+            "eng, fra, deu, nld, zho, ell, ces"
+        );
+        assert!(date_sort("2024-05-14") < date_sort("2024-05"));
+        assert!(date_sort("2024-05") < date_sort("2024"));
+        assert!(date_sort("2024") < date_sort("TBD"));
+
+        // ISBN-10 and ISBN-13 pool together; exact date beats year-only; multi-language preserved.
+        let mut g = BookMetadata::default();
+        g.insert("title", "Night Harbor".into());
+        g.insert("authors", "A. Reader".into());
+        g.insert("languages", "English, French".into());
+        g.insert("pubdate", "2024".into());
+        g.insert("tags", "Fiction, fiction, Mystery".into());
+        g.identifiers.insert("isbn".into(), "0743273567".into());
+        g.identifiers.insert("google".into(), "g1".into());
+
+        let mut a = BookMetadata::default();
+        a.insert("title", "Night Harbor".into());
+        a.insert("authors", "A. Reader".into());
+        a.insert("languages", "fre".into());
+        a.insert("pubdate", "2024-05-14".into());
+        a.insert("rating", "0.4".into());
+        a.identifiers.insert("isbn".into(), "9780743273565".into());
+        a.identifiers.insert("amazon".into(), "B012345678".into());
+
+        let q = Lookup {
+            title: "Night Harbor".into(),
+            identifiers: BTreeMap::from([("mobi-asin".into(), " b012345678 ".into())]),
+            ..Default::default()
+        };
+        let prefs = IdentifyPreferences {
+            ui_language: "en".into(),
+            ..Default::default()
+        };
+        let editions = identify_editions(
+            &q,
+            vec![
+                (
+                    "Google".into(),
+                    vec![Candidate {
+                        book: g,
+                        cached_cover: false,
+                    }],
+                ),
+                (
+                    "Amazon.com".into(),
+                    vec![Candidate {
+                        book: a,
+                        cached_cover: false,
+                    }],
+                ),
+            ],
+            &prefs,
+        );
+        assert_eq!(editions.len(), 1);
+        assert_eq!(editions[0].identifiers["isbn"], "9780743273565");
+        assert_eq!(editions[0].values["pubdate"], "2024-05-14");
+        assert!(!editions[0].values.contains_key("rating"));
+        assert_eq!(editions[0].values["tags"], "Fiction, Mystery");
+
+        // Single-item edition without ISBN still preserves multi-language and avoids rounding 0.4 to "0".
+        let mut single = BookMetadata::default();
+        single.insert("title", "Solo".into());
+        single.insert("authors", "Author".into());
+        single.insert("languages", "English, German".into());
+        single.insert("rating", "0.4".into());
+        single
+            .identifiers
+            .insert("amazon".into(), "B099999999".into());
+        let solo = identify_editions(
+            &Lookup::default(),
+            vec![(
+                "Amazon.com".into(),
+                vec![Candidate {
+                    book: single,
+                    cached_cover: false,
+                }],
+            )],
+            &prefs,
+        );
+        assert_eq!(solo.len(), 1);
+        assert_eq!(solo[0].values["languages"], "eng, deu");
+        assert!(!solo[0].values.contains_key("rating"));
     }
 }
