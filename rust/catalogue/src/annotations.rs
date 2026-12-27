@@ -434,12 +434,22 @@ pub(crate) fn with_write_tx<T>(
     root: &Path,
     f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
+    with_write_tx_after(root, f, |_, _| Ok(()))
+}
+
+pub(crate) fn with_write_tx_after<T>(
+    root: &Path,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+    after: impl FnOnce(&T, &crate::journal::LibraryLock) -> Result<()>,
+) -> Result<T> {
     crate::journal::recover(root)?;
-    let _lock = crate::journal::LibraryLock::take(root)?;
+    let lock = crate::journal::LibraryLock::take(root)?;
     let mut db = crate::connect(root)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let result = f(&tx)?;
     tx.commit()?;
+    drop(db);
+    after(&result, &lock)?;
     Ok(result)
 }
 

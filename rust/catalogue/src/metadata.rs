@@ -566,7 +566,7 @@ pub(super) fn format_change(
     }
     let ext = extension.to_ascii_lowercase();
     let fmt = ext.to_ascii_uppercase();
-    let result = journal::write_book_with_trash(root, Some(id), |db, next| {
+    let result = journal::write_book_with_trash(root, Some(id), |db, next, pruned| {
         let row: Option<(String, String, bool)> = db
             .query_row(
                 "SELECT path,coalesce(uuid,''),coalesce(has_cover,0) FROM books WHERE id=?",
@@ -728,12 +728,7 @@ pub(super) fn format_change(
             write_cover(db, id, next, Some(bytes))?;
         }
         if !is_restore || existing.is_some() {
-            apply(
-                db,
-                id,
-                &BTreeMap::new(),
-                &mut crate::notes::PrunedItems::default(),
-            )?;
+            apply(db, id, &BTreeMap::new(), pruned)?;
         }
         crate::opf::save(db, id, next)?;
         Ok((true, Some(old.clone()), old))
@@ -911,7 +906,7 @@ fn add_with_policy(
     if let Some(path) = src {
         extension(path)?;
     }
-    let result = journal::write_book(root, |db, next| {
+    let result = journal::write_book(root, |db, next, pruned| {
         let title = mi.title.trim();
         let title = if title.is_empty() {
             src.and_then(Path::file_stem)
@@ -943,15 +938,13 @@ fn add_with_policy(
                 }
             }
         }
-        let mut pruned = crate::notes::PrunedItems::default();
-        let (id, dest) = insert_book(db, next, title, mi, src, &mut pruned)?;
+        let (id, dest) = insert_book(db, next, title, mi, src, pruned)?;
         crate::opf::save(db, id, next)?;
-        Ok(((id, pruned), None, dest))
+        Ok((id, None, dest))
     });
     let added_fmt = src.and_then(|p| extension(p).ok());
     match result {
-        Ok((id, pruned)) => {
-            pruned.cleanup(root)?;
+        Ok(id) => {
             if let Some(fmt) = added_fmt {
                 crate::full_text::notify_calibre_fts(root, id, Some(&fmt.to_ascii_uppercase()));
             }
@@ -1101,7 +1094,7 @@ pub(crate) fn edit_validated(
     validate: impl FnOnce(&Connection, &Path) -> Result<()>,
     finish: impl FnOnce(&Connection, &Path) -> Result<()>,
 ) -> Result<()> {
-    let pruned = journal::write_book(root, |db, next| {
+    journal::write_book(root, |db, next, pruned| {
         let old: PathBuf = PathBuf::from(db.query_row::<String, _, _>(
             "SELECT path FROM books WHERE id=?",
             [id],
@@ -1109,8 +1102,7 @@ pub(crate) fn edit_validated(
         )?);
         validate(db, &old)?;
         journal::stage(root, &old, next)?;
-        let mut pruned = crate::notes::PrunedItems::default();
-        apply(db, id, fields, &mut pruned)?;
+        apply(db, id, fields, pruned)?;
         if let Some(c) = cover {
             write_cover(db, id, next, c)?;
         }
@@ -1149,9 +1141,8 @@ pub(crate) fn edit_validated(
         }
         finish(db, next)?;
         crate::opf::save(db, id, next)?;
-        Ok((pruned, Some(old), dest))
+        Ok(((), Some(old), dest))
     })?;
-    pruned.cleanup(root)?;
     Ok(())
 }
 
@@ -1246,7 +1237,7 @@ pub fn remove(root: &Path, id: i64) -> Result<()> {
 }
 
 pub(crate) fn remove_locked(root: &Path, id: i64, lock: journal::LibraryLock) -> Result<()> {
-    let pruned = journal::write_book_replacing(root, lock, |db, next| {
+    journal::write_book_replacing(root, lock, |db, next, pruned| {
         let old = PathBuf::from(db.query_row::<String, _, _>(
             "SELECT path FROM books WHERE id=?",
             [id],
@@ -1271,7 +1262,6 @@ pub(crate) fn remove_locked(root: &Path, id: i64, lock: journal::LibraryLock) ->
             )?;
         }
         db.execute("DELETE FROM books WHERE id=?", [id])?;
-        let mut pruned = crate::notes::PrunedItems::default();
         let custom_cols = crate::custom::columns(db)?;
         for field in [
             "authors",
@@ -1297,14 +1287,13 @@ pub(crate) fn remove_locked(root: &Path, id: i64, lock: journal::LibraryLock) ->
             }
         }
         let trash_rel = PathBuf::from(format!(".caltrash/b/{id}"));
-        Ok((pruned, Some(old), trash_rel))
+        Ok(((), Some(old), trash_rel))
     })?;
-    pruned.cleanup(root)?;
     crate::full_text::remove_from_calibre_fts(root, id, None);
     Ok(())
 }
 pub fn restore_book(root: &Path, id: i64) -> Result<()> {
-    let (restored_formats, pruned) = journal::write_book(root, |db, next| {
+    let restored_formats = journal::write_book(root, |db, next, pruned| {
         let old = PathBuf::from(format!(".caltrash/b/{id}"));
         journal::stage(root, &old, next)?;
         if db.query_row("SELECT EXISTS(SELECT 1 FROM books WHERE id=?)", [id], |r| {
@@ -1345,9 +1334,8 @@ pub fn restore_book(root: &Path, id: i64) -> Result<()> {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(formats)
         };
-        let mut pruned = crate::notes::PrunedItems::default();
         let Some((dest, snapshot)) = saved else {
-            let dest = crate::recovery::restore_trash_entry(root, db, &old, id, &mut pruned)?;
+            let dest = crate::recovery::restore_trash_entry(root, db, &old, id, pruned)?;
             for entry in fs::read_dir(next)? {
                 let entry = entry?;
                 if entry.file_type()?.is_file()
@@ -1356,7 +1344,7 @@ pub fn restore_book(root: &Path, id: i64) -> Result<()> {
                     fs::remove_file(entry.path())?;
                 }
             }
-            return Ok(((read_formats(db)?, pruned), Some(old), dest));
+            return Ok((read_formats(db)?, Some(old), dest));
         };
         let valid = tables_for_book(db)?;
         let mut restored_custom = std::collections::HashSet::new();
@@ -1436,10 +1424,9 @@ pub fn restore_book(root: &Path, id: i64) -> Result<()> {
                 }
             }
         }
-        crate::recovery::restore_trash_links(root, db, &old, id, &restored_custom, &mut pruned)?;
-        Ok(((read_formats(db)?, pruned), Some(old), PathBuf::from(dest)))
+        crate::recovery::restore_trash_links(root, db, &old, id, &restored_custom, pruned)?;
+        Ok((read_formats(db)?, Some(old), PathBuf::from(dest)))
     })?;
-    pruned.cleanup(root)?;
     for fmt in &restored_formats {
         crate::full_text::notify_calibre_fts(root, id, Some(fmt));
     }

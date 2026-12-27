@@ -87,6 +87,7 @@ fn open_notes_read(root: &Path) -> Result<Option<Connection>> {
         return Ok(None);
     }
     let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
     Ok(db.table_exists(None, "notes")?.then_some(db))
 }
 
@@ -523,15 +524,15 @@ impl PrunedItems {
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub(crate) fn cleanup(self, root: &Path) -> Result<()> {
+    pub(crate) fn cleanup_locked(
+        self,
+        root: &Path,
+        lock: &crate::journal::LibraryLock,
+    ) -> Result<()> {
         if self.0.is_empty() {
             return Ok(());
         }
-        delete_items_map(root, &self.0)
+        delete_items_map_locked(root, &self.0, lock)
     }
 }
 
@@ -585,7 +586,11 @@ fn delete_note_ids_in_tx(
     Ok(())
 }
 
-fn delete_items_map(root: &Path, pruned: &BTreeMap<String, BTreeSet<i64>>) -> Result<()> {
+fn delete_items_map_locked(
+    root: &Path,
+    pruned: &BTreeMap<String, BTreeSet<i64>>,
+    _lock: &crate::journal::LibraryLock,
+) -> Result<()> {
     if pruned.is_empty() {
         return Ok(());
     }
@@ -593,7 +598,6 @@ fn delete_items_map(root: &Path, pruned: &BTreeMap<String, BTreeSet<i64>>) -> Re
     if !calnotes.try_exists()? {
         return Ok(());
     }
-    let _lock = crate::journal::LibraryLock::take(root)?;
     let mut removed_files = Vec::new();
     let db_path = notes_db_path(root)?;
     if db_path.try_exists()? {
@@ -633,20 +637,31 @@ fn delete_items_map(root: &Path, pruned: &BTreeMap<String, BTreeSet<i64>>) -> Re
     Ok(())
 }
 
-/// Remove orphaned category notes and backup files for deleted item IDs in `field`.
-/// Safe to call after `metadata.db` commits; never creates `.calnotes/`.
-pub(crate) fn delete_items(root: &Path, field: &str, ids: &[i64]) -> Result<()> {
+/// Remove orphaned category notes and backup files for deleted item IDs in `field`
+/// while holding the same `LibraryLock` that guarded the `metadata.db` commit.
+/// Never creates `.calnotes/`.
+pub(crate) fn delete_items_locked(
+    root: &Path,
+    field: &str,
+    ids: &[i64],
+    lock: &crate::journal::LibraryLock,
+) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
     let mut pruned = PrunedItems::default();
     pruned.record(field, ids.iter().copied());
-    pruned.cleanup(root)
+    pruned.cleanup_locked(root, lock)
 }
 
 /// Remove all category notes, unreferenced resources, and backup files for a deleted field
-/// (e.g. a deleted custom column `#genre`). Never creates `.calnotes/`.
-pub(crate) fn delete_field(root: &Path, field: &str) -> Result<()> {
+/// (e.g. a deleted custom column `#genre`) while holding the same `LibraryLock` that guarded
+/// the `metadata.db` commit. Never creates `.calnotes/`.
+pub(crate) fn delete_field_locked(
+    root: &Path,
+    field: &str,
+    _lock: &crate::journal::LibraryLock,
+) -> Result<()> {
     let colname = CategoryTable::normalize_colname(field);
     if colname.is_empty() {
         return Ok(());
@@ -655,7 +670,6 @@ pub(crate) fn delete_field(root: &Path, field: &str) -> Result<()> {
     if !calnotes.try_exists()? {
         return Ok(());
     }
-    let _lock = crate::journal::LibraryLock::take(root)?;
     let mut removed_files = Vec::new();
     let db_path = notes_db_path(root)?;
     if db_path.try_exists()? {
@@ -1731,5 +1745,120 @@ mod tests {
         )
         .unwrap();
         assert_eq!(get(&lib, "#genre", "Biography").unwrap(), None);
+    }
+
+    #[test]
+    fn pass5_cleanup_locked_runs_inside_held_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+
+        crate::custom::create(&lib, "genre", "Genre", "text", true, serde_json::json!({})).unwrap();
+        crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                fields: BTreeMap::from([
+                    ("tags".into(), "Alpha, Beta".into()),
+                    ("#genre".into(), "SciFi".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(set(&lib, "tags", "Alpha", "<p>Alpha note</p>", None).unwrap());
+        assert!(set(&lib, "tags", "Beta", "<p>Beta note</p>", None).unwrap());
+        assert!(set(&lib, "#genre", "SciFi", "<p>Genre note</p>", None).unwrap());
+
+        let (alpha_id, beta_id): (i64, i64) = {
+            let db = crate::connect_read(&lib).unwrap();
+            let a = db
+                .query_row("SELECT id FROM tags WHERE name='Alpha'", [], |r| r.get(0))
+                .unwrap();
+            let b = db
+                .query_row("SELECT id FROM tags WHERE name='Beta'", [], |r| r.get(0))
+                .unwrap();
+            (a, b)
+        };
+
+        // Hold LibraryLock on this thread: any re-acquisition inside cleanup would deadlock.
+        let lock = crate::journal::LibraryLock::take(&lib).unwrap();
+        let mut pruned = PrunedItems::default();
+        pruned.record("tags", [alpha_id]);
+        pruned.cleanup_locked(&lib, &lock).unwrap();
+        delete_items_locked(&lib, "tags", &[beta_id], &lock).unwrap();
+        delete_field_locked(&lib, "#genre", &lock).unwrap();
+        drop(lock);
+
+        assert_eq!(get(&lib, "tags", "Alpha").unwrap(), None);
+        assert_eq!(get(&lib, "tags", "Beta").unwrap(), None);
+        assert_eq!(get(&lib, "#genre", "SciFi").unwrap(), None);
+        assert!(
+            !lib.join(format!(".calnotes/backup/tags/{alpha_id}"))
+                .exists()
+        );
+        assert!(
+            !lib.join(format!(".calnotes/backup/tags/{beta_id}"))
+                .exists()
+        );
+        assert!(!lib.join(".calnotes/backup/#genre").exists());
+    }
+
+    #[test]
+    fn pass5_open_notes_read_sets_busy_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+        crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                fields: BTreeMap::from([("tags".into(), "SciFi".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(set(&lib, "tags", "SciFi", "<p>Classic</p>", None).unwrap());
+
+        let conn = open_notes_read(&lib).unwrap().expect("notes db exists");
+        let timeout_ms: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            timeout_ms >= 5000,
+            "expected busy_timeout >= 5000ms, got {timeout_ms}"
+        );
+        drop(conn);
+
+        // Verify a reader tolerates a brief exclusive write transaction on notes.db.
+        let notes_path = notes_db_path(&lib).unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut wdb = Connection::open(&notes_path).unwrap();
+            let tx = wdb
+                .transaction_with_behavior(TransactionBehavior::Exclusive)
+                .unwrap();
+            tx.execute(
+                "UPDATE notes SET doc = '<p>Updated</p>' WHERE colname = 'tags'",
+                [],
+            )
+            .unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            tx.commit().unwrap();
+        });
+        locked_rx.recv().unwrap();
+        let note = get(&lib, "tags", "SciFi").unwrap().unwrap();
+        writer.join().unwrap();
+        assert_eq!(note.html, "<p>Updated</p>");
     }
 }

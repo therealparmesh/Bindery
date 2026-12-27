@@ -2412,8 +2412,8 @@ fn copy_book(
     let source_first = (src_root < dst_root)
         .then(|| LibraryLock::take(src_root))
         .transpose()?;
-    let (lock, new_id, copied_formats, pruned) =
-        crate::journal::write_book(dst_root, |db, next| {
+    let (lock, new_id, copied_formats) =
+        crate::journal::write_book(dst_root, |db, next, pruned| {
             let lock = match source_first {
                 Some(lock) => lock,
                 None => LibraryLock::take(src_root)?,
@@ -2444,14 +2444,13 @@ fn copy_book(
             }
             let import = copy_metadata(&dir, title, &meta)?;
             let authors = new_author_sorts(&source, db, id)?;
-            let mut pruned = crate::notes::PrunedItems::default();
             let (new_id, dest) = crate::metadata::insert_book(
                 db,
                 next,
                 &import.title,
                 &import,
                 formats.iter().map(|p| p.as_path()),
-                &mut pruned,
+                pruned,
             )?;
             if preserve_uuid && let Some(uuid) = meta["uuid"].as_str().filter(|s| !s.is_empty()) {
                 // Never create duplicate UUIDs in the destination (e.g. move -> restore from
@@ -2511,9 +2510,8 @@ fn copy_book(
             crate::annotations::copy_into(&source, id, db, new_id)?;
             copy_book_settings(&source, id, db, new_id)?;
             crate::opf::save(db, new_id, next)?;
-            Ok(((lock, new_id, copied_formats, pruned), None, dest))
+            Ok(((lock, new_id, copied_formats), None, dest))
         })?;
-    pruned.cleanup(dst_root)?;
     for fmt in &copied_formats {
         crate::full_text::notify_calibre_fts(dst_root, new_id, Some(fmt));
     }
@@ -2798,9 +2796,9 @@ pub fn rename_category(
         return Ok(0);
     }
 
-    let (affected_ids, is_authors, extra_pruned) = {
+    let (affected_ids, is_authors) = {
         crate::journal::recover(root)?;
-        let _lock = crate::journal::LibraryLock::take(root)?;
+        let lock = crate::journal::LibraryLock::take(root)?;
         let mut db = crate::connect(root)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let Some(cat) = crate::links::CategoryTable::resolve_on_db(&tx, field)? else {
@@ -3010,17 +3008,15 @@ pub fn rename_category(
         if prefs_changed {
             crate::recovery::backup_settings(&db, root)?;
         }
-        let extra = (!extra_pruned.is_empty() && !cat.is_rating)
-            .then_some((cat.colname.clone(), extra_pruned));
+        drop(db);
+        if !extra_pruned.is_empty() && !cat.is_rating {
+            crate::notes::delete_items_locked(root, &cat.colname, &extra_pruned, &lock)?;
+        }
         (
             book_ids.into_iter().collect::<Vec<_>>(),
             cat.colname == "authors",
-            extra,
         )
     };
-    if let Some((colname, ids)) = extra_pruned {
-        crate::notes::delete_items(root, &colname, &ids)?;
-    }
 
     // Refresh OPF sidecars (and move author folders + rename format stems when authors changed)
     // without disturbing preserved category IDs, links, or notes.
@@ -4964,5 +4960,100 @@ mod tests {
         let m = metadata(&lib, id).unwrap();
         assert_eq!(m["identifiers"]["url"], "https://example.com/a,b");
         assert_eq!(m["identifiers"]["isbn"], "9780143127741");
+    }
+
+    #[test]
+    fn pass5_copy_to_library_src_gt_dst_prunes_destination_notes_without_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst_lib = dir.path().join("a_dst");
+        let src_lib = dir.path().join("z_src");
+        crate::create(&dst_lib).unwrap();
+        crate::create(&src_lib).unwrap();
+        assert!(
+            src_lib.canonicalize().unwrap() > dst_lib.canonicalize().unwrap(),
+            "test requires src_root > dst_root to exercise canonical lock ordering"
+        );
+
+        let src_file = dir.path().join("book.txt");
+        std::fs::write(&src_file, b"body").unwrap();
+
+        // Seed an unreferenced tag with a note and backup in dst_lib so copy_book prunes it.
+        let dst_seed_id = crate::add(
+            &dst_lib,
+            &src_file,
+            &crate::Import {
+                title: "Seed".into(),
+                authors: vec!["Author".into()],
+                fields: BTreeMap::from([("tags".into(), "OrphanDst".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            crate::notes::set(&dst_lib, "tags", "OrphanDst", "<p>Orphan dst</p>", None).unwrap()
+        );
+        let orphan_dst_id: i64 = {
+            let db = crate::connect(&dst_lib).unwrap();
+            let id: i64 = db
+                .query_row("SELECT id FROM tags WHERE name='OrphanDst'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            db.execute("DELETE FROM books_tags_link WHERE book = ?1", [dst_seed_id])
+                .unwrap();
+            id
+        };
+        let orphan_dst_backup = dst_lib.join(format!(".calnotes/backup/tags/{orphan_dst_id}"));
+        assert!(orphan_dst_backup.is_file());
+
+        // Seed a book in src_lib with a tag and note, then move (delete_after = true) to dst_lib.
+        let src_id = crate::add(
+            &src_lib,
+            &src_file,
+            &crate::Import {
+                title: "Moved Book".into(),
+                authors: vec!["Ada".into()],
+                fields: BTreeMap::from([("tags".into(), "FreshTag".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            crate::notes::set(&src_lib, "tags", "FreshTag", "<p>Source note</p>", None).unwrap()
+        );
+        let src_tag_id: i64 = crate::connect_read(&src_lib)
+            .unwrap()
+            .query_row("SELECT id FROM tags WHERE name='FreshTag'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let src_backup = src_lib.join(format!(".calnotes/backup/tags/{src_tag_id}"));
+        assert!(src_backup.is_file());
+
+        let report = copy_to_library(&src_lib, &dst_lib, &[src_id], true).unwrap();
+        assert_eq!(report.copied_books, 1);
+        assert_eq!(report.deleted_books, 1);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+
+        // Both destination and source orphaned notes/backups were cleaned up under their locks.
+        assert!(!orphan_dst_backup.exists());
+        assert_eq!(
+            crate::notes::get(&dst_lib, "tags", "OrphanDst").unwrap(),
+            None
+        );
+        let dst_notes_count: i64 = rusqlite::Connection::open(dst_lib.join(".calnotes/notes.db"))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM notes WHERE colname='tags' AND item=?1",
+                [orphan_dst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dst_notes_count, 0);
+        assert!(!src_backup.exists());
+        assert_eq!(
+            crate::notes::get(&src_lib, "tags", "FreshTag").unwrap(),
+            None
+        );
     }
 }

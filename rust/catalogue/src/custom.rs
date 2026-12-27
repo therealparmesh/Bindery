@@ -435,52 +435,58 @@ pub fn create(
         "bool" => ("BOOL", false),
         _ => return Err(format!("Unknown custom column type {kind}").into()),
     };
-    let (id, purged_field) = crate::annotations::with_write_tx(root, |tx| {
-        let mut purged_field = None;
-        if let Some((old_id, old_label)) = tx
-            .query_row(
-                "SELECT id, label FROM custom_columns WHERE label = ?1 COLLATE NOCASE AND mark_for_delete != 0",
-                [label],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?
-        {
-            purge_column_objects(tx, old_id)?;
-            tx.execute("DELETE FROM custom_columns WHERE id = ?1", [old_id])?;
-            purged_field = Some(format!("#{}", old_label.to_ascii_lowercase()));
-        }
-        tx.execute("INSERT INTO custom_columns(label,name,datatype,is_multiple,editable,display,normalized) VALUES(?,?,?,?,?,?,?)",params![label,name,kind,multiple && matches!(kind,"text"|"composite"),true,display.to_string(),linked])?;
-        let id = tx.last_insert_rowid();
-        let table = format!("custom_column_{id}");
-        let sql = if linked {
-            include_str!("custom_linked.sql")
-        } else {
-            include_str!("custom_plain.sql")
-        };
-        let sql = sql
-            .replace("{lt}", &format!("books_{table}_link"))
-            .replace("{table}", &table)
-            .replace("{dt}", datatype)
-            .replace(
-                "{collate}",
-                if datatype == "TEXT" {
-                    "COLLATE NOCASE"
-                } else {
-                    ""
-                },
-            )
-            .replace(
-                "{s_index}",
-                if kind == "series" { "extra REAL," } else { "" },
-            );
-        tx.execute_batch(&sql)?;
-        tx.execute("INSERT OR REPLACE INTO preferences(key,val) VALUES('update_all_last_mod_dates_on_start','true')",[])?;
-        crate::recovery::backup_settings(tx, root)?;
-        Ok((id, purged_field))
-    })?;
-    if let Some(field) = purged_field {
-        crate::notes::delete_field(root, &field)?;
-    }
+    let (id, _) = crate::annotations::with_write_tx_after(
+        root,
+        |tx| {
+            let mut purged_field = None;
+            if let Some((old_id, old_label)) = tx
+                .query_row(
+                    "SELECT id, label FROM custom_columns WHERE label = ?1 COLLATE NOCASE AND mark_for_delete != 0",
+                    [label],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?
+            {
+                purge_column_objects(tx, old_id)?;
+                tx.execute("DELETE FROM custom_columns WHERE id = ?1", [old_id])?;
+                purged_field = Some(format!("#{}", old_label.to_ascii_lowercase()));
+            }
+            tx.execute("INSERT INTO custom_columns(label,name,datatype,is_multiple,editable,display,normalized) VALUES(?,?,?,?,?,?,?)",params![label,name,kind,multiple && matches!(kind,"text"|"composite"),true,display.to_string(),linked])?;
+            let id = tx.last_insert_rowid();
+            let table = format!("custom_column_{id}");
+            let sql = if linked {
+                include_str!("custom_linked.sql")
+            } else {
+                include_str!("custom_plain.sql")
+            };
+            let sql = sql
+                .replace("{lt}", &format!("books_{table}_link"))
+                .replace("{table}", &table)
+                .replace("{dt}", datatype)
+                .replace(
+                    "{collate}",
+                    if datatype == "TEXT" {
+                        "COLLATE NOCASE"
+                    } else {
+                        ""
+                    },
+                )
+                .replace(
+                    "{s_index}",
+                    if kind == "series" { "extra REAL," } else { "" },
+                );
+            tx.execute_batch(&sql)?;
+            tx.execute("INSERT OR REPLACE INTO preferences(key,val) VALUES('update_all_last_mod_dates_on_start','true')",[])?;
+            crate::recovery::backup_settings(tx, root)?;
+            Ok((id, purged_field))
+        },
+        |(_, purged_field), lock| {
+            if let Some(field) = purged_field {
+                crate::notes::delete_field_locked(root, field, lock)?;
+            }
+            Ok(())
+        },
+    )?;
     Ok(id)
 }
 
@@ -499,31 +505,34 @@ pub fn delete(root: &std::path::Path, label: &str) -> Result<()> {
     if clean.is_empty() {
         return Err("Provide a custom column lookup name.".into());
     }
-    let deleted_field = crate::annotations::with_write_tx(root, |tx| {
-        let row: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT id, label FROM custom_columns WHERE label = ?1 COLLATE NOCASE",
-                [clean],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((id, stored_label)) = row else {
-            return Err(format!("Custom column #{clean} was not found.").into());
-        };
-        purge_column_objects(tx, id)?;
-        tx.execute("DELETE FROM custom_columns WHERE id = ?1", [id])?;
-        tx.execute(
-            "INSERT OR REPLACE INTO preferences(key,val) VALUES('update_all_last_mod_dates_on_start','true')",
-            [],
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO metadata_dirtied(book) SELECT id FROM books",
-            [],
-        )?;
-        crate::recovery::backup_settings(tx, root)?;
-        Ok(format!("#{}", stored_label.to_ascii_lowercase()))
-    })?;
-    crate::notes::delete_field(root, &deleted_field)?;
+    crate::annotations::with_write_tx_after(
+        root,
+        |tx| {
+            let row: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT id, label FROM custom_columns WHERE label = ?1 COLLATE NOCASE",
+                    [clean],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((id, stored_label)) = row else {
+                return Err(format!("Custom column #{clean} was not found.").into());
+            };
+            purge_column_objects(tx, id)?;
+            tx.execute("DELETE FROM custom_columns WHERE id = ?1", [id])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO preferences(key,val) VALUES('update_all_last_mod_dates_on_start','true')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO metadata_dirtied(book) SELECT id FROM books",
+                [],
+            )?;
+            crate::recovery::backup_settings(tx, root)?;
+            Ok(format!("#{}", stored_label.to_ascii_lowercase()))
+        },
+        |deleted_field, lock| crate::notes::delete_field_locked(root, deleted_field, lock),
+    )?;
     Ok(())
 }
 

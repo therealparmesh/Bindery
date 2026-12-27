@@ -237,7 +237,11 @@ pub(crate) fn recover(root: &Path) -> Result<()> {
 
 pub(crate) fn write_book<T>(
     root: &Path,
-    work: impl FnOnce(&Connection, &Path) -> Result<(T, Option<PathBuf>, PathBuf)>,
+    work: impl FnOnce(
+        &Connection,
+        &Path,
+        &mut crate::notes::PrunedItems,
+    ) -> Result<(T, Option<PathBuf>, PathBuf)>,
 ) -> Result<T> {
     write_book_inner(root, LibraryLock::take(root)?, None, false, work)
 }
@@ -245,7 +249,11 @@ pub(crate) fn write_book<T>(
 pub(crate) fn write_book_replacing<T>(
     root: &Path,
     lock: LibraryLock,
-    work: impl FnOnce(&Connection, &Path) -> Result<(T, Option<PathBuf>, PathBuf)>,
+    work: impl FnOnce(
+        &Connection,
+        &Path,
+        &mut crate::notes::PrunedItems,
+    ) -> Result<(T, Option<PathBuf>, PathBuf)>,
 ) -> Result<T> {
     write_book_inner(root, lock, None, true, work)
 }
@@ -268,17 +276,25 @@ pub(crate) fn stage_format_trash(root: &Path, next: &Path, id: i64) -> Result<Pa
 pub(crate) fn write_book_with_trash<T>(
     root: &Path,
     book_id: Option<i64>,
-    work: impl FnOnce(&Connection, &Path) -> Result<(T, Option<PathBuf>, PathBuf)>,
+    work: impl FnOnce(
+        &Connection,
+        &Path,
+        &mut crate::notes::PrunedItems,
+    ) -> Result<(T, Option<PathBuf>, PathBuf)>,
 ) -> Result<T> {
     write_book_inner(root, LibraryLock::take(root)?, book_id, false, work)
 }
 
 fn write_book_inner<T>(
     root: &Path,
-    _lock: LibraryLock,
+    lock: LibraryLock,
     book_id: Option<i64>,
     replace_dest: bool,
-    work: impl FnOnce(&Connection, &Path) -> Result<(T, Option<PathBuf>, PathBuf)>,
+    work: impl FnOnce(
+        &Connection,
+        &Path,
+        &mut crate::notes::PrunedItems,
+    ) -> Result<(T, Option<PathBuf>, PathBuf)>,
 ) -> Result<T> {
     let root = root.canonicalize()?;
     let mut db = connect(&root)?;
@@ -286,9 +302,10 @@ fn write_book_inner<T>(
     restore(&root, &db)?;
     let dir = root.join(PENDING);
     fs::create_dir(&dir)?;
+    let mut pruned = crate::notes::PrunedItems::default();
     let result = (|| {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (value, old, dest) = work(&tx, &dir.join("next"))?;
+        let (value, old, dest) = work(&tx, &dir.join("next"), &mut pruned)?;
         let target = path_inside(&root, &dest)?;
         let mut current = old.as_ref().map(|p| path_inside(&root, p)).transpose()?;
         // A catalogue entry can outlive its folder. Don't promise a backup
@@ -371,6 +388,10 @@ fn write_book_inner<T>(
             // A committed request has already succeeded. Any remaining journal can be
             // cleaned on the next open without inviting a duplicate user retry.
             let _ = restore(&root, &db);
+            drop(db);
+            // Clean up orphaned category notes while still holding `lock`, before any
+            // concurrent writer can reuse a deleted category rowid or invert lock order.
+            pruned.cleanup_locked(&root, &lock)?;
             Ok(value)
         }
         Err(e) => {
@@ -445,7 +466,7 @@ mod tests {
         let dest = Path::new("Author/Book (1)");
         fs::create_dir_all(root.join(dest)).unwrap();
         fs::write(root.join(dest).join("book.txt"), b"original").unwrap();
-        write_book(root, |_, next| {
+        write_book(root, |_, next, _| {
             fs::create_dir(next)?;
             fs::write(next.join("book.txt"), b"committed")?;
             Ok(((), Some(dest.to_owned()), dest.to_owned()))

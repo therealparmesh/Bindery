@@ -549,6 +549,13 @@ fn search_library(ctx: &Context<'_>, query: &str, values: Option<(&str, &str)>) 
                     result.insert("0".to_owned());
                 }
             }
+            "sort" => result.extend(b.extra.get("title_sort").into_iter().flatten().cloned()),
+            "path" => {
+                let path = b.directory.to_string_lossy().replace('\\', "/");
+                if !path.is_empty() {
+                    result.insert(path);
+                }
+            }
             field => result.extend(b.extra.get(field).into_iter().flatten().cloned()),
         }
     }

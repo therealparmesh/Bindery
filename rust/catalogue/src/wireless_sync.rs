@@ -170,9 +170,9 @@ pub fn synchronize_inventory(
     journal::recover(root)?;
     let mut pruned = crate::notes::PrunedItems::default();
     let decisions = {
-        let _lock;
+        let mut lock = None;
         let mut db = if writing {
-            _lock = journal::LibraryLock::take(root)?;
+            lock = Some(journal::LibraryLock::take(root)?);
             connect(root)?
         } else {
             crate::connect_read(root)?
@@ -199,11 +199,12 @@ pub fn synchronize_inventory(
             .map(|book| decide(root, &tx, &columns, device, book, now, &mut pruned))
             .collect::<Result<Vec<_>>>()?;
         tx.commit()?;
+        drop(db);
+        if let Some(ref lock) = lock {
+            pruned.cleanup_locked(root, lock)?;
+        }
         decisions
     };
-    if !pruned.is_empty() {
-        pruned.cleanup(root)?;
-    }
     Ok(decisions)
 }
 

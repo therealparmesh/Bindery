@@ -3638,4 +3638,113 @@ mod tests {
             "1"
         );
     }
+
+    #[test]
+    fn pass5_book_values_sort_and_path_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, "hello").unwrap();
+
+        let id1 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "The Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                fields: std::collections::BTreeMap::from([
+                    ("publisher".into(), "Chilton".into()),
+                    ("comments".into(), "Desert planet".into()),
+                    ("languages".into(), "eng".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id2 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "A Foundation".into(),
+                authors: vec!["Frank Herbert".into()],
+                fields: std::collections::BTreeMap::from([(
+                    "title_sort".into(),
+                    "Custom Sort".into(),
+                )]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let m1 = crate::metadata(&root, id1).unwrap();
+        let m2 = crate::metadata(&root, id2).unwrap();
+        let path1 = m1["path"].as_str().unwrap().to_owned();
+        let path2 = m2["path"].as_str().unwrap().to_owned();
+        let uuid1 = m1["uuid"].as_str().unwrap().to_owned();
+        assert!(!path1.is_empty());
+        assert!(!path2.is_empty());
+
+        let stored = Stored::for_library(&root).unwrap();
+        let meta = serde_json::json!({"title": "The Dune", "user_metadata": {}});
+        let lookup = |_: &str| Ok(String::new());
+        let ctx = Context {
+            metadata: &meta,
+            field: &lookup,
+            stored: Some(&stored),
+        };
+
+        assert_eq!(
+            ctx.render("program: book_values('sort', 'title:\"The Dune\"', ',', 0)")
+                .unwrap(),
+            "Dune, The"
+        );
+        assert_eq!(
+            ctx.render("program: book_values('title_sort', 'title:\"The Dune\"', ',', 0)")
+                .unwrap(),
+            "Dune, The"
+        );
+        assert_eq!(
+            ctx.render("program: book_values('sort', 'title:\"A Foundation\"', ',', 0)")
+                .unwrap(),
+            "Custom Sort"
+        );
+        assert_eq!(
+            ctx.render("program: book_values('path', 'title:\"The Dune\"', ',', 0)")
+                .unwrap(),
+            path1
+        );
+        let mut expected_paths = [path1, path2];
+        expected_paths.sort();
+        assert_eq!(
+            ctx.render("program: book_values('path', 'authors:Herbert', '|', 0)")
+                .unwrap(),
+            expected_paths.join("|")
+        );
+        assert_eq!(
+            ctx.render("program: book_values('author_sort', 'title:\"The Dune\"', ',', 0)")
+                .unwrap(),
+            "Herbert, Frank"
+        );
+        assert_eq!(
+            ctx.render("program: book_values('publisher', 'title:\"The Dune\"', ',', 0)")
+                .unwrap(),
+            "Chilton"
+        );
+        assert_eq!(
+            ctx.render("program: book_values('comments', 'title:\"The Dune\"', ',', 0)")
+                .unwrap(),
+            "Desert planet"
+        );
+        assert_eq!(
+            ctx.render("program: book_values('languages', 'title:\"The Dune\"', ',', 0)")
+                .unwrap(),
+            "eng"
+        );
+        assert_eq!(
+            ctx.render("program: book_values('uuid', 'title:\"The Dune\"', ',', 0)")
+                .unwrap(),
+            uuid1
+        );
+    }
 }

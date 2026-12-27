@@ -239,6 +239,10 @@ pub struct Library {
     pub categories_hierarchy_separators: HashMap<String, String>,
     pub user_categories: BTreeMap<String, Vec<(String, String, u32)>>,
     pub grouped_search_make_user_categories: Vec<String>,
+    /// Per-library `tag_browser_dont_collapse` list from `metadata.db` (`db.prefs`).
+    /// `None` means the preference is unset for this library (fall back to `gui.json`).
+    /// `Some(vec![])` means an explicit empty override in `metadata.db`.
+    pub tag_browser_dont_collapse: Option<Vec<String>>,
     author_sorts: HashMap<String, String>,
     is_names_columns: BTreeSet<String>,
     category_custom_columns: BTreeSet<String>,
@@ -667,6 +671,17 @@ impl Library {
         let grouped_search_make_user_categories: Vec<String> =
             load_db_pref(&tx, backup.as_ref(), "grouped_search_make_user_categories")?
                 .unwrap_or_default();
+        let tag_browser_dont_collapse: Option<Vec<String>> =
+            load_db_pref::<Vec<serde_json::Value>>(
+                &tx,
+                backup.as_ref(),
+                "tag_browser_dont_collapse",
+            )?
+            .map(|arr| {
+                arr.into_iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            });
         let stored = crate::template::Stored::read(&tx)?;
         search_fields.set_stored(stored.clone());
         let saved_searches = crate::saved::read_with_backup(&tx, backup.as_ref())?;
@@ -732,6 +747,7 @@ impl Library {
             categories_hierarchy_separators,
             user_categories,
             grouped_search_make_user_categories,
+            tag_browser_dont_collapse,
             author_sorts,
             is_names_columns,
             category_custom_columns,
@@ -1089,6 +1105,37 @@ mod tests {
             lib.grouped_search_make_user_categories,
             vec!["AllPeople".to_owned()]
         );
+        assert_eq!(lib.tag_browser_dont_collapse, None);
+
+        // Verify per-library `tag_browser_dont_collapse` (both non-empty and explicit `[]` beating backup).
+        {
+            let db = crate::connect(&root).unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO preferences(key, val) VALUES ('tag_browser_dont_collapse', '[\"tags\", \"publishers\"]')",
+                [],
+            )
+            .unwrap();
+        }
+        let lib_with_dc = Library::open(&root).unwrap();
+        assert_eq!(
+            lib_with_dc.tag_browser_dont_collapse,
+            Some(vec!["tags".into(), "publishers".into()])
+        );
+        {
+            let db = crate::connect(&root).unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO preferences(key, val) VALUES ('tag_browser_dont_collapse', '[]')",
+                [],
+            )
+            .unwrap();
+        }
+        fs::write(
+            root.join("metadata_db_prefs_backup.json"),
+            r#"{"tag_browser_dont_collapse":["tags"]}"#,
+        )
+        .unwrap();
+        let lib_empty_dc = Library::open(&root).unwrap();
+        assert_eq!(lib_empty_dc.tag_browser_dont_collapse, Some(vec![]));
 
         let all: Vec<usize> = (0..lib.books.len()).collect();
         // Default: sort by author_sort ("Adams, Zoe" before "Zebra, Alan").
