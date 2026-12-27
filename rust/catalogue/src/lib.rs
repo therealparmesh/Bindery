@@ -468,13 +468,14 @@ pub(crate) fn read_metadata_fields(
         .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?,
     )?;
     let columns = custom::columns(db)?;
+    let has_composites = columns.iter().any(|c| c.kind == "composite");
     for col in &columns {
         let (value, index) = if col.kind == "composite" {
             (serde_json::Value::Null, serde_json::Value::Null)
         } else {
             col.read(db, id)?
         };
-        if definitions {
+        if definitions || has_composites {
             let mut definition = col.opf(value.clone(), index.clone());
             if let Some(fields) = definition.as_object_mut() {
                 let multiple = fields.remove("is_multiple2").unwrap_or_default();
@@ -487,8 +488,11 @@ pub(crate) fn read_metadata_fields(
         }
         data[&col.key] = value;
     }
-    if columns.iter().any(|c| c.kind == "composite") {
+    if has_composites {
         composite::evaluate(&mut data, &columns, &template::Stored::read(db)?, Some(db));
+        if !definitions && let Some(fields) = data.as_object_mut() {
+            fields.remove("user_metadata");
+        }
     }
     Ok(data)
 }

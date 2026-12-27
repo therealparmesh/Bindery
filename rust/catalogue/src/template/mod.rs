@@ -184,6 +184,14 @@ impl Context<'_> {
     fn raw(&self, key: &str, default: Option<&str>) -> String {
         let key = normalize_field_key(key);
         let key = key.as_str();
+        if key == "series_index"
+            && self
+                .value_normalized("series")
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return default.unwrap_or("None").into();
+        }
         if key == "rating" {
             let stars = match self.value_normalized(key) {
                 Value::Number(n) => n.as_f64(),
@@ -211,6 +219,10 @@ impl Context<'_> {
             };
         }
         match self.value_normalized(key) {
+            Value::Null if key == "isbn" => self.metadata["identifiers"]["isbn"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| default.unwrap_or("None").into()),
             Value::Null if key.starts_with('#') && self.metadata.get(key).is_some() => {
                 (self.field)(key)
                     .ok()
@@ -3812,5 +3824,91 @@ mod tests {
 
         meta["title"] = serde_json::json!("Sort");
         assert_eq!(eval_on(&meta, "program: for v in $title: v rof"), "Sort");
+    }
+
+    #[test]
+    fn pass7_raw_field_isbn_fallback_and_series_index_without_series() {
+        let eval_on = |m: &Value, tmpl: &str| {
+            let lookup = |k: &str| crate::composite::format_metadata_field(m, &[], None, None, k);
+            let ctx = Context {
+                metadata: m,
+                stored: None,
+                field: &lookup,
+            };
+            ctx.render(tmpl).unwrap()
+        };
+
+        // ISBN only in identifiers (read_metadata_fields shape).
+        let meta_ident_isbn = serde_json::json!({
+            "title": "Dune",
+            "identifiers": {"isbn": "9780441172719"},
+            "series": "Dune",
+            "series_index": 2.5,
+        });
+        assert_eq!(
+            eval_on(&meta_ident_isbn, "program: raw_field('isbn')"),
+            "9780441172719"
+        );
+        assert_eq!(
+            eval_on(&meta_ident_isbn, "program: $$isbn"),
+            "9780441172719"
+        );
+        assert_eq!(
+            eval_on(&meta_ident_isbn, "program: raw_field('isbn', 'MISSING')"),
+            "9780441172719"
+        );
+        assert_eq!(
+            eval_on(&meta_ident_isbn, "program: raw_field('series_index')"),
+            "2.5"
+        );
+        assert_eq!(eval_on(&meta_ident_isbn, "program: $$series_index"), "2.5");
+        assert_eq!(
+            eval_on(&meta_ident_isbn, "program: raw_field('series_index', '0')"),
+            "2.5"
+        );
+
+        // No ISBN and no series (empty string, null, or absent) with default series_index = 1.0.
+        for series in [serde_json::json!(""), serde_json::Value::Null] {
+            let meta_no_series = serde_json::json!({
+                "title": "Standalone",
+                "identifiers": {},
+                "series": series,
+                "series_index": 1.0,
+            });
+            assert_eq!(
+                eval_on(&meta_no_series, "program: raw_field('isbn')"),
+                "None"
+            );
+            assert_eq!(eval_on(&meta_no_series, "program: $$isbn"), "None");
+            assert_eq!(
+                eval_on(&meta_no_series, "program: raw_field('isbn', 'MISSING')"),
+                "MISSING"
+            );
+            assert_eq!(
+                eval_on(&meta_no_series, "program: raw_field('series_index')"),
+                "None"
+            );
+            assert_eq!(eval_on(&meta_no_series, "program: $$series_index"), "None");
+            assert_eq!(
+                eval_on(&meta_no_series, "program: raw_field('series_index', '0')"),
+                "0"
+            );
+        }
+
+        let meta_absent_series = serde_json::json!({
+            "title": "Standalone",
+            "series_index": 1.0,
+        });
+        assert_eq!(
+            eval_on(&meta_absent_series, "program: raw_field('series_index')"),
+            "None"
+        );
+        assert_eq!(
+            eval_on(
+                &meta_absent_series,
+                "program: raw_field('series_index', '0')"
+            ),
+            "0"
+        );
     }
 }

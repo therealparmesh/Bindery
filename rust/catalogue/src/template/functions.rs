@@ -562,14 +562,21 @@ fn search_library(ctx: &Context<'_>, query: &str, values: Option<(&str, &str)>) 
     Ok(result.into_iter().collect::<Vec<_>>().join(sep))
 }
 
+fn find_current_book<'a>(
+    library: &'a crate::library::Library,
+    ctx: &Context<'_>,
+) -> Option<(&'a crate::library::Library, &'a crate::library::Book)> {
+    let id = ctx.metadata.get("id")?.as_i64()?;
+    let book = library.books.iter().find(|b| b.id == id)?;
+    Some((library, book))
+}
+
 fn current_book<'a>(
     ctx: &'a Context<'_>,
     name: &str,
 ) -> Option<(&'a crate::library::Library, &'a crate::library::Book)> {
     let library = ctx.stored?.library(name).ok()?;
-    let id = ctx.metadata.get("id")?.as_i64()?;
-    let book = library.books.iter().find(|b| b.id == id)?;
-    Some((library, book))
+    find_current_book(library, ctx)
 }
 
 fn annotation_count(ctx: &Context<'_>) -> i64 {
@@ -605,7 +612,13 @@ fn virtual_libraries(ctx: &Context<'_>) -> String {
     let Some(_guard) = crate::search::TemplateSearchGuard::enter() else {
         return String::new();
     };
-    let Some((library, book)) = current_book(ctx, "virtual_libraries") else {
+    let Some(library) = ctx
+        .stored
+        .and_then(|s| s.library_for_virtual_libraries().ok())
+    else {
+        return String::new();
+    };
+    let Some((library, book)) = find_current_book(library, ctx) else {
         return String::new();
     };
     let mut names = Vec::new();

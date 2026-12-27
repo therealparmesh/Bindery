@@ -1020,4 +1020,227 @@ mod tests {
         let win_data = book_value(&win_book, &[], true);
         assert_eq!(win_data["path"], "Frank Herbert/The Dune (1)");
     }
+
+    #[test]
+    fn pass7_metadata_composites_virtual_libraries_isbn_and_series_index() {
+        if !crate::run_with_isolated_config(
+            "composite::tests::pass7_metadata_composites_virtual_libraries_isbn_and_series_index",
+            "BINDERY_PASS7_COMPOSITE_TEST",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, "hello").unwrap();
+
+        crate::custom::create(&root, "my_date", "My Date", "datetime", false, json!({})).unwrap();
+        crate::custom::create(
+            &root,
+            "editors",
+            "Editors",
+            "text",
+            true,
+            json!({"is_names": true}),
+        )
+        .unwrap();
+        crate::custom::create(&root, "my_rating", "My Rating", "rating", false, json!({})).unwrap();
+
+        let id1 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                fields: BTreeMap::from([
+                    ("tags".into(), "Sci-Fi".into()),
+                    ("series".into(), "Dune".into()),
+                    ("series_index".into(), "2.5".into()),
+                    ("identifiers".into(), "isbn:9780441172719".into()),
+                    ("#my_date".into(), "2021-07-15T12:00:00+00:00".into()),
+                    ("#editors".into(), "Alice & Bob".into()),
+                    ("#my_rating".into(), "8".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id2 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Standalone".into(),
+                authors: vec!["Ada Lovelace".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        crate::saved::update_virtual_library(&root, "SciFiVL", Some("tags:Sci-Fi")).unwrap();
+
+        crate::custom::create(
+            &root,
+            "comp_date",
+            "Comp Date",
+            "composite",
+            false,
+            json!({"composite_template": "program: format_date_field('#my_date', 'yyyy')"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "comp_a",
+            "Comp A",
+            "composite",
+            false,
+            json!({"composite_template": "alpha, beta"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "comp_for",
+            "Comp For",
+            "composite",
+            false,
+            json!({"composite_template": "program: r = ''; for x in '#comp_a': r = strcat(r, '[', x, ']') rof; r"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "comp_editors",
+            "Comp Editors",
+            "composite",
+            false,
+            json!({"composite_template": "program: raw_field('#editors')"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "comp_rating",
+            "Comp Rating",
+            "composite",
+            false,
+            json!({"composite_template": "program: raw_field('#my_rating')"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "comp_vl",
+            "Comp VL",
+            "composite",
+            false,
+            json!({"composite_template": "program: virtual_libraries()"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "comp_bc_blocked",
+            "Comp BC Blocked",
+            "composite",
+            false,
+            json!({"composite_template": "program: book_count('tags:Sci-Fi', 0)"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "comp_bv_blocked",
+            "Comp BV Blocked",
+            "composite",
+            false,
+            json!({"composite_template": "program: book_values('title', 'tags:Sci-Fi', ',', 0)"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "comp_isbn",
+            "Comp ISBN",
+            "composite",
+            false,
+            json!({"composite_template": "program: strcat(raw_field('isbn'), '|', $$isbn, '|', raw_field('isbn', 'MISSING'))"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "comp_sidx",
+            "Comp Sidx",
+            "composite",
+            false,
+            json!({"composite_template": "program: strcat(raw_field('series_index'), '|', $$series_index, '|', raw_field('series_index', '0'))"}),
+        )
+        .unwrap();
+
+        let meta1 = crate::metadata(&root, id1).unwrap();
+        let meta1_defs = crate::metadata_with_definitions(&root, id1, true).unwrap();
+        let meta2 = crate::metadata(&root, id2).unwrap();
+        let lib = crate::library::Library::open(&root).unwrap();
+        let b1 = lib.books.iter().find(|b| b.id == id1).unwrap();
+        let b2 = lib.books.iter().find(|b| b.id == id2).unwrap();
+
+        // Bug 1: definitions == false keeps user_metadata absent from the returned JSON,
+        // yet evaluates composites identically to definitions == true and Library::open().
+        assert!(meta1.get("user_metadata").is_none());
+        assert!(meta1_defs.get("user_metadata").is_some());
+        assert!(meta2.get("user_metadata").is_none());
+
+        for (key, expected) in [
+            ("#comp_date", "2021"),
+            ("#comp_for", "[alpha][beta]"),
+            ("#comp_editors", "Alice & Bob"),
+            ("#comp_rating", "8"),
+            ("#comp_vl", "SciFiVL"),
+            ("#comp_isbn", "9780441172719|9780441172719|9780441172719"),
+            ("#comp_sidx", "2.5|2.5|2.5"),
+        ] {
+            assert_eq!(meta1[key], expected, "metadata(id1)[{key}]");
+            assert_eq!(
+                meta1_defs[key], expected,
+                "metadata_with_definitions(id1)[{key}]"
+            );
+            assert_eq!(
+                b1.extra
+                    .get(key)
+                    .and_then(|v| v.first())
+                    .map(String::as_str),
+                Some(expected),
+                "Library::open(id1)[{key}]"
+            );
+        }
+
+        // Bug 2: virtual_libraries() works by default in composites while book_count / book_values
+        // remain gated by allow_template_database_functions_in_composites.
+        for key in ["#comp_bc_blocked", "#comp_bv_blocked"] {
+            let v = meta1[key].as_str().unwrap();
+            assert!(
+                v.contains("cannot be used in a composite column"),
+                "{key} should remain blocked under default tweaks, got: {v}"
+            );
+            assert_eq!(
+                b1.extra
+                    .get(key)
+                    .and_then(|vals| vals.first())
+                    .map(String::as_str),
+                Some(v),
+                "Library::open(id1)[{key}]"
+            );
+        }
+
+        // Book 2 has no virtual library match, no ISBN, and no series (SQLite default series_index = 1.0).
+        for (key, expected) in [
+            ("#comp_vl", ""),
+            ("#comp_isbn", "None|None|MISSING"),
+            ("#comp_sidx", "None|None|0"),
+        ] {
+            assert_eq!(meta2[key], expected, "metadata(id2)[{key}]");
+            assert_eq!(
+                b2.extra
+                    .get(key)
+                    .and_then(|v| v.first())
+                    .map(String::as_str)
+                    .unwrap_or(""),
+                expected,
+                "Library::open(id2)[{key}]"
+            );
+        }
+    }
 }

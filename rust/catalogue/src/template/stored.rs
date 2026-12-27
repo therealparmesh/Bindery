@@ -69,6 +69,12 @@ impl Stored {
                 format!("The {name}() function cannot be used in a composite column").into(),
             );
         }
+        self.library_snapshot()
+    }
+    pub(super) fn library_for_virtual_libraries(&self) -> Result<&crate::library::Library> {
+        self.library_snapshot()
+    }
+    fn library_snapshot(&self) -> Result<&crate::library::Library> {
         let root = self.root.as_deref().ok_or("No open library")?;
         let snapshot = if self.in_composite {
             &self.composite_snapshot
