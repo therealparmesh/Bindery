@@ -2138,28 +2138,37 @@ pub enum MetadataTarget {
     Device,
 }
 
-/// Drop empty values (and empty JSON/identifier payloads) on device sends (`apply_null=False`)
-/// so blank library fields never wipe existing embedded metadata.
+/// Drop empty and semantic-null values on device sends (`apply_null=False`)
+/// so blank or sentinel library fields never wipe existing embedded metadata.
 fn retain_non_empty_for_device(fields: &mut BTreeMap<String, String>) {
     fields.retain(|k, v| {
         let trimmed = v.trim();
         if trimmed.is_empty() {
             return false;
         }
-        if k == "identifiers"
-            && edit::split_identifier_pairs(trimmed)
-                .is_ok_and(|pairs| pairs.iter().all(|(_, val)| val.is_empty()))
-        {
-            return false;
+        match k.as_str() {
+            "identifiers" => !edit::split_identifier_pairs(trimmed)
+                .is_ok_and(|pairs| pairs.iter().all(|(_, val)| val.is_empty())),
+            "user_metadata" => {
+                !serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(trimmed)
+                    .is_ok_and(|m| m.is_empty())
+            }
+            "languages" => metadata::split_comma_tags(trimmed).any(|tok| {
+                metadata::canonical_language_opt(tok)
+                    .is_some_and(|code| !code.eq_ignore_ascii_case("und"))
+            }),
+            "pubdate" => !metadata::is_undefined_pubdate(trimmed),
+            "tags" => metadata::split_comma_tags(trimmed).next().is_some(),
+            "authors" => !edit::split_authors(trimmed).is_empty(),
+            "rating" => trimmed
+                .parse::<f64>()
+                .is_ok_and(|r| r.is_finite() && r > 0.0),
+            _ => true,
         }
-        if k == "user_metadata"
-            && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(trimmed)
-                .is_ok_and(|m| m.is_empty())
-        {
-            return false;
-        }
-        true
     });
+    if !fields.contains_key("series") {
+        fields.remove("series_index");
+    }
 }
 
 /// Restrict a full catalogue snapshot to the metadata the target can represent.
@@ -2179,15 +2188,12 @@ pub fn edit_library_metadata(
             && let Some(sort) = fields
                 .get("author_sort")
                 .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && (!for_device || !edit::split_authors(s).is_empty()))
                 .map(str::to_owned)
         {
             fields.insert("authors".into(), sort);
         }
-        fields.retain(|key, value| {
-            if for_device && value.trim().is_empty() {
-                return false;
-            }
+        fields.retain(|key, _| {
             (for_device && key == "uuid")
                 || matches!(
                     key.as_str(),
@@ -2201,6 +2207,9 @@ pub fn edit_library_metadata(
                         | "identifiers"
                 )
         });
+        if for_device {
+            retain_non_empty_for_device(&mut fields);
+        }
         if let Some(ids) = fields.get("identifiers").cloned() {
             let pairs = edit::split_identifier_pairs(&ids)?;
             let filtered: Vec<String> = pairs
@@ -2246,9 +2255,8 @@ pub fn edit_library_metadata(
         let supported = pdb_metadata::supported_fields(path);
         fields.retain(|k, _| supported.contains(&k.as_str()));
     } else if ext == "kfx" {
-        fields.retain(|k, v| {
-            kfx_metadata::FIELDS.contains(&k.as_str())
-                && (!for_device || (!v.trim().is_empty() && k != "identifiers"))
+        fields.retain(|k, _| {
+            kfx_metadata::FIELDS.contains(&k.as_str()) && (!for_device || k != "identifiers")
         });
     } else if matches!(ext.as_str(), "docx" | "docm") {
         fields.retain(|key, _| {
@@ -2680,5 +2688,216 @@ mod tests {
         let utf8_out = read_entry("utf8.css");
         assert!(utf8_out.starts_with(r#"@charset "UTF-8";"#), "{utf8_out}");
         assert!(!utf8_out.contains("widows"), "{utf8_out}");
+    }
+
+    #[test]
+    fn device_target_semantic_null_fields_preserve_embedded_metadata_across_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, "Hello world.\n").unwrap();
+
+        let semantic_null_payload = || {
+            BTreeMap::from([
+                ("languages".into(), "und, xx-garbage".into()),
+                ("pubdate".into(), "0101-01-01T00:00:00Z".into()),
+                ("tags".into(), " , , ".into()),
+                ("authors".into(), " & & ".into()),
+                ("series".into(), "   ".into()),
+                ("series_index".into(), "1.0".into()),
+                ("rating".into(), "0".into()),
+                ("title".into(), "Device Updated Title".into()),
+            ])
+        };
+
+        // 1. EPUB (exercises all 6 semantic-null fields: languages, pubdate, tags, authors, series_index, rating)
+        let epub = dir.path().join("book.epub");
+        convert(&src, &epub).unwrap();
+        edit_metadata(
+            &epub,
+            &BTreeMap::from([
+                ("title".into(), "Original Title".into()),
+                ("authors".into(), "Ursula K. Le Guin".into()),
+                ("languages".into(), "fr".into()),
+                ("pubdate".into(), "1969-03-01".into()),
+                ("tags".into(), "Sci-Fi, Classic".into()),
+                ("series".into(), "Hainish Cycle".into()),
+                ("series_index".into(), "4.0".into()),
+                ("rating".into(), "8".into()),
+            ]),
+            None,
+        )
+        .unwrap();
+        edit_library_metadata(&epub, semantic_null_payload(), None, MetadataTarget::Device)
+            .unwrap();
+        let epub_after = read_metadata(&epub).unwrap();
+        assert_eq!(epub_after.title, "Device Updated Title");
+        assert_eq!(epub_after.authors, vec!["Ursula K. Le Guin"]);
+        assert_eq!(epub_after.languages, vec!["fra"]);
+        assert_eq!(epub_after.pubdate.as_deref(), Some("1969-03-01"));
+        assert_eq!(epub_after.tags, vec!["Sci-Fi", "Classic"]);
+        assert_eq!(epub_after.series.as_deref(), Some("Hainish Cycle"));
+        assert_eq!(epub_after.series_index, Some(4.0));
+        assert_eq!(epub_after.rating, Some(8.0));
+
+        // 2. Kindle MOBI (routed through retain_non_empty_for_device on Device sends)
+        let mobi = dir.path().join("book.mobi");
+        convert(&src, &mobi).unwrap();
+        edit_library_metadata(
+            &mobi,
+            BTreeMap::from([
+                ("title".into(), "Original Mobi".into()),
+                ("authors".into(), "Frank Herbert".into()),
+                ("languages".into(), "de".into()),
+                ("pubdate".into(), "1965-08-01".into()),
+                ("tags".into(), "Desert, Epic".into()),
+            ]),
+            None,
+            MetadataTarget::Library,
+        )
+        .unwrap();
+        edit_library_metadata(&mobi, semantic_null_payload(), None, MetadataTarget::Device)
+            .unwrap();
+        let mobi_after = read_metadata(&mobi).unwrap();
+        assert_eq!(mobi_after.title, "Device Updated Title");
+        assert_eq!(mobi_after.authors, vec!["Frank Herbert"]);
+        assert_eq!(mobi_after.languages, vec!["deu"]);
+        assert!(
+            mobi_after
+                .pubdate
+                .as_deref()
+                .is_some_and(|d| d.starts_with("1965-08-01")),
+            "expected preserved pubdate, got {:?}",
+            mobi_after.pubdate
+        );
+        assert_eq!(mobi_after.tags, vec!["Desert", "Epic"]);
+
+        // 3. PDF (exercises all 6 semantic-null fields via XMP + Info)
+        let pdf = dir.path().join("book.pdf");
+        {
+            use lopdf::dictionary;
+            let mut doc = lopdf::Document::with_version("1.4");
+            let pages_id = doc.new_object_id();
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            });
+            doc.objects.insert(
+                pages_id,
+                lopdf::Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![lopdf::Object::Reference(page_id)],
+                    "Count" => 1,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            let mut out = Vec::new();
+            doc.save_to(&mut out).unwrap();
+            fs::write(&pdf, out).unwrap();
+        }
+        edit_metadata(
+            &pdf,
+            &BTreeMap::from([
+                ("title".into(), "Original PDF".into()),
+                ("authors".into(), "Octavia Butler".into()),
+                ("languages".into(), "es".into()),
+                ("pubdate".into(), "1979-06-01".into()),
+                ("tags".into(), "TimeTravel".into()),
+                ("series".into(), "Patternist".into()),
+                ("series_index".into(), "3.0".into()),
+                ("rating".into(), "9".into()),
+            ]),
+            None,
+        )
+        .unwrap();
+        edit_library_metadata(&pdf, semantic_null_payload(), None, MetadataTarget::Device).unwrap();
+        let pdf_after = read_metadata(&pdf).unwrap();
+        assert_eq!(pdf_after.title, "Device Updated Title");
+        assert_eq!(pdf_after.authors, vec!["Octavia Butler"]);
+        assert_eq!(pdf_after.languages, vec!["spa"]);
+        assert_eq!(pdf_after.pubdate.as_deref(), Some("1979-06-01"));
+        assert_eq!(pdf_after.tags, vec!["TimeTravel"]);
+        assert_eq!(pdf_after.series.as_deref(), Some("Patternist"));
+        assert_eq!(pdf_after.series_index, Some(3.0));
+        assert_eq!(pdf_after.rating, Some(9.0));
+
+        // 4. DOCX (languages, tags, authors)
+        let docx = dir.path().join("book.docx");
+        {
+            let mut z = zip::ZipWriter::new(fs::File::create(&docx).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            z.start_file("[Content_Types].xml", o).unwrap();
+            z.write_all(
+                br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
+            )
+            .unwrap();
+            z.start_file("_rels/.rels", o).unwrap();
+            z.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#).unwrap();
+            z.start_file("docProps/core.xml", o).unwrap();
+            z.write_all(br#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Original Docx</dc:title><dc:creator>Gene Wolfe</dc:creator><dc:language>it</dc:language><cp:keywords>Speculative, Solar</cp:keywords></cp:coreProperties>"#).unwrap();
+            z.finish().unwrap();
+        }
+        edit_library_metadata(&docx, semantic_null_payload(), None, MetadataTarget::Device)
+            .unwrap();
+        let docx_after = read_metadata(&docx).unwrap();
+        assert_eq!(docx_after.title, "Device Updated Title");
+        assert_eq!(docx_after.authors, vec!["Gene Wolfe"]);
+        assert_eq!(docx_after.languages, vec!["ita"]);
+        assert_eq!(docx_after.tags, vec!["Speculative", "Solar"]);
+
+        // 5. ODT (languages, pubdate, tags, authors, series_index, rating)
+        let odt = dir.path().join("book.odt");
+        {
+            let mut z = zip::ZipWriter::new(fs::File::create(&odt).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            z.start_file("meta.xml", o).unwrap();
+            z.write_all(br#"<?xml version="1.0" encoding="utf-8"?><office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><office:meta><dc:title>Original ODT</dc:title></office:meta></office:document-meta>"#).unwrap();
+            z.finish().unwrap();
+        }
+        edit_metadata(
+            &odt,
+            &BTreeMap::from([
+                ("title".into(), "Original ODT".into()),
+                ("authors".into(), "Stanislaw Lem".into()),
+                ("languages".into(), "pl".into()),
+                ("pubdate".into(), "1961-01-01".into()),
+                ("tags".into(), "Philosophy".into()),
+                ("series".into(), "Pilot Pirx".into()),
+                ("series_index".into(), "2.0".into()),
+                ("rating".into(), "10".into()),
+            ]),
+            None,
+        )
+        .unwrap();
+        edit_library_metadata(&odt, semantic_null_payload(), None, MetadataTarget::Device).unwrap();
+        let odt_after = read_metadata(&odt).unwrap();
+        assert_eq!(odt_after.title, "Device Updated Title");
+        assert_eq!(odt_after.authors, vec!["Stanislaw Lem"]);
+        assert_eq!(odt_after.languages, vec!["pol"]);
+        assert_eq!(odt_after.pubdate.as_deref(), Some("1961-01-01"));
+        assert_eq!(odt_after.tags, vec!["Philosophy"]);
+        assert_eq!(odt_after.series.as_deref(), Some("Pilot Pirx"));
+        assert_eq!(odt_after.series_index, Some(2.0));
+        assert_eq!(odt_after.rating, Some(10.0));
+
+        // Direct unit check on retain_non_empty_for_device for edge cases (negative rating, "xx-garbage", etc.)
+        let mut fields = BTreeMap::from([
+            ("languages".into(), "xx-garbage".into()),
+            ("pubdate".into(), "0101-01-01".into()),
+            ("tags".into(), ", ".into()),
+            ("authors".into(), " & ".into()),
+            ("series".into(), String::new()),
+            ("series_index".into(), "1.0".into()),
+            ("rating".into(), "-2.0".into()),
+        ]);
+        retain_non_empty_for_device(&mut fields);
+        assert!(
+            fields.is_empty(),
+            "expected all semantic-nulls dropped: {fields:?}"
+        );
     }
 }

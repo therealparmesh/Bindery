@@ -189,6 +189,7 @@ fn props(
     path: &str,
     kind: &str,
     values: &[(&str, &str, String)],
+    raw_tags: Option<&str>,
     changes: &mut Changes,
 ) -> Result<()> {
     if values.is_empty() {
@@ -213,12 +214,41 @@ fn props(
         return Err("Unexpected document properties part".into());
     }
     let root_ns = doc.root_element().tag_name().namespace();
+    let kept_subject = if kind == CORE
+        && let Some(tags_str) = raw_tags
+    {
+        doc.root_element()
+            .children()
+            .find(|n| n.has_tag_name((DC, "subject")))
+            .and_then(|n| {
+                let norm = node_text(n).replace(',', "_");
+                (!norm.is_empty() && metadata::split_comma_tags(tags_str).any(|t| t == norm))
+                    .then(|| (n.range(), norm))
+            })
+    } else {
+        None
+    };
     let inserted = values
         .iter()
-        .filter(|(_, _, val)| !val.trim().is_empty())
-        .map(|(ns, key, val)| {
-            let escaped = xml_escape(val);
-            if kind == APP {
+        .filter_map(|(ns, key, val)| {
+            let owned;
+            let effective = if *ns == CP
+                && *key == "keywords"
+                && let Some(tags_str) = raw_tags
+            {
+                let kept = kept_subject.as_ref().map(|(_, s)| s.as_str());
+                owned = format_docx_keywords(
+                    metadata::split_comma_tags(tags_str).filter(|t| kept != Some(*t)),
+                );
+                owned.as_str()
+            } else {
+                val.as_str()
+            };
+            if effective.trim().is_empty() {
+                return None;
+            }
+            let escaped = xml_escape(effective);
+            Some(if kind == APP {
                 match root_ns {
                     Some(app_ns) => {
                         format!("<{key} xmlns=\"{}\">{escaped}</{key}>", xml_escape(app_ns))
@@ -227,7 +257,7 @@ fn props(
                 }
             } else {
                 format!("<{key} xmlns=\"{ns}\">{escaped}</{key}>")
-            }
+            })
         })
         .collect::<String>();
     let text = children_in_doc(
@@ -239,7 +269,12 @@ fn props(
                     n.tag_name().name() == *key
                 } else {
                     n.has_tag_name((*ns, *key))
-                        || (*ns == CP && *key == "keywords" && n.has_tag_name((DC, "subject")))
+                        || (*ns == CP
+                            && *key == "keywords"
+                            && n.has_tag_name((DC, "subject"))
+                            && kept_subject
+                                .as_ref()
+                                .is_none_or(|(kept_range, _)| *kept_range != n.range()))
                 }
             })
         },
@@ -423,9 +458,9 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
             }
         }
         if let Some(subject) = properties(&d, DC, "subject") {
-            let tag = subject.trim();
-            if !tag.is_empty() && !tags.iter().any(|t: &String| t == tag) {
-                tags.push(tag.to_owned());
+            let tag = subject.trim().replace(',', "_");
+            if !tag.is_empty() && !tags.iter().any(|t| t == &tag) {
+                tags.push(tag);
             }
         }
         m.tags = tags;
@@ -538,6 +573,7 @@ pub(crate) fn edit(
             k => return Err(format!("Word document properties do not support {k}")),
         }
     }
+    let raw_tags = fields.get("tags").map(String::as_str);
     for (kind, default, mime, values) in [
         (
             CORE,
@@ -567,7 +603,14 @@ pub(crate) fn edit(
         let p = existing_zip
             .or(rel_target)
             .unwrap_or_else(|| default.to_owned());
-        props(&mut z, &p, kind, &values, &mut changes)?;
+        props(
+            &mut z,
+            &p,
+            kind,
+            &values,
+            (kind == CORE).then_some(raw_tags).flatten(),
+            &mut changes,
+        )?;
         relationship(&mut rels, kind, Some(&p))?;
         set_content_type(&mut types, &p, Some(mime))?;
     }
@@ -995,10 +1038,40 @@ mod tests {
                 "Space",
                 "Opera",
                 "Classic",
-                "History, Modern: Europe"
+                "History_ Modern: Europe"
             ]
         );
 
+        // Editing tags while keeping the normalized dc:subject value preserves <dc:subject> intact
+        // without duplicating it in <cp:keywords>.
+        edit(
+            &path,
+            &BTreeMap::from([("tags".into(), "Genre:SciFi, History_ Modern: Europe".into())]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            read(&path).unwrap().tags,
+            vec!["Genre:SciFi", "History_ Modern: Europe"]
+        );
+        {
+            let mut z = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+            let core_xml = metadata::xml(&mut z, "docProps/core.xml").unwrap();
+            assert!(
+                core_xml.contains("<dc:subject>History, Modern: Europe</dc:subject>"),
+                "dc:subject should remain intact when its normalized tag is kept: {core_xml}"
+            );
+            assert!(
+                core_xml.contains(">Genre:SciFi<"),
+                "cp:keywords should only contain the non-subject tags: {core_xml}"
+            );
+            assert!(
+                !core_xml.contains("History_ Modern: Europe"),
+                "kept dc:subject must not be duplicated into cp:keywords: {core_xml}"
+            );
+        }
+
+        // Editing tags without the dc:subject value removes <dc:subject>.
         edit(
             &path,
             &BTreeMap::from([(
@@ -1012,5 +1085,13 @@ mod tests {
             read(&path).unwrap().tags,
             vec!["Genre:SciFi", "Semi_Tag", "Full_Width_Tag"]
         );
+        {
+            let mut z = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+            let core_xml = metadata::xml(&mut z, "docProps/core.xml").unwrap();
+            assert!(
+                !core_xml.contains("subject"),
+                "dc:subject should be removed when omitted from edited tags: {core_xml}"
+            );
+        }
     }
 }

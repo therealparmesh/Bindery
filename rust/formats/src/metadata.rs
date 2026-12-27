@@ -2353,13 +2353,45 @@ mod tests {
         .unwrap();
         let mut z2 = ZipArchive::new(File::open(&pkg_isbn).unwrap()).unwrap();
         let opf2 = xml(&mut z2, "content.opf").unwrap();
+        let new_pos = opf2
+            .find("urn:isbn:9780306406157")
+            .expect("new isbn identifier must be inserted alongside package id");
+        let pkg_pos = opf2
+            .find(r#"<dc:identifier id="pkg-isbn">urn:isbn:9780140449136</dc:identifier>"#)
+            .expect("package unique-identifier must never be mutated or deleted");
         assert!(
-            opf2.contains(r#"<dc:identifier id="pkg-isbn">urn:isbn:9780140449136</dc:identifier>"#),
-            "package unique-identifier must never be mutated or deleted: {opf2}"
+            new_pos < pkg_pos,
+            "new isbn must appear before preserved unique-identifier: {opf2}"
         );
+        assert_eq!(
+            crate::read_metadata(&pkg_isbn)
+                .unwrap()
+                .identifiers
+                .get("isbn")
+                .map(String::as_str),
+            Some("9780306406157"),
+            "read_metadata must return the edited ISBN ahead of preserved unique-identifier"
+        );
+        // Editing ISBN a second time updates the leading identifier in place and preserves unique-identifier.
+        crate::edit_metadata(
+            &pkg_isbn,
+            &BTreeMap::from([("isbn".into(), "978-0-596-52068-7".into())]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::read_metadata(&pkg_isbn)
+                .unwrap()
+                .identifiers
+                .get("isbn")
+                .map(String::as_str),
+            Some("9780596520687")
+        );
+        let mut z3 = ZipArchive::new(File::open(&pkg_isbn).unwrap()).unwrap();
+        let opf3 = xml(&mut z3, "content.opf").unwrap();
         assert!(
-            opf2.contains("urn:isbn:9780306406157"),
-            "new isbn identifier must be inserted alongside package id: {opf2}"
+            opf3.contains(r#"<dc:identifier id="pkg-isbn">urn:isbn:9780140449136</dc:identifier>"#),
+            "package unique-identifier must remain untouched across edits: {opf3}"
         );
     }
 }

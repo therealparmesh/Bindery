@@ -505,11 +505,11 @@ impl<'a> FieldEditor<'a> {
             })
             .collect();
         let is_pkg_node = |n: Node<'_, '_>| unique.is_some() && n.attribute("id") == unique;
-        let pkg_id: Option<(String, String)> =
-            id_nodes.iter().copied().find(|&n| is_pkg_node(n)).map(|n| {
-                let (kind, val, _, _) = parse_node_id(n);
-                (kind, val)
-            });
+        let pkg_node = id_nodes.iter().copied().find(|&n| is_pkg_node(n));
+        let pkg_id: Option<(String, String)> = pkg_node.map(|n| {
+            let (kind, val, _, _) = parse_node_id(n);
+            (kind, val)
+        });
         // Never mutate or delete the package unique-identifier; if it already holds
         // the exact requested value for its scheme, skip emitting a duplicate.
         if let Some((pk, pv)) = &pkg_id
@@ -517,6 +517,7 @@ impl<'a> FieldEditor<'a> {
         {
             values.remove(pk);
         }
+        let mut emitted = String::new();
         for node in id_nodes {
             if is_pkg_node(node) {
                 continue;
@@ -544,7 +545,9 @@ impl<'a> FieldEditor<'a> {
             } else {
                 new.clone()
             };
-            if node.tag_name().name() == "identifier" {
+            let needs_before_pkg = pkg_node.is_some_and(|p| node.range().start > p.range().start)
+                && pkg_id.as_ref().is_some_and(|(pk, _)| pk == &kind);
+            if node.tag_name().name() == "identifier" && !needs_before_pkg {
                 replace_element_text(&mut self.edits, doc.input_text(), node, &replacement);
             } else {
                 let attrs = node
@@ -557,7 +560,7 @@ impl<'a> FieldEditor<'a> {
                 } else {
                     epub2_id(prefix, &kind, &new, &attrs)
                 };
-                self.added.push_dc(&xml);
+                emitted.push_str(&xml);
             }
         }
         for (kind, val) in values {
@@ -570,7 +573,15 @@ impl<'a> FieldEditor<'a> {
             } else {
                 epub2_id(prefix, &kind, &val, "")
             };
-            self.added.push_dc(&xml);
+            emitted.push_str(&xml);
+        }
+        if !emitted.is_empty() {
+            if let Some(pkg) = pkg_node {
+                let pos = pkg.range().start;
+                self.edits.push((pos..pos, emitted));
+            } else {
+                self.added.push_dc(&emitted);
+            }
         }
         Ok(())
     }

@@ -111,14 +111,127 @@ fn decode_xmp_text(data: &[u8]) -> Option<(String, crate::metadata::XmlEncoding)
     (!trimmed.is_empty()).then_some((trimmed, encoding))
 }
 
-pub(super) fn read(data: &[u8], m: &mut BookMetadata) {
-    let Some((text, _)) = decode_xmp_text(data) else {
-        return;
+pub(super) fn parse_xmp_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::TimeZone;
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    let (date_part, time_tz) = match s.find(['T', 't', ' ']) {
+        Some(idx) => (&s[..idx], Some(s[idx + 1..].trim())),
+        None => (s, None),
     };
-    let Ok(doc) = parse_xml_dtd(&text) else {
-        return;
+    let mut date_segs = date_part.split('-');
+    let year: i32 = date_segs.next()?.parse().ok()?;
+    let month: u32 = match date_segs.next() {
+        Some(m) => m.parse().ok()?,
+        None => 1,
     };
-    read_doc(&doc, m);
+    let day: u32 = match date_segs.next() {
+        Some(d) => d.parse().ok()?,
+        None => 1,
+    };
+    if date_segs.next().is_some() {
+        return None;
+    }
+    let date = chrono::NaiveDate::from_ymd_opt(year, month, day)?;
+    let Some(time_tz) = time_tz.filter(|t| !t.is_empty()) else {
+        return Some(chrono::Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0)?));
+    };
+    let (time_part, offset_secs) = if let Some(t) = time_tz
+        .strip_suffix('Z')
+        .or_else(|| time_tz.strip_suffix('z'))
+    {
+        (t, 0i32)
+    } else if let Some(idx) = time_tz.rfind(['+', '-']) {
+        let sign = if time_tz.as_bytes()[idx] == b'-' {
+            -1
+        } else {
+            1
+        };
+        let tz = &time_tz[idx + 1..];
+        let (hh_str, mm_str) = if let Some((h, m)) = tz.split_once(':') {
+            (h, m)
+        } else if tz.len() == 4 {
+            (&tz[..2], &tz[2..4])
+        } else {
+            (tz, "")
+        };
+        let tz_h: i32 = hh_str.parse().ok()?;
+        let tz_m: i32 = if mm_str.is_empty() {
+            0
+        } else {
+            mm_str.parse().ok()?
+        };
+        if !(0..=23).contains(&tz_h) || !(0..=59).contains(&tz_m) {
+            return None;
+        }
+        (&time_tz[..idx], sign * (tz_h * 3600 + tz_m * 60))
+    } else {
+        (time_tz, 0i32)
+    };
+    let (hms, frac_str) = match time_part.split_once('.') {
+        Some((h, f)) => (h, Some(f)),
+        None => (time_part, None),
+    };
+    let mut t_segs = hms.split(':');
+    let hour: u32 = t_segs.next()?.parse().ok()?;
+    let min: u32 = t_segs.next().map_or(Ok(0), str::parse).ok()?;
+    let sec: u32 = t_segs.next().map_or(Ok(0), str::parse).ok()?;
+    if t_segs.next().is_some() {
+        return None;
+    }
+    let nanos: u32 = if let Some(f) = frac_str {
+        if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut padded = f[..f.len().min(9)].to_owned();
+        while padded.len() < 9 {
+            padded.push('0');
+        }
+        padded.parse().ok()?
+    } else {
+        0
+    };
+    let naive = date.and_hms_nano_opt(hour, min, sec, nanos)?;
+    let offset = chrono::FixedOffset::east_opt(offset_secs)?;
+    offset
+        .from_local_datetime(&naive)
+        .single()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+}
+
+fn normalize_doi_value(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if let Some(prefix) = s.as_bytes().get(..8)
+        && prefix.eq_ignore_ascii_case(b"urn:doi:")
+    {
+        s = s[8..].trim();
+    } else if let Some(prefix) = s.as_bytes().get(..4)
+        && prefix.eq_ignore_ascii_case(b"doi:")
+    {
+        s = s[4..].trim();
+    }
+    if let Some(rest) = s.strip_prefix("10.")
+        && let Some((registrant, suffix)) = rest.split_once('/')
+        && !registrant.is_empty()
+        && registrant.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && !suffix.is_empty()
+        && !s.chars().any(char::is_whitespace)
+    {
+        Some(s.to_owned())
+    } else {
+        None
+    }
+}
+
+pub(super) fn read(data: &[u8], m: &mut BookMetadata) -> Option<chrono::DateTime<chrono::Utc>> {
+    let (text, _) = decode_xmp_text(data)?;
+    let doc = parse_xml_dtd(&text).ok()?;
+    read_doc(&doc, m)
 }
 
 fn field_value(n: Node<'_, '_>, ns: &str, name: &str) -> Option<String> {
@@ -135,14 +248,14 @@ fn field_value(n: Node<'_, '_>, ns: &str, name: &str) -> Option<String> {
         })
 }
 
-fn read_doc(doc: &Document<'_>, m: &mut BookMetadata) {
+fn read_doc(doc: &Document<'_>, m: &mut BookMetadata) -> Option<chrono::DateTime<chrono::Utc>> {
     // Nitro PDF writes literal octal `\376\377` UTF-16BE BOM escapes into XMP;
     // reject packets whose dc:title starts with `\376\377` so we fall back to the PDF Info dict.
     if raw_values_ns(doc, DC, "title")
         .iter()
         .any(|v| is_nitro_corrupt(v))
     {
-        return;
+        return None;
     }
     let first = |k| values(doc, k).into_iter().next();
     if let Some(v) = first("title") {
@@ -216,19 +329,17 @@ fn read_doc(doc: &Document<'_>, m: &mut BookMetadata) {
     }
     for ns in [PRISM, PDFX] {
         for kind in ["isbn", "doi", "url"] {
-            if !m.identifiers.contains_key(kind)
-                && let Some(v) = children(doc.root(), ns, kind)
-                    .map(value)
-                    .find(|v| !v.is_empty() && !is_nitro_corrupt(v))
-                    .or_else(|| {
-                        children(doc.root(), RDF, "Description").find_map(|desc| {
-                            desc.attribute((ns, kind))
-                                .map(str::trim)
-                                .filter(|v| !v.is_empty() && !is_nitro_corrupt(v))
-                                .map(str::to_owned)
-                        })
-                    })
-            {
+            if m.identifiers.contains_key(kind) {
+                continue;
+            }
+            let normalized = values_ns(doc, ns, kind)
+                .into_iter()
+                .find_map(|v| match kind {
+                    "isbn" => crate::metadata::normalize_isbn_value(&v),
+                    "doi" => normalize_doi_value(&v),
+                    _ => Some(v),
+                });
+            if let Some(v) = normalized {
                 m.identifiers.insert(kind.to_owned(), v);
             }
         }
@@ -272,24 +383,17 @@ fn read_doc(doc: &Document<'_>, m: &mut BookMetadata) {
                     .unwrap_or_else(|| rest.to_owned());
                 m.identifiers.entry("isbn".to_owned()).or_insert(normalized);
             }
-        } else if let Some(rest) = lower
-            .strip_prefix("urn:doi:")
-            .map(|_| trimmed[8..].trim())
-            .or_else(|| lower.strip_prefix("doi:").map(|_| trimmed[4..].trim()))
-        {
-            if !rest.is_empty() {
-                m.identifiers
-                    .entry("doi".to_owned())
-                    .or_insert_with(|| rest.to_owned());
-            }
-        } else if trimmed.starts_with("10.") && trimmed.contains('/') {
-            m.identifiers
-                .entry("doi".to_owned())
-                .or_insert_with(|| trimmed.to_owned());
+        } else if let Some(doi) = normalize_doi_value(trimmed) {
+            m.identifiers.entry("doi".to_owned()).or_insert(doi);
         } else if let Some(isbn) = crate::metadata::normalize_isbn_value(trimmed) {
             m.identifiers.entry("isbn".to_owned()).or_insert(isbn);
         }
     }
+    values_ns(doc, XMP, "MetadataDate")
+        .into_iter()
+        .chain(values_ns(doc, XMP, "ModifyDate"))
+        .filter_map(|v| parse_xmp_date(&v))
+        .max()
 }
 fn sequence(tag: &str, kind: &str, values: impl IntoIterator<Item = String>) -> String {
     let body = values
@@ -901,5 +1005,58 @@ mod tests {
         assert_eq!(meta.authors, vec!["Real Author"]);
         assert_eq!(meta.tags, vec!["GoodTag"]);
         assert_eq!(meta.comments, None);
+    }
+
+    #[test]
+    fn xmp_validates_and_normalizes_prism_and_pdfx_isbn_and_doi_without_shadowing_dc_identifier() {
+        // Invalid prism:isbn and pdfx:isbn must not shadow a valid dc:identifier ISBN;
+        // invalid prism:doi must not shadow a valid pdfx:doi or dc:identifier DOI.
+        let invalid_prism = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about=""
+                    xmlns:dc="http://purl.org/dc/elements/1.1/"
+                    xmlns:prism="http://prismstandard.org/namespaces/basic/2.0/"
+                    xmlns:pdfx="http://ns.adobe.com/pdfx/1.3/"
+                    prism:isbn="not-an-isbn"
+                    pdfx:isbn="0000000000"
+                    prism:doi="not-a-doi"
+                    pdfx:doi="10.1000/">
+                    <dc:identifier>urn:isbn:978-0-14-044913-6</dc:identifier>
+                    <dc:identifier>doi: 10.1038/nphys1170</dc:identifier>
+                </rdf:Description>
+            </rdf:RDF>
+        </x:xmpmeta>"#;
+        let mut meta = BookMetadata::default();
+        read(invalid_prism.as_bytes(), &mut meta);
+        assert_eq!(
+            meta.identifiers.get("isbn").map(String::as_str),
+            Some("9780140449136")
+        );
+        assert_eq!(
+            meta.identifiers.get("doi").map(String::as_str),
+            Some("10.1038/nphys1170")
+        );
+
+        // Valid hyphenated / prefixed prism:isbn and prism:doi are normalized/trimmed.
+        let valid_prism = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about=""
+                    xmlns:prism="http://prismstandard.org/namespaces/basic/2.0/"
+                    xmlns:pdfx="http://ns.adobe.com/pdfx/1.3/">
+                    <prism:isbn> urn:isbn:978-0-306-40615-7 </prism:isbn>
+                    <prism:doi> URN:DOI: 10.5555/prism-norm </prism:doi>
+                </rdf:Description>
+            </rdf:RDF>
+        </x:xmpmeta>"#;
+        let mut meta2 = BookMetadata::default();
+        read(valid_prism.as_bytes(), &mut meta2);
+        assert_eq!(
+            meta2.identifiers.get("isbn").map(String::as_str),
+            Some("9780306406157")
+        );
+        assert_eq!(
+            meta2.identifiers.get("doi").map(String::as_str),
+            Some("10.5555/prism-norm")
+        );
     }
 }

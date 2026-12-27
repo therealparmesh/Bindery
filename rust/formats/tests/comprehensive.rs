@@ -2783,7 +2783,7 @@ Line 2_x000d_Line 3</dc:description><cp:keywords>Alpha</cp:keywords><dc:subject>
     }
     let dm = read_metadata(&docx).unwrap();
     assert_eq!(dm.comments.as_deref(), Some("Line 1\nLine 2\nLine 3"));
-    assert_eq!(dm.tags, vec!["Alpha", "Beta, Alpha"]);
+    assert_eq!(dm.tags, vec!["Alpha", "Beta_ Alpha"]);
     assert_eq!(dm.languages, vec!["deu"]);
     assert_eq!(dm.cover.as_deref(), Some(cover_a.as_slice()));
 

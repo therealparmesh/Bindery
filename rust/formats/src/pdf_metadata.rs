@@ -94,6 +94,66 @@ fn picture(bytes: Vec<u8>) -> Option<Vec<u8>> {
         .ok()?;
     Some(out)
 }
+fn parse_pdf_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::TimeZone;
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let body = s
+        .strip_prefix("D:")
+        .or_else(|| s.strip_prefix("d:"))
+        .unwrap_or(s)
+        .trim();
+    if body.len() >= 5 && body.as_bytes()[4] == b'-' {
+        return xmp::parse_xmp_date(body);
+    }
+    let digits_end = body
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(body.len());
+    let digits = &body[..digits_end];
+    if digits.len() < 4 {
+        return None;
+    }
+    let year: i32 = digits[0..4].parse().ok()?;
+    let month: u32 = digits.get(4..6).and_then(|v| v.parse().ok()).unwrap_or(1);
+    let day: u32 = digits.get(6..8).and_then(|v| v.parse().ok()).unwrap_or(1);
+    let hour: u32 = digits.get(8..10).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let min: u32 = digits.get(10..12).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let sec: u32 = digits.get(12..14).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour, min, sec)?;
+    let tz = body[digits_end..].trim();
+    let offset_secs: i32 = if tz.is_empty() || tz.starts_with(['Z', 'z']) {
+        0
+    } else {
+        let rest = tz.strip_prefix('+').or_else(|| tz.strip_prefix('-'))?;
+        let sign = if tz.starts_with('-') { -1 } else { 1 };
+        let rest_clean = rest.trim_end_matches('\'');
+        let (hh_str, mm_str) = if let Some((h, m)) = rest_clean.split_once(['\'', ':']) {
+            (h, m.trim_end_matches('\''))
+        } else if rest_clean.len() >= 4 && rest_clean.bytes().all(|b| b.is_ascii_digit()) {
+            (&rest_clean[..2], &rest_clean[2..4])
+        } else {
+            (rest_clean, "")
+        };
+        let tz_h: i32 = hh_str.parse().ok()?;
+        let tz_m: i32 = if mm_str.is_empty() {
+            0
+        } else {
+            mm_str.parse().ok()?
+        };
+        if !(0..=23).contains(&tz_h) || !(0..=59).contains(&tz_m) {
+            return None;
+        }
+        sign * (tz_h * 3600 + tz_m * 60)
+    };
+    let offset = chrono::FixedOffset::east_opt(offset_secs)?;
+    offset
+        .from_local_datetime(&naive)
+        .single()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+}
 pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
     let bytes = fs::read(path).map_err(err)?;
     let doc = Document::load_mem(&bytes).map_err(err)?;
@@ -104,25 +164,44 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
             .and_then(|s| lopdf::decode_text_string(s).ok())
             .filter(|s| !s.trim().is_empty())
     };
-    let mut m = BookMetadata {
-        title: value(b"Title").unwrap_or_default(),
-        authors: value(b"Author")
-            .map(|s| crate::edit::split_authors_with_tweak(&s))
-            .unwrap_or_else(|| vec!["Unknown".into()]),
-        tags: value(b"Keywords")
-            .map(|s| split_comma_tags(&s).map(str::to_owned).collect())
-            .unwrap_or_default(),
-        ..Default::default()
-    };
+    let info_title = value(b"Title");
+    let info_authors = value(b"Author")
+        .map(|s| crate::edit::split_authors_with_tweak(&s))
+        .filter(|v| !v.is_empty());
+    let mut info_tags: Vec<String> = value(b"Keywords")
+        .map(|s| split_comma_tags(&s).map(str::to_owned).collect())
+        .unwrap_or_default();
     if let Some(subject) = value(b"Subject")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        && !m.tags.iter().any(|t| t.eq_ignore_ascii_case(&subject))
+        && !info_tags.iter().any(|t| t.eq_ignore_ascii_case(&subject))
     {
-        m.tags.insert(0, subject);
+        info_tags.insert(0, subject);
     }
-    if let Some(content) = packet(&doc).ok().flatten() {
-        xmp::read(&content, &mut m);
+    let info_mod_date = value(b"ModDate").and_then(|s| parse_pdf_date(&s));
+    let mut m = BookMetadata::default();
+    let xmp_date = packet(&doc)
+        .ok()
+        .flatten()
+        .and_then(|content| xmp::read(&content, &mut m));
+    let prefer_info = matches!(
+        (info_mod_date, xmp_date),
+        (Some(info_dt), Some(xmp_dt)) if info_dt > xmp_dt
+    );
+    if let Some(title) = info_title
+        && (prefer_info || m.title.is_empty())
+    {
+        m.title = title;
+    }
+    if let Some(authors) = info_authors {
+        if prefer_info || m.authors.is_empty() {
+            m.authors = authors;
+        }
+    } else if m.authors.is_empty() {
+        m.authors.push("Unknown".into());
+    }
+    if !info_tags.is_empty() && (prefer_info || m.tags.is_empty()) {
+        m.tags = info_tags;
     }
     drop(doc);
     m.cover = picture(bytes);
@@ -266,5 +345,144 @@ mod tests {
         let path = dir.path().join("authors.pdf");
         fs::write(&path, minimal_pdf(None, Some("Alice and Bob with Carol"))).unwrap();
         assert_eq!(read(&path).unwrap().authors, vec!["Alice", "Bob", "Carol"]);
+    }
+
+    fn pdf_with_info_and_xmp(info_entries: &[(&str, &str)], xmp_xml: &str) -> Vec<u8> {
+        let mut doc = Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let xmp_id = doc.add_object(Stream::new(
+            dictionary! {"Type" => "Metadata", "Subtype" => "XML"},
+            xmp_xml.as_bytes().to_vec(),
+        ));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "Metadata" => xmp_id,
+        });
+        let mut info = Dictionary::new();
+        for &(k, v) in info_entries {
+            info.set(k, lopdf::text_string(v));
+        }
+        let info_id = doc.add_object(info);
+        doc.trailer.set("Root", catalog_id);
+        doc.trailer.set("Info", info_id);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn pdf_info_mod_date_newer_than_xmp_retains_info_title_authors_and_tags() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about=""
+                    xmlns:dc="http://purl.org/dc/elements/1.1/"
+                    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+                    xmp:MetadataDate="2024-05-10T12:00:00Z"
+                    xmp:ModifyDate="2024-05-10T14:00:00Z">
+                    <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Older XMP Title</rdf:li></rdf:Alt></dc:title>
+                    <dc:creator><rdf:Seq><rdf:li>Older XMP Author</rdf:li></rdf:Seq></dc:creator>
+                    <dc:subject><rdf:Bag><rdf:li>OldTag</rdf:li></rdf:Bag></dc:subject>
+                    <dc:publisher><rdf:Bag><rdf:li>XMP Publisher</rdf:li></rdf:Bag></dc:publisher>
+                </rdf:Description>
+            </rdf:RDF>
+        </x:xmpmeta>"#;
+
+        // 1. Info ModDate (15:00Z via -05'00' offset = 10:00-05:00 -> 15:00Z) > max(12:00Z, 14:00Z):
+        // Info title, authors, tags win; XMP-only publisher is still retained.
+        let newer_info = dir.path().join("newer_info.pdf");
+        fs::write(
+            &newer_info,
+            pdf_with_info_and_xmp(
+                &[
+                    ("Title", "Newer Info Title"),
+                    ("Author", "Info Author"),
+                    ("Keywords", "InfoTag1, InfoTag2"),
+                    ("ModDate", "D:20240510100000-05'00'"),
+                ],
+                xmp,
+            ),
+        )
+        .unwrap();
+        let meta = read(&newer_info).unwrap();
+        assert_eq!(meta.title, "Newer Info Title");
+        assert_eq!(meta.authors, vec!["Info Author"]);
+        assert_eq!(meta.tags, vec!["InfoTag1", "InfoTag2"]);
+        assert_eq!(meta.publisher.as_deref(), Some("XMP Publisher"));
+
+        // 2. Info ModDate strictly between MetadataDate (12:00Z) and ModifyDate (14:00Z):
+        // max(MetadataDate, ModifyDate) is 14:00Z >= 13:00Z, so XMP wins.
+        let older_than_modify = dir.path().join("older_than_modify.pdf");
+        fs::write(
+            &older_than_modify,
+            pdf_with_info_and_xmp(
+                &[
+                    ("Title", "Stale Info Title"),
+                    ("Author", "Stale Info Author"),
+                    ("Keywords", "StaleTag"),
+                    ("ModDate", "D:20240510130000Z"),
+                ],
+                xmp,
+            ),
+        )
+        .unwrap();
+        let meta2 = read(&older_than_modify).unwrap();
+        assert_eq!(meta2.title, "Older XMP Title");
+        assert_eq!(meta2.authors, vec!["Older XMP Author"]);
+        assert_eq!(meta2.tags, vec!["OldTag"]);
+
+        // 3. Equal instant (14:00Z == 14:00Z): XMP wins (must be strictly newer).
+        let equal_instant = dir.path().join("equal_instant.pdf");
+        fs::write(
+            &equal_instant,
+            pdf_with_info_and_xmp(
+                &[
+                    ("Title", "Equal Info Title"),
+                    ("Author", "Equal Info Author"),
+                    ("Keywords", "EqualTag"),
+                    ("ModDate", "D:20240510160000+02'00'"),
+                ],
+                xmp,
+            ),
+        )
+        .unwrap();
+        let meta3 = read(&equal_instant).unwrap();
+        assert_eq!(meta3.title, "Older XMP Title");
+        assert_eq!(meta3.authors, vec!["Older XMP Author"]);
+        assert_eq!(meta3.tags, vec!["OldTag"]);
+
+        // 4. Info ModDate is newer, but Info omits Author and Keywords:
+        // Info Title wins, while absent Info fields fall back to XMP.
+        let partial_info = dir.path().join("partial_info.pdf");
+        fs::write(
+            &partial_info,
+            pdf_with_info_and_xmp(
+                &[
+                    ("Title", "Partial Newer Title"),
+                    ("ModDate", "D:20240510150000Z"),
+                ],
+                xmp,
+            ),
+        )
+        .unwrap();
+        let meta4 = read(&partial_info).unwrap();
+        assert_eq!(meta4.title, "Partial Newer Title");
+        assert_eq!(meta4.authors, vec!["Older XMP Author"]);
+        assert_eq!(meta4.tags, vec!["OldTag"]);
     }
 }
