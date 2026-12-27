@@ -906,21 +906,25 @@ impl Providers {
         let terms = id.or_else(|| q.identifiers.get("isbn").and_then(|s| isbn(s)));
         let mut queries = Vec::new();
         if let Some(s) = terms {
-            queries.push(s);
+            queries.push((s, true));
         }
-        if !title.is_empty() && !queries.contains(&title) {
-            queries.push(title);
+        if !title.is_empty() && !queries.iter().any(|(existing, _)| existing == &title) {
+            queries.push((title, false));
         }
         let mut first_err: Option<FetchError> = None;
         let mut notices: Vec<String> = Vec::new();
-        for term in queries {
+        for (term, is_identifier) in queries {
             let mut url = base
                 .join("s/")
                 .map_err(|e| FetchError::Unavailable(e.to_string()))?;
-            let section = match region.as_str() {
-                "br" => "digital-text",
-                "nl" => "aps",
-                _ => "stripbooks",
+            let section = if is_identifier {
+                "aps"
+            } else {
+                match region.as_str() {
+                    "br" => "digital-text",
+                    "nl" => "aps",
+                    _ => "stripbooks",
+                }
             };
             url.query_pairs_mut()
                 .append_pair("i", section)

@@ -707,4 +707,21 @@ mod tests {
         assert_eq!(ed.language, "eng");
         assert_eq!(ed.listed_isbn, "9780316334754");
     }
+
+    #[test]
+    fn amazon_detail_parses_feature_bullets_and_detail_bullets_container() {
+        let html = r#"<html><input name="ASIN" value="B0FEAT0001"><strong id="binding">Kindle Edition</strong>
+            <h1 id="productTitle">Feature Bullets Book</h1>
+            <div id="featureBulletsAndDetailBullets_feature_div" data-feature-name="featureBulletsAndDetailBullets"><ul>
+                <li><span class="a-list-item"><span class="a-text-bold">Publisher</span><span>Harbor Press (14 May 2024)</span></span></li>
+                <li><span class="a-list-item"><span class="a-text-bold">Language</span><span>English</span></span></li>
+                <li><span class="a-list-item"><span class="a-text-bold">ISBN-13</span><span>978-0-7432-7356-5</span></span></li>
+            </ul></div></html>"#;
+        let doc = parse_page(html.as_bytes(), "Amazon").unwrap();
+        let ed = amazon_detail(&doc, "B0FEAT0001", Some("9780743273565")).unwrap();
+        assert_eq!(ed.publisher, "Harbor Press");
+        assert_eq!(ed.pubdate, "2024-05-14");
+        assert_eq!(ed.language, "eng");
+        assert_eq!(ed.listed_isbn, "9780743273565");
+    }
 }

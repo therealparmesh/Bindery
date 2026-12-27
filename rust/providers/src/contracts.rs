@@ -2070,3 +2070,93 @@ fn remember_cover_and_cached_cover_normalize_isbn10_and_isbn13_symmetrically() {
         Some(cover.as_slice())
     );
 }
+
+#[test]
+fn amazon_search_uses_aps_for_identifiers_and_region_section_for_text() {
+    // 1. Default .com region: ISBN identifier query uses i=aps, title/author uses i=stripbooks.
+    let r = run(vec![ok(b"<html/>"), ok(b"<html/>")]);
+    assert!(
+        r.api
+            .lookup_with_cover(
+                &query("Amazon.com", &[("isbn", "978-0-7432-7356-5")]),
+                false
+            )
+            .is_err()
+    );
+    let calls = r.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    let id_pairs: BTreeMap<String, String> = calls[0]
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    assert_eq!(calls[0].host_str(), Some("www.amazon.com"));
+    assert_eq!(id_pairs.get("i").map(String::as_str), Some("aps"));
+    assert_eq!(id_pairs.get("k").map(String::as_str), Some("9780743273565"));
+    let text_pairs: BTreeMap<String, String> = calls[1]
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    assert_eq!(text_pairs.get("i").map(String::as_str), Some("stripbooks"));
+    assert!(text_pairs["k"].contains("Harbor"));
+
+    // 2. .com.br region: identifier query still uses i=aps, title/author uses i=digital-text.
+    let r_br = run(vec![ok(b"<html/>"), ok(b"<html/>")]);
+    fs::create_dir_all(r_br.api.config.join("metadata_sources")).unwrap();
+    fs::write(
+        r_br.api.config.join("metadata_sources/Amazon.com.json"),
+        br#"{"domain":"br"}"#,
+    )
+    .unwrap();
+    assert!(
+        r_br.api
+            .lookup_with_cover(
+                &query("Amazon.com", &[("isbn", "978-0-7432-7356-5")]),
+                false
+            )
+            .is_err()
+    );
+    let br_calls = r_br.calls.lock().unwrap();
+    assert_eq!(br_calls.len(), 2);
+    let br_id_pairs: BTreeMap<String, String> = br_calls[0]
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    assert_eq!(br_calls[0].host_str(), Some("www.amazon.com.br"));
+    assert_eq!(br_id_pairs.get("i").map(String::as_str), Some("aps"));
+    assert_eq!(
+        br_id_pairs.get("k").map(String::as_str),
+        Some("9780743273565")
+    );
+    let br_text_pairs: BTreeMap<String, String> = br_calls[1]
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    assert_eq!(
+        br_text_pairs.get("i").map(String::as_str),
+        Some("digital-text")
+    );
+    assert!(br_text_pairs["k"].contains("Harbor"));
+}
+
+#[test]
+fn amazon_details_parses_feature_bullets_and_decodes_tagless_noscript_entities() {
+    let html = br#"<html><head><link rel="canonical" href="https://www.amazon.com/dp/B0FEAT0001" /></head><body>
+        <span id="productTitle">Feature Bullets Book</span>
+        <div id="bookDescription_feature_div"><noscript>Tom &amp; Jerry&rsquo;s tale.</noscript></div>
+        <div id="featureBulletsAndDetailBullets_feature_div" data-feature-name="featureBulletsAndDetailBullets"><ul>
+            <li><span class="a-list-item"><span class="a-text-bold">Publisher</span><span>Harbor Press (14 May 2024)</span></span></li>
+            <li><span class="a-list-item"><span class="a-text-bold">Language</span><span>English</span></span></li>
+            <li><span class="a-list-item"><span class="a-text-bold">ISBN-13</span><span>978-0-7432-7356-5</span></span></li>
+        </ul></div>
+    </body></html>"#;
+    let r = run(vec![ok(html)]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[("asin", "B0FEAT0001")]), false)
+        .unwrap();
+    assert_eq!(m.values["publisher"], "Harbor Press");
+    assert_eq!(m.values["pubdate"], "2024-05-14");
+    assert_eq!(m.values["languages"], "eng");
+    assert_eq!(m.identifiers["isbn"], "9780743273565");
+    assert_eq!(m.values["comments"], "Tom & Jerry\u{2019}s tale.");
+}

@@ -23,7 +23,7 @@ static AMAZON_TITLE_SERIES_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-pub(crate) const AMAZON_DETAIL_SELECTOR: &str = "#detailBullets_feature_div li, #productDetailsTable li, table[id*='productDetails'] tr, #productDetails_techSpec_sections tr, #bookDetails_container_div #nonHeroSection tr";
+pub(crate) const AMAZON_DETAIL_SELECTOR: &str = "#detailBullets_feature_div li, [data-feature-name='detailBullets'] li, [data-feature-name='featureBulletsAndDetailBullets'] li, #productDetailsTable li, table[id*='productDetails'] tr, #productDetails_techSpec_sections tr, #bookDetails_container_div #nonHeroSection tr";
 
 pub(crate) fn sel(css: &str) -> Selector {
     static CACHE: LazyLock<RwLock<HashMap<String, Selector>>> =
@@ -74,7 +74,7 @@ fn element_text(e: ElementRef<'_>) -> String {
         && e.children().all(|c| !c.value().is_element())
     {
         let raw = text(e);
-        if raw.contains('<') && raw.contains('>') {
+        if raw.contains('<') || raw.contains('&') {
             let frag = Html::parse_fragment(&raw);
             return text(frag.root_element());
         }
