@@ -11,6 +11,7 @@ use rune_kit::{
     CheckboxColors, ControlSize, DateField, DateFieldState, DateValue, Divider, FieldMetrics, Kit,
     Loader, PaletteFocus, PaletteSeed, ScrollBar, SegmentedControl, SegmentedLook,
     SegmentedMetrics, StateColors, Switch, TextArea, TextAreaMetrics, TextInput, Toolbar,
+    WindowTitlebar,
 };
 use std::sync::OnceLock;
 
@@ -394,34 +395,29 @@ pub(crate) fn top_bar_toolbar(toolbar: Toolbar, insets: rune::ChromeInsets, p: P
         .child(Divider::horizontal().build(k))
 }
 
-/// Edge-to-edge native desktop top bar for custom multi-item rows with a hairline bottom divider.
+/// Edge-to-edge native desktop top bar backed by [`rune_kit::WindowTitlebar`] with a hairline
+/// bottom divider.
 pub(crate) fn top_bar(content: El, insets: rune::ChromeInsets, p: Palette) -> El {
-    let left = if insets.leading > 0.0 {
-        insets.leading + 12.0
-    } else {
-        20.0
-    };
-    let right = if insets.trailing > 0.0 {
-        insets.trailing + 12.0
-    } else {
-        20.0
-    };
-    let height = 56.0_f32.max(insets.height);
+    let k = kit_ref(p);
+    let leading_pad = if insets.leading > 0.0 { 12.0 } else { 20.0 };
+    let trailing_pad = if insets.trailing > 0.0 { 12.0 } else { 20.0 };
+    let height = 56.0_f32.max(insets.height) + insets.top;
     col()
         .w_full()
-        .fill(p.surface_container_low)
-        .pt(insets.top)
         .child(
-            content
+            WindowTitlebar::from_insets(insets)
                 .key("toolbar")
-                .role("toolbar")
-                .label("Page actions")
-                .window_drag()
-                .h(height)
-                .pl(left)
-                .pr(right),
+                .height(height)
+                .top_padding(insets.top)
+                .leading_padding(leading_pad)
+                .trailing_padding(trailing_pad)
+                .gap(0.0)
+                .fill(p.surface_container_low)
+                .tabs(content)
+                .build(k)
+                .label("Page actions"),
         )
-        .child(Divider::horizontal().build(kit_ref(p)))
+        .child(Divider::horizontal().build(k))
 }
 
 /// Scroll the form and results together so a tall form cannot hide the results.

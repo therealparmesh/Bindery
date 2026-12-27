@@ -513,26 +513,22 @@ impl State {
         })
     }
 }
-fn progress_bar(key: &'static str, done: u64, total: u64, p: Palette) -> El {
-    let ratio = if total == 0 {
-        0.0
-    } else {
-        (done as f32 / total as f32).clamp(0.0, 1.0)
-    };
-    let mut track = row()
+fn progress_bar(
+    key: &'static str,
+    a11y_label: &'static str,
+    done: u64,
+    total: u64,
+    value_text: String,
+    p: Palette,
+) -> El {
+    let value = (total > 0).then(|| (done as f32 / total as f32).clamp(0.0, 1.0));
+    rune_kit::Progress::new(value)
+        .value_text(value_text)
+        .color(p.primary)
+        .track_color(p.surface_container_highest)
+        .build(crate::theme::kit_ref(p))
         .key(key)
-        .w_full()
-        .h(8.)
-        .radius(4.)
-        .fill(p.surface_container_highest)
-        .clip_x();
-    if ratio > 0.0 {
-        track = track.child(el().h_full().radius(4.).grow(ratio).fill(p.primary));
-    }
-    if ratio < 1.0 {
-        track = track.child(el().h_full().grow(1.0 - ratio));
-    }
-    track
+        .label(a11y_label)
 }
 
 fn google_key_panel(settings: &Settings, ready: bool, p: Palette) -> El {
@@ -648,8 +644,10 @@ fn local_model_panel(settings: &Settings, ready: bool, p: Palette) -> El {
             let done_mb = bytes_to_mb(done_bytes).min(total_mb);
             model_controls = model_controls.child(progress_bar(
                 "repair-model-progress-bar",
+                "Model download progress",
                 done_bytes,
                 *total,
+                format!("{done_mb} / {total_mb} MB"),
                 p,
             ));
             action_row =
@@ -898,8 +896,10 @@ fn repair_setup_view(s: &State, pane: &RepairTools, ready: bool, p: Palette) -> 
             if *total > 1 {
                 progress_col = progress_col.child(progress_bar(
                     "repair-lookup-progress-bar",
+                    "Metadata lookup progress",
                     n as u64,
                     *total as u64,
+                    format!("{n} of {total}"),
                     p,
                 ));
             }
