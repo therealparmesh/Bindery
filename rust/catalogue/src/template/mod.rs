@@ -178,6 +178,32 @@ impl Context<'_> {
     fn raw(&self, key: &str, default: Option<&str>) -> String {
         let key = normalize_field_key(key);
         let key = key.as_str();
+        if key == "rating" {
+            let stars = match self.value_normalized(key) {
+                Value::Number(n) => n.as_f64(),
+                Value::String(s) => s.trim().parse::<f64>().ok(),
+                _ => None,
+            };
+            return match stars.filter(|v| v.is_finite() && *v > 0.0) {
+                Some(s) => ((s * 2.0).round() as i64).to_string(),
+                None => default.unwrap_or("None").into(),
+            };
+        }
+        if key.starts_with('#')
+            && self.metadata["user_metadata"]
+                .get(key)
+                .is_some_and(|d| d["datatype"] == "rating")
+        {
+            let raw = match self.value_normalized(key) {
+                Value::Number(n) => n.as_f64(),
+                Value::String(s) => s.trim().parse::<f64>().ok(),
+                _ => None,
+            };
+            return match raw.filter(|v| v.is_finite() && *v > 0.0) {
+                Some(v) => (v.round() as i64).to_string(),
+                None => default.unwrap_or("None").into(),
+            };
+        }
         match self.value_normalized(key) {
             Value::Null if key.starts_with('#') && self.metadata.get(key).is_some() => {
                 (self.field)(key)
@@ -331,6 +357,13 @@ fn number(s: &str) -> Result<f64> {
         s.trim().parse()?
     })
 }
+fn strict_number(s: &str) -> Result<f64> {
+    let n: f64 = s.trim().parse()?;
+    if !n.is_finite() {
+        return Err(format!("could not convert string to float: {s:?}").into());
+    }
+    Ok(n)
+}
 fn truth(b: bool) -> String {
     if b { "1" } else { "" }.into()
 }
@@ -421,15 +454,18 @@ fn compare(a: &str, b: &str) -> Ordering {
 
 pub(super) fn compare_case(a: &str, b: &str) -> Ordering {
     use icu_collator::{
-        Collator,
+        Collator, CollatorPreferences,
         options::{CollatorOptions, Strength},
+        preferences::CollationCaseFirst,
     };
     use std::sync::LazyLock;
     static COLLATOR: LazyLock<Option<icu_collator::CollatorBorrowed<'static>>> =
         LazyLock::new(|| {
+            let mut prefs = CollatorPreferences::default();
+            prefs.case_first = Some(CollationCaseFirst::Upper);
             let mut opts = CollatorOptions::default();
             opts.strength = Some(Strength::Tertiary);
-            Collator::try_new(Default::default(), opts).ok()
+            Collator::try_new(prefs, opts).ok()
         });
     COLLATOR
         .as_ref()
@@ -691,8 +727,16 @@ impl State<'_, '_> {
                 let v = self.eval(expr)?;
                 match op.as_str() {
                     "!" => truth(v.is_empty()),
-                    "-" => (-number(&v)?).to_string(),
-                    _ => number(&v)?.to_string(),
+                    "-" => {
+                        let n = strict_number(&v)?;
+                        let val = if n == 0.0 { 0.0 } else { -n };
+                        val.to_string()
+                    }
+                    _ => {
+                        let n = strict_number(&v)?;
+                        let val = if n == 0.0 { 0.0 } else { n };
+                        val.to_string()
+                    }
                 }
             }
             Expr::Binary(op, a, b) => {

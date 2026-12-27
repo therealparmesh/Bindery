@@ -8,7 +8,7 @@ use crate::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -47,7 +47,7 @@ PRAGMA notes_db.user_version=1;
 
 const NOTES_FTS_SQL: &str = "
 CREATE VIRTUAL TABLE IF NOT EXISTS notes_db.notes_fts USING fts5(searchable_text, content = 'notes', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2');
-CREATE VIRTUAL TABLE IF NOT EXISTS notes_db.notes_fts_stemmed USING fts5(searchable_text, content = 'notes', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2');
+CREATE VIRTUAL TABLE IF NOT EXISTS notes_db.notes_fts_stemmed USING fts5(searchable_text, content = 'notes', content_rowid = 'id', tokenize = 'porter unicode61 remove_diacritics 2');
 CREATE TRIGGER IF NOT EXISTS notes_db.notes_fts_insert_trg AFTER INSERT ON notes
 BEGIN
     INSERT INTO notes_fts(rowid, searchable_text) VALUES (NEW.id, NEW.searchable_text);
@@ -122,14 +122,20 @@ fn attach_notes(db: &Connection, root: &Path, create: bool) -> Result<bool> {
 }
 
 fn ensure_writable_fts(db: &Connection) -> Result<()> {
-    let compatible: i64 = db.query_row(
-        "SELECT count(*) FROM notes_db.sqlite_master WHERE type='table'
-         AND name IN ('notes_fts', 'notes_fts_stemmed') AND sql LIKE '%unicode61%'
-         AND sql NOT LIKE '%porter%'",
+    let compatible: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM notes_db.sqlite_master
+            WHERE type='table' AND name='notes_fts'
+              AND sql LIKE '%unicode61%' AND sql NOT LIKE '%porter%' AND sql NOT LIKE '%calibre%'
+        ) AND EXISTS(
+            SELECT 1 FROM notes_db.sqlite_master
+            WHERE type='table' AND name='notes_fts_stemmed'
+              AND sql LIKE '%porter%' AND sql LIKE '%unicode61%' AND sql NOT LIKE '%calibre%'
+        )",
         [],
         |r| r.get(0),
     )?;
-    if compatible != 2 {
+    if !compatible {
         db.execute_batch(
             "
             DROP TRIGGER IF EXISTS notes_db.notes_fts_insert_trg;
@@ -148,21 +154,109 @@ fn ensure_writable_fts(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Extract plain text from an HTML note document for `searchable_text` / plain-text views.
+fn collect_plain_text(el_ref: scraper::ElementRef<'_>, out: &mut String) {
+    if matches!(
+        el_ref.value().name().to_ascii_lowercase().as_str(),
+        "head" | "title" | "style" | "script"
+    ) {
+        return;
+    }
+    for child in el_ref.children() {
+        match child.value() {
+            scraper::Node::Text(text) => {
+                let trimmed = text.text.trim();
+                if !trimmed.is_empty() {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(trimmed);
+                }
+            }
+            scraper::Node::Element(_) => {
+                if let Some(child_el) = scraper::ElementRef::wrap(child) {
+                    collect_plain_text(child_el, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Extract plain text from an HTML note document for `searchable_text` / plain-text views,
+/// excluding `<head>`, `<title>`, `<style>`, and `<script>` content.
 pub(crate) fn html_to_plain_text(html: &str) -> String {
     let doc = scraper::Html::parse_fragment(html);
     let mut out = String::new();
-    for text in doc.root_element().text() {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(trimmed);
-    }
+    collect_plain_text(doc.root_element(), &mut out);
     out
+}
+
+fn parse_calres_hash(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .get(..9)
+        .filter(|p| p.eq_ignore_ascii_case("calres://"))
+        .map(|_| &trimmed[9..])?;
+    let core = rest.split(['?', '#']).next().unwrap_or(rest);
+    if let Some((alg, digest)) = core.split_once('/') {
+        let alg = alg.trim();
+        let digest = digest.trim().trim_matches('/');
+        if !alg.is_empty() && !digest.is_empty() {
+            return Some(format!("{alg}:{digest}"));
+        }
+    } else if let Some((alg, digest)) = core.split_once(':') {
+        let alg = alg.trim();
+        let digest = digest.trim();
+        if !alg.is_empty() && !digest.is_empty() {
+            return Some(format!("{alg}:{digest}"));
+        }
+    }
+    None
+}
+
+fn extract_calres_hashes(html: &str) -> BTreeSet<String> {
+    let doc = scraper::Html::parse_fragment(html);
+    let mut hashes = BTreeSet::new();
+    for node in doc.tree.nodes() {
+        if let scraper::Node::Element(el) = node.value() {
+            for (_, val) in el.attrs() {
+                if let Some(hash) = parse_calres_hash(val) {
+                    hashes.insert(hash);
+                }
+            }
+        }
+    }
+    hashes
+}
+
+fn reconcile_note_resources(db: &Connection, note_id: i64, html: &str) -> Result<()> {
+    let referenced = extract_calres_hashes(html);
+    let existing: Vec<String> = db
+        .prepare("SELECT resource FROM notes_db.notes_resources_link WHERE note = ?1")?
+        .query_map([note_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for resource in existing {
+        if !referenced.contains(&resource) {
+            db.execute(
+                "DELETE FROM notes_db.notes_resources_link WHERE note = ?1 AND resource = ?2",
+                params![note_id, resource],
+            )?;
+        }
+    }
+    for hash in referenced {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes_db.resources WHERE hash = ?1)",
+            [&hash],
+            |r| r.get(0),
+        )?;
+        if exists {
+            db.execute(
+                "INSERT OR IGNORE INTO notes_db.notes_resources_link(note, resource) VALUES (?1, ?2)",
+                params![note_id, hash],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn read_note(
@@ -198,6 +292,9 @@ pub(crate) fn get_for_item_on_db_exact(
     let ExactField::Category(cat) = CategoryTable::resolve_exact_on_db(db, field)? else {
         return Ok(None);
     };
+    if cat.is_rating {
+        return Ok(None);
+    }
     let Some(root) = db.path().and_then(|p| Path::new(p).parent()) else {
         return Ok(None);
     };
@@ -221,6 +318,9 @@ pub(crate) fn book_values_with_notes_on_db(
     let ExactField::Category(cat) = CategoryTable::resolve_exact_on_db(db, field)? else {
         return Ok(Vec::new());
     };
+    if cat.is_rating {
+        return Ok(Vec::new());
+    }
     let Some(root) = db.path().and_then(|p| Path::new(p).parent()) else {
         return Ok(Vec::new());
     };
@@ -272,7 +372,7 @@ pub(crate) fn load_notes_index(
             .push(row.1);
     }
     for (col, item_ids) in by_col {
-        let Some(cat) = CategoryTable::resolve(columns, &col) else {
+        let Some(cat) = CategoryTable::resolve(columns, &col).filter(|c| !c.is_rating) else {
             continue;
         };
         let sql = format!(
@@ -415,9 +515,10 @@ pub(crate) fn change_category(
             && let Some(id) = destination.take()
         {
             let name = item_name(db, cat, id)?;
-            let body = text
-                .split_once('\n')
-                .map_or(text.as_str(), |(_, body)| body);
+            let body = match text.split_once('\n') {
+                Some((_, body)) => body.to_owned(),
+                None => html_to_plain_text(&doc),
+            };
             if src != id {
                 db.execute(
                     "DELETE FROM notes_db.notes WHERE colname=?1 AND item=?2 AND doc=''",
@@ -443,7 +544,7 @@ pub(crate) fn change_category(
 pub fn get(root: &Path, field: &str, value: &str) -> Result<Option<CategoryNote>> {
     crate::journal::recover(root)?;
     let db = crate::connect_read(root)?;
-    let Some(cat) = CategoryTable::resolve_on_db(&db, field)? else {
+    let Some(cat) = CategoryTable::resolve_on_db(&db, field)?.filter(|c| !c.is_rating) else {
         return Ok(None);
     };
     let Some((html, searchable)) = read_note(root, &cat.colname, cat.find_item_ids(&db, value)?)?
@@ -484,6 +585,9 @@ pub fn set(
     let Some(cat) = CategoryTable::resolve_on_db(&tx, field)? else {
         return Err(format!("Unsupported category field: {field}").into());
     };
+    if cat.is_rating {
+        return Err(format!("Category {field} does not support notes").into());
+    }
     let ids = cat.find_item_ids(&tx, trimmed_val)?;
     let Some(&item_id) = ids.first() else {
         return Ok(false);
@@ -509,14 +613,7 @@ pub fn set(
                 format!("{name}\n{trimmed_p}")
             }
         }
-        _ => {
-            let body = html_to_plain_text(trimmed_html);
-            if body.is_empty() {
-                name.clone()
-            } else {
-                format!("{name}\n{body}")
-            }
-        }
+        _ => format!("{name}\n{}", html_to_plain_text(trimmed_html)),
     };
     ensure_writable_fts(&tx)?;
     tx.execute(
@@ -527,11 +624,268 @@ pub fn set(
            searchable_text = excluded.searchable_text",
         params![item_id, &cat.colname, trimmed_html, searchable],
     )?;
+    let note_id: i64 = tx.query_row(
+        "SELECT id FROM notes_db.notes WHERE colname = ?1 AND item = ?2",
+        params![&cat.colname, item_id],
+        |r| r.get(0),
+    )?;
+    reconcile_note_resources(&tx, note_id, trimmed_html)?;
     let mut backups = Backups::default();
     backups.stage(&tx, root, &cat.colname, item_id, &name)?;
     tx.commit()?;
     backups.publish()?;
     Ok(true)
+}
+
+/// Staged `.calnotes/notes.db` rebuild produced during library recovery.
+pub(crate) struct RebuiltNotes {
+    staged_db: PathBuf,
+    backup_rewrites: Vec<(PathBuf, Vec<u8>)>,
+    stale_backups: Vec<PathBuf>,
+}
+
+impl RebuiltNotes {
+    /// Atomically swap the rebuilt `notes.db` into `<root>/.calnotes/notes.db`,
+    /// removing any stale SQLite sidecars and updating `.calnotes/backup/` IDs.
+    pub(crate) fn commit(self, root: &Path) -> Result<()> {
+        let dest = notes_db_path(root)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        for suffix in ["-wal", "-journal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{}{suffix}", dest.display()));
+            if let Err(e) = fs::remove_file(&sidecar)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+        }
+        fs::File::options()
+            .write(true)
+            .open(&self.staged_db)?
+            .sync_all()?;
+        fs::rename(&self.staged_db, &dest)?;
+        for (path, data) in self.backup_rewrites {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+                let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+                temp.write_all(&data)?;
+                temp.as_file().sync_all()?;
+                temp.persist(path)?;
+            }
+        }
+        for stale in self.stale_backups {
+            if let Err(e) = fs::remove_file(&stale)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Rebuild `.calnotes/notes.db` from `.calnotes/backup/` and `.calnotes/resources/`
+/// against the newly restored `metadata.db` so category notes re-attach to the
+/// newly assigned category item IDs. Returns `Ok(None)` if `.calnotes` is absent.
+pub(crate) fn rebuild_from_backups(
+    meta_db: &Connection,
+    root: &Path,
+    stage_dir: &Path,
+    problems: &mut Vec<String>,
+) -> Result<Option<RebuiltNotes>> {
+    let calnotes = crate::journal::path_inside(root, Path::new(".calnotes"))?;
+    let backup_dir = calnotes.join("backup");
+    if !calnotes.is_dir() || (!backup_dir.is_dir() && !calnotes.join("notes.db").is_file()) {
+        return Ok(None);
+    }
+
+    let staged_db = stage_dir.join("notes.db");
+    fs::File::create_new(&staged_db)?;
+    let mut notes_conn = Connection::open(&staged_db)?;
+    {
+        let tx = notes_conn.transaction()?;
+        tx.execute_batch(&NOTES_SCHEMA_SQL.replace("notes_db.", ""))?;
+        tx.execute_batch(&NOTES_FTS_SQL.replace("notes_db.", ""))?;
+
+        // Populate resources from `.calnotes/resources/<prefix>/<alg>-<hex>.metadata`.
+        let mut known_resources = BTreeSet::new();
+        let res_root = calnotes.join("resources");
+        if res_root.is_dir() {
+            for sub in fs::read_dir(&res_root)? {
+                let sub = sub?;
+                if !sub.file_type()?.is_dir() {
+                    continue;
+                }
+                for entry in fs::read_dir(sub.path())? {
+                    let entry = entry?;
+                    if !entry.file_type()?.is_file() {
+                        continue;
+                    }
+                    let fname = entry.file_name();
+                    let Some(fname_str) = fname.to_str() else {
+                        continue;
+                    };
+                    let Some(stem) = fname_str.strip_suffix(".metadata") else {
+                        continue;
+                    };
+                    let Some((alg, digest)) = stem.split_once('-') else {
+                        continue;
+                    };
+                    if !sub.path().join(stem).is_file() {
+                        continue;
+                    }
+                    let hash = format!("{alg}:{digest}");
+                    let name = fs::read(entry.path())
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                        .and_then(|v| v.get("name")?.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| stem.to_owned());
+                    if tx
+                        .execute(
+                            "INSERT OR IGNORE INTO resources(hash, name) VALUES (?1, ?2)",
+                            params![&hash, &name],
+                        )
+                        .is_ok()
+                    {
+                        known_resources.insert(hash);
+                    }
+                }
+            }
+        }
+
+        let mut backup_rewrites = Vec::new();
+        let mut kept_backups = BTreeSet::new();
+        let mut old_backups = Vec::new();
+
+        if backup_dir.is_dir() {
+            let mut col_dirs: Vec<(String, PathBuf)> = Vec::new();
+            for entry in fs::read_dir(&backup_dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    col_dirs.push((
+                        entry.file_name().to_string_lossy().into_owned(),
+                        entry.path(),
+                    ));
+                }
+            }
+            col_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (raw_col, col_path) in col_dirs {
+                let mut files: Vec<PathBuf> = Vec::new();
+                for entry in fs::read_dir(&col_path)? {
+                    let entry = entry?;
+                    if entry.file_type()?.is_file() {
+                        files.push(entry.path());
+                    }
+                }
+                files.sort();
+                let Some(cat) =
+                    CategoryTable::resolve_on_db(meta_db, &raw_col)?.filter(|c| !c.is_rating)
+                else {
+                    continue;
+                };
+                for file in files {
+                    old_backups.push(file.clone());
+                    let raw = match fs::read_to_string(&file) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            problems.push(format!("Note backup {}: {e}", file.display()));
+                            continue;
+                        }
+                    };
+                    let mut parts = raw.splitn(4, "\0\x1c\0");
+                    let (Some(doc), Some(old_searchable), Some(res_lines), Some(item_val)) =
+                        (parts.next(), parts.next(), parts.next(), parts.next())
+                    else {
+                        problems.push(format!(
+                            "Note backup {}: unrecognized format",
+                            file.display()
+                        ));
+                        continue;
+                    };
+                    let trimmed_doc = doc.trim();
+                    if trimmed_doc.is_empty() {
+                        continue;
+                    }
+                    let new_id = match cat.find_item_id_exact(meta_db, item_val)? {
+                        Some(id) => Some(id),
+                        None => cat.find_item_ids(meta_db, item_val)?.first().copied(),
+                    };
+                    let Some(new_id) = new_id else {
+                        continue;
+                    };
+                    let display_name = item_name(meta_db, &cat, new_id)?;
+                    let body = match old_searchable.split_once('\n') {
+                        Some((_, b)) => b.to_owned(),
+                        None => html_to_plain_text(trimmed_doc),
+                    };
+                    let searchable = format!("{display_name}\n{body}");
+                    tx.execute(
+                        "INSERT INTO notes(item, colname, doc, searchable_text)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(item, colname) DO UPDATE SET
+                           doc = excluded.doc,
+                           searchable_text = excluded.searchable_text",
+                        params![new_id, &cat.colname, trimmed_doc, &searchable],
+                    )?;
+                    let note_id: i64 = tx.query_row(
+                        "SELECT id FROM notes WHERE colname = ?1 AND item = ?2",
+                        params![&cat.colname, new_id],
+                        |r| r.get(0),
+                    )?;
+                    let mut linked = BTreeSet::new();
+                    for line in res_lines.lines() {
+                        let h = line.trim();
+                        if !h.is_empty() && known_resources.contains(h) {
+                            linked.insert(h.to_owned());
+                        }
+                    }
+                    for h in extract_calres_hashes(trimmed_doc) {
+                        if known_resources.contains(&h) {
+                            linked.insert(h);
+                        }
+                    }
+                    tx.execute(
+                        "DELETE FROM notes_resources_link WHERE note = ?1",
+                        [note_id],
+                    )?;
+                    for h in &linked {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO notes_resources_link(note, resource) VALUES (?1, ?2)",
+                            params![note_id, h],
+                        )?;
+                    }
+                    let new_backup = backup_path(root, &cat.colname, new_id)?;
+                    let res_joined = linked.into_iter().collect::<Vec<_>>().join("\n");
+                    let backup_data = format!(
+                        "{trimmed_doc}\0\x1c\0{searchable}\0\x1c\0{res_joined}\0\x1c\0{display_name}"
+                    );
+                    kept_backups.insert(new_backup.clone());
+                    backup_rewrites.push((new_backup, backup_data.into_bytes()));
+                }
+            }
+        }
+
+        let stale_backups: Vec<PathBuf> = old_backups
+            .into_iter()
+            .filter(|p| !kept_backups.contains(p))
+            .collect();
+
+        tx.commit()?;
+        let integrity: String = notes_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if integrity != "ok" {
+            return Err(
+                format!("Rebuilt notes database integrity check failed: {integrity}").into(),
+            );
+        }
+        drop(notes_conn);
+        Ok(Some(RebuiltNotes {
+            staged_db,
+            backup_rewrites,
+            stale_backups,
+        }))
+    }
 }
 
 /// Delete the category note for `(field, value)`.
@@ -579,7 +933,7 @@ mod tests {
         assert_eq!(note.html, "<p>Great <b>genre</b></p>");
         assert_eq!(note.plain_text, "SciFi\nGreat genre");
 
-        // Verify FTS5 schema uses unicode61 (not porter) and passes integrity-check(1)
+        // Verify FTS5 schema uses porter unicode61 on notes_fts_stemmed and passes integrity-check(1)
         {
             let notes_db = Connection::open(notes_db_path(&lib).unwrap()).unwrap();
             let stemmed_sql: String = notes_db
@@ -590,8 +944,7 @@ mod tests {
                 )
                 .unwrap();
             assert!(
-                stemmed_sql.contains("unicode61 remove_diacritics 2")
-                    && !stemmed_sql.to_ascii_lowercase().contains("porter"),
+                stemmed_sql.contains("porter unicode61 remove_diacritics 2"),
                 "{stemmed_sql}"
             );
             notes_db
@@ -636,7 +989,7 @@ mod tests {
         let prefixed = get(&lib, "tags", "SciFi").unwrap().unwrap();
         assert_eq!(prefixed.plain_text, "SciFi\nAlready prefixed");
 
-        // Legacy porter-tokenized notes_fts_stemmed migrates cleanly to unicode61 on next write
+        // Legacy non-porter notes_fts_stemmed heals cleanly to porter unicode61 on next write
         {
             let notes_db = Connection::open(notes_db_path(&lib).unwrap()).unwrap();
             notes_db
@@ -645,7 +998,7 @@ mod tests {
                      DROP TRIGGER IF EXISTS notes_db_notes_delete_trg;
                      DROP TRIGGER IF EXISTS notes_fts_update_trg;
                      DROP TABLE IF EXISTS notes_fts_stemmed;
-                     CREATE VIRTUAL TABLE notes_fts_stemmed USING fts5(searchable_text, content = 'notes', content_rowid = 'id', tokenize = 'porter unicode61 remove_diacritics 2');
+                     CREATE VIRTUAL TABLE notes_fts_stemmed USING fts5(searchable_text, content = 'notes', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2');
                      INSERT INTO notes_fts_stemmed(notes_fts_stemmed) VALUES('rebuild');",
                 )
                 .unwrap();
@@ -661,7 +1014,7 @@ mod tests {
                 )
                 .unwrap();
             assert!(
-                !stemmed_sql.to_ascii_lowercase().contains("porter"),
+                stemmed_sql.contains("porter unicode61 remove_diacritics 2"),
                 "{stemmed_sql}"
             );
             notes_db

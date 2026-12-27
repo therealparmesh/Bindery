@@ -170,7 +170,17 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
     let source_writes_cover = matches!(source_ext.as_str(), "epub" | "kepub");
     let epub_family_output =
         embed_output && matches!(dest_ext.as_str(), "epub" | "kepub" | "oebzip");
-    let mut opts = crate::conversion_preferences::Defaults::load()?.convert_options()?;
+    let mut defaults = crate::conversion_preferences::Defaults::load()?;
+    if let Ok(db) = crate::connect_read(root)
+        && let Ok(Some(pipe_blob)) = rusqlite::OptionalExtension::optional(db.query_row(
+            "SELECT data FROM conversion_options WHERE book = ?1 AND format = 'PIPE' COLLATE NOCASE LIMIT 1",
+            [id],
+            |r| r.get::<_, Vec<u8>>(0),
+        ))
+    {
+        defaults.apply_book_pipe_options(&pipe_blob);
+    }
+    let mut opts = defaults.convert_options_for(&dest_ext)?;
     if !epub_family_output {
         if let Some(title) = m["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             opts.title = Some(title.to_owned());

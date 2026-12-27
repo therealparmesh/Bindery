@@ -36,32 +36,40 @@ pub fn search(root: &Path, query: &str, stem: bool) -> Result<Results> {
     let library = Library::open(root)?;
     let mut db = Connection::open(index_path(&library.root)?)?;
     db.busy_timeout(Duration::from_secs(30))?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute_batch("CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, book INTEGER NOT NULL, format TEXT NOT NULL, stamp TEXT NOT NULL, searchable_text TEXT NOT NULL, UNIQUE(book,format));
-        CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(searchable_text, content='docs',content_rowid='id',tokenize='unicode61 remove_diacritics 2');
-        CREATE VIRTUAL TABLE IF NOT EXISTS stemmed USING fts5(searchable_text, content='docs',content_rowid='id',tokenize='porter unicode61 remove_diacritics 2');
-        CREATE TRIGGER IF NOT EXISTS docs_insert AFTER INSERT ON docs BEGIN INSERT INTO words(rowid,searchable_text) VALUES(new.id,new.searchable_text); INSERT INTO stemmed(rowid,searchable_text) VALUES(new.id,new.searchable_text); END;
-        CREATE TRIGGER IF NOT EXISTS docs_delete AFTER DELETE ON docs BEGIN INSERT INTO words(words,rowid,searchable_text) VALUES('delete',old.id,old.searchable_text); INSERT INTO stemmed(stemmed,rowid,searchable_text) VALUES('delete',old.id,old.searchable_text); END;")?;
     let table = if stem { "stemmed" } else { "words" };
     let query: String = query.nfc().collect();
-    // Validate the user's expression before spending time extracting changed books.
-    tx.query_row(
-        &format!("SELECT count(*) FROM {table} WHERE {table} MATCH ?"),
-        [&query],
-        |r| r.get::<_, i64>(0),
-    )
-    .map_err(|e| format!("Invalid book text search: {e}"))?;
-    // Load each stamp once. Entries left over after the scan are no longer in the library.
-    let mut indexed = tx
-        .prepare("SELECT book,format,stamp FROM docs")?
-        .query_map([], |r| {
-            Ok((
-                (r.get::<_, i64>(0)?, r.get::<_, String>(1)?),
-                r.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+
+    // Short initial transaction: ensure schema, validate the query, and snapshot stamps.
+    // Release the write lock before performing file I/O / text extraction across the library.
+    let mut indexed: HashMap<(i64, String), String> = {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, book INTEGER NOT NULL, format TEXT NOT NULL, stamp TEXT NOT NULL, searchable_text TEXT NOT NULL, UNIQUE(book,format));
+            CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(searchable_text, content='docs',content_rowid='id',tokenize='unicode61 remove_diacritics 2');
+            CREATE VIRTUAL TABLE IF NOT EXISTS stemmed USING fts5(searchable_text, content='docs',content_rowid='id',tokenize='porter unicode61 remove_diacritics 2');
+            CREATE TRIGGER IF NOT EXISTS docs_insert AFTER INSERT ON docs BEGIN INSERT INTO words(rowid,searchable_text) VALUES(new.id,new.searchable_text); INSERT INTO stemmed(rowid,searchable_text) VALUES(new.id,new.searchable_text); END;
+            CREATE TRIGGER IF NOT EXISTS docs_delete AFTER DELETE ON docs BEGIN INSERT INTO words(words,rowid,searchable_text) VALUES('delete',old.id,old.searchable_text); INSERT INTO stemmed(stemmed,rowid,searchable_text) VALUES('delete',old.id,old.searchable_text); END;")?;
+        tx.query_row(
+            &format!("SELECT count(*) FROM {table} WHERE {table} MATCH ?"),
+            [&query],
+            |r| r.get::<_, i64>(0),
+        )
+        .map_err(|e| format!("Invalid book text search: {e}"))?;
+        let map = tx
+            .prepare("SELECT book,format,stamp FROM docs")?
+            .query_map([], |r| {
+                Ok((
+                    (r.get::<_, i64>(0)?, r.get::<_, String>(1)?),
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        tx.commit()?;
+        map
+    };
+
+    // Extract changed formats outside any SQLite transaction.
     let mut unreadable = 0;
+    let mut updates: Vec<(i64, String, String, String)> = Vec::new();
     for book in &library.books {
         let uuid = book
             .extra
@@ -91,14 +99,7 @@ pub fn search(root: &Path, query: &str, stem: bool) -> Result<Results> {
             };
             match read() {
                 Ok(Some((stamp, text))) => {
-                    tx.execute(
-                        "DELETE FROM docs WHERE book=? AND format=?",
-                        params![book.id, format.name],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO docs(book,format,stamp,searchable_text) VALUES(?,?,?,?)",
-                        params![book.id, format.name, stamp, text],
-                    )?;
+                    updates.push((book.id, format.name.clone(), stamp, text));
                 }
                 Ok(None) => {}
                 Err(_) => {
@@ -115,6 +116,19 @@ pub fn search(root: &Path, query: &str, stem: bool) -> Result<Results> {
             }
             indexed.remove(&key);
         }
+    }
+
+    // Short write transaction: apply extracted updates, prune stale rows, and query.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (book_id, format_name, stamp, text) in updates {
+        tx.execute(
+            "DELETE FROM docs WHERE book=? AND format=?",
+            params![book_id, format_name],
+        )?;
+        tx.execute(
+            "INSERT INTO docs(book,format,stamp,searchable_text) VALUES(?,?,?,?)",
+            params![book_id, format_name, stamp, text],
+        )?;
     }
     for (book, format) in indexed.into_keys() {
         tx.execute(
@@ -135,6 +149,118 @@ pub fn search(root: &Path, query: &str, stem: bool) -> Result<Results> {
     drop(stmt);
     tx.commit()?;
     Ok(Results { hits, unreadable })
+}
+
+const CALIBRE_FTS_SQL: &str = "
+CREATE VIRTUAL TABLE IF NOT EXISTS books_fts USING fts5(searchable_text, content = 'books_text', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2');
+CREATE VIRTUAL TABLE IF NOT EXISTS books_fts_stemmed USING fts5(searchable_text, content = 'books_text', content_rowid = 'id', tokenize = 'porter unicode61 remove_diacritics 2');
+CREATE TRIGGER IF NOT EXISTS books_fts_insert_trg AFTER INSERT ON books_text
+BEGIN
+    INSERT INTO books_fts(rowid, searchable_text) VALUES (NEW.id, NEW.searchable_text);
+    INSERT INTO books_fts_stemmed(rowid, searchable_text) VALUES (NEW.id, NEW.searchable_text);
+    DELETE FROM dirtied_formats WHERE book=NEW.book AND format=NEW.format;
+END;
+CREATE TRIGGER IF NOT EXISTS books_fts_delete_trg AFTER DELETE ON books_text
+BEGIN
+    INSERT INTO books_fts(books_fts, rowid, searchable_text) VALUES('delete', OLD.id, OLD.searchable_text);
+    INSERT INTO books_fts_stemmed(books_fts_stemmed, rowid, searchable_text) VALUES('delete', OLD.id, OLD.searchable_text);
+END;
+CREATE TRIGGER IF NOT EXISTS books_fts_update_trg AFTER UPDATE ON books_text
+BEGIN
+    INSERT INTO books_fts(books_fts, rowid, searchable_text) VALUES('delete', OLD.id, OLD.searchable_text);
+    INSERT INTO books_fts(rowid, searchable_text) VALUES (NEW.id, NEW.searchable_text);
+    INSERT INTO books_fts_stemmed(books_fts_stemmed, rowid, searchable_text) VALUES('delete', OLD.id, OLD.searchable_text);
+    INSERT INTO books_fts_stemmed(rowid, searchable_text) VALUES (NEW.id, NEW.searchable_text);
+    DELETE FROM dirtied_formats WHERE book=NEW.book AND format=NEW.format;
+END;
+";
+
+fn ensure_writable_calibre_fts(tx: &Connection) -> rusqlite::Result<()> {
+    let has_fts: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('books_fts', 'books_fts_stemmed'))",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_fts {
+        return Ok(());
+    }
+    let compatible: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM sqlite_master
+            WHERE type='table' AND name='books_fts'
+              AND sql LIKE '%unicode61%' AND sql NOT LIKE '%porter%' AND sql NOT LIKE '%calibre%'
+        ) AND EXISTS(
+            SELECT 1 FROM sqlite_master
+            WHERE type='table' AND name='books_fts_stemmed'
+              AND sql LIKE '%porter%' AND sql LIKE '%unicode61%' AND sql NOT LIKE '%calibre%'
+        )",
+        [],
+        |r| r.get(0),
+    )?;
+    if !compatible {
+        tx.execute_batch(
+            "DROP TRIGGER IF EXISTS books_fts_insert_trg;
+             DROP TRIGGER IF EXISTS books_fts_delete_trg;
+             DROP TRIGGER IF EXISTS books_fts_update_trg;
+             DROP TABLE IF EXISTS books_fts;
+             DROP TABLE IF EXISTS books_fts_stemmed;",
+        )?;
+        tx.execute_batch(CALIBRE_FTS_SQL)?;
+        tx.execute_batch(
+            "INSERT INTO books_fts(books_fts) VALUES('rebuild');
+             INSERT INTO books_fts_stemmed(books_fts_stemmed) VALUES('rebuild');",
+        )?;
+    }
+    Ok(())
+}
+
+/// Remove deleted book or format rows from stock Calibre's `<library>/full-text-search.db`
+/// (`books_text` and `dirtied_formats`) so deleted books/formats do not leave permanent ghost
+/// hits in Calibre FTS. Rebuilds `books_fts` / `books_fts_stemmed` with bundled SQLite FTS5
+/// tokenizers if they currently use Calibre's custom tokenizer.
+pub(crate) fn remove_from_calibre_fts(root: &Path, book_id: i64, format: Option<&str>) {
+    let Ok(path) = crate::journal::path_inside(root, Path::new("full-text-search.db")) else {
+        return;
+    };
+    if !path.is_file() {
+        return;
+    }
+    let Ok(mut db) =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+    else {
+        return;
+    };
+    let _ = db.busy_timeout(Duration::from_secs(2));
+    let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) else {
+        return;
+    };
+    let has_books_text = tx.table_exists(None, "books_text").unwrap_or(false);
+    let has_dirtied = tx.table_exists(None, "dirtied_formats").unwrap_or(false);
+    if has_books_text {
+        let _ = ensure_writable_calibre_fts(&tx);
+        let deleted = match format.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(fmt) => tx.execute(
+                "DELETE FROM books_text WHERE book = ?1 AND format = ?2 COLLATE NOCASE",
+                params![book_id, fmt],
+            ),
+            None => tx.execute("DELETE FROM books_text WHERE book = ?1", [book_id]),
+        };
+        if deleted.is_err() {
+            drop(tx);
+            notify_calibre_fts(root, book_id, format);
+            return;
+        }
+    }
+    if has_dirtied {
+        let _ = match format.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(fmt) => tx.execute(
+                "DELETE FROM dirtied_formats WHERE book = ?1 AND format = ?2 COLLATE NOCASE",
+                params![book_id, fmt],
+            ),
+            None => tx.execute("DELETE FROM dirtied_formats WHERE book = ?1", [book_id]),
+        };
+    }
+    let _ = tx.commit();
 }
 
 /// Keep stock Calibre's `<library>/full-text-search.db` (if present) in sync when
@@ -302,5 +428,74 @@ mod tests {
             rows,
             vec![(1, "EPUB".into()), (2, "PDF".into()), (2, "TXT".into()),]
         );
+    }
+
+    #[test]
+    fn remove_from_calibre_fts_deletes_books_text_and_dirtied_even_with_custom_fts5() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("fts_remove_lib");
+        fs::create_dir_all(&lib).unwrap();
+        let fts_path = lib.join("full-text-search.db");
+        {
+            let fts = Connection::open(&fts_path).unwrap();
+            fts.execute_batch(
+                "CREATE TABLE books_text(id INTEGER PRIMARY KEY, book INTEGER NOT NULL, format TEXT NOT NULL COLLATE NOCASE, format_hash TEXT, searchable_text TEXT);
+                 CREATE VIRTUAL TABLE books_fts USING fts5(searchable_text, content = 'books_text', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2');
+                 CREATE VIRTUAL TABLE books_fts_stemmed USING fts5(searchable_text, content = 'books_text', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2');
+                 CREATE TRIGGER books_fts_delete_trg AFTER DELETE ON books_text BEGIN
+                     INSERT INTO books_fts(books_fts, rowid, searchable_text) VALUES('delete', OLD.id, OLD.searchable_text);
+                     INSERT INTO books_fts_stemmed(books_fts_stemmed, rowid, searchable_text) VALUES('delete', OLD.id, OLD.searchable_text);
+                 END;
+                 CREATE TABLE dirtied_formats(book INTEGER NOT NULL, format TEXT NOT NULL, UNIQUE(book, format));
+                 INSERT INTO books_text(book, format, format_hash, searchable_text) VALUES
+                     (1, 'EPUB', 'h1', 'galaxy one'),
+                     (1, 'TXT', 'h2', 'nebula two'),
+                     (2, 'PDF', 'h3', 'quasar three');
+                 INSERT INTO books_fts(books_fts) VALUES('rebuild');
+                 INSERT INTO books_fts_stemmed(books_fts_stemmed) VALUES('rebuild');
+                 INSERT INTO dirtied_formats(book, format) VALUES (1, 'EPUB'), (1, 'TXT'), (2, 'PDF');",
+            )
+            .unwrap();
+        }
+
+        // Removing one format removes only that format row and dirtied entry.
+        remove_from_calibre_fts(&lib, 1, Some("epub"));
+        // Removing a whole book removes all rows for that book.
+        remove_from_calibre_fts(&lib, 2, None);
+
+        let fts = Connection::open(&fts_path).unwrap();
+        let remaining: Vec<(i64, String)> = fts
+            .prepare("SELECT book, format FROM books_text ORDER BY book, format")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(remaining, vec![(1, "TXT".into())]);
+        let dirtied: Vec<(i64, String)> = fts
+            .prepare("SELECT book, format FROM dirtied_formats ORDER BY book, format")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(dirtied, vec![(1, "TXT".into())]);
+        // Rebuilt FTS5 tables pass integrity check and have no ghost hits.
+        let ghost: i64 = fts
+            .query_row(
+                "SELECT COUNT(*) FROM books_fts WHERE books_fts MATCH 'galaxy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ghost, 0);
+        let live: i64 = fts
+            .query_row(
+                "SELECT COUNT(*) FROM books_fts WHERE books_fts MATCH 'nebula'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(live, 1);
     }
 }

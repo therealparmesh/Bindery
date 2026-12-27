@@ -55,36 +55,19 @@ fn tokens(mut s: &str) -> Result<Vec<Token>> {
             continue;
         }
         let (kind, text, used) = if matches!(c, '\'' | '"') {
-            let mut decoded = String::new();
-            let mut chars = s[1..].char_indices();
+            // Match Calibre's `cached_lex_scanner`: `".*?(?:(?<!\\)")` and
+            // `'.*?(?:(?<!\\)')`, stripping only the outer quotes without unescaping.
             let mut end = None;
-            while let Some((i, ch)) = chars.next() {
-                if ch == '\\' {
-                    if let Some((_, esc)) = chars.next() {
-                        match esc {
-                            'n' => decoded.push('\n'),
-                            't' => decoded.push('\t'),
-                            'r' => decoded.push('\r'),
-                            '\\' => decoded.push('\\'),
-                            '\'' => decoded.push('\''),
-                            '"' => decoded.push('"'),
-                            other => {
-                                decoded.push('\\');
-                                decoded.push(other);
-                            }
-                        }
-                    } else {
-                        return Err("Unterminated string in template".into());
-                    }
-                } else if ch == c {
+            let mut prev_backslash = false;
+            for (i, ch) in s[1..].char_indices() {
+                if ch == c && !prev_backslash {
                     end = Some(1 + i + ch.len_utf8());
                     break;
-                } else {
-                    decoded.push(ch);
                 }
+                prev_backslash = ch == '\\';
             }
             let used = end.ok_or("Unterminated string in template")?;
-            (Kind::Literal, decoded, used)
+            (Kind::Literal, s[1..used - 1].to_owned(), used)
         } else if c.is_ascii_digit() || c == '.' {
             let end = s
                 .find(|x: char| !x.is_ascii_digit() && x != '.')
@@ -194,9 +177,9 @@ impl Parser {
             let precedence = match op {
                 "||" => 1,
                 "&&" => 2,
+                "&" => 4,
                 "==" | "!=" | "<" | ">" | "<=" | ">=" | "==#" | "!=#" | "<#" | ">#" | "<=#"
                 | ">=#" | "in" | "inlist" | "inlist_field" => 5,
-                "&" => 6,
                 "+" | "-" => 7,
                 "*" | "/" => 8,
                 _ => break,

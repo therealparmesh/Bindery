@@ -170,11 +170,16 @@ fn scan(root: &Path, problems: &mut Vec<String>) -> Result<Vec<Book>> {
                 .then(|| {
                     name.strip_suffix(')')
                         .and_then(|s| s.rsplit_once(" ("))
+                        .filter(|(_, id)| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
                         .and_then(|(_, id)| id.parse::<i64>().ok())
                         .filter(|i| *i > 0)
                 })
                 .flatten();
             if let Some(id) = id {
+                if !root.join(&next).join("metadata.opf").exists() {
+                    todo.push(next);
+                    continue;
+                }
                 match read_sidecar(root, next.clone(), id) {
                     Ok(mut book) => {
                         problems.append(&mut book.warnings);
@@ -192,17 +197,18 @@ fn scan(root: &Path, problems: &mut Vec<String>) -> Result<Vec<Book>> {
 }
 fn add_columns(stage: &Path, books: &[Book], prefs: &Value, report: &mut Recovery) -> Result<()> {
     let mut defs = BTreeMap::new();
-    for book in books {
-        for (k, v) in &book.custom {
-            defs.insert(k.clone(), v);
-        }
-    }
     if let Some(fields) = prefs.get("field_metadata").and_then(Value::as_object) {
         for (k, v) in fields
             .iter()
             .filter(|(k, v)| k.starts_with('#') && v["is_custom"] == true)
         {
             defs.insert(k.clone(), v);
+        }
+    } else {
+        for book in books {
+            for (k, v) in &book.custom {
+                defs.insert(k.clone(), v);
+            }
         }
     }
     for (key, v) in defs {
@@ -272,7 +278,7 @@ pub(crate) fn restore_trash_links(
             let _ = col.restore(db, id, &v["#value#"], &v["#extra#"]);
         }
     }
-    crate::links::fill_missing(db, &columns, &book.links)?;
+    crate::links::fill_missing(db, &columns, &book.links, true)?;
     db.execute(
         "UPDATE books SET sort=?,author_sort=?,last_modified=? WHERE id=?",
         params![title_sort, sort, modified, id],
@@ -345,9 +351,7 @@ fn restore_book(
     let added = book
         .added
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.replace('T', " "));
+        .and_then(|s| metadata::normalize_datetime(s).ok());
     db.execute("UPDATE books SET uuid=coalesce(?,uuid),timestamp=coalesce(?,timestamp),last_modified=strftime('%Y-%m-%d %H:%M:%f+00:00',?,'unixepoch') WHERE id=?",params![book.uuid,added,book.modified,book.id])?;
     for col in columns {
         if let Some(v) = book.custom.get(&col.key)
@@ -359,7 +363,7 @@ fn restore_book(
         }
     }
     if from_trash {
-        crate::links::fill_missing(db, columns, &book.links)?;
+        crate::links::fill_missing(db, columns, &book.links, true)?;
     }
     let mut formats = Vec::new();
     for file in fs::read_dir(dir)? {
@@ -466,14 +470,6 @@ pub fn restore(root: &Path) -> Result<Recovery> {
     journal::recover(&root)?;
     let _lock = journal::LibraryLock::take(&root)?;
     let live = journal::path_inside(&root, Path::new("metadata.db"))?;
-    for file in ["metadata.db-wal", "metadata.db-journal", "metadata.db-shm"] {
-        if root.join(file).exists() {
-            return Err(
-                "Close other library writers and checkpoint the SQLite journal before recovery"
-                    .into(),
-            );
-        }
-    }
     let original = lock_original(&live)?;
     let mut report = Recovery {
         books: 0,
@@ -548,9 +544,11 @@ pub fn restore(root: &Path) -> Result<Recovery> {
     });
     let tx = db.transaction()?;
     for book in recovered_links {
-        crate::links::fill_missing(&tx, &columns, &book.links)?;
+        crate::links::fill_missing(&tx, &columns, &book.links, false)?;
     }
     tx.commit()?;
+    let rebuilt_notes =
+        crate::notes::rebuild_from_backups(&db, &root, stage.path(), &mut report.problems)?;
     let integrity: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if integrity != "ok" {
         return Err(integrity.into());
@@ -564,10 +562,20 @@ pub fn restore(root: &Path) -> Result<Recovery> {
         .open(&recovered)?
         .sync_all()?;
     report.previous = previous(&root, &live)?;
-    // Keep both databases on the library volume. Rename replaces the destination atomically.
-    #[cfg(windows)]
-    drop(original); // Windows may deny replacing an open SQLite file.
+    // Release the exclusive handle and remove stale SQLite sidecars from any
+    // previous WAL/journal state before atomically swapping the rebuilt database.
+    drop(original);
+    for sidecar in ["metadata.db-wal", "metadata.db-journal", "metadata.db-shm"] {
+        if let Err(e) = fs::remove_file(root.join(sidecar))
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
+    }
     fs::rename(recovered, live)?;
+    if let Some(rebuilt_notes) = rebuilt_notes {
+        rebuilt_notes.commit(&root)?;
+    }
     #[cfg(unix)]
     fs::File::open(&root)?.sync_all()?;
     Ok(report)

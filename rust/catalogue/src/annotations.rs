@@ -226,22 +226,35 @@ fn parse_timestamp_epoch(value: &Value) -> Option<f64> {
 }
 
 fn build_searchable_text(db_annot_type: &str, text: &str, notes: &str, title: &str) -> String {
+    let n = notes.trim();
     if db_annot_type.eq_ignore_ascii_case("bookmark") {
         let t = title.trim();
-        return if !t.is_empty() {
-            t.to_owned()
-        } else {
-            text.trim().to_owned()
+        let primary = if !t.is_empty() { t } else { text.trim() };
+        return match (primary.is_empty(), n.is_empty()) {
+            (false, false) => format!("{primary}\n\x1f\n{n}"),
+            (false, true) => primary.to_owned(),
+            (true, false) => n.to_owned(),
+            (true, true) => String::new(),
         };
     }
     let t = text.trim();
-    let n = notes.trim();
     match (t.is_empty(), n.is_empty()) {
         (false, false) => format!("{t}\n\x1f\n{n}"),
         (false, true) => t.to_owned(),
         (true, false) => n.to_owned(),
         (true, true) => title.trim().to_owned(),
     }
+}
+
+fn searchable_text_from_map(db_type: &str, obj: &serde_json::Map<String, Value>) -> String {
+    build_searchable_text(
+        db_type,
+        obj.get("highlighted_text")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        obj.get("notes").and_then(Value::as_str).unwrap_or_default(),
+        obj.get("title").and_then(Value::as_str).unwrap_or_default(),
+    )
 }
 
 fn resolved_bookmark_title(item: &NewAnnotation) -> &str {
@@ -388,12 +401,15 @@ fn row_to_annotation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Annotation> {
             .unwrap_or_default()
             .to_owned()
     };
-    let location = raw_data["pos"]
-        .as_str()
-        .or_else(|| raw_data["start_cfi"].as_str())
-        .or_else(|| raw_data["spine_name"].as_str())
-        .unwrap_or_default()
-        .to_owned();
+    let location = match &raw_data["pos"] {
+        Value::String(s) if !s.is_empty() => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => raw_data["start_cfi"]
+            .as_str()
+            .or_else(|| raw_data["spine_name"].as_str())
+            .unwrap_or_default()
+            .to_owned(),
+    };
     Ok(Annotation {
         id: r.get(0)?,
         book_id: r.get(1)?,
@@ -568,16 +584,17 @@ fn upsert_in_tx(
     let format = normalize_format(&item.format);
     let kind = normalize_kind(&item.annot_type);
     let db_annot_type = normalize_db_type(kind);
-    let searchable = if db_annot_type == "bookmark" {
-        resolved_bookmark_title(item).to_owned()
+    let title_for_search = if db_annot_type == "bookmark" {
+        resolved_bookmark_title(item)
     } else {
-        build_searchable_text(
-            db_annot_type,
-            &item.highlighted_text,
-            &item.notes,
-            &item.title,
-        )
+        item.title.as_str()
     };
+    let searchable = build_searchable_text(
+        db_annot_type,
+        &item.highlighted_text,
+        &item.notes,
+        title_for_search,
+    );
     let user = item.user.as_deref().unwrap_or(DEFAULT_USER).to_owned();
     let incoming_has_ts = item.timestamp.and_then(valid_epoch).is_some();
     let epoch = item
@@ -755,7 +772,9 @@ pub fn update_note(root: &Path, id: i64, notes: &str, color: Option<&str>) -> Re
         }
         if let Some(obj) = data.as_object_mut() {
             obj.insert("notes".into(), Value::String(notes.trim().to_owned()));
-            if let Some(c) = color.map(str::trim).filter(|s| !s.is_empty()) {
+            if !db_type.eq_ignore_ascii_case("bookmark")
+                && let Some(c) = color.map(str::trim).filter(|s| !s.is_empty())
+            {
                 let is_decoration = obj
                     .get("style")
                     .and_then(|s| s.get("kind"))
@@ -951,9 +970,14 @@ pub(crate) fn copy_into(
             (annot_type, annot_data)
         };
         copied += tx.execute(
-            "INSERT OR IGNORE INTO annotations
+            "INSERT INTO annotations
                 (book, format, user_type, user, timestamp, annot_id, annot_type, annot_data, searchable_text)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(book, user_type, user, format, annot_type, annot_id)
+             DO UPDATE SET timestamp = excluded.timestamp,
+                           annot_data = excluded.annot_data,
+                           searchable_text = excluded.searchable_text
+             WHERE excluded.timestamp > annotations.timestamp",
             params![
                 dst_book,
                 format,
@@ -1093,6 +1117,7 @@ fn norm_match_text(s: &str) -> String {
 
 struct CalibreJsonEntry<'a> {
     annot: &'a serde_json::Map<String, Value>,
+    removed: bool,
     format: Option<&'a str>,
     user_type: Option<&'a str>,
     user: Option<&'a str>,
@@ -1116,9 +1141,7 @@ fn unwrap_calibre_json_entry(entry: &Value) -> Option<CalibreJsonEntry<'_>> {
         } else {
             (outer, None)
         };
-    if is_removed_map(annot) || outer_meta.is_some_and(is_removed_map) {
-        return None;
-    }
+    let removed = is_removed_map(annot) || outer_meta.is_some_and(is_removed_map);
     let inherited_str = |key: &str| {
         outer_meta
             .and_then(|o| non_empty_map_str(o, key))
@@ -1137,6 +1160,7 @@ fn unwrap_calibre_json_entry(entry: &Value) -> Option<CalibreJsonEntry<'_>> {
         .or_else(|| annot.get("book_id").and_then(Value::as_i64));
     Some(CalibreJsonEntry {
         annot,
+        removed,
         format: inherited_str("format"),
         user_type: identity("user_type"),
         user: identity("user"),
@@ -1204,14 +1228,12 @@ pub fn import_calibre_json_scoped(
                 .get("type")
                 .and_then(Value::as_str)
                 .unwrap_or("highlight");
-            let db_type = normalize_db_type(raw_type);
-            let highlighted_text = obj
-                .get("highlighted_text")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let notes = obj.get("notes").and_then(Value::as_str).unwrap_or_default();
-            let title = obj.get("title").and_then(Value::as_str).unwrap_or_default();
-            build_searchable_text(db_type, highlighted_text, notes, title)
+            searchable_text_from_map(normalize_db_type(raw_type), obj)
+        };
+        let entry_has_explicit_id = |obj: &serde_json::Map<String, Value>| -> bool {
+            ["uuid", "id", "title"]
+                .into_iter()
+                .any(|k| non_empty_map_str(obj, k).is_some())
         };
 
         let mut distinct_uuids = HashSet::new();
@@ -1221,7 +1243,11 @@ pub fn import_calibre_json_scoped(
             let Some(entry) = unwrap_calibre_json_entry(raw_entry) else {
                 continue;
             };
-            if entry_searchable(entry.annot).is_empty() {
+            if entry.removed {
+                if !entry_has_explicit_id(entry.annot) {
+                    continue;
+                }
+            } else if entry_searchable(entry.annot).is_empty() {
                 continue;
             }
             if let Some(u) = entry.book_uuid {
@@ -1262,7 +1288,11 @@ pub fn import_calibre_json_scoped(
                 .get("title")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            if entry_searchable(src_obj).is_empty() {
+            if entry.removed {
+                if !entry_has_explicit_id(src_obj) {
+                    continue;
+                }
+            } else if entry_searchable(src_obj).is_empty() {
                 continue;
             }
 
@@ -1351,7 +1381,21 @@ pub fn import_calibre_json_scoped(
                 preserved.remove(outer_key);
             }
 
-            let annot_id = if db_annot_type == "bookmark" && !title.trim().is_empty() {
+            let annot_id = if entry.removed {
+                let explicit = if db_annot_type == "bookmark" {
+                    non_empty_map_str(src_obj, "title")
+                        .or_else(|| non_empty_map_str(src_obj, "uuid"))
+                        .or_else(|| non_empty_map_str(src_obj, "id"))
+                } else {
+                    non_empty_map_str(src_obj, "uuid")
+                        .or_else(|| non_empty_map_str(src_obj, "id"))
+                        .or_else(|| non_empty_map_str(src_obj, "title"))
+                };
+                let Some(explicit) = explicit else {
+                    continue;
+                };
+                explicit.to_owned()
+            } else if db_annot_type == "bookmark" && !title.trim().is_empty() {
                 let base = title.trim().to_owned();
                 let mut candidate = base.clone();
                 if !used_bookmark_ids.insert((
@@ -1383,6 +1427,9 @@ pub fn import_calibre_json_scoped(
                 fallback_id()
             };
             normalize_stock_annot_map(raw_type, db_annot_type, &mut preserved);
+            if entry.removed {
+                preserved.insert("removed".into(), Value::Bool(true));
+            }
             if db_annot_type == "highlight"
                 && !preserved
                     .get("uuid")
@@ -1396,29 +1443,30 @@ pub fn import_calibre_json_scoped(
             {
                 preserved.insert("timestamp".into(), Value::String(iso_from_epoch(epoch)));
             }
-            let final_searchable = build_searchable_text(
-                db_annot_type,
-                preserved
-                    .get("highlighted_text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-                preserved
-                    .get("notes")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-                preserved
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            );
+            let final_searchable = if entry.removed {
+                String::new()
+            } else {
+                searchable_text_from_map(db_annot_type, &preserved)
+            };
             let data_str = serde_json::to_string(&Value::Object(preserved))?;
-            tx.execute(
+            let upsert_sql = if entry.removed {
                 "INSERT INTO annotations (book, format, user_type, user, timestamp, annot_id, annot_type, annot_data, searchable_text)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(book, user_type, user, format, annot_type, annot_id)
                  DO UPDATE SET timestamp = excluded.timestamp,
                                annot_data = excluded.annot_data,
-                               searchable_text = excluded.searchable_text",
+                               searchable_text = excluded.searchable_text
+                 WHERE excluded.timestamp >= annotations.timestamp"
+            } else {
+                "INSERT INTO annotations (book, format, user_type, user, timestamp, annot_id, annot_type, annot_data, searchable_text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(book, user_type, user, format, annot_type, annot_id)
+                 DO UPDATE SET timestamp = excluded.timestamp,
+                               annot_data = excluded.annot_data,
+                               searchable_text = excluded.searchable_text"
+            };
+            let affected = tx.execute(
+                upsert_sql,
                 params![
                     target_book_id,
                     format,
@@ -1431,8 +1479,12 @@ pub fn import_calibre_json_scoped(
                     final_searchable,
                 ],
             )?;
-            dirtied_books.insert(target_book_id);
-            imported += 1;
+            if affected > 0 {
+                dirtied_books.insert(target_book_id);
+                if !entry.removed {
+                    imported += 1;
+                }
+            }
         }
         for bid in dirtied_books {
             tx.execute(
@@ -1643,7 +1695,7 @@ pub fn import_extracted_batch(root: &Path, items: Vec<NewAnnotation>) -> Result<
             let existing = ExistingImports::load(tx, book, &format, &user)?;
             let mut counts = HashMap::new();
             for item in &group {
-                if item.annot_type == "bookmark" {
+                if item.annot_type.trim().eq_ignore_ascii_case("bookmark") {
                     *counts
                         .entry(resolved_bookmark_title(item).to_owned())
                         .or_insert(0) += 1;
@@ -1651,7 +1703,7 @@ pub fn import_extracted_batch(root: &Path, items: Vec<NewAnnotation>) -> Result<
             }
             let mut used = HashSet::new();
             for mut item in group {
-                if item.annot_type == "bookmark" {
+                if item.annot_type.trim().eq_ignore_ascii_case("bookmark") {
                     let duplicate = counts[resolved_bookmark_title(&item)] > 1;
                     item.title = existing.bookmark_title(&item, duplicate, &mut used);
                     item.annot_id = None;
@@ -1828,13 +1880,10 @@ pub(crate) fn restore_opf_annotations(
         let removed = is_removed(annot);
         let searchable = if removed {
             String::new()
+        } else if let Some(map) = annot.as_object() {
+            searchable_text_from_map(db_type, map)
         } else {
-            build_searchable_text(
-                db_type,
-                annot["highlighted_text"].as_str().unwrap_or_default(),
-                annot["notes"].as_str().unwrap_or_default(),
-                annot["title"].as_str().unwrap_or_default(),
-            )
+            String::new()
         };
         let data_str = if matches!(raw_type.as_str(), "note" | "underline")
             && let Some(mut map) = annot.as_object().cloned()

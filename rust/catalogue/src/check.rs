@@ -189,7 +189,9 @@ pub fn library(root: &Path) -> Result<Report> {
             let id = title
                 .strip_suffix(')')
                 .and_then(|s| s.rsplit_once(" ("))
-                .and_then(|(_, s)| s.parse::<i64>().ok());
+                .filter(|(_, s)| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|(_, s)| s.parse::<i64>().ok())
+                .filter(|v| *v > 0);
             if id.is_none() || !child.file_type()?.is_dir() {
                 issue(&mut report, "invalid_titles", &author, &dir);
                 continue;
@@ -201,6 +203,8 @@ pub fn library(root: &Path) -> Result<Report> {
             let case_alias = is_case_alias(sensitive, &book.directory, &dir);
             if book.directory != dir && !case_alias {
                 let Ok(expected) = journal::path_inside(root, &book.directory) else {
+                    has_books = true;
+                    seen.insert(book.id);
                     issue(&mut report, "malformed_paths", &dir.to_string_lossy(), &dir);
                     continue;
                 };
@@ -231,6 +235,10 @@ pub fn library(root: &Path) -> Result<Report> {
         }
     }
     for book in library.books.iter().filter(|b| !seen.contains(&b.id)) {
+        if journal::path_inside(root, &book.directory).is_err() {
+            issue(&mut report, "malformed_paths", &book.title, &book.directory);
+            continue;
+        }
         if inspect_book(
             root,
             &book.directory,

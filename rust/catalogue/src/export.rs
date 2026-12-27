@@ -69,6 +69,15 @@ fn filename_field_inner(
         "date" => "timestamp",
         other => other,
     };
+    let custom_series_base = if key.starts_with('#') {
+        key.strip_suffix("_index").filter(|base| {
+            m["user_metadata"]
+                .get(*base)
+                .is_some_and(|meta| meta["datatype"] == "series")
+        })
+    } else {
+        None
+    };
     let custom_def = if key.starts_with('#') {
         Some(&m["user_metadata"][key])
     } else {
@@ -77,11 +86,22 @@ fn filename_field_inner(
     let v = m
         .get(key)
         .or_else(|| {
-            let base = key.strip_suffix("_index")?;
-            let meta = m["user_metadata"].get(base)?;
-            (meta["datatype"] == "series").then_some(&meta["#extra#"])
+            let base = custom_series_base?;
+            Some(&m["user_metadata"][base]["#extra#"])
         })
         .unwrap_or(&m["user_metadata"][key]["#value#"]);
+    let fmt_sidx = |val: &Value| -> String {
+        val.as_f64()
+            .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            .filter(|n| n.is_finite())
+            .map(|n| {
+                format!("{n:.2}")
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_string()
+            })
+            .unwrap_or_default()
+    };
     let text = v.as_str().unwrap_or_default();
     let format_dt =
         |raw: &str, is_utc_field: bool, preserve_utc_midnight: bool| -> Result<String> {
@@ -152,15 +172,27 @@ fn filename_field_inner(
             })
             .unwrap_or_default(),
         "series_index" if m["series"].as_str().unwrap_or_default().is_empty() => String::new(),
-        "series_index" => v
-            .as_f64()
-            .map(|n| {
-                format!("{n:.2}")
-                    .trim_end_matches('0')
-                    .trim_end_matches('.')
-                    .to_string()
-            })
-            .unwrap_or_default(),
+        "series_index" => fmt_sidx(v),
+        _ if custom_series_base.is_some() => {
+            let base = custom_series_base.unwrap();
+            let parent_empty = m
+                .get(base)
+                .or_else(|| m["user_metadata"].get(base).and_then(|d| d.get("#value#")))
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty());
+            if parent_empty {
+                String::new()
+            } else {
+                fmt_sidx(v)
+            }
+        }
+        _ if custom_def.is_some_and(|d| d["datatype"] == "series") => {
+            if is_strictly_alphabetic() {
+                text.to_owned()
+            } else {
+                crate::title_sort_for_language(text, first_lang)
+            }
+        }
         "identifiers" => v
             .as_object()
             .into_iter()
@@ -195,19 +227,34 @@ fn filename_field_inner(
             })
             .unwrap_or_default(),
         _ => match v {
-            Value::Array(items) => items
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(
-                    if custom_def.is_some_and(|d| d["display"]["is_names"] == true) {
-                        " & "
-                    } else if key.starts_with('#') {
-                        ", "
-                    } else {
-                        ","
-                    },
-                ),
+            Value::Array(items) => {
+                let sep = custom_def
+                    .and_then(|d| {
+                        d.get("is_multiple")
+                            .and_then(|m| m.get("list_to_ui"))
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                d.get("is_multiple2")
+                                    .and_then(|m| m.get("list_to_ui"))
+                                    .and_then(Value::as_str)
+                            })
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        if custom_def.is_some_and(|d| d["display"]["is_names"] == true) {
+                            " & "
+                        } else if key.starts_with('#') {
+                            ", "
+                        } else {
+                            ","
+                        }
+                    });
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(sep)
+            }
             Value::Number(n) => n.as_f64().map(|v| v.to_string()).unwrap_or_default(),
             Value::Bool(b) => if *b { "yes" } else { "no" }.to_owned(),
             _ => text.to_owned(),
@@ -527,7 +574,14 @@ fn components(
             }
         };
         while len(p) > max_len {
-            *p = shortened(p, 2.max((len(p) - max_len) / 2));
+            let char_count = p.chars().count();
+            if char_count <= 1 {
+                break;
+            }
+            let cur_len = len(p);
+            let excess = cur_len - max_len;
+            let char_delta = ((excess * char_count) / cur_len.max(1)).max(1);
+            *p = shortened(p, char_delta);
         }
     }
     let full = parts.iter().map(|p| p.chars().count()).sum::<usize>() + parts.len() - 1;

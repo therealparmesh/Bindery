@@ -65,7 +65,7 @@ impl BookData {
         for n in [name, simple.as_str()] {
             if n.is_empty()
                 || n.split('/')
-                    .any(|c| matches!(c, "" | "." | "..") || c.contains(':'))
+                    .any(|c| matches!(c, "" | "." | "..") || (cfg!(windows) && c.contains(':')))
             {
                 continue;
             }
@@ -233,7 +233,8 @@ fn export_file(dir: &Path, rel: &str, mut reader: impl Read) -> Result<()> {
         .strip_prefix("data/")
         .ok_or("Invalid export data filename")?;
     if name.is_empty()
-        || name.contains(['\\', ':'])
+        || name.contains('\\')
+        || (cfg!(windows) && name.contains(':'))
         || name.split('/').any(|p| matches!(p, "" | "." | ".."))
     {
         return Err("Invalid export data filename".into());

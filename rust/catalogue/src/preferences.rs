@@ -142,6 +142,28 @@ fn is_py_token_boundary(ch: Option<char>) -> bool {
     })
 }
 
+fn triple_quote_close_len(run_len: usize, after_run: Option<char>) -> usize {
+    if matches!(run_len, 4 | 5) && is_py_token_boundary(after_run) {
+        run_len
+    } else {
+        3
+    }
+}
+
+fn skip_double_quoted(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+        } else if bytes[i] == b'"' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    bytes.len()
+}
+
 fn skip_py_ws_and_comments(mut rest: &str) -> &str {
     loop {
         rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
@@ -202,14 +224,11 @@ fn consume_py_string_body<'a>(
             let run_len = body.bytes().take_while(|&b| b == quote as u8).count();
             if run_len >= 3 {
                 let after_run = body[run_len..].chars().next();
-                if matches!(run_len, 4 | 5) && is_py_token_boundary(after_run) {
-                    for _ in 0..(run_len - 3) {
-                        push_py_escaped_char(out, quote);
-                    }
-                    body = &body[run_len..];
-                } else {
-                    body = &body[3..];
+                let consume = triple_quote_close_len(run_len, after_run);
+                for _ in 0..(consume - 3) {
+                    push_py_escaped_char(out, quote);
                 }
+                body = &body[consume..];
                 closed = true;
                 break;
             }
@@ -318,19 +337,7 @@ fn find_matching_delim(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start + 1;
     while i < bytes.len() {
         match bytes[i] {
-            b'"' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                    } else if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
+            b'"' => i = skip_double_quoted(bytes, i),
             b'(' => {
                 stack.push(b')');
                 i += 1;
@@ -369,19 +376,7 @@ fn has_top_level_byte(s: &str, target: u8) -> bool {
     let mut depth = 0usize;
     while i < bytes.len() {
         match bytes[i] {
-            b'"' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                    } else if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
+            b'"' => i = skip_double_quoted(bytes, i),
             b'(' | b'[' | b'{' => {
                 depth += 1;
                 i += 1;
@@ -406,18 +401,8 @@ fn normalize_py_structure(src: &str) -> Option<String> {
         match bytes[i] {
             b'"' => {
                 let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                    } else if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-                out.push_str(&src[start..i.min(bytes.len())]);
+                i = skip_double_quoted(bytes, i);
+                out.push_str(&src[start..i]);
             }
             b if b.is_ascii_alphabetic() || b == b'_' => {
                 let start = i;
@@ -555,11 +540,7 @@ fn parse_tweaks_py(source: &str) -> ParsedPyConfig {
                     }
                     if run_len >= 3 {
                         let after = chars.get(i + run_len).copied();
-                        let consume = if matches!(run_len, 4 | 5) && is_py_token_boundary(after) {
-                            run_len
-                        } else {
-                            3
-                        };
+                        let consume = triple_quote_close_len(run_len, after);
                         for _ in 0..consume {
                             current.push(q);
                         }
@@ -854,6 +835,24 @@ pub fn edit_gui(
     edit_config(dir, "gui.json", ".bindery-gui-prefs.lock", change)
 }
 
+fn migrate_py_fallback(
+    py_path: &Path,
+    dest_path: &Path,
+) -> io::Result<Option<serde_json::Map<String, serde_json::Value>>> {
+    match read_py_config_file(py_path) {
+        Some(parsed) if parsed.had_unparsed_assignments => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Refusing to migrate {} to {}: legacy Python config contains unparsed assignments that would be lost",
+                py_path.display(),
+                dest_path.display()
+            ),
+        )),
+        Some(parsed) => Ok(Some(parsed.values)),
+        None => Ok(None),
+    }
+}
+
 pub(crate) fn edit_config(
     dir: &Path,
     filename: &str,
@@ -866,24 +865,22 @@ pub(crate) fn edit_config(
     let mut prefs = match read_json_map(&path)? {
         Some(map) => map,
         None if !path.exists() => {
-            let py_fallback = filename
+            if filename == "gui.json" {
+                let legacy_json = dir.join("gui.py.json");
+                if let Some(map) = read_json_map(&legacy_json)? {
+                    map
+                } else if !legacy_json.exists() {
+                    migrate_py_fallback(&dir.join("gui.py"), &path)?.unwrap_or_default()
+                } else {
+                    serde_json::Map::new()
+                }
+            } else if let Some(py_name) = filename
                 .strip_suffix(".json")
                 .filter(|p| p.ends_with(".py"))
-                .map(|py_name| dir.join(py_name))
-                .and_then(|py_path| read_py_config_file(&py_path).map(|parsed| (py_path, parsed)));
-            match py_fallback {
-                Some((py_path, parsed)) if parsed.had_unparsed_assignments => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "Refusing to migrate {} to {}: legacy Python config contains unparsed assignments that would be lost",
-                            py_path.display(),
-                            path.display()
-                        ),
-                    ));
-                }
-                Some((_, parsed)) => parsed.values,
-                None => serde_json::Map::new(),
+            {
+                migrate_py_fallback(&dir.join(py_name), &path)?.unwrap_or_default()
+            } else {
+                serde_json::Map::new()
             }
         }
         None => serde_json::Map::new(),
@@ -1622,7 +1619,7 @@ save_template_title_series_sorting = "strictly_alphabetic"
         assert_eq!(conv.search_replace.len(), 1);
         assert_eq!(conv.search_replace[0].0, "foo");
         assert_eq!(conv.search_replace[0].1, "bar");
-        assert_eq!(conv.pdf_margin, Some(0.0));
+        assert_eq!(conv.pdf_margin, Some(5.0));
         // Calibre stores pdf_default_font_size in CSS px (32px -> 24pt), and migration
         // keeps the original 32px on disk so re-migration is idempotent and Calibre-compatible.
         assert_eq!(conv.pdf_font_size, Some(24.0));

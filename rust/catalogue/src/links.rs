@@ -208,7 +208,11 @@ impl CategoryTable {
     }
 
     /// Some libraries have normalized custom tables from before Calibre added URLs.
+    /// Rating and custom `#rating` columns do not support category links in Calibre.
     pub(crate) fn supports_links(&self, db: &Connection) -> Result<bool> {
+        if self.is_rating {
+            return Ok(false);
+        }
         supports_links(db, &self.table)
     }
 
@@ -285,7 +289,10 @@ fn linkable_categories(columns: &[Column]) -> Vec<CategoryTable> {
             out.push(cat);
         }
     }
-    for col in columns.iter().filter(|c| c.normalized) {
+    for col in columns
+        .iter()
+        .filter(|c| c.normalized && c.kind != "rating")
+    {
         if let Some(cat) = CategoryTable::resolve(columns, &col.key) {
             out.push(cat);
         }
@@ -325,7 +332,12 @@ pub(crate) fn read(db: &Connection, id: i64, columns: &[Column]) -> Result<LinkM
 }
 
 // A copied or undeleted book must never change an existing destination URL.
-pub(crate) fn fill_missing(db: &Connection, columns: &[Column], maps: &LinkMaps) -> Result<()> {
+pub(crate) fn fill_missing(
+    db: &Connection,
+    columns: &[Column],
+    maps: &LinkMaps,
+    mark_dirty: bool,
+) -> Result<()> {
     if maps.is_empty() {
         return Ok(());
     }
@@ -345,7 +357,9 @@ pub(crate) fn fill_missing(db: &Connection, columns: &[Column], maps: &LinkMaps)
                 continue;
             }
             let stored = cat.to_db_value(value);
-            if let Some(row) = update.query(params![link, stored])?.next()? {
+            if let Some(row) = update.query(params![link, stored])?.next()?
+                && mark_dirty
+            {
                 let category_id: i64 = row.get(0)?;
                 db.execute(
                     &format!(
@@ -360,16 +374,12 @@ pub(crate) fn fill_missing(db: &Connection, columns: &[Column], maps: &LinkMaps)
     Ok(())
 }
 
-/// Read the link URL for `(field, value)` on an open connection (case-insensitive, tolerant).
-fn get_on_db(db: &Connection, field: &str, value: &str) -> Result<Option<String>> {
-    let Some(cat) = CategoryTable::resolve_on_db(db, field)? else {
-        return Ok(None);
-    };
-    if !cat.supports_links(db)? {
-        return Ok(None);
-    }
-    let ids = cat.find_item_ids(db, value)?;
-    let Some(&id) = ids.first() else {
+fn read_link_for_category(
+    db: &Connection,
+    cat: &CategoryTable,
+    id: Option<i64>,
+) -> Result<Option<String>> {
+    let Some(id) = id else {
         return Ok(None);
     };
     let link: Option<String> = db
@@ -382,6 +392,18 @@ fn get_on_db(db: &Connection, field: &str, value: &str) -> Result<Option<String>
     Ok(link.filter(|s| !s.is_empty()))
 }
 
+/// Read the link URL for `(field, value)` on an open connection (case-insensitive, tolerant).
+fn get_on_db(db: &Connection, field: &str, value: &str) -> Result<Option<String>> {
+    let Some(cat) = CategoryTable::resolve_on_db(db, field)? else {
+        return Ok(None);
+    };
+    if !cat.supports_links(db)? {
+        return Ok(None);
+    }
+    let id = cat.find_item_ids(db, value)?.first().copied();
+    read_link_for_category(db, &cat, id)
+}
+
 /// Read the link URL for `(field, value)` with exact canonical field resolution and
 /// exact case-sensitive value lookup. Returns `Ok(None)` for known non-category fields
 /// and `Err` for unknown field names (including singular/plural aliases). Used by GPM `get_link`.
@@ -392,17 +414,8 @@ pub(crate) fn get_on_db_exact(db: &Connection, field: &str, value: &str) -> Resu
     if !cat.supports_links(db)? {
         return Ok(None);
     }
-    let Some(id) = cat.find_item_id_exact(db, value)? else {
-        return Ok(None);
-    };
-    let link: Option<String> = db
-        .query_row(
-            &format!("SELECT coalesce(link, '') FROM {} WHERE id = ?1", cat.table),
-            [id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(link.filter(|s| !s.is_empty()))
+    let id = cat.find_item_id_exact(db, value)?;
+    read_link_for_category(db, &cat, id)
 }
 
 /// Read `(author_display_name, link)` pairs in book order (used by GPM `author_links`).

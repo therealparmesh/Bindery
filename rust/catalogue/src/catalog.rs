@@ -163,7 +163,7 @@ impl Entry {
                 .map(str::to_ascii_lowercase)
                 .collect::<Vec<_>>()
                 .join(", "),
-            "authors" => bindery_formats::join_authors(strings(&m["authors"])),
+            "authors" => strings(&m["authors"]).collect::<Vec<_>>().join(" & "),
             "languages" => strings(&m["languages"]).collect::<Vec<_>>().join(","),
             "rating" => m["rating"]
                 .as_f64()
@@ -345,7 +345,11 @@ fn csv_text(value: &str, is_comments: bool) -> String {
 }
 fn html_to_text(value: &str) -> String {
     let doc = scraper::Html::parse_fragment(value);
-    doc.root_element().text().collect::<Vec<_>>().join(" ")
+    doc.root_element()
+        .text()
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn xml_record(
@@ -481,7 +485,7 @@ fn bibtex_escape(text: &str) -> String {
     for c in text.chars() {
         match c {
             '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("{\\\"}"),
+            '"' => out.push_str("{\"}"),
             '~' => out.push_str("{\\char`\\~}"),
             '#' | '&' | '%' | '_' => {
                 out.push('\\');
@@ -635,7 +639,7 @@ fn bibtex_record(
                             format!(":{}:{ext}", p.display())
                         })
                         .collect();
-                    parts.push(format!("file = \"{}\"", bibtex_escape(&files.join(", "))));
+                    parts.push(format!("file = \"{}\"", files.join(", ")));
                 }
             }
             "series_index" => {
@@ -669,9 +673,19 @@ fn bibtex_record(
                 }
             }
             k if k.starts_with('#') => {
-                let v = &m[k];
-                let s = scalar(v);
+                let mut s = b.field(k, library, custom_cols);
                 if !s.is_empty() {
+                    if custom_cols
+                        .iter()
+                        .find(|c| c.key == k)
+                        .is_some_and(|c| c.kind == "comments")
+                    {
+                        s = s.replace("\r\n", " ").replace('\n', " ");
+                        if s.contains('<') && s.contains('>') {
+                            s = html_to_text(&s).trim().to_owned();
+                        }
+                        s = bibtex_strip_unmatched(&s, '{', '}');
+                    }
                     parts.push(format!("custom_{} = \"{}\"", &k[1..], bibtex_escape(&s)));
                 }
             }
@@ -881,8 +895,13 @@ pub fn generate(
                     if v.is_empty() {
                         continue;
                     }
-                    if k == "comments" {
-                        v = html_to_text(&v)
+                    let is_comments = k == "comments"
+                        || custom_cols
+                            .iter()
+                            .find(|c| c.key == *k)
+                            .is_some_and(|c| c.kind == "comments");
+                    if is_comments {
+                        v = html_to_text(&v);
                     }
                     writeln!(out, "<dt>{}</dt><dd>{}</dd>", xhtml_text(k), xhtml_text(&v)).unwrap();
                 }

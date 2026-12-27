@@ -43,6 +43,66 @@ fn is_multiple_custom(meta: &serde_json::Map<String, Value>) -> bool {
             .is_some_and(crate::custom::is_multiple_value)
 }
 
+fn fmt_sidx(v: &Value) -> String {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|n| n.is_finite())
+        .map(|n| {
+            format!("{n:.2}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+fn coerce_custom_value(datatype: &str, value: &str) -> Value {
+    let trimmed = value.trim();
+    match datatype {
+        "int" => trimmed
+            .parse::<i64>()
+            .ok()
+            .or_else(|| {
+                trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .map(|n| n.trunc() as i64)
+            })
+            .map_or(Value::Null, |n| json!(n)),
+        "float" => trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map_or(Value::Null, |n| json!(n)),
+        "rating" => trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .map_or(Value::Null, |n| {
+                let raw = if n <= 5.0 {
+                    (n * 2.0).round() as i64
+                } else {
+                    n.round().clamp(0.0, 10.0) as i64
+                };
+                json!(raw)
+            }),
+        "bool" => match trimmed.to_ascii_lowercase().as_str() {
+            "yes" | "true" | "1" => Value::Bool(true),
+            "no" | "false" | "0" => Value::Bool(false),
+            _ => Value::Null,
+        },
+        "datetime" => {
+            if trimmed.is_empty() || crate::is_undefined_datetime(trimmed) {
+                Value::Null
+            } else {
+                Value::String(trimmed.to_owned())
+            }
+        }
+        _ => Value::String(value.to_owned()),
+    }
+}
+
 /// Each expression sees the original edition, including when an earlier rule changed a field.
 pub fn apply_with_stored<'a>(
     book: &'a Value,
@@ -94,11 +154,7 @@ pub fn apply_with_stored<'a>(
                 if meta["#value#"].as_str().is_none_or(|s| s.trim().is_empty()) {
                     return Ok(String::new());
                 }
-                return Ok(match &meta["#extra#"] {
-                    Value::Number(n) => n.as_f64().unwrap_or_default().to_string(),
-                    Value::String(s) => s.clone(),
-                    _ => String::new(),
-                });
+                return Ok(fmt_sidx(&meta["#extra#"]));
             }
             let v = book
                 .get(&key)
@@ -108,13 +164,17 @@ pub fn apply_with_stored<'a>(
                 "series_index" if book["series"].as_str().is_none_or(|s| s.trim().is_empty()) => {
                     String::new()
                 }
+                "series_index" => fmt_sidx(v),
                 "rating" => v
                     .as_f64()
                     .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
                     .filter(|n| n.is_finite() && *n > 0.)
                     .map(|n| n.clamp(0.0, 5.0).to_string())
                     .unwrap_or_default(),
-                "pubdate" | "timestamp" | "last_modified" => format_datetime(v),
+                "pubdate" => format_datetime(v, "%b %Y", true),
+                "timestamp" | "last_modified" => {
+                    format_datetime(v, "%d %b %Y", key == "last_modified")
+                }
                 "authors" | "author" => {
                     let authors = book["authors"]
                         .as_array()
@@ -153,7 +213,9 @@ pub fn apply_with_stored<'a>(
                     .as_str()
                     .unwrap_or_default()
                     .into(),
-                _ if custom_def.is_some_and(|d| d["datatype"] == "datetime") => format_datetime(v),
+                _ if custom_def.is_some_and(|d| d["datatype"] == "datetime") => {
+                    format_datetime(v, "%d %b %Y", true)
+                }
                 _ if custom_def.is_some_and(|d| d["datatype"] == "rating") => v
                     .as_f64()
                     .filter(|n| n.is_finite() && *n > 0.)
@@ -196,6 +258,26 @@ pub fn apply_with_stored<'a>(
             continue;
         }
         if field.starts_with('#') {
+            if let Some(base) = field.strip_suffix("_index")
+                && let Some(meta) = output
+                    .get_mut("user_metadata")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|m| m.get_mut(base))
+                    .and_then(Value::as_object_mut)
+                && meta.get("datatype").and_then(Value::as_str) == Some("series")
+            {
+                let idx_val = value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .map_or(Value::Null, |n| json!(n));
+                meta.insert("#extra#".into(), idx_val.clone());
+                if output.get(field).is_some() {
+                    output[field] = idx_val;
+                }
+                continue;
+            }
             let mut wrote_user_metadata = false;
             let mut stored_value = Value::String(value.clone());
             if let Some(meta) = output
@@ -232,6 +314,8 @@ pub fn apply_with_stored<'a>(
                             .collect()
                     };
                     stored_value = json!(items);
+                } else if let Some(datatype) = meta.get("datatype").and_then(Value::as_str) {
+                    stored_value = coerce_custom_value(datatype, &value);
                 }
                 meta.insert("#value#".into(), stored_value.clone());
                 wrote_user_metadata = true;
@@ -268,14 +352,23 @@ pub fn apply_with_stored<'a>(
     Ok(Cow::Owned(output))
 }
 
-fn format_datetime(v: &Value) -> String {
-    match v
+fn format_datetime(v: &Value, fmt: &str, preserve_utc_midnight: bool) -> String {
+    let Some(s) = v
         .as_str()
         .or_else(|| v.get("__value__").and_then(Value::as_str))
-    {
-        Some(s) if !crate::is_undefined_datetime(s) => s.to_owned(),
-        _ => String::new(),
+    else {
+        return String::new();
+    };
+    if crate::is_undefined_datetime(s) {
+        return String::new();
     }
+    if let Some((utc, utc_midnight)) = crate::metadata::parse_utc_preserving_midnight(s) {
+        if preserve_utc_midnight && utc_midnight {
+            return utc.format(fmt).to_string();
+        }
+        return utc.with_timezone(&chrono::Local).format(fmt).to_string();
+    }
+    s.to_owned()
 }
 
 #[cfg(test)]
@@ -355,7 +448,7 @@ mod tests {
             }
         });
         let out = apply(&book, &boards, "epub", "any device").unwrap();
-        assert_eq!(out["pubdate"], "1965-08-01");
+        assert_eq!(out["pubdate"], "Aug 1965");
         assert_eq!(
             out["user_metadata"]["#genres"]["#value#"],
             json!(["Sci-Fi", "Classic"])
@@ -419,11 +512,11 @@ mod tests {
             }
         });
         let out = apply(&real, &boards, "epub", "any device").unwrap();
-        assert_eq!(out["title"], "Dune (1965-08-01 00:00:00+00:00)");
-        assert_eq!(out["publisher"], "2024-05-01T12:00:00+00:00");
-        assert_eq!(out["author_sort"], "2024-05-01T12:00:00+00:00");
-        assert_eq!(out["title_sort"], "2024-06-02 08:30:00+00:00");
-        assert_eq!(out["comments"], "2025-01-15T00:00:00+00:00");
+        assert_eq!(out["title"], "Dune (Aug 1965)");
+        assert_eq!(out["publisher"], "01 May 2024");
+        assert_eq!(out["author_sort"], "01 May 2024");
+        assert_eq!(out["title_sort"], "02 Jun 2024");
+        assert_eq!(out["comments"], "15 Jan 2025");
     }
 
     #[test]

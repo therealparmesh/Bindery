@@ -118,7 +118,7 @@ pub(crate) fn prune_unreferenced(
 pub(crate) fn refresh_author_sort(db: &Connection, id: i64) -> Result<()> {
     db.execute(
         "UPDATE books SET author_sort=(SELECT group_concat(author_sort, ' & ') FROM (
-            SELECT coalesce(a.sort,author_to_author_sort(a.name)) AS author_sort
+            SELECT coalesce(nullif(a.sort, ''), author_to_author_sort(a.name)) AS author_sort
             FROM books_authors_link l JOIN authors a ON a.id=l.author WHERE l.book=?1 ORDER BY l.id
          )) WHERE id=?1",
         [id],
@@ -234,20 +234,25 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
             // `read_metadata` output, stored as 0..=10 half-star integers in SQLite's
             // `ratings` table and OPF `calibre:rating` (matching stock calibre).
             "rating" => {
-                let n: f64 = v.parse()?;
-                if !(0.0..=5.0).contains(&n) {
-                    return Err("Rating must be between zero and five".into());
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    replace_links(db, id, k, &[])?;
+                } else {
+                    let n: f64 = trimmed.parse()?;
+                    if !(0.0..=5.0).contains(&n) {
+                        return Err("Rating must be between zero and five".into());
+                    }
+                    let n = (n * 2.).round() as u8;
+                    replace_links(
+                        db,
+                        id,
+                        k,
+                        &[n.to_string()]
+                            .into_iter()
+                            .filter(|_| n != 0)
+                            .collect::<Vec<_>>(),
+                    )?;
                 }
-                let n = (n * 2.).round() as u8;
-                replace_links(
-                    db,
-                    id,
-                    k,
-                    &[n.to_string()]
-                        .into_iter()
-                        .filter(|_| n != 0)
-                        .collect::<Vec<_>>(),
-                )?;
             }
             "languages" => {
                 let mut codes = Vec::new();
@@ -705,7 +710,11 @@ pub(super) fn format_change(
     });
     match result {
         Ok(true) => {
-            crate::full_text::notify_calibre_fts(root, id, Some(&fmt));
+            if matches!(change, FormatChange::Remove) {
+                crate::full_text::remove_from_calibre_fts(root, id, Some(&fmt));
+            } else {
+                crate::full_text::notify_calibre_fts(root, id, Some(&fmt));
+            }
             Ok(true)
         }
         Err(e) if e.is::<NoFormatChange>() => Ok(false),
@@ -1247,7 +1256,7 @@ pub(crate) fn remove_locked(root: &Path, id: i64, lock: journal::LibraryLock) ->
         let trash_rel = PathBuf::from(format!(".caltrash/b/{id}"));
         Ok(((), Some(old), trash_rel))
     })?;
-    crate::full_text::notify_calibre_fts(root, id, None);
+    crate::full_text::remove_from_calibre_fts(root, id, None);
     Ok(())
 }
 pub fn restore_book(root: &Path, id: i64) -> Result<()> {
@@ -1437,6 +1446,7 @@ fn parse_filename_into_import(source: &Path, mi: &mut Import, pattern: &str, swa
         .file_stem()
         .unwrap_or_default()
         .to_string_lossy()
+        .replace('_', " ")
         .trim()
         .to_owned();
     if stem.is_empty() {
@@ -1486,7 +1496,8 @@ fn parse_filename_into_import(source: &Path, mi: &mut Import, pattern: &str, swa
         }
         if !mi.fields.contains_key("pubdate")
             && let Some(val) = caps
-                .name("pubdate")
+                .name("published")
+                .or_else(|| caps.name("pubdate"))
                 .map(|m| m.as_str().trim())
                 .filter(|s| !s.is_empty())
             && let Ok(norm) = normalize_pubdate(val)

@@ -57,7 +57,12 @@ fn field_value(value: &Value, kind: &str) -> Option<Value> {
     } else {
         value
     };
-    if value.is_null() || (kind == "datetime" && value == "None") {
+    if value.is_null()
+        || (kind == "datetime"
+            && value
+                .as_str()
+                .is_some_and(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("none")))
+    {
         return Some(Value::Null);
     }
     if kind == "bool" {
@@ -115,6 +120,8 @@ fn check_format(
         if modified > now {
             result.future = true;
         } else if mtime.is_null()
+            || datetime_str(mtime)
+                .is_some_and(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("none"))
             || datetime_str(mtime)
                 .and_then(timestamp)
                 .is_some_and(|t| t < modified)
@@ -312,7 +319,10 @@ fn decide(
     }
     result.metadata_due = force
         || result.changed
-        || timestamp(&modified) != datetime_str(&book["last_modified"]).and_then(timestamp);
+        || timestamp(&modified).map(|t| t.timestamp())
+            != datetime_str(&book["last_modified"])
+                .and_then(timestamp)
+                .map(|t| t.timestamp());
     Ok(result)
 }
 

@@ -1629,20 +1629,21 @@ fn bulk_edit_supports_tags_series_autonumber_title_case_cover_and_search_replace
         ),
     );
 
-    let sr = bindery_catalogue::bulk::SearchReplace {
+    let sr = bindery_catalogue::bulk::SearchReplaceStep {
         field: "publisher".into(),
         destination: None,
         mode: bindery_catalogue::bulk::ReplaceMode::Replace,
         search: r"Old (\w+)".into(),
-        replace: "New $1".into(),
+        replace: r"New \1".into(),
         regex: true,
         case_sensitive: false,
+        ..Default::default()
     };
     let preview = bindery_catalogue::bulk::preview_search_replace_for_edit(
         &lib,
         &[id1, id2],
         &bindery_catalogue::bulk::BulkEdit {
-            search_replace: Some(sr.clone()),
+            search_replace_steps: vec![sr.clone()],
             ..Default::default()
         },
         5,
@@ -1659,7 +1660,7 @@ fn bulk_edit_supports_tags_series_autonumber_title_case_cover_and_search_replace
         remove_tags: vec!["draft".into()],
         title_case: Some(bindery_catalogue::bulk::TitleCase::Title),
         cover: Some(bindery_catalogue::bulk::CoverAction::Generate),
-        search_replace: Some(sr),
+        search_replace_steps: vec![sr],
         ..Default::default()
     };
     let report = bindery_catalogue::bulk::apply(&lib, &[id1, id2], &spec).unwrap();
@@ -2035,8 +2036,9 @@ fn parity_title_sort_gpm_templates_custom_series_merge_and_recovery() {
         field: &lookup,
     };
     assert_eq!(ctx.render("program: ('a' & 'b') == 'ab'").unwrap(), "1");
-    assert_eq!(ctx.render("program: 'a' & 'b' == 'ab'").unwrap(), "1");
-    assert_eq!(ctx.render("program: 'don\\'t'").unwrap(), "don't");
+    assert_eq!(ctx.render("program: 'a' & 'b' == 'ab'").unwrap(), "a");
+    assert_eq!(ctx.render("program: 'a' & 'b' == 'b'").unwrap(), "a1");
+    assert_eq!(ctx.render("program: 'don\\'t'").unwrap(), "don\\'t");
     assert_eq!(
         ctx.render("{title:'if $title == \"}\" then \"a|b\" else \"ok\" fi'}")
             .unwrap(),
@@ -3302,8 +3304,10 @@ fn gpm_precedence_set_globals_and_for_loop_isolation() {
         field: &lookup,
     };
 
-    // & binds tighter than ==, looser than +
-    assert_eq!(ctx.render("program: 'a' & 'b' == 'ab'").unwrap(), "1");
+    // & binds looser than == and + (Calibre precedence: || < && < ! < & < comparisons < +,- < *,/)
+    assert_eq!(ctx.render("program: 'a' & 'b' == 'ab'").unwrap(), "a");
+    assert_eq!(ctx.render("program: 'a' & 'b' == 'b'").unwrap(), "a1");
+    assert_eq!(ctx.render("program: ('a' & 'b') == 'ab'").unwrap(), "1");
     assert_eq!(ctx.render("program: 'x' & 1 + 2").unwrap(), "x3");
     assert_eq!(ctx.render("program: !'a' & 'b' == 'ab'").unwrap(), "");
 
@@ -5604,7 +5608,7 @@ fn audit_fixes_archive_restore_annotations_bulk_moves_plugboards_title_sort_and_
     // 4. Bulk preview_search_replace_for_edit matches bulk::apply when Basic tab mutates S&R source.
     let spec = bulk::BulkEdit {
         series: Some("Series 3".into()),
-        search_replace: Some(bulk::SearchReplace {
+        search_replace_steps: vec![bulk::SearchReplaceStep {
             field: "series".into(),
             destination: Some("title".into()),
             mode: bulk::ReplaceMode::Replace,
@@ -5612,7 +5616,8 @@ fn audit_fixes_archive_restore_annotations_bulk_moves_plugboards_title_sort_and_
             replace: "Lost Kingdom".into(),
             regex: false,
             case_sensitive: false,
-        }),
+            ..Default::default()
+        }],
         ..Default::default()
     };
     let prev = bulk::preview_search_replace_for_edit(&lib_c, &[c_a, c_b], &spec, 6).unwrap();
@@ -5796,7 +5801,7 @@ fn audit_fixes_archive_restore_annotations_bulk_moves_plugboards_title_sort_and_
         Some(10.0)
     );
 
-    // 8. BibTeX catalog escapes quotes as {\"} rather than double-escaped {\\"}.
+    // 8. BibTeX catalog escapes quotes as {"} matching stock Calibre 9.19.
     edit(
         &lib_b,
         epub_id,
@@ -5815,7 +5820,7 @@ fn audit_fixes_archive_restore_annotations_bulk_moves_plugboards_title_sort_and_
     )
     .unwrap();
     let bib = fs::read_to_string(&bib_path).unwrap();
-    assert!(bib.contains(r#"Say {\"}Hello{\"}"#), "{bib}");
+    assert!(bib.contains(r#"Say {"}Hello{"}"#), "{bib}");
     assert!(!bib.contains(r#"{\\"}"#), "{bib}");
 
     // 9. template::validate accepts valid templates and rejects empty/invalid/python templates.
@@ -5939,7 +5944,7 @@ fn working_tree_fixes_template_globals_annotations_plugboard_bulk_and_wireless()
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(bm_search, "Chapter One");
+        assert_eq!(bm_search, "Chapter One\n\x1f\nSecret bookmark note");
     }
 
     // Identical timestamped clipping re-import is strictly idempotent (0 written, 0 dirtied).
@@ -6118,7 +6123,7 @@ fn working_tree_fixes_template_globals_annotations_plugboard_bulk_and_wireless()
         &bulk::BulkEdit {
             auto_title_sort: true,
             auto_author_sort: true,
-            search_replace: Some(bulk::SearchReplace {
+            search_replace_steps: vec![bulk::SearchReplaceStep {
                 field: "title".into(),
                 destination: Some("title_sort".into()),
                 mode: bulk::ReplaceMode::Replace,
@@ -6126,7 +6131,8 @@ fn working_tree_fixes_template_globals_annotations_plugboard_bulk_and_wireless()
                 replace: "Custom SR Sort".into(),
                 regex: false,
                 case_sensitive: true,
-            }),
+                ..Default::default()
+            }],
             ..Default::default()
         },
     )
@@ -6385,7 +6391,7 @@ fn calibre_919_parity_orphans_languages_composite_pages_fts_calnotes_csv_and_bul
         &lib,
         &[id1],
         &bulk::BulkEdit {
-            search_replace: Some(bulk::SearchReplace {
+            search_replace_steps: vec![bulk::SearchReplaceStep {
                 field: "authors".into(),
                 destination: None,
                 mode: bulk::ReplaceMode::Replace,
@@ -6393,7 +6399,8 @@ fn calibre_919_parity_orphans_languages_composite_pages_fts_calnotes_csv_and_bul
                 replace: r"\g<last>, \1".into(),
                 regex: true,
                 case_sensitive: true,
-            }),
+                ..Default::default()
+            }],
             ..Default::default()
         },
     )
@@ -6695,7 +6702,10 @@ fn calibre_919_gpm_template_parity_and_new_functions() {
         eval("strcat_max(8, 'Hi', ', ', 'Ada', ', ', 'Lovelace')"),
         "Hi, Ada"
     );
-    assert_eq!(eval("strcmpcase('a', 'A', 'lt', 'eq', 'gt')"), "lt");
+    assert_eq!(eval("strcmpcase('a', 'A', 'lt', 'eq', 'gt')"), "gt");
+    assert_eq!(eval("strcmpcase('A', 'a', 'lt', 'eq', 'gt')"), "lt");
+    assert_eq!(eval("strcmpcase('a', 'B', 'lt', 'eq', 'gt')"), "lt");
+    assert_eq!(eval("strcmpcase('Ab', 'aB', 'lt', 'eq', 'gt')"), "lt");
     assert_eq!(
         eval("format_duration('176420', '[w][d][h][M][s]')"),
         "2d 1h 0m 20s"
@@ -7688,4 +7698,842 @@ fn annotation_import_skips_unknown_kindle_titles_and_routes_same_title_by_author
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].highlighted_text, text);
     }
+}
+
+#[test]
+fn audit_fixes_recovery_notes_links_preferences_and_bulk_parity() {
+    use bindery_catalogue::{bulk, links, notes, preferences, recovery};
+
+    // 1. Recovery: rebuilds .calnotes/notes.db from backups, handles WAL/SHM sidecars,
+    //    doesn't re-dirty metadata_dirtied, normalizes calibre:timestamp to UTC,
+    //    skips non-book (N) folders, and doesn't resurrect deleted custom columns.
+    let (dir, lib) = new_library();
+    let src = dir.path().join("book.txt");
+    fs::write(&src, "hello world").unwrap();
+    custom::create(&lib, "keepcol", "Keep", "text", false, json!({})).unwrap();
+    custom::create(&lib, "dropcol", "Drop", "text", false, json!({})).unwrap();
+    custom::create(&lib, "myrate", "My Rate", "rating", false, json!({})).unwrap();
+
+    let id1 = add(
+        &lib,
+        &src,
+        &import(
+            "Alpha",
+            &["Author One"],
+            &[
+                ("tags", "TagA, TagB"),
+                ("rating", "4"),
+                ("#keepcol", "kept"),
+                ("#dropcol", "will_delete"),
+                ("#myrate", "8"),
+            ],
+        ),
+    )
+    .unwrap();
+    links::set(&lib, "tags", "TagB", "https://example.org/tagb").unwrap();
+    // Flush dirty OPF sidecar so calibre:link_maps is persisted on disk before simulated crash.
+    edit(&lib, id1, &fields(&[("comments", "flushed")]), None).unwrap();
+
+    // Notes & links forbid rating and #rating columns.
+    assert!(notes::set(&lib, "rating", "8", "<p>no</p>", None).is_err());
+    assert!(notes::set(&lib, "#myrate", "8", "<p>no</p>", None).is_err());
+    assert!(links::set(&lib, "rating", "8", "https://example.org").is_err());
+    assert!(links::set(&lib, "#myrate", "8", "https://example.org").is_err());
+
+    // Notes: <head>/<title>/<style>/<script> stripped, trailing \n on image-only note,
+    // resource link reconciliation on edit, and category rename doesn't corrupt searchable_text.
+    notes::set(
+        &lib,
+        "tags",
+        "TagA",
+        "<head><title>Hidden</title><style>p{color:red}</style></head><script>alert(1)</script><p>Visible text</p>",
+        None,
+    )
+    .unwrap();
+    let note_a = notes::get(&lib, "tags", "TagA").unwrap().unwrap();
+    assert_eq!(note_a.plain_text, "TagA\nVisible text");
+
+    // Seed a resource and attach it to TagB, then verify editing removes stale link.
+    notes::set(
+        &lib,
+        "tags",
+        "TagB",
+        "<img src=\"calres://xxh64/1122334455667788\">",
+        None,
+    )
+    .unwrap();
+    let img_note = notes::get(&lib, "tags", "TagB").unwrap().unwrap();
+    assert_eq!(img_note.plain_text, "TagB\n");
+    {
+        let res_dir = lib.join(".calnotes/resources/11");
+        fs::create_dir_all(&res_dir).unwrap();
+        fs::write(res_dir.join("xxh64-1122334455667788"), b"png").unwrap();
+        fs::write(
+            res_dir.join("xxh64-1122334455667788.metadata"),
+            br#"{"name":"pic.png"}"#,
+        )
+        .unwrap();
+        let ndb = rusqlite::Connection::open(lib.join(".calnotes/notes.db")).unwrap();
+        ndb.execute(
+            "INSERT INTO resources(hash, name) VALUES ('xxh64:1122334455667788', 'pic.png')",
+            [],
+        )
+        .unwrap();
+        let note_id: i64 = ndb
+            .query_row("SELECT id FROM notes WHERE colname='tags' AND item=(SELECT id FROM notes WHERE doc LIKE '%1122334455667788%' LIMIT 1)", [], |r| r.get(0))
+            .unwrap_or_else(|_| {
+                ndb.query_row("SELECT id FROM notes WHERE doc LIKE '%1122334455667788%'", [], |r| r.get(0)).unwrap()
+            });
+        ndb.execute(
+            "INSERT OR IGNORE INTO notes_resources_link(note, resource) VALUES (?1, 'xxh64:1122334455667788')",
+            [note_id],
+        )
+        .unwrap();
+    }
+    // Edit TagB to remove the image -> stale resource link must be reconciled out.
+    notes::set(&lib, "tags", "TagB", "<p>Text only now</p>", None).unwrap();
+    {
+        let ndb = rusqlite::Connection::open(lib.join(".calnotes/notes.db")).unwrap();
+        let link_cnt: i64 = ndb
+            .query_row("SELECT COUNT(*) FROM notes_resources_link", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(link_cnt, 0);
+    }
+    // Re-attach the image on TagB so recovery rebuild also restores the resource link.
+    notes::set(
+        &lib,
+        "tags",
+        "TagB",
+        "<img src=\"calres://xxh64/1122334455667788\">",
+        None,
+    )
+    .unwrap();
+
+    // Delete #dropcol AFTER id1's OPF was written (id1's OPF still has stale #dropcol).
+    custom::delete(&lib, "dropcol").unwrap();
+    // Create a non-book folder ending in ` (99)` without metadata.opf.
+    fs::create_dir_all(lib.join("Author One/Misc Folder (99)")).unwrap();
+    // Rewrite id1's calibre:timestamp to a non-UTC offset so recovery normalizes it to UTC.
+    let book_rel = metadata(&lib, id1).unwrap()["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let opf_path = lib.join(&book_rel).join("metadata.opf");
+    let opf_xml = fs::read_to_string(&opf_path).unwrap();
+    let patched_opf = regex::Regex::new(r#"name="calibre:timestamp" content="[^"]*""#)
+        .unwrap()
+        .replace(
+            &opf_xml,
+            r#"name="calibre:timestamp" content="2024-03-10T10:30:00-05:00""#,
+        )
+        .into_owned();
+    fs::write(&opf_path, patched_opf).unwrap();
+    // Simulate a crashed library with stale WAL/SHM sidecars AND deleted notes.db.
+    fs::write(lib.join("metadata.db-wal"), b"stale wal").unwrap();
+    fs::write(lib.join("metadata.db-shm"), b"stale shm").unwrap();
+    fs::remove_file(lib.join(".calnotes/notes.db")).unwrap();
+
+    let rec = recovery::restore(&lib).unwrap();
+    assert_eq!(rec.books, 1);
+    assert!(rec.problems.is_empty(), "{:?}", rec.problems);
+    assert!(!lib.join("metadata.db-wal").exists());
+    assert!(!lib.join("metadata.db-shm").exists());
+    // Restored books are NOT re-dirtied by links::fill_missing.
+    {
+        let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+        let dirtied: i64 = db
+            .query_row("SELECT COUNT(*) FROM metadata_dirtied", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(dirtied, 0);
+        let drop_exists: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM custom_columns WHERE label='dropcol'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(drop_exists, 0);
+    }
+    let meta1 = metadata(&lib, id1).unwrap();
+    assert_eq!(meta1["timestamp"], "2024-03-10 15:30:00+00:00");
+    assert_eq!(
+        links::get(&lib, "tags", "TagB").unwrap().as_deref(),
+        Some("https://example.org/tagb")
+    );
+    // Rebuilt .calnotes/notes.db re-attached both TagA and TagB notes & resources!
+    let rebuilt_b = notes::get(&lib, "tags", "TagB").unwrap().unwrap();
+    assert!(rebuilt_b.html.contains("calres://xxh64/1122334455667788"));
+    assert_eq!(rebuilt_b.plain_text, "TagB\n");
+    // Renaming TagB -> TagRenamed preserves empty body without corrupting searchable_text.
+    bulk::rename_category(&lib, "tags", "TagB", Some("TagRenamed")).unwrap();
+    let renamed_b = notes::get(&lib, "tags", "TagRenamed").unwrap().unwrap();
+    assert_eq!(renamed_b.plain_text, "TagRenamed\n");
+
+    // 2. Preferences: edit_gui migrates gui.py.json (and gui.py) before mutating gui.json.
+    let cfg_a = dir.path().join("cfg_a");
+    fs::create_dir_all(&cfg_a).unwrap();
+    fs::write(cfg_a.join("gui.py.json"), r#"{"legacy_key": "keep"}"#).unwrap();
+    preferences::edit_gui(&cfg_a, |m| {
+        m.insert("new_key".into(), json!(true));
+        Ok(())
+    })
+    .unwrap();
+    let migrated_gui: Value =
+        serde_json::from_slice(&fs::read(cfg_a.join("gui.json")).unwrap()).unwrap();
+    assert_eq!(migrated_gui["legacy_key"], "keep");
+    assert_eq!(migrated_gui["new_key"], true);
+
+    let cfg_b = dir.path().join("cfg_b");
+    fs::create_dir_all(&cfg_b).unwrap();
+    fs::write(cfg_b.join("gui.py"), "old_setting = 'from_py'\n").unwrap();
+    preferences::edit_gui(&cfg_b, |m| {
+        m.insert("added".into(), json!(1));
+        Ok(())
+    })
+    .unwrap();
+    let migrated_py: Value =
+        serde_json::from_slice(&fs::read(cfg_b.join("gui.json")).unwrap()).unwrap();
+    assert_eq!(migrated_py["old_setting"], "from_py");
+    assert_eq!(migrated_py["added"], 1);
+
+    // 3. Bulk S&R + Category Transform + calibre_titlecase parity.
+    // 3a. Literal $5 / $100 / $USD preserved in regex replacements with \1 backrefs.
+    let id_sr = add(
+        &lib,
+        &src,
+        &import(
+            "Price 10",
+            &["Author"],
+            &[("rating", "4"), ("identifiers", "isbn:9780140449136")],
+        ),
+    )
+    .unwrap();
+    bulk::apply(
+        &lib,
+        &[id_sr],
+        &bulk::BulkEdit {
+            search_replace_steps: vec![
+                bulk::SearchReplaceStep {
+                    field: "title".into(),
+                    search: r"Price (\d+)".into(),
+                    replace: r"Cost $5 / $\1 $USD".into(),
+                    regex: true,
+                    ..Default::default()
+                },
+                // split_result: false strips commas so it stays a single tag.
+                bulk::SearchReplaceStep {
+                    field: "title".into(),
+                    destination: Some("tags".into()),
+                    search: r".*".into(),
+                    replace: "Alpha, Beta".into(),
+                    regex: true,
+                    split_result: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let m_sr = metadata(&lib, id_sr).unwrap();
+    assert_eq!(m_sr["title"], "Cost $5 / $10 $USD");
+    assert_eq!(m_sr["tags"], json!(["Alpha Beta"]));
+
+    // 3b. Reject dst_ident == "*" and missing dst_ident when src_ident is set.
+    assert!(
+        bulk::apply(
+            &lib,
+            &[id_sr],
+            &bulk::BulkEdit {
+                search_replace_steps: vec![bulk::SearchReplaceStep {
+                    field: "identifiers".into(),
+                    destination: Some("identifiers".into()),
+                    search: "978".into(),
+                    replace: "979".into(),
+                    src_ident: Some("isbn".into()),
+                    dst_ident: Some("*".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        bulk::apply(
+            &lib,
+            &[id_sr],
+            &bulk::BulkEdit {
+                search_replace_steps: vec![bulk::SearchReplaceStep {
+                    field: "identifiers".into(),
+                    destination: Some("identifiers".into()),
+                    search: "978".into(),
+                    replace: "979".into(),
+                    src_ident: Some("isbn".into()),
+                    dst_ident: None,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+
+    // 3c. Bulk S&R clearing rating -> "" (unrated) and title -> "" ("Unknown"),
+    //     and character-match replace_func with empty or non-matching search.
+    bulk::apply(
+        &lib,
+        &[id_sr],
+        &bulk::BulkEdit {
+            search_replace_steps: vec![
+                bulk::SearchReplaceStep {
+                    field: "rating".into(),
+                    search: r".*".into(),
+                    replace: String::new(),
+                    regex: true,
+                    ..Default::default()
+                },
+                bulk::SearchReplaceStep {
+                    field: "title".into(),
+                    search: r".*".into(),
+                    replace: String::new(),
+                    regex: true,
+                    ..Default::default()
+                },
+                bulk::SearchReplaceStep {
+                    field: "title".into(),
+                    search: String::new(),
+                    replace: String::new(),
+                    regex: false,
+                    replace_func: Some(bulk::TitleCase::Upper),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let m_cleared = metadata(&lib, id_sr).unwrap();
+    assert_eq!(m_cleared["rating"], 0.0);
+    assert_eq!(m_cleared["title"], "UNKNOWN");
+
+    // 3d. Category transform: full-string Matches, NotMatches + Replace, and rule re-entry.
+    let transformed = bulk::apply_transform_rules(
+        &["scifi-fantasy".into(), "scifi".into(), "a/b".into()],
+        &[
+            bulk::TransformRule {
+                action: bulk::TransformAction::Upper,
+                match_type: bulk::TransformMatch::OneOf,
+                query: "b".into(),
+                replace: String::new(),
+            },
+            bulk::TransformRule {
+                action: bulk::TransformAction::Split,
+                match_type: bulk::TransformMatch::Has,
+                query: "/".into(),
+                replace: "/".into(),
+            },
+            bulk::TransformRule {
+                action: bulk::TransformAction::Replace,
+                match_type: bulk::TransformMatch::Matches,
+                query: "scifi".into(),
+                replace: "SF".into(),
+            },
+        ],
+        bulk::TransformTarget::Tags,
+    )
+    .unwrap();
+    // "scifi-fantasy" did NOT match full-string ^scifi$; "scifi" -> "SF"; "a/b" split -> "a", "B".
+    assert_eq!(transformed, vec!["scifi-fantasy", "SF", "a", "B"]);
+
+    let not_matched = bulk::apply_transform_rules(
+        &["keep".into(), "drop".into()],
+        &[bulk::TransformRule {
+            action: bulk::TransformAction::Replace,
+            match_type: bulk::TransformMatch::NotMatches,
+            query: "keep".into(),
+            replace: "REPLACED".into(),
+        }],
+        bulk::TransformTarget::Tags,
+    )
+    .unwrap();
+    assert_eq!(not_matched, vec!["keep", "REPLACED"]);
+
+    // 3e. calibre_titlecase on compounds, dashes, and dotted abbreviations.
+    let meta_tc = json!({});
+    let lookup_tc = |_: &str| Ok(String::new());
+    let tc_ctx = template::Context {
+        metadata: &meta_tc,
+        stored: None,
+        field: &lookup_tc,
+    };
+    assert_eq!(
+        tc_ctx
+            .render("program: titlecase('step-by-step guide')")
+            .unwrap(),
+        "Step-By-Step Guide"
+    );
+    assert_eq!(
+        tc_ctx
+            .render("program: titlecase('the end - a beginning')")
+            .unwrap(),
+        "The End - a Beginning"
+    );
+    assert_eq!(
+        tc_ctx.render("program: titlecase('e.g. a test')").unwrap(),
+        "e.g. A Test"
+    );
+}
+
+#[test]
+fn audit_fixes_export_catalog_annotations_plugboard_wireless_check_and_gpm() {
+    use bindery_catalogue::{
+        annotations, catalog, check, data_files, export, plugboard, wireless_sync,
+    };
+    use chrono::Utc;
+
+    let (dir, lib) = new_library();
+    let src = dir.path().join("My_Great_Book - Jane_Doe (2021).txt");
+    fs::write(&src, "content").unwrap();
+
+    // 1. Filename import: `_` -> space and `(?P<published>...)` support + refresh_author_sort empty sort.
+    let (id_fn, _) = {
+        let id = add(&lib, &src, &import("Initial", &["Jane Doe"], &[])).unwrap();
+        let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+        db.execute("UPDATE authors SET sort='' WHERE name='Jane Doe'", [])
+            .unwrap();
+        drop(db);
+        edit(&lib, id, &fields(&[("authors", "Jane Doe")]), None).unwrap();
+        assert_eq!(metadata(&lib, id).unwrap()["author_sort"], "Doe, Jane");
+        (id, ())
+    };
+    let _ = id_fn;
+
+    // 2. Export: non-ASCII component shortening, empty custom series index hidden & 2-decimal,
+    //    custom series title_sort, custom list separator.
+    let custom_meta = json!({
+        "title": "漢".repeat(120),
+        "languages": ["eng"],
+        "user_metadata": {
+            "#myser": { "datatype": "series", "#value#": "The Custom Saga", "#extra#": 1.256 },
+            "#emptyser": { "datatype": "series", "#value#": "", "#extra#": 1.0 },
+            "#semi": {
+                "datatype": "text",
+                "is_multiple": { "list_to_ui": "; ", "ui_to_list": ";", "cache_to_list": "|" },
+                "#value#": ["One", "Two"]
+            }
+        }
+    });
+    assert_eq!(
+        export::filename_field(&custom_meta, "#myser", 1, "%Y").unwrap(),
+        "Custom Saga, The"
+    );
+    assert_eq!(
+        export::filename_field(&custom_meta, "#myser_index", 1, "%Y").unwrap(),
+        "1.26"
+    );
+    assert_eq!(
+        export::filename_field(&custom_meta, "#emptyser_index", 1, "%Y").unwrap(),
+        ""
+    );
+    assert_eq!(
+        export::filename_field(&custom_meta, "#semi", 1, "%Y").unwrap(),
+        "One; Two"
+    );
+    let long_out = dir.path().join("long_export");
+    let dest = export::Destination::new(
+        &long_out,
+        &custom_meta,
+        1,
+        &export::Options {
+            template: "{title}".into(),
+            single_dir: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    dest.format("txt", |p| Ok(fs::write(p, b"ok")?)).unwrap();
+    let exported_name = fs::read_dir(&dest.directory)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        exported_name.chars().count() > 20,
+        "non-ASCII component should not collapse to 1 char: {exported_name}"
+    );
+
+    // 3. data_files: allow existing files with ':' on non-Windows.
+    #[cfg(not(windows))]
+    {
+        let rel = metadata(&lib, id_fn).unwrap()["path"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let data_dir = lib.join(&rel).join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("note:1.txt"), b"colon ok").unwrap();
+        let bd = data_files::BookData::open(&lib, id_fn).unwrap();
+        let saved_colon = dir.path().join("saved_colon.txt");
+        bd.save("note:1.txt", &saved_colon, true).unwrap();
+        assert_eq!(fs::read(&saved_colon).unwrap(), b"colon ok");
+    }
+
+    // 4. Wireless sync: "" in _last_read_date_ / _format_mtime_ treated as cleared/undefined,
+    //    and last_modified compared at second precision.
+    custom::create(&lib, "read_dt", "Read Date", "datetime", false, json!({})).unwrap();
+    let id_ws = add(
+        &lib,
+        &src,
+        &import(
+            "WS Book",
+            &["Author"],
+            &[("#read_dt", "2025-02-01 12:00:00+00:00")],
+        ),
+    )
+    .unwrap();
+    {
+        let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+        db.create_scalar_function(
+            "title_sort",
+            -1,
+            rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| ctx.get::<String>(0),
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE books SET last_modified='2025-02-01 12:00:00.654321+00:00' WHERE id=?1",
+            [id_ws],
+        )
+        .unwrap();
+    }
+    let ws_uuid = metadata(&lib, id_ws).unwrap()["uuid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dec = wireless_sync::synchronize_inventory(
+        &lib,
+        None,
+        &json!({ "isReadDateSyncCol": "#read_dt", "willAskForUpdateBooks": true }),
+        &[json!({
+            "uuid": ws_uuid,
+            "lpath": "WS Book.txt",
+            "_format_mtime_": "",
+            "_last_read_date_": "",
+            "_sync_type_": 2,
+            "last_modified": "2025-02-01T12:00:00+00:00",
+            "user_metadata": {}
+        })],
+        Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(dec[0].format.as_deref(), Some("WS Book.txt"));
+    assert!(dec[0].metadata_due);
+
+    let dec_same_sec = wireless_sync::synchronize_inventory(
+        &lib,
+        None,
+        &json!({}),
+        &[json!({
+            "uuid": ws_uuid,
+            "last_modified": "2025-02-01T12:00:00+00:00",
+        })],
+        Utc::now(),
+    )
+    .unwrap();
+    assert!(!dec_same_sec[0].metadata_due);
+
+    // 5. Catalog: BibTeX raw file=, BibTeX custom columns, EPUB custom comments HTML stripping,
+    //    CSV authors without && doubling.
+    custom::create(&lib, "notes_html", "Notes", "comments", false, json!({})).unwrap();
+    custom::create(&lib, "stars2", "Stars", "rating", false, json!({})).unwrap();
+    let id_cat = add(
+        &lib,
+        &src,
+        &import(
+            "Catalog Book",
+            &["Simon & Schuster", "Jane Doe"],
+            &[
+                ("#notes_html", "<p><b>Clean</b> note</p>"),
+                ("#stars2", "8"),
+            ],
+        ),
+    )
+    .unwrap();
+    let csv_out = dir.path().join("cat.csv");
+    catalog::generate(&lib, &[id_cat], &csv_out, "Cat", "authors", "id").unwrap();
+    let csv_str = fs::read_to_string(&csv_out).unwrap();
+    assert!(
+        csv_str.contains("\"Simon & Schuster & Jane Doe\""),
+        "{csv_str}"
+    );
+    assert!(!csv_str.contains("&&"), "{csv_str}");
+
+    let bib_out = dir.path().join("cat.bib");
+    catalog::generate(
+        &lib,
+        &[id_cat],
+        &bib_out,
+        "Cat",
+        "title,formats,#stars2,#notes_html",
+        "id",
+    )
+    .unwrap();
+    let bib_str = fs::read_to_string(&bib_out).unwrap();
+    assert!(bib_str.contains("custom_stars2 = \"4\""), "{bib_str}");
+    assert!(
+        bib_str.contains("custom_notes_html = \"Clean note\""),
+        "{bib_str}"
+    );
+    assert!(
+        !bib_str.contains(r"\_"),
+        "file= path must be raw: {bib_str}"
+    );
+
+    let epub_out = dir.path().join("cat.epub");
+    catalog::generate(&lib, &[id_cat], &epub_out, "Cat", "title,#notes_html", "id").unwrap();
+    let archive = bindery_formats::ebook_rs::EpubArchive::open(&epub_out).unwrap();
+    let chap = archive
+        .list_files()
+        .into_iter()
+        .find(|n| n.ends_with(".xhtml") && !n.ends_with("nav.xhtml"))
+        .unwrap();
+    let xhtml = archive.read_string(&chap).unwrap();
+    assert!(
+        xhtml.contains("Clean") && !xhtml.contains("&lt;p&gt;"),
+        "{xhtml}"
+    );
+
+    // 6. Annotations: bookmark notes indexed, no style on bookmark update_note, numeric pos,
+    //    case-insensitive bookmark batch, tombstone propagation by timestamp.
+    let bm = annotations::add(
+        &lib,
+        &annotations::NewAnnotation {
+            book_id: id_cat,
+            format: "EPUB".into(),
+            annot_type: "bookmark".into(),
+            title: "Ch 1".into(),
+            notes: "Bookmark secret".into(),
+            location: "0.42".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        annotations::search(&lib, "Bookmark secret", false, Some(id_cat))
+            .unwrap()
+            .len(),
+        1
+    );
+    annotations::update_note(&lib, bm.id, "Updated bm note", Some("green")).unwrap();
+    let bm_after = annotations::list(&lib, Some(id_cat), Some("EPUB"), Some("bookmark"))
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(bm_after.raw_data.get("style").is_none());
+    // Numeric pos in raw annot_data is exposed via row_to_annotation.
+    {
+        let db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
+        db.execute(
+            "UPDATE annotations SET annot_data = json_set(annot_data, '$.pos', 0.75) WHERE id = ?1",
+            [bm.id],
+        )
+        .unwrap();
+    }
+    let bm_num = annotations::list(&lib, Some(id_cat), Some("EPUB"), Some("bookmark"))
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(bm_num.location, "0.75");
+    // Case-insensitive "BOOKMARK" in import_extracted_batch.
+    assert_eq!(
+        annotations::import_extracted_batch(
+            &lib,
+            vec![annotations::NewAnnotation {
+                book_id: id_cat,
+                format: "EPUB".into(),
+                annot_type: "BOOKMARK".into(),
+                title: "Upper BM".into(),
+                ..Default::default()
+            }],
+        )
+        .unwrap(),
+        1
+    );
+    // Tombstone propagation by timestamp in import_calibre_json_scoped.
+    let hl = annotations::add(
+        &lib,
+        &annotations::NewAnnotation {
+            book_id: id_cat,
+            format: "EPUB".into(),
+            annot_type: "highlight".into(),
+            highlighted_text: "Alive quote".into(),
+            annot_id: Some("tomb-uuid-1".into()),
+            timestamp: Some(1_700_000_100.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Older tombstone does NOT delete newer highlight.
+    let old_tomb = json!({
+        "annotations": [{
+            "type": "highlight",
+            "uuid": hl.annot_id,
+            "removed": true,
+            "timestamp": "2020-01-01T00:00:00+00:00"
+        }]
+    });
+    annotations::import_calibre_json_scoped(&lib, Some(id_cat), "EPUB", &old_tomb.to_string())
+        .unwrap();
+    assert_eq!(
+        annotations::list(&lib, Some(id_cat), Some("EPUB"), Some("highlight"))
+            .unwrap()
+            .len(),
+        1
+    );
+    // Newer tombstone DOES delete the highlight.
+    let new_tomb = json!({
+        "annotations": [{
+            "type": "highlight",
+            "uuid": hl.annot_id,
+            "removed": true,
+            "timestamp": "2030-01-01T00:00:00+00:00"
+        }]
+    });
+    annotations::import_calibre_json_scoped(&lib, Some(id_cat), "EPUB", &new_tomb.to_string())
+        .unwrap();
+    assert!(
+        annotations::list(&lib, Some(id_cat), Some("EPUB"), Some("highlight"))
+            .unwrap()
+            .is_empty()
+    );
+
+    // 7. Plugboard: #custom_series_index -> #extra#, non-text custom JSON types, 2-decimal series_index.
+    let pb_book = json!({
+        "title": "Dune",
+        "series": "Saga",
+        "series_index": 1.256,
+        "user_metadata": {
+            "#cser": { "datatype": "series", "#value#": "Custom", "#extra#": 1.0 },
+            "#cint": { "datatype": "int", "#value#": null },
+            "#cbool": { "datatype": "bool", "#value#": null },
+            "#crate": { "datatype": "rating", "#value#": null }
+        }
+    });
+    let boards = json!({
+        "epub": {
+            "any device": [
+                ["{series_index}", "title"],
+                ["3.5", "#cser_index"],
+                ["42", "#cint"],
+                ["Yes", "#cbool"],
+                ["4.5", "#crate"]
+            ]
+        }
+    });
+    let pb_out =
+        plugboard::apply_with_stored(&pb_book, &boards, "epub", "any device", None).unwrap();
+    assert_eq!(pb_out["title"], "1.26");
+    assert_eq!(pb_out["user_metadata"]["#cser"]["#extra#"], json!(3.5));
+    assert_eq!(pb_out["user_metadata"]["#cint"]["#value#"], json!(42));
+    assert_eq!(pb_out["user_metadata"]["#cbool"]["#value#"], json!(true));
+    assert_eq!(pb_out["user_metadata"]["#crate"]["#value#"], json!(9));
+
+    // 8. check.rs: reject +1/-5 folder IDs and don't triple-report escaping books.path.
+    let (_chk_dir, chk_lib) = new_library();
+    let chk_id = add(&chk_lib, &src, &import("Escape", &["Author"], &[])).unwrap();
+    fs::create_dir_all(chk_lib.join("Author/Signed (+1)")).unwrap();
+    fs::create_dir_all(chk_lib.join("Author/Negative (-5)")).unwrap();
+    {
+        let db = rusqlite::Connection::open(chk_lib.join("metadata.db")).unwrap();
+        db.create_scalar_function(
+            "title_sort",
+            -1,
+            rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| ctx.get::<String>(0),
+        )
+        .unwrap();
+        db.execute("UPDATE books SET path='../escape' WHERE id=?1", [chk_id])
+            .unwrap();
+    }
+    let chk_rep = check::library(&chk_lib).unwrap();
+    assert_eq!(chk_rep.get("invalid_titles").map(Vec::len), Some(2));
+    assert_eq!(chk_rep.get("malformed_paths").map(Vec::len), Some(1));
+    assert!(!chk_rep.contains_key("failed_folders"), "{chk_rep:?}");
+    assert!(!chk_rep.contains_key("extra_authors"), "{chk_rep:?}");
+
+    // 9. GPM templates: string literals no unescape, $$rating / raw_field('rating'), unary -0 / +"" / -"".
+    let rated_meta = json!({ "rating": 4.0 });
+    let unrated_meta = json!({ "rating": 0.0 });
+    let lookup_r = |_: &str| Ok(String::new());
+    let ctx_rated = template::Context {
+        metadata: &rated_meta,
+        stored: None,
+        field: &lookup_r,
+    };
+    let ctx_unrated = template::Context {
+        metadata: &unrated_meta,
+        stored: None,
+        field: &lookup_r,
+    };
+    assert_eq!(ctx_rated.render("program: $$rating").unwrap(), "8");
+    assert_eq!(
+        ctx_rated.render("program: raw_field('rating')").unwrap(),
+        "8"
+    );
+    assert_eq!(ctx_unrated.render("program: $$rating").unwrap(), "None");
+    assert_eq!(
+        ctx_unrated
+            .render("program: raw_field('rating', 'UNRATED')")
+            .unwrap(),
+        "UNRATED"
+    );
+    assert_eq!(
+        ctx_rated.render(r#"program: 'a\nb\tc\\d'"#).unwrap(),
+        r"a\nb\tc\\d"
+    );
+    assert_eq!(ctx_rated.render("program: -0").unwrap(), "0");
+    assert!(ctx_rated.render("program: +''").is_err());
+    assert!(ctx_rated.render("program: -''").is_err());
+}
+
+#[test]
+fn audit_fixes_filename_import_underscores_and_published_group() {
+    if run_with_isolated_config(
+        "audit_fixes_filename_import_underscores_and_published_group",
+        "BINDERY_FILENAME_PUB_CHILD",
+    ) {
+        return;
+    }
+    let cfg = bindery_catalogue::preferences::config_dir().unwrap();
+    fs::create_dir_all(&cfg).unwrap();
+    fs::write(
+        cfg.join("global.py.json"),
+        serde_json::to_vec(&json!({
+            "read_file_metadata": false,
+            "filename_pattern": r"(?P<title>.+) - (?P<author>[^_]+) \((?P<published>\d{4})\)"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (dir, lib) = new_library();
+    let src = dir.path().join("My_Great_Book - Jane_Doe (2021).txt");
+    fs::write(&src, "content").unwrap();
+    let (id, _) = bindery_catalogue::import_file(&lib, &src).unwrap();
+    let m = metadata(&lib, id).unwrap();
+    assert_eq!(m["title"], "My Great Book");
+    assert_eq!(m["authors"], json!(["Jane Doe"]));
+    assert!(
+        m["pubdate"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("2021-"),
+        "{:?}",
+        m["pubdate"]
+    );
 }

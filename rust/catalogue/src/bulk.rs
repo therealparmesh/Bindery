@@ -71,17 +71,6 @@ pub enum MergeMode {
     OnlyFormatsDeleteOthers,
 }
 
-#[derive(Debug, Clone)]
-pub struct SearchReplace {
-    pub field: String,
-    pub destination: Option<String>,
-    pub mode: ReplaceMode,
-    pub search: String,
-    pub replace: String,
-    pub regex: bool,
-    pub case_sensitive: bool,
-}
-
 /// Full Calibre 9.21 Search & Replace step specification supporting chained execution,
 /// `{template}` sources, case-change functions, identifier sub-keys, and split results.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -98,27 +87,6 @@ pub struct SearchReplaceStep {
     pub src_ident: Option<String>,
     pub dst_ident: Option<String>,
     pub split_result: bool,
-}
-
-impl From<SearchReplace> for SearchReplaceStep {
-    fn from(sr: SearchReplace) -> Self {
-        Self {
-            field: sr.field,
-            destination: sr.destination,
-            mode: sr.mode,
-            search: sr.search,
-            replace: sr.replace,
-            regex: sr.regex,
-            case_sensitive: sr.case_sensitive,
-            ..Self::default()
-        }
-    }
-}
-
-impl From<&SearchReplace> for SearchReplaceStep {
-    fn from(sr: &SearchReplace) -> Self {
-        Self::from(sr.clone())
-    }
 }
 
 /// Named preset persisted in Calibre's `search_replace_queries.json`.
@@ -161,7 +129,6 @@ pub struct BulkEdit {
     pub transform_authors: Vec<TransformRule>,
     pub transform_publisher: Vec<TransformRule>,
     pub transform_series: Vec<TransformRule>,
-    pub search_replace: Option<SearchReplace>,
     pub search_replace_steps: Vec<SearchReplaceStep>,
 }
 
@@ -228,12 +195,26 @@ fn has_preserved_case(part: &str, input_is_all_caps: bool) -> bool {
         .any(char::is_uppercase)
 }
 
+fn has_inline_period(part: &str) -> bool {
+    let chars: Vec<char> = part.chars().collect();
+    chars
+        .windows(3)
+        .any(|w| w[0].is_alphabetic() && w[1] == '.' && w[2].is_alphabetic())
+}
+
 fn titlecase_segment(part: &str, force_cap: bool, input_is_all_caps: bool) -> String {
     if part.is_empty() {
         return String::new();
     }
     if has_preserved_case(part, input_is_all_caps) {
         return part.to_owned();
+    }
+    if has_inline_period(part) {
+        return if input_is_all_caps {
+            part.to_lowercase()
+        } else {
+            part.to_owned()
+        };
     }
     let has_leading_open = part.chars().next().is_some_and(|c| {
         matches!(
@@ -271,17 +252,11 @@ fn calibre_titlecase(input: &str) -> String {
             let next_major = trimmed_end
                 .chars()
                 .next_back()
-                .is_some_and(|c| matches!(c, ':' | ';' | '?' | '!' | '-' | '—' | '–' | '/'));
+                .is_some_and(|c| matches!(c, ':' | '.' | ';' | '?' | '!'));
             let result = if raw_word.contains('-') && raw_word.len() > 1 {
-                let parts: Vec<&str> = raw_word.split('-').collect();
-                let last_part = parts.len().saturating_sub(1);
-                parts
-                    .into_iter()
-                    .enumerate()
-                    .map(|(j, p)| {
-                        let force_part = j == 0 || j == last_part || force_word;
-                        titlecase_segment(p, force_part, input_is_all_caps)
-                    })
+                raw_word
+                    .split('-')
+                    .map(|p| titlecase_segment(p, true, input_is_all_caps))
                     .collect::<Vec<_>>()
                     .join("-")
             } else {
@@ -369,7 +344,7 @@ pub fn apply_transform_rules(
             TransformMatch::Matches | TransformMatch::NotMatches
         ) {
             Some(
-                RegexBuilder::new(&rule.query)
+                RegexBuilder::new(&format!("^(?:{})$", rule.query))
                     .case_insensitive(true)
                     .build()
                     .map_err(|e| format!("Invalid transform rule regex '{}': {e}", rule.query))?,
@@ -405,7 +380,7 @@ pub fn apply_transform_rules(
         compiled.push(CompiledRule { rule, regex, terms });
     }
 
-    let matches_rule = |val: &str, cr: &CompiledRule<'_>| -> bool {
+    fn matches_rule(val: &str, cr: &CompiledRule<'_>) -> bool {
         let low = val.trim().to_lowercase();
         match cr.rule.match_type {
             TransformMatch::OneOf => cr.terms.iter().any(|t| t == &low),
@@ -421,89 +396,134 @@ pub fn apply_transform_rules(
                 needle.is_empty() || !low.contains(&needle)
             }
         }
-    };
+    }
 
-    let mut current: Vec<(String, bool)> = items
-        .iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(|s| (s, false))
-        .collect();
+    const MAX_TRANSFORM_DEPTH: usize = 32;
 
-    for cr in &compiled {
-        let mut next = Vec::with_capacity(current.len());
-        for (val, kept) in current {
-            if kept || !matches_rule(&val, cr) {
-                next.push((val, kept));
+    fn apply_rules_to_item(
+        initial: String,
+        compiled: &[CompiledRule<'_>],
+        target: TransformTarget,
+        used_rules: &mut [bool],
+        depth: usize,
+        out: &mut Vec<String>,
+    ) {
+        let mut val = initial;
+        if depth >= MAX_TRANSFORM_DEPTH {
+            out.push(val);
+            return;
+        }
+        for (idx, cr) in compiled.iter().enumerate() {
+            if used_rules[idx] || !matches_rule(&val, cr) {
                 continue;
             }
             match cr.rule.action {
-                TransformAction::Remove => {}
-                TransformAction::Keep => next.push((val, true)),
-                TransformAction::Lower => next.push((val.to_lowercase(), false)),
-                TransformAction::Upper => next.push((val.to_uppercase(), false)),
+                TransformAction::Remove => return,
+                TransformAction::Keep => {
+                    out.push(val);
+                    return;
+                }
+                TransformAction::Lower => val = val.to_lowercase(),
+                TransformAction::Upper => val = val.to_uppercase(),
                 TransformAction::Capitalize => {
-                    let v = if target == TransformTarget::Authors {
+                    val = if target == TransformTarget::Authors {
                         capitalize_author_name(&val)
                     } else {
                         format_title_case(&val, TitleCase::Sentence)
                     };
-                    next.push((v, false));
                 }
                 TransformAction::TitleCase => {
-                    next.push((format_title_case(&val, TitleCase::Title), false));
+                    val = format_title_case(&val, TitleCase::Title);
                 }
                 TransformAction::Split => {
                     if cr.rule.replace.is_empty() {
-                        next.push((val, false));
-                    } else {
-                        for part in val.split(&cr.rule.replace) {
-                            let trimmed = part.trim();
-                            if !trimmed.is_empty() {
-                                next.push((trimmed.to_owned(), false));
-                            }
+                        continue;
+                    }
+                    used_rules[idx] = true;
+                    for part in val.split(&cr.rule.replace) {
+                        let trimmed = part.trim();
+                        if !trimmed.is_empty() {
+                            let mut child_used = used_rules.to_vec();
+                            apply_rules_to_item(
+                                trimmed.to_owned(),
+                                compiled,
+                                target,
+                                &mut child_used,
+                                depth + 1,
+                                out,
+                            );
                         }
                     }
+                    return;
                 }
                 TransformAction::Replace => {
-                    let replaced = if let Some(ref re) = cr.regex {
+                    let replaced = if cr.rule.match_type == TransformMatch::Matches
+                        && let Some(ref re) = cr.regex
+                    {
                         let repl = translate_sr_replacement(&cr.rule.replace);
                         re.replace_all(&val, repl.as_str()).into_owned()
                     } else {
                         cr.rule.replace.clone()
                     };
-                    match target {
-                        TransformTarget::Authors => {
-                            for part in bindery_formats::split_authors(&replaced) {
-                                if !part.is_empty() {
-                                    next.push((part, false));
-                                }
-                            }
-                        }
-                        TransformTarget::Tags => {
-                            for part in replaced.split(',') {
-                                let trimmed = part.trim();
-                                if !trimmed.is_empty() {
-                                    next.push((trimmed.to_owned(), false));
-                                }
-                            }
-                        }
+                    let parts: Vec<String> = match target {
+                        TransformTarget::Authors => bindery_formats::split_authors(&replaced)
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect(),
+                        TransformTarget::Tags => replaced
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect(),
                         TransformTarget::Single => {
                             let trimmed = replaced.trim();
-                            if !trimmed.is_empty() {
-                                next.push((trimmed.to_owned(), false));
+                            if trimmed.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![trimmed.to_owned()]
                             }
                         }
+                    };
+                    used_rules[idx] = true;
+                    for part in parts {
+                        let mut child_used = used_rules.to_vec();
+                        apply_rules_to_item(
+                            part,
+                            compiled,
+                            target,
+                            &mut child_used,
+                            depth + 1,
+                            out,
+                        );
                     }
+                    return;
                 }
             }
         }
-        current = next;
+        out.push(val);
+    }
+
+    let mut raw_out = Vec::with_capacity(items.len());
+    for item in items {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut used = vec![false; compiled.len()];
+        apply_rules_to_item(
+            trimmed.to_owned(),
+            &compiled,
+            target,
+            &mut used,
+            0,
+            &mut raw_out,
+        );
     }
 
     let mut seen = BTreeSet::new();
-    let mut out = Vec::with_capacity(current.len());
-    for (val, _) in current {
+    let mut out = Vec::with_capacity(raw_out.len());
+    for val in raw_out {
         let trimmed = val.trim();
         if !trimmed.is_empty() && seen.insert(trimmed.to_lowercase()) {
             out.push(trimmed.to_owned());
@@ -515,20 +535,10 @@ pub fn apply_transform_rules(
 const TEMPLATE_SEARCH_FIELD: &str = "{template}";
 
 fn collect_sr_steps(spec: &BulkEdit) -> Vec<SearchReplaceStep> {
-    let mut steps = Vec::with_capacity(
-        usize::from(spec.search_replace.is_some()) + spec.search_replace_steps.len(),
-    );
-    if let Some(sr) = &spec.search_replace {
-        steps.push(SearchReplaceStep::from(sr));
-    }
-    steps.extend(spec.search_replace_steps.iter().cloned());
-    steps
+    spec.search_replace_steps.clone()
 }
 
-fn compile_sr_step(step: &SearchReplaceStep) -> Result<Regex> {
-    if step.search.is_empty() {
-        return Err("Enter a search pattern.".into());
-    }
+fn compile_sr_step(step: &SearchReplaceStep) -> Result<Option<Regex>> {
     if step.field == TEMPLATE_SEARCH_FIELD {
         let tmpl = step
             .template
@@ -542,15 +552,42 @@ fn compile_sr_step(step: &SearchReplaceStep) -> Result<Regex> {
             return Err("Choose a destination field when searching {template}.".into());
         }
     }
+    let dest = sr_step_target_field(step);
+    if dest == "identifiers" {
+        let dst_ident = step
+            .dst_ident
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if dst_ident == Some("*") {
+            return Err("Destination identifier type cannot be '*'.".into());
+        }
+        let src_ident_set = step.field == "identifiers"
+            && step
+                .src_ident
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+        if src_ident_set && dst_ident.is_none() {
+            return Err("Enter a destination identifier type.".into());
+        }
+    }
+    if step.search.is_empty() {
+        if !step.regex && step.replace_func.is_some() {
+            return Ok(None);
+        }
+        return Err("Enter a search pattern.".into());
+    }
     let pattern = if step.regex {
         step.search.clone()
     } else {
         regex::escape(&step.search)
     };
-    RegexBuilder::new(&pattern)
+    let re = RegexBuilder::new(&pattern)
         .case_insensitive(!step.case_sensitive)
         .build()
-        .map_err(|e| format!("Invalid search pattern: {e}").into())
+        .map_err(|e| format!("Invalid search pattern: {e}"))?;
+    Ok(Some(re))
 }
 
 fn read_field_text(meta: &serde_json::Value, field: &str) -> String {
@@ -661,13 +698,17 @@ fn sr_step_target_field(step: &SearchReplaceStep) -> &str {
 }
 
 /// Translate Python-style `\1` / `\g<name>` backreferences to Rust regex `$`
-/// syntax while leaving existing Rust `$1`/`${name}` substitutions intact.
+/// syntax while escaping literal `$` (`$` -> `$$`) so dollar amounts like `$5`
+/// or `$USD` are preserved literally.
 fn translate_sr_replacement(replacement: &str) -> String {
     let chars: Vec<char> = replacement.chars().collect();
     let mut out = String::with_capacity(replacement.len());
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '\\' && i + 1 < chars.len() {
+        if chars[i] == '$' {
+            out.push_str("$$");
+            i += 1;
+        } else if chars[i] == '\\' && i + 1 < chars.len() {
             match chars[i + 1] {
                 '\\' => {
                     out.push('\\');
@@ -725,8 +766,11 @@ fn translate_sr_replacement(replacement: &str) -> String {
     out
 }
 
-fn apply_sr_step_value(re: &Regex, current: &str, step: &SearchReplaceStep) -> String {
+fn apply_sr_step_value(re: Option<&Regex>, current: &str, step: &SearchReplaceStep) -> String {
     if step.regex {
+        let Some(re) = re else {
+            return current.to_owned();
+        };
         let rep = translate_sr_replacement(&step.replace);
         if let Some(func) = step.replace_func {
             re.replace_all(current, |caps: &Captures<'_>| {
@@ -739,9 +783,12 @@ fn apply_sr_step_value(re: &Regex, current: &str, step: &SearchReplaceStep) -> S
             re.replace_all(current, rep.as_str()).into_owned()
         }
     } else {
-        let replaced = re
-            .replace_all(current, regex::NoExpand(step.replace.as_str()))
-            .into_owned();
+        let replaced = if let Some(re) = re {
+            re.replace_all(current, regex::NoExpand(step.replace.as_str()))
+                .into_owned()
+        } else {
+            current.to_owned()
+        };
         if let Some(func) = step.replace_func {
             format_title_case(&replaced, func)
         } else {
@@ -824,7 +871,9 @@ fn metadata_with_pending_fields(meta: &Value, fields: &BTreeMap<String, String>)
                 }
             }
             "rating" => {
-                if let Ok(n) = v.trim().parse::<f64>()
+                if v.trim().is_empty() {
+                    updated["rating"] = serde_json::json!(0.0);
+                } else if let Ok(n) = v.trim().parse::<f64>()
                     && n.is_finite()
                 {
                     updated["rating"] = serde_json::json!(n);
@@ -874,6 +923,17 @@ fn split_produced_items(
         return Vec::new();
     }
     if !split_result {
+        if !is_names_field(meta, dest)
+            && field_list_separator(meta, dest).is_some_and(|s| s.trim() == ",")
+        {
+            let stripped = trimmed.replace(',', "");
+            let stripped = stripped.trim();
+            return if stripped.is_empty() {
+                Vec::new()
+            } else {
+                vec![stripped.to_owned()]
+            };
+        }
         return vec![trimmed.to_owned()];
     }
     if is_names_field(meta, dest) {
@@ -957,7 +1017,7 @@ fn evaluate_sr_step(
     meta: &Value,
     fields: &BTreeMap<String, String>,
     step: &SearchReplaceStep,
-    re: &Regex,
+    re: Option<&Regex>,
     columns: &[crate::custom::Column],
     stored: Option<&crate::template::Stored>,
 ) -> Result<(String, String)> {
@@ -984,20 +1044,32 @@ fn evaluate_sr_step(
         })
         .flatten();
 
+    let update_dst_ident = |dk: &str, produced: &str| -> String {
+        let mut ident_map = parse_identifiers_map(meta, fields);
+        let key = dk.to_ascii_lowercase();
+        let existing_val = ident_map.get(&key).cloned().unwrap_or_default();
+        let next_val = combine_sr_target(&existing_val, produced, step.mode, None);
+        let trimmed = next_val.trim();
+        if trimmed.is_empty() {
+            ident_map.remove(&key);
+        } else {
+            ident_map.insert(key, trimmed.to_owned());
+        }
+        format_identifiers_map(&ident_map)
+    };
+
+    let finalize = |val: String| -> String {
+        if dest == "title" && val.trim().is_empty() {
+            "Unknown".into()
+        } else {
+            val
+        }
+    };
+
     // Helper to apply a single produced string to `dest`, honoring `dst_ident` and `split_result`.
     let apply_to_dest = |produced: &str| -> String {
         if let Some(dk) = dst_ident {
-            let mut ident_map = parse_identifiers_map(meta, fields);
-            let key = dk.to_ascii_lowercase();
-            let existing_val = ident_map.get(&key).cloned().unwrap_or_default();
-            let next_val = combine_sr_target(&existing_val, produced, step.mode, None);
-            let trimmed = next_val.trim();
-            if trimmed.is_empty() {
-                ident_map.remove(&key);
-            } else {
-                ident_map.insert(key, trimmed.to_owned());
-            }
-            return format_identifiers_map(&ident_map);
+            return update_dst_ident(dk, produced);
         }
         if dest_sep.is_some() && dest != "identifiers" {
             let items = split_produced_items(meta, dest, produced, step.split_result);
@@ -1015,13 +1087,16 @@ fn evaluate_sr_step(
         }
     };
 
+    let should_apply =
+        |s: &str| (!step.regex && step.replace_func.is_some()) || re.is_some_and(|r| r.is_match(s));
+
     if step.field == TEMPLATE_SEARCH_FIELD {
         let tmpl = step.template.as_deref().unwrap_or_default();
         let overlay = metadata_with_pending_fields(meta, fields);
         let src_val = crate::composite::render_book_template(&overlay, columns, stored, tmpl)?;
-        let after = if re.is_match(&src_val) {
+        let after = if should_apply(&src_val) {
             let produced = apply_sr_step_value(re, &src_val, step);
-            apply_to_dest(&produced)
+            finalize(apply_to_dest(&produced))
         } else {
             dest_before.clone()
         };
@@ -1034,9 +1109,9 @@ fn evaluate_sr_step(
             .get(&sk.to_ascii_lowercase())
             .cloned()
             .unwrap_or_default();
-        let after = if re.is_match(&src_val) {
+        let after = if should_apply(&src_val) {
             let produced = apply_sr_step_value(re, &src_val, step);
-            apply_to_dest(&produced)
+            finalize(apply_to_dest(&produced))
         } else {
             dest_before.clone()
         };
@@ -1048,7 +1123,7 @@ fn evaluate_sr_step(
         if dest == step.field && step.mode == ReplaceMode::Replace && dst_ident.is_none() {
             let mut next_items = Vec::with_capacity(src_items.len());
             for item in &src_items {
-                if re.is_match(item) {
+                if should_apply(item) {
                     any_matched = true;
                     let replaced = apply_sr_step_value(re, item, step);
                     next_items.extend(split_produced_items(
@@ -1062,7 +1137,7 @@ fn evaluate_sr_step(
                 }
             }
             let after = if any_matched {
-                join_field_items(meta, dest, &next_items)
+                finalize(join_field_items(meta, dest, &next_items))
             } else {
                 dest_before.clone()
             };
@@ -1070,7 +1145,7 @@ fn evaluate_sr_step(
         }
         let mut produced_items = Vec::new();
         for item in &src_items {
-            if re.is_match(item) {
+            if should_apply(item) {
                 any_matched = true;
                 let replaced = apply_sr_step_value(re, item, step);
                 produced_items.extend(split_produced_items(
@@ -1083,21 +1158,15 @@ fn evaluate_sr_step(
         }
         let after = if any_matched {
             if let Some(dk) = dst_ident {
-                let mut ident_map = parse_identifiers_map(meta, fields);
-                let key = dk.to_ascii_lowercase();
-                let existing_val = ident_map.get(&key).cloned().unwrap_or_default();
-                let produced = produced_items.join(", ");
-                let next_val = combine_sr_target(&existing_val, &produced, step.mode, None);
-                let trimmed = next_val.trim();
-                if trimmed.is_empty() {
-                    ident_map.remove(&key);
-                } else {
-                    ident_map.insert(key, trimmed.to_owned());
-                }
-                format_identifiers_map(&ident_map)
+                update_dst_ident(dk, &produced_items.join(", "))
             } else {
                 let produced = join_field_items(meta, dest, &produced_items);
-                combine_sr_target(&dest_before, &produced, step.mode, dest_sep)
+                finalize(combine_sr_target(
+                    &dest_before,
+                    &produced,
+                    step.mode,
+                    dest_sep,
+                ))
             }
         } else {
             dest_before.clone()
@@ -1109,9 +1178,9 @@ fn evaluate_sr_step(
         .get(&step.field)
         .cloned()
         .unwrap_or_else(|| read_field_text(meta, &step.field));
-    let after = if re.is_match(&src_val) {
+    let after = if should_apply(&src_val) {
         let produced = apply_sr_step_value(re, &src_val, step);
-        apply_to_dest(&produced)
+        finalize(apply_to_dest(&produced))
     } else {
         dest_before.clone()
     };
@@ -1546,7 +1615,7 @@ fn evaluate_sr_preview(
     if steps.is_empty() {
         return Err("Enter search text to preview search & replace.".into());
     }
-    let compiled: Vec<(SearchReplaceStep, Regex)> = steps
+    let compiled: Vec<(SearchReplaceStep, Option<Regex>)> = steps
         .into_iter()
         .map(|s| {
             let re = compile_sr_step(&s)?;
@@ -1577,8 +1646,14 @@ fn evaluate_sr_preview(
         let mut fields = pending_fields_before_sr(&meta, spec, &mut series_seq)?;
         for (sr_step, re) in &compiled {
             let dest = sr_step_target_field(sr_step);
-            let (dest_before, after) =
-                evaluate_sr_step(&meta, &fields, sr_step, re, &columns, Some(&stored))?;
+            let (dest_before, after) = evaluate_sr_step(
+                &meta,
+                &fields,
+                sr_step,
+                re.as_ref(),
+                &columns,
+                Some(&stored),
+            )?;
             if after != dest_before {
                 fields.insert(dest.to_owned(), after);
             }
@@ -1634,7 +1709,7 @@ fn trim_cover_bytes(raw: &[u8]) -> Result<Option<Vec<u8>>> {
 
 pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
     let steps = collect_sr_steps(spec);
-    let compiled_steps: Vec<(SearchReplaceStep, Regex)> = steps
+    let compiled_steps: Vec<(SearchReplaceStep, Option<Regex>)> = steps
         .into_iter()
         .map(|s| {
             let re = compile_sr_step(&s)?;
@@ -1696,7 +1771,14 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
         let mut sr_failed = false;
         for (sr_step, re) in &compiled_steps {
             let dest = sr_step_target_field(sr_step);
-            match evaluate_sr_step(&meta, &fields, sr_step, re, &columns, stored.as_ref()) {
+            match evaluate_sr_step(
+                &meta,
+                &fields,
+                sr_step,
+                re.as_ref(),
+                &columns,
+                stored.as_ref(),
+            ) {
                 Ok((dest_before, final_val)) => {
                     if final_val != dest_before {
                         fields.insert(dest.to_owned(), final_val);
@@ -2363,7 +2445,7 @@ fn copy_book(
             )?;
         }
         let maps = crate::links::read(&source, id, &src_columns)?;
-        crate::links::fill_missing(db, &dst_columns, &maps)?;
+        crate::links::fill_missing(db, &dst_columns, &maps, true)?;
         if dir.try_exists()? {
             copy_extras(&dir, next, &formats, true)?;
         }
@@ -3060,7 +3142,7 @@ mod tests {
             series_step: Some(0.5),
             auto_title_sort: true,
             auto_author_sort: true,
-            search_replace: Some(SearchReplace {
+            search_replace_steps: vec![SearchReplaceStep {
                 field: "title".into(),
                 destination: Some("tags".into()),
                 mode: ReplaceMode::Append,
@@ -3068,7 +3150,8 @@ mod tests {
                 replace: "VolumeTagged".into(),
                 regex: true,
                 case_sensitive: false,
-            }),
+                ..Default::default()
+            }],
             ..Default::default()
         };
         let rep = apply(&root, &[id1, id2], &spec).unwrap();
@@ -3216,7 +3299,7 @@ mod tests {
         .unwrap();
 
         // 1. Search & Replace on authors preserves "Simon & Schuster" instead of splitting it.
-        let sr_authors = SearchReplace {
+        let sr_authors = SearchReplaceStep {
             field: "authors".into(),
             destination: None,
             mode: ReplaceMode::Replace,
@@ -3224,12 +3307,13 @@ mod tests {
             replace: "Bob Jones".into(),
             regex: false,
             case_sensitive: true,
+            ..Default::default()
         };
         let preview = preview_search_replace_for_edit(
             &root,
             &[id],
             &BulkEdit {
-                search_replace: Some(sr_authors.clone()),
+                search_replace_steps: vec![sr_authors.clone()],
                 ..Default::default()
             },
             10,
@@ -3241,7 +3325,7 @@ mod tests {
             &root,
             &[id],
             &BulkEdit {
-                search_replace: Some(sr_authors),
+                search_replace_steps: vec![sr_authors],
                 ..Default::default()
             },
         )
@@ -3254,7 +3338,7 @@ mod tests {
         );
 
         // 2. Prepend/Append on multi-value custom column (#genre) inserts ", ".
-        let sr_genre_append = SearchReplace {
+        let sr_genre_append = SearchReplaceStep {
             field: "title".into(),
             destination: Some("#genre".into()),
             mode: ReplaceMode::Append,
@@ -3262,12 +3346,13 @@ mod tests {
             replace: "Classic".into(),
             regex: false,
             case_sensitive: true,
+            ..Default::default()
         };
         let preview = preview_search_replace_for_edit(
             &root,
             &[id],
             &BulkEdit {
-                search_replace: Some(sr_genre_append.clone()),
+                search_replace_steps: vec![sr_genre_append.clone()],
                 ..Default::default()
             },
             10,
@@ -3279,7 +3364,7 @@ mod tests {
             &root,
             &[id],
             &BulkEdit {
-                search_replace: Some(sr_genre_append),
+                search_replace_steps: vec![sr_genre_append],
                 ..Default::default()
             },
         )
@@ -3289,7 +3374,7 @@ mod tests {
             serde_json::json!(["Fantasy", "Classic"])
         );
 
-        let sr_genre_prepend = SearchReplace {
+        let sr_genre_prepend = SearchReplaceStep {
             field: "title".into(),
             destination: Some("#genre".into()),
             mode: ReplaceMode::Prepend,
@@ -3297,12 +3382,13 @@ mod tests {
             replace: "Award".into(),
             regex: false,
             case_sensitive: true,
+            ..Default::default()
         };
         let preview = preview_search_replace_for_edit(
             &root,
             &[id],
             &BulkEdit {
-                search_replace: Some(sr_genre_prepend.clone()),
+                search_replace_steps: vec![sr_genre_prepend.clone()],
                 ..Default::default()
             },
             10,
@@ -3313,7 +3399,7 @@ mod tests {
             &root,
             &[id],
             &BulkEdit {
-                search_replace: Some(sr_genre_prepend),
+                search_replace_steps: vec![sr_genre_prepend],
                 ..Default::default()
             },
         )
@@ -3324,7 +3410,7 @@ mod tests {
         );
 
         // 3. is_names custom column (#editors) joins with " & ", escapes "&", and appends with " & ".
-        let sr_editors = SearchReplace {
+        let sr_editors = SearchReplaceStep {
             field: "title".into(),
             destination: Some("#editors".into()),
             mode: ReplaceMode::Append,
@@ -3332,12 +3418,13 @@ mod tests {
             replace: "Grace Hopper".into(),
             regex: false,
             case_sensitive: true,
+            ..Default::default()
         };
         let preview = preview_search_replace_for_edit(
             &root,
             &[id],
             &BulkEdit {
-                search_replace: Some(sr_editors.clone()),
+                search_replace_steps: vec![sr_editors.clone()],
                 ..Default::default()
             },
             10,
@@ -3352,7 +3439,7 @@ mod tests {
             &root,
             &[id],
             &BulkEdit {
-                search_replace: Some(sr_editors),
+                search_replace_steps: vec![sr_editors],
                 ..Default::default()
             },
         )
@@ -3566,7 +3653,7 @@ mod tests {
         )
         .unwrap();
 
-        let sr_append = SearchReplace {
+        let sr_append = SearchReplaceStep {
             field: "title".into(),
             destination: Some("identifiers".into()),
             mode: ReplaceMode::Append,
@@ -3574,12 +3661,13 @@ mod tests {
             replace: "doi:10.1234/abc".into(),
             regex: false,
             case_sensitive: true,
+            ..Default::default()
         };
         let preview = preview_search_replace_for_edit(
             &root,
             &[id],
             &BulkEdit {
-                search_replace: Some(sr_append.clone()),
+                search_replace_steps: vec![sr_append.clone()],
                 ..Default::default()
             },
             10,
@@ -3591,7 +3679,7 @@ mod tests {
             &root,
             &[id],
             &BulkEdit {
-                search_replace: Some(sr_append),
+                search_replace_steps: vec![sr_append],
                 ..Default::default()
             },
         )
@@ -3604,7 +3692,7 @@ mod tests {
             })
         );
 
-        let sr_prepend = SearchReplace {
+        let sr_prepend = SearchReplaceStep {
             field: "title".into(),
             destination: Some("identifiers".into()),
             mode: ReplaceMode::Prepend,
@@ -3612,12 +3700,13 @@ mod tests {
             replace: "asin:B001234567".into(),
             regex: false,
             case_sensitive: true,
+            ..Default::default()
         };
         let preview = preview_search_replace_for_edit(
             &root,
             &[id],
             &BulkEdit {
-                search_replace: Some(sr_prepend.clone()),
+                search_replace_steps: vec![sr_prepend.clone()],
                 ..Default::default()
             },
             10,
@@ -3631,7 +3720,7 @@ mod tests {
             &root,
             &[id],
             &BulkEdit {
-                search_replace: Some(sr_prepend),
+                search_replace_steps: vec![sr_prepend],
                 ..Default::default()
             },
         )
@@ -3869,20 +3958,21 @@ mod tests {
         .unwrap();
 
         // Chained execution:
-        // Step 0 (`search_replace`): replace "beta" -> "gamma" in title ("alpha gamma").
-        // Step 1 (`search_replace_steps[0]`): `{template}` `{title}` -> Upper case into tags with split_result!
-        // Step 2 (`search_replace_steps[1]`): `src_ident="isbn"` -> `dst_ident="doi"` preserving `keep:ok`.
+        // Step 0: replace "beta" -> "gamma" in title ("alpha gamma").
+        // Step 1: `{template}` `{title}` -> Upper case into tags with split_result!
+        // Step 2: `src_ident="isbn"` -> `dst_ident="doi"` preserving `keep:ok`.
         let spec = BulkEdit {
-            search_replace: Some(SearchReplace {
-                field: "title".into(),
-                destination: None,
-                mode: ReplaceMode::Replace,
-                search: "beta".into(),
-                replace: "gamma".into(),
-                regex: false,
-                case_sensitive: false,
-            }),
             search_replace_steps: vec![
+                SearchReplaceStep {
+                    field: "title".into(),
+                    destination: None,
+                    mode: ReplaceMode::Replace,
+                    search: "beta".into(),
+                    replace: "gamma".into(),
+                    regex: false,
+                    case_sensitive: false,
+                    ..Default::default()
+                },
                 SearchReplaceStep {
                     field: "{template}".into(),
                     destination: Some("tags".into()),
@@ -3944,11 +4034,11 @@ mod tests {
         let presets = vec![
             SavedSearchReplace {
                 name: "TemplateToTags".into(),
-                step: spec.search_replace_steps[0].clone(),
+                step: spec.search_replace_steps[1].clone(),
             },
             SavedSearchReplace {
                 name: "IsbnToDoi".into(),
-                step: spec.search_replace_steps[1].clone(),
+                step: spec.search_replace_steps[2].clone(),
             },
         ];
         save_search_replace_queries(&presets).unwrap();
@@ -4474,25 +4564,30 @@ mod tests {
         assert_eq!(meta["tags"], serde_json::json!(["Tech", "Systems"]));
 
         // OneOf & NotOneOf on comma-containing publisher match verbatim in Single mode.
-        let single_out = apply_transform_rules(
+        let not_one_of_out = apply_transform_rules(
             &["Little, Brown".to_owned()],
-            &[
-                TransformRule {
-                    action: TransformAction::Replace,
-                    match_type: TransformMatch::NotOneOf,
-                    query: "Little, Brown".into(),
-                    replace: "WRONG".into(),
-                },
-                TransformRule {
-                    action: TransformAction::Replace,
-                    match_type: TransformMatch::OneOf,
-                    query: "Little, Brown".into(),
-                    replace: "Little, Brown and Company".into(),
-                },
-            ],
+            &[TransformRule {
+                action: TransformAction::Replace,
+                match_type: TransformMatch::NotOneOf,
+                query: "Little, Brown".into(),
+                replace: "WRONG".into(),
+            }],
             TransformTarget::Single,
         )
         .unwrap();
-        assert_eq!(single_out, vec!["Little, Brown and Company".to_owned()]);
+        assert_eq!(not_one_of_out, vec!["Little, Brown".to_owned()]);
+
+        let one_of_out = apply_transform_rules(
+            &["Little, Brown".to_owned()],
+            &[TransformRule {
+                action: TransformAction::Replace,
+                match_type: TransformMatch::OneOf,
+                query: "Little, Brown".into(),
+                replace: "Little, Brown and Company".into(),
+            }],
+            TransformTarget::Single,
+        )
+        .unwrap();
+        assert_eq!(one_of_out, vec!["Little, Brown and Company".to_owned()]);
     }
 }
