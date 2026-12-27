@@ -2334,6 +2334,7 @@ mod tests {
         .unwrap();
         let mut z = ZipArchive::new(File::open(&path).unwrap()).unwrap();
         let opf_after = xml(&mut z, "content.opf").unwrap();
+        drop(z);
         assert_eq!(
             opf_after.matches("urn:uuid:1111-2222").count(),
             1,
@@ -2386,6 +2387,7 @@ mod tests {
         .unwrap();
         let mut z2 = ZipArchive::new(File::open(&pkg_isbn).unwrap()).unwrap();
         let opf2 = xml(&mut z2, "content.opf").unwrap();
+        drop(z2);
         let new_pos = opf2
             .find("urn:isbn:9780306406157")
             .expect("new isbn identifier must be inserted alongside package id");
