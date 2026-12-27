@@ -17,6 +17,37 @@ pub(crate) fn load(path: &Path) -> Result<DynamicImage> {
         .map_err(|e| format!("Could not read the cover image: {e}"))
 }
 
+/// Load a cover image into `cache` at preview resolution, transcoding TIFF files
+/// (which `rune-image` cannot decode natively) via the `image` crate.
+pub(crate) fn preview_image(
+    cache: &rune::ImageCache,
+    path: &Path,
+    max_logical_dim: f32,
+    scale: f32,
+) -> rune::Image {
+    let is_tiff = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"))
+        || ImageReader::open(path)
+            .and_then(ImageReader::with_guessed_format)
+            .ok()
+            .and_then(|r| r.format())
+            == Some(ImageFormat::Tiff);
+    if is_tiff && let Ok(img) = load(path) {
+        let max_px = (max_logical_dim * scale).ceil().max(1.0) as u32;
+        let scaled = if img.width() > max_px || img.height() > max_px {
+            img.resize(max_px, max_px, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
+        let mut png = std::io::Cursor::new(Vec::new());
+        if scaled.write_to(&mut png, ImageFormat::Png).is_ok() {
+            return cache.load_scaled(png.into_inner(), max_logical_dim, scale);
+        }
+    }
+    cache.file_scaled(path, max_logical_dim, scale)
+}
+
 pub(crate) fn dimensions(path: &Path) -> Result<(u32, u32)> {
     use image::metadata::Orientation::{Rotate90, Rotate90FlipH, Rotate270, Rotate270FlipH};
     let mut decoder = decoder(path)?;

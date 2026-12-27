@@ -227,6 +227,15 @@ impl State {
             Ok(Update::RepairModelDownloaded(path, result, model_status))
         });
     }
+    fn clear_stale_repair_info(&mut self, prefixes: &[&str]) {
+        if self.message_level == crate::theme::StatusLevel::Info
+            && prefixes
+                .iter()
+                .any(|prefix| self.message.starts_with(prefix))
+        {
+            self.clear_message();
+        }
+    }
     pub(crate) fn on_repair_model_downloaded(
         &mut self,
         path: PathBuf,
@@ -248,12 +257,10 @@ impl State {
             return;
         }
         if !self.tools_visible || self.tools.tab != Tab::Repair {
-            if self.message_level == crate::theme::StatusLevel::Info
-                && (self.message == "Downloading local decision model…"
-                    || self.message == "Canceling model download…")
-            {
-                self.clear_message();
-            }
+            self.clear_stale_repair_info(&[
+                "Downloading local decision model…",
+                "Canceling model download…",
+            ]);
             return;
         }
         let cancelled = token.is_none_or(|t| t.load(Ordering::Relaxed));
@@ -312,11 +319,7 @@ impl State {
             return;
         }
         if !self.tools_visible || self.tools.tab != Tab::Repair {
-            if self.message_level == crate::theme::StatusLevel::Info
-                && self.message == "Removing local decision model…"
-            {
-                self.clear_message();
-            }
+            self.clear_stale_repair_info(&["Removing local decision model…"]);
             return;
         }
         match result {
@@ -394,12 +397,7 @@ impl State {
             return;
         }
         if !self.tools_visible || self.tools.tab != Tab::Repair {
-            if self.message_level == crate::theme::StatusLevel::Info
-                && (self.message == "Downloading local decision model…"
-                    || self.message == "Canceling model download…")
-            {
-                self.clear_message();
-            }
+            self.clear_stale_repair_info(&["Looking up ebook editions for ", "Canceling lookup…"]);
             return;
         }
         let cancelled = token.is_none_or(|t| t.load(Ordering::Relaxed));
@@ -2109,11 +2107,36 @@ mod tests {
         // Off-tab completion clears stale "Downloading local decision model…" banner.
         state.set_info("Downloading local decision model…");
         state.tools.tab = Tab::Library;
-        state.on_repair_model_downloaded(root_id, Ok(()), ModelStatus::NotInstalled);
+        state.on_repair_model_downloaded(root_id.clone(), Ok(()), ModelStatus::NotInstalled);
         assert!(
             state.message.is_empty(),
             "stale download banner should clear off-tab, got: {}",
             state.message
         );
+
+        // Off-tab repair lookup completion clears stale lookup/cancel banners
+        // without clobbering unrelated info messages.
+        state.set_info("Looking up ebook editions for 2 books…");
+        state.tools.tab = Tab::Library;
+        state.received_repair(root_id.clone(), Ok(Vec::new()));
+        assert!(
+            state.message.is_empty(),
+            "stale lookup banner should clear off-tab, got: {}",
+            state.message
+        );
+
+        state.set_info("Canceling lookup…");
+        state.tools_visible = false;
+        state.tools.tab = Tab::Repair;
+        state.received_repair(root_id.clone(), Ok(Vec::new()));
+        assert!(
+            state.message.is_empty(),
+            "stale cancel-lookup banner should clear off-tab, got: {}",
+            state.message
+        );
+
+        state.set_info("Unrelated library status.");
+        state.received_repair(root_id, Ok(Vec::new()));
+        assert_eq!(state.message, "Unrelated library status.");
     }
 }

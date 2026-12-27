@@ -315,7 +315,6 @@ impl Devices {
     pub(crate) fn wireless_generation(&self) -> u64 {
         self.generation
     }
-    #[cfg(test)]
     pub(crate) fn has_conversion(&self) -> bool {
         self.conversion.is_some()
     }
@@ -1153,7 +1152,7 @@ impl State {
                     m.storage,
                     library.as_deref(),
                 ),
-                None => folder::folder_books(&dir),
+                None => folder::folder_books_for_library(&dir, library.as_deref()),
             }
             .map_err(|e| e.to_string())?;
             if let Some(m) = &mut model

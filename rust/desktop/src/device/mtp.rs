@@ -377,7 +377,7 @@ impl State {
                 .transpose()
                 .map_err(|e| e.to_string())?;
             let catalogue_warning = device
-                .connect_catalogue(uuid.as_deref())
+                .connect_catalogue_for_library(uuid.as_deref(), library.as_deref())
                 .err()
                 .map(|e| format!("Reader catalogue: {e}"));
             let volumes = device.volumes().map_err(|e| e.to_string())?;
@@ -397,6 +397,48 @@ impl State {
                 None,
             )))
         })
+    }
+    fn update_mtp_metadata(&mut self) {
+        let (Some(browser), Some(root), Some(library)) = (
+            self.devices.mtp.live.clone(),
+            self.root(),
+            self.library.as_ref(),
+        ) else {
+            return;
+        };
+        let target_volume = browser
+            .volume
+            .as_ref()
+            .filter(|v| v.writable)
+            .or_else(|| browser.volumes.iter().find(|v| v.writable))
+            .cloned();
+        let Some(target_volume) = target_volume else {
+            self.set_error("No writable storage volume is available on this reader.");
+            return;
+        };
+        let volume_id = target_volume.id;
+        let book_ids: Vec<i64> = library.books.iter().map(|b| b.id).collect();
+        self.run("Syncing metadata to reader…", move || {
+            let updated = browser
+                .device
+                .update_metadata(volume_id, &root, &book_ids)
+                .map_err(|e| e.to_string())?;
+            let notice = if updated > 0 {
+                (
+                    format!(
+                        "Synced metadata for {} on reader.",
+                        crate::theme::plural(updated, "book", "books")
+                    ),
+                    StatusLevel::Success,
+                )
+            } else {
+                (
+                    "Reader metadata is already up to date.".into(),
+                    StatusLevel::Info,
+                )
+            };
+            browser.reload_with_status(Some(notice))
+        });
     }
     fn download_mtp(&mut self, index: usize, tx: &mut Tx, import: bool) {
         let Some(browser) = self.devices.mtp.live.as_ref() else {
@@ -578,22 +620,28 @@ fn mtp_connection_header(s: &State, browser: &Browser, p: Palette) -> Vec<El> {
     if let Some(warning) = &browser.device.cover_warning {
         items.push(crate::theme::reader_warning(warning, p).key("mtp-cover-warning"));
     }
-    let mut conn_actions = row()
-        .key("mtp-conn-actions")
-        .gap(8.)
-        .flex_wrap()
-        .child(button(
-            "mtp-disconnect",
-            "Disconnect reader",
+    let mut conn_actions = row().key("mtp-conn-actions").gap(8.).flex_wrap();
+    if browser.volumes.iter().any(|v| v.writable) {
+        conn_actions = conn_actions.child(tonal_button(
+            "mtp-update-metadata",
+            "Sync metadata to reader",
             p,
-            !s.busy,
-            |s, _| {
-                s.devices.mtp.bump_generation();
-                s.devices.mtp.live = None;
-                s.devices.mtp.rename = None;
-                s.sync_on_device_filter();
-            },
+            !s.busy && s.library.is_some(),
+            |s, _| s.update_mtp_metadata(),
         ));
+    }
+    conn_actions = conn_actions.child(button(
+        "mtp-disconnect",
+        "Disconnect reader",
+        p,
+        !s.busy,
+        |s, _| {
+            s.devices.mtp.bump_generation();
+            s.devices.mtp.live = None;
+            s.devices.mtp.rename = None;
+            s.sync_on_device_filter();
+        },
+    ));
     if let Some(serial) = browser.device.serial_number() {
         let serial = serial.to_owned();
         conn_actions = conn_actions.child(danger_button(

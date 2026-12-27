@@ -893,7 +893,7 @@ impl Editor {
         self.preview = self
             .cover_path
             .as_deref()
-            .and_then(|p| images.map(|cache| cache.file_scaled(p, 300., 2.)));
+            .and_then(|p| images.map(|cache| cover::preview_image(cache, p, 300., 2.)));
         self.cover_dims = self
             .cover_path
             .as_deref()
@@ -1342,7 +1342,7 @@ impl State {
         e.preview = path.as_ref().and_then(|p| {
             self.images
                 .as_ref()
-                .map(|cache| cache.file_scaled(p, 300., 2.))
+                .map(|cache| cover::preview_image(cache, p, 300., 2.))
         });
         e.cover_path = path;
         true

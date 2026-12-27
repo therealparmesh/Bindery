@@ -532,6 +532,12 @@ fn strip_os_prefix(arg: &std::ffi::OsStr, prefix: &str) -> Option<std::ffi::OsSt
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CalibreNoteItem {
+    Value(String),
+    Id(i64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CalibreUrlAction {
     SwitchLibrary {
         library: String,
@@ -555,13 +561,26 @@ pub(crate) enum CalibreUrlAction {
     ShowNote {
         library: Option<String>,
         category: String,
-        value: String,
+        item: CalibreNoteItem,
     },
     Search {
         library: Option<String>,
         query: String,
         virtual_library: Option<String>,
     },
+}
+
+impl CalibreUrlAction {
+    fn take_library(&mut self) -> Option<String> {
+        match self {
+            Self::SwitchLibrary { .. } | Self::SwitchLibraryByPath { .. } => None,
+            Self::ShowBook { library, .. }
+            | Self::BookDetails { library, .. }
+            | Self::ViewBook { library, .. }
+            | Self::ShowNote { library, .. }
+            | Self::Search { library, .. } => library.take(),
+        }
+    }
 }
 
 fn is_calibre_url(raw: &str) -> bool {
@@ -871,36 +890,47 @@ pub(crate) fn parse_calibre_url(raw: &str) -> std::result::Result<CalibreUrlActi
                 return Err("Missing category in calibre://show-note URL.".into());
             }
             let decoded_item = percent_decode(&item_raw, false);
-            let value = if let Some(hex) = decoded_item.strip_prefix("hex_") {
-                hex_decode_utf8(hex).ok_or_else(|| {
+            let item = if let Some(hex) = decoded_item.strip_prefix("hex_") {
+                let value = hex_decode_utf8(hex).ok_or_else(|| {
                     "Invalid hex-encoded item in calibre://show-note URL.".to_string()
-                })?
+                })?;
+                let value = value.trim().to_owned();
+                if value.is_empty() {
+                    return Err("Missing item name in calibre://show-note URL.".into());
+                }
+                CalibreNoteItem::Value(value)
             } else if let Some(rest) = decoded_item.strip_prefix("val_") {
-                if let Some(hex) = rest.strip_prefix("_hex_") {
+                let value = if let Some(hex) = rest.strip_prefix("_hex_") {
                     hex_decode_utf8(hex).ok_or_else(|| {
                         "Invalid hex-encoded item in calibre://show-note URL.".to_string()
                     })?
                 } else {
                     rest.to_owned()
+                };
+                let value = value.trim().to_owned();
+                if value.is_empty() {
+                    return Err("Missing item name in calibre://show-note URL.".into());
                 }
-            } else if decoded_item.starts_with("id_")
-                && decoded_item[3..].chars().all(|c| c.is_ascii_digit())
+                CalibreNoteItem::Value(value)
+            } else if let Some(digits) = decoded_item.strip_prefix("id_")
+                && !digits.is_empty()
+                && digits.chars().all(|c| c.is_ascii_digit())
             {
-                return Err(
-                    "Opening category notes by numeric id is not supported; use hex_ or val_ item name."
-                        .into(),
-                );
+                let id = digits
+                    .parse::<i64>()
+                    .map_err(|_| "Invalid item id in calibre://show-note URL.".to_string())?;
+                CalibreNoteItem::Id(id)
             } else {
-                decode_calibre_segment(&item_raw)
+                let value = decode_calibre_segment(&item_raw).trim().to_owned();
+                if value.is_empty() {
+                    return Err("Missing item name in calibre://show-note URL.".into());
+                }
+                CalibreNoteItem::Value(value)
             };
-            let value = value.trim().to_owned();
-            if value.is_empty() {
-                return Err("Missing item name in calibre://show-note URL.".into());
-            }
             Ok(CalibreUrlAction::ShowNote {
                 library,
                 category,
-                value,
+                item,
             })
         }
         "search" => {
@@ -1223,7 +1253,21 @@ impl State {
         }
     }
 
-    fn apply_calibre_action(&mut self, action: CalibreUrlAction) {
+    fn apply_calibre_action(&mut self, mut action: CalibreUrlAction) {
+        if let Some(lib_id) = action.take_library() {
+            let Some(target) = self.resolve_calibre_library(&lib_id) else {
+                self.set_error(format!("No known library matching “{lib_id}”."));
+                return;
+            };
+            if !self
+                .root()
+                .is_some_and(|cur| paths_same_library(&cur, &target))
+            {
+                self.pending_calibre_action = Some(action);
+                self.open_library_path(target, false);
+                return;
+            }
+        }
         match action {
             CalibreUrlAction::SwitchLibrary { library } => {
                 if library == "_" {
@@ -1255,24 +1299,10 @@ impl State {
                     self.open_library_path(path, false);
                 }
             }
-            CalibreUrlAction::ShowBook { library, book_ids } => {
-                if let Some(lib_id) = library {
-                    let Some(target) = self.resolve_calibre_library(&lib_id) else {
-                        self.set_error(format!("No known library matching “{lib_id}”."));
-                        return;
-                    };
-                    if !self
-                        .root()
-                        .is_some_and(|cur| paths_same_library(&cur, &target))
-                    {
-                        self.pending_calibre_action = Some(CalibreUrlAction::ShowBook {
-                            library: None,
-                            book_ids,
-                        });
-                        self.open_library_path(target, false);
-                        return;
-                    }
-                }
+            CalibreUrlAction::ShowBook {
+                library: _,
+                book_ids,
+            } => {
                 let Some(lib) = &self.library else {
                     self.set_error("Open a library before opening a calibre:// book link.");
                     return;
@@ -1295,24 +1325,10 @@ impl State {
                     self.last_checked = valid_ids.last().copied();
                 }
             }
-            CalibreUrlAction::BookDetails { library, book_id } => {
-                if let Some(lib_id) = library {
-                    let Some(target) = self.resolve_calibre_library(&lib_id) else {
-                        self.set_error(format!("No known library matching “{lib_id}”."));
-                        return;
-                    };
-                    if !self
-                        .root()
-                        .is_some_and(|cur| paths_same_library(&cur, &target))
-                    {
-                        self.pending_calibre_action = Some(CalibreUrlAction::BookDetails {
-                            library: None,
-                            book_id,
-                        });
-                        self.open_library_path(target, false);
-                        return;
-                    }
-                }
+            CalibreUrlAction::BookDetails {
+                library: _,
+                book_id,
+            } => {
                 let Some(lib) = &self.library else {
                     self.set_error("Open a library before opening a calibre:// book link.");
                     return;
@@ -1325,28 +1341,10 @@ impl State {
                 self.details_visible = true;
             }
             CalibreUrlAction::ViewBook {
-                library,
+                library: _,
                 book_id,
                 format,
             } => {
-                if let Some(lib_id) = library {
-                    let Some(target) = self.resolve_calibre_library(&lib_id) else {
-                        self.set_error(format!("No known library matching “{lib_id}”."));
-                        return;
-                    };
-                    if !self
-                        .root()
-                        .is_some_and(|cur| paths_same_library(&cur, &target))
-                    {
-                        self.pending_calibre_action = Some(CalibreUrlAction::ViewBook {
-                            library: None,
-                            book_id,
-                            format,
-                        });
-                        self.open_library_path(target, false);
-                        return;
-                    }
-                }
                 let Some(lib) = &self.library else {
                     self.set_error("Open a library before opening a calibre:// book link.");
                     return;
@@ -1380,28 +1378,10 @@ impl State {
                 self.pending_view_book = Some(book_id);
             }
             CalibreUrlAction::ShowNote {
-                library,
+                library: _,
                 category,
-                value,
+                item,
             } => {
-                if let Some(lib_id) = library {
-                    let Some(target) = self.resolve_calibre_library(&lib_id) else {
-                        self.set_error(format!("No known library matching “{lib_id}”."));
-                        return;
-                    };
-                    if !self
-                        .root()
-                        .is_some_and(|cur| paths_same_library(&cur, &target))
-                    {
-                        self.pending_calibre_action = Some(CalibreUrlAction::ShowNote {
-                            library: None,
-                            category,
-                            value,
-                        });
-                        self.open_library_path(target, false);
-                        return;
-                    }
-                }
                 let Some(lib) = &self.library else {
                     self.set_error("Open a library before opening a calibre:// note link.");
                     return;
@@ -1413,18 +1393,41 @@ impl State {
                     "series" => ("series".to_owned(), "Series".to_owned()),
                     "publisher" | "publishers" => ("publisher".to_owned(), "Publisher".to_owned()),
                     "languages" | "language" => ("languages".to_owned(), "Languages".to_owned()),
+                    "rating" | "ratings" | "formats" | "identifiers" => {
+                        self.set_error(format!("Category “{category}” does not support notes."));
+                        return;
+                    }
                     _ => {
-                        let Some(col) = lib
-                            .custom_columns
-                            .iter()
-                            .find(|c| c.key.eq_ignore_ascii_case(&category))
-                        else {
+                        let custom_lookup =
+                            category.strip_prefix('_').map(|rest| format!("#{rest}"));
+                        let Some(col) = lib.custom_columns.iter().find(|c| {
+                            c.key.eq_ignore_ascii_case(&category)
+                                || custom_lookup
+                                    .as_deref()
+                                    .is_some_and(|alt| c.key.eq_ignore_ascii_case(alt))
+                        }) else {
                             self.set_error(format!(
                                 "Unknown category “{category}” in calibre://show-note URL."
                             ));
                             return;
                         };
+                        if !ui::category_supports_notes(&col.key, Some(col)) {
+                            self.set_error(format!(
+                                "Category “{}” does not support notes.",
+                                col.name
+                            ));
+                            return;
+                        }
                         (col.key.clone(), col.name.clone())
+                    }
+                };
+                let value = match item {
+                    CalibreNoteItem::Value(v) => v,
+                    CalibreNoteItem::Id(item_id) => {
+                        self.set_error(format!(
+                            "Cannot resolve {field_label} item #{item_id} by numeric ID; open the note from the Tag Browser or use a val_/hex_ link."
+                        ));
+                        return;
                     }
                 };
                 self.leave_transient_screens();
@@ -1433,28 +1436,10 @@ impl State {
                 self.open_category_note_dialog(&field, &field_label, &value);
             }
             CalibreUrlAction::Search {
-                library,
+                library: _,
                 query,
                 virtual_library,
             } => {
-                if let Some(lib_id) = library {
-                    let Some(target) = self.resolve_calibre_library(&lib_id) else {
-                        self.set_error(format!("No known library matching “{lib_id}”."));
-                        return;
-                    };
-                    if !self
-                        .root()
-                        .is_some_and(|cur| paths_same_library(&cur, &target))
-                    {
-                        self.pending_calibre_action = Some(CalibreUrlAction::Search {
-                            library: None,
-                            query,
-                            virtual_library,
-                        });
-                        self.open_library_path(target, false);
-                        return;
-                    }
-                }
                 let Some(lib) = &self.library else {
                     self.set_error("Open a library before running a calibre:// search link.");
                     return;
@@ -1716,7 +1701,7 @@ impl State {
                 .custom_clears
                 .retain(|k| valid_editable_custom.contains(k.as_str()));
             if self.tools.bulk.sr_field.starts_with('#')
-                && !valid_custom.contains(self.tools.bulk.sr_field.as_str())
+                && !valid_editable_custom.contains(self.tools.bulk.sr_field.as_str())
             {
                 self.tools.bulk.sr_field = "title".into();
             }
@@ -1725,14 +1710,19 @@ impl State {
                 .bulk
                 .sr_dest
                 .as_deref()
-                .is_some_and(|d| d.starts_with('#') && !valid_custom.contains(d))
+                .is_some_and(|d| d.starts_with('#') && !valid_editable_custom.contains(d))
             {
                 self.tools.bulk.sr_dest = (self.tools.bulk.sr_field
                     == crate::bulk_edit::SR_TEMPLATE_FIELD)
                     .then(|| "title".into());
             }
-            self.tools.bulk.retain_valid_sr_steps(&valid_custom);
+            self.tools
+                .bulk
+                .retain_valid_sr_steps(&valid_editable_custom);
         }
+        self.tools
+            .bulk
+            .sync_half_star_ratings(&lib.root, &lib.custom_columns);
         self.pending_refresh = false;
         self.record_recent_library(&lib.root);
         self.tag_browser_partition = catalogue::TagBrowserPartitionConfig::load();

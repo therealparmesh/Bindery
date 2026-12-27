@@ -1175,3 +1175,45 @@ fn transparent_rgba_covers_composite_white_on_download_and_extract() {
         "extracted ebook cover transparent area must be white, got {px:?}"
     );
 }
+
+#[test]
+fn tiff_cover_draft_and_revert_produce_ready_preview() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("TiffCoverLib");
+    seed_library(work.path(), &root);
+
+    let tiff_path = work.path().join("draft.tiff");
+    image::RgbImage::from_pixel(40, 60, image::Rgb([180, 60, 40]))
+        .save_with_format(&tiff_path, image::ImageFormat::Tiff)
+        .unwrap();
+
+    let mut state = State {
+        images: Some(rune::ImageCache::new(Arc::new(|| {}))),
+        ..State::default()
+    };
+    state.set_library(Library::open(&root).unwrap());
+    wait_cover(&mut state);
+    state.edit();
+
+    assert!(state.set_cover_draft(Some(tiff_path.clone())));
+    let editor = state.editor.as_ref().unwrap();
+    assert_eq!(editor.cover_path.as_deref(), Some(tiff_path.as_path()));
+    assert_eq!(editor.cover_dims, Some((40, 60)));
+    check_preview(
+        editor
+            .preview
+            .as_ref()
+            .expect("TIFF draft must produce a decoded preview"),
+    );
+
+    // Reverting draft restores the original cover preview as well.
+    let images = state.images.as_ref();
+    let editor = state.editor.as_mut().unwrap();
+    editor.revert_draft(images);
+    check_preview(
+        editor
+            .preview
+            .as_ref()
+            .expect("reverted draft must produce a decoded preview"),
+    );
+}

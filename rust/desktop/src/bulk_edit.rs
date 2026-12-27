@@ -118,6 +118,7 @@ pub(crate) struct BulkState {
     pub(crate) custom_values: BTreeMap<String, TextEdit>,
     pub(crate) custom_dates: BTreeMap<String, DateFieldState>,
     pub(crate) custom_selects: BTreeMap<String, rune_kit::SelectState>,
+    pub(crate) custom_half_star_ratings: BTreeSet<String>,
     pub(crate) custom_clears: BTreeSet<String>,
     pub(crate) pick_combos: BTreeMap<String, rune_kit::ComboboxState>,
     pub(crate) focused_field: Option<String>,
@@ -197,6 +198,7 @@ impl Default for BulkState {
             custom_values: BTreeMap::new(),
             custom_dates: BTreeMap::new(),
             custom_selects: BTreeMap::new(),
+            custom_half_star_ratings: BTreeSet::new(),
             custom_clears: BTreeSet::new(),
             pick_combos: BTreeMap::new(),
             focused_field: None,
@@ -457,10 +459,15 @@ impl BulkState {
         }
     }
 
+    fn clear_sr_draft_pattern(&mut self) {
+        self.sr_search = TextEdit::new("");
+        self.sr_replace = TextEdit::new("");
+        self.sr_replace_func = None;
+    }
+
     fn cancel_sr_step_edit(&mut self) {
         if self.sr_editing_step.take().is_some() {
-            self.sr_search = TextEdit::new("");
-            self.sr_replace = TextEdit::new("");
+            self.clear_sr_draft_pattern();
             self.clear_sr_preview();
         }
     }
@@ -481,8 +488,7 @@ impl BulkState {
             match self.sr_editing_step {
                 Some(ed) if ed == idx => {
                     self.sr_editing_step = None;
-                    self.sr_search = TextEdit::new("");
-                    self.sr_replace = TextEdit::new("");
+                    self.clear_sr_draft_pattern();
                 }
                 Some(ed) if ed > idx => {
                     self.sr_editing_step = Some(ed - 1);
@@ -496,8 +502,7 @@ impl BulkState {
     fn clear_sr_steps(&mut self) {
         self.sr_steps.clear();
         if self.sr_editing_step.take().is_some() {
-            self.sr_search = TextEdit::new("");
-            self.sr_replace = TextEdit::new("");
+            self.clear_sr_draft_pattern();
         }
         self.clear_sr_preview();
     }
@@ -520,18 +525,21 @@ impl BulkState {
             }
         }
         if self.sr_editing_step.is_some() && next_editing.is_none() {
-            self.sr_search = TextEdit::new("");
-            self.sr_replace = TextEdit::new("");
+            self.clear_sr_draft_pattern();
         }
         self.sr_steps = kept;
         self.sr_editing_step = next_editing;
+    }
+
+    fn has_active_sr_input(&self) -> bool {
+        sr_step_has_pattern_or_transform(&self.sr_search.text, self.sr_regex, self.sr_replace_func)
     }
 
     pub(crate) fn collect_sr_steps(&self) -> Vec<SearchReplaceStep> {
         let mut steps = self.sr_steps.clone();
         if let Some(idx) = self.sr_editing_step.filter(|&i| i < steps.len()) {
             steps[idx] = self.current_sr_step();
-        } else if !self.sr_search.text.is_empty() {
+        } else if self.has_active_sr_input() {
             steps.push(self.current_sr_step());
         }
         steps
@@ -541,10 +549,30 @@ impl BulkState {
         let tab = self.tab;
         let saved = std::mem::take(&mut self.sr_saved_queries);
         let saved_loaded = self.sr_saved_loaded;
+        let half_star_ratings = std::mem::take(&mut self.custom_half_star_ratings);
         *self = Self::default();
         self.tab = tab;
         self.sr_saved_queries = saved;
         self.sr_saved_loaded = saved_loaded;
+        self.custom_half_star_ratings = half_star_ratings;
+    }
+
+    pub(crate) fn sync_half_star_ratings(
+        &mut self,
+        root: &std::path::Path,
+        cols: &[bindery_catalogue::library::CustomColumnSummary],
+    ) {
+        self.custom_half_star_ratings = if cols.iter().any(|c| c.editable && c.kind == "rating") {
+            bindery_catalogue::custom::device_fields(root, None)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    (v["display"]["allow_half_stars"].as_bool() == Some(true)).then_some(k)
+                })
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
     }
 
     pub(crate) fn sync_custom_columns(
@@ -564,7 +592,9 @@ impl BulkState {
                     self.custom_dates
                         .entry(c.key.clone())
                         .or_insert_with(|| DateFieldState::new(parsed));
-                } else if c.kind == "enumeration" {
+                } else if c.kind == "enumeration"
+                    || (c.kind == "rating" && self.custom_half_star_ratings.contains(&c.key))
+                {
                     self.custom_selects.entry(c.key.clone()).or_default();
                 }
             }
@@ -866,8 +896,16 @@ fn validate_tr_rule(rule: &TransformRule, target: TransformTarget) -> Result<(),
     Ok(())
 }
 
+fn sr_step_has_pattern_or_transform(
+    search: &str,
+    regex: bool,
+    replace_func: Option<TitleCase>,
+) -> bool {
+    !search.is_empty() || (!regex && replace_func.is_some())
+}
+
 fn validate_sr_step(step: &SearchReplaceStep) -> Result<(), String> {
-    if step.search.is_empty() {
+    if !sr_step_has_pattern_or_transform(&step.search, step.regex, step.replace_func) {
         return Err("Enter a search pattern.".into());
     }
     if step.field == SR_TEMPLATE_FIELD {
@@ -901,7 +939,16 @@ fn describe_sr_step(
         .as_deref()
         .filter(|d| !d.is_empty())
         .unwrap_or(&step.field);
-    let mut text = if target == step.field {
+    let is_case_only = step.search.is_empty() && !step.regex && step.replace_func.is_some();
+    let mut text = if let Some(func) = step.replace_func.filter(|_| is_case_only) {
+        let case_label = title_case_label(func);
+        if target == step.field {
+            format!("Apply {case_label} to {source_label}")
+        } else {
+            let target_label = bulk_field_display_name(target, custom_cols);
+            format!("Apply {case_label} from {source_label} into {target_label}")
+        }
+    } else if target == step.field {
         format!(
             "Replace “{}” with “{}” in {source_label}",
             step.search, step.replace
@@ -914,7 +961,7 @@ fn describe_sr_step(
         )
     };
     let mut extras = Vec::new();
-    if let Some(func) = step.replace_func {
+    if let Some(func) = step.replace_func.filter(|_| !is_case_only) {
         extras.push(title_case_label(func).to_owned());
     }
     if let Some(ident) = step.src_ident.as_deref().filter(|s| !s.is_empty()) {
@@ -1018,6 +1065,7 @@ impl State {
             self.set_error(err);
             return;
         }
+        let clear_func = step.search.is_empty();
         if let Some(idx) = self.tools.bulk.sr_editing_step
             && idx < self.tools.bulk.sr_steps.len()
         {
@@ -1028,6 +1076,9 @@ impl State {
         self.tools.bulk.sr_editing_step = None;
         self.tools.bulk.sr_search = TextEdit::new("");
         self.tools.bulk.sr_replace = TextEdit::new("");
+        if clear_func {
+            self.tools.bulk.sr_replace_func = None;
+        }
         self.tools.bulk.clear_sr_preview();
         self.clear_message();
     }
@@ -2122,39 +2173,89 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 )));
             } else if col_info.kind == "rating" {
                 let raw = te.text.trim();
-                let sel = if raw.is_empty() {
-                    0
-                } else {
-                    match raw.parse::<f64>() {
-                        Ok(n) if n <= 0.0 => 1,
-                        Ok(n) => ((n / 2.0).round() as usize).clamp(1, 5) + 1,
-                        Err(_) => 0,
-                    }
+                let is_odd = |s: &str| {
+                    s.parse::<i64>()
+                        .is_ok_and(|n| (1..=10).contains(&n) && n % 2 != 0)
                 };
-                let k_set = key.clone();
-                col_box = col_box.child(row().child(theme::rating_segmented(
-                    format!("bulk-custom-rating-{key}"),
-                    &col_info.name,
-                    true,
-                    sel,
-                    p,
-                    ready,
-                    move |s, idx, _| {
-                        let val = match idx {
-                            1 => "0",
-                            2 => "2",
-                            3 => "4",
-                            4 => "6",
-                            5 => "8",
-                            6 => "10",
-                            _ => "",
-                        };
-                        s.tools
-                            .bulk
-                            .custom_values
-                            .insert(k_set.clone(), TextEdit::new(val));
-                    },
-                )));
+                if bulk.custom_half_star_ratings.contains(&key) || is_odd(raw) {
+                    let options = [
+                        rune_kit::SelectOption::new("", "Keep"),
+                        rune_kit::SelectOption::new("0", "Clear"),
+                        rune_kit::SelectOption::new("1", "0.5 ★"),
+                        rune_kit::SelectOption::new("2", "1 ★"),
+                        rune_kit::SelectOption::new("3", "1.5 ★"),
+                        rune_kit::SelectOption::new("4", "2 ★"),
+                        rune_kit::SelectOption::new("5", "2.5 ★"),
+                        rune_kit::SelectOption::new("6", "3 ★"),
+                        rune_kit::SelectOption::new("7", "3.5 ★"),
+                        rune_kit::SelectOption::new("8", "4 ★"),
+                        rune_kit::SelectOption::new("9", "4.5 ★"),
+                        rune_kit::SelectOption::new("10", "5 ★"),
+                    ];
+                    let sel_state = bulk.custom_selects.get(&key).unwrap_or(&s.scratch_select);
+                    let k_open = key.clone();
+                    let k_set = key.clone();
+                    col_box = col_box.child(theme::field_select(
+                        theme::FieldSelectSpec {
+                            key: format!("bulk-custom-rating-{key}"),
+                            label: col_info.name,
+                            current: Some(raw),
+                            width: Some(160.),
+                            disabled: !ready,
+                            p,
+                        },
+                        options,
+                        *sel_state,
+                        move |s: &mut State| {
+                            s.tools
+                                .bulk
+                                .custom_selects
+                                .entry(k_open.clone())
+                                .or_default()
+                        },
+                        move |s: &mut State, val: &str, _| {
+                            s.tools
+                                .bulk
+                                .custom_values
+                                .insert(k_set.clone(), TextEdit::new(val));
+                        },
+                        overlays,
+                    ));
+                } else {
+                    let sel = if raw.is_empty() {
+                        0
+                    } else {
+                        match raw.parse::<f64>() {
+                            Ok(n) if n <= 0.0 => 1,
+                            Ok(n) => ((n / 2.0).round() as usize).clamp(1, 5) + 1,
+                            Err(_) => 0,
+                        }
+                    };
+                    let k_set = key.clone();
+                    col_box = col_box.child(row().child(theme::rating_segmented(
+                        format!("bulk-custom-rating-{key}"),
+                        &col_info.name,
+                        true,
+                        sel,
+                        p,
+                        ready,
+                        move |s, idx, _| {
+                            let val = match idx {
+                                1 => "0",
+                                2 => "2",
+                                3 => "4",
+                                4 => "6",
+                                5 => "8",
+                                6 => "10",
+                                _ => "",
+                            };
+                            s.tools
+                                .bulk
+                                .custom_values
+                                .insert(k_set.clone(), TextEdit::new(val));
+                        },
+                    )));
+                }
             } else if col_info.kind == "enumeration" {
                 let options =
                     theme::enum_select_options(&col_info.enum_values, &te.text, "Keep existing");
@@ -2356,7 +2457,7 @@ fn sr_presets_panel(bulk: &BulkState, p: Palette, ready: bool, overlays: &mut Ve
                     p,
                     ready
                         && !bulk.sr_preset_name.text.trim().is_empty()
-                        && !bulk.sr_search.text.is_empty(),
+                        && bulk.has_active_sr_input(),
                     |s, _| s.save_sr_preset(),
                 )),
         )
@@ -2805,7 +2906,7 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
         tab_body = tab_body.child(ident_row);
     }
 
-    let has_any_step = !bulk.sr_search.text.is_empty() || !bulk.sr_steps.is_empty();
+    let has_any_step = bulk.has_active_sr_input() || !bulk.sr_steps.is_empty();
     tab_body = tab_body.child(
         row()
             .key("bulk-sr-pattern-row")
@@ -2909,7 +3010,7 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
                 "Add to sequence"
             },
             p,
-            ready && !bulk.sr_search.text.is_empty(),
+            ready && bulk.has_active_sr_input(),
             |s, _| s.add_sr_step(),
         ));
     if editing_step.is_some() {

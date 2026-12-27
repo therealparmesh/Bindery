@@ -2278,7 +2278,8 @@ fn navigating_away_from_devices_clears_stale_conversion_prompt() {
     rt.state.open_tools();
     assert!(!rt.state.devices.visible && !rt.state.devices.has_conversion());
 
-    // 2. Native menu actions that leave Devices.
+    // 2. Native menu actions are blocked while the conversion confirmation modal is open,
+    //    and leave Devices once the modal is dismissed.
     for menu_id in [
         "menu-toggle-tag-browser",
         "menu-toggle-cover-grid",
@@ -2291,12 +2292,20 @@ fn navigating_away_from_devices_clears_stale_conversion_prompt() {
         rt.update(|s, tx| {
             assert!(crate::trigger_native_menu(s, menu_id, tx));
         });
+        assert!(
+            rt.state.devices.visible && rt.state.devices.has_conversion(),
+            "{menu_id} must be blocked while the conversion dialog modal is open"
+        );
+        rt.state.devices.clear_conversion();
+        rt.update(|s, tx| {
+            assert!(crate::trigger_native_menu(s, menu_id, tx));
+        });
         if rt.state.busy {
             drain_job(&mut rt.state);
         }
         assert!(
             !rt.state.devices.visible && !rt.state.devices.has_conversion(),
-            "{menu_id} must clear devices.visible and devices.conversion"
+            "{menu_id} must leave Devices after conversion dialog is dismissed"
         );
     }
 
@@ -11413,7 +11422,7 @@ fn audit_cover_lightbox_full_res_merge_order_bulk_reconvert_calibre_urls_and_par
         crate::CalibreUrlAction::ShowNote {
             library: None,
             category: "tags".into(),
-            value: "SciFi".into(),
+            item: crate::CalibreNoteItem::Value("SciFi".into()),
         }
     );
     assert_eq!(
@@ -11421,7 +11430,7 @@ fn audit_cover_lightbox_full_res_merge_order_bulk_reconvert_calibre_urls_and_par
         crate::CalibreUrlAction::ShowNote {
             library: None,
             category: "tags".into(),
-            value: "SciFi".into(),
+            item: crate::CalibreNoteItem::Value("SciFi".into()),
         }
     );
     rt.state
@@ -11492,4 +11501,252 @@ fn audit_cover_lightbox_full_res_merge_order_bulk_reconvert_calibre_urls_and_par
         "leave_transient_screens must run finish_duplicate_review(), got: {}",
         rt.state.message
     );
+}
+
+#[test]
+fn pass2_desktop_audit_and_calibre_v9_21_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Lib");
+    bindery_catalogue::create(&lib).unwrap();
+    let f1 = dir.path().join("alpha.txt");
+    fs::write(&f1, b"alpha body").unwrap();
+    let id1 = bindery_catalogue::add(
+        &lib,
+        &f1,
+        &bindery_catalogue::Import {
+            title: "alpha title".into(),
+            authors: vec!["Author One".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Custom columns: notable text (#mytag), non-notable rating (#half with half-stars),
+    // whole-star rating (#whole), non-editable composite (#comp).
+    bindery_catalogue::custom::create(&lib, "mytag", "My Tag", "text", true, serde_json::json!({}))
+        .unwrap();
+    bindery_catalogue::custom::create(
+        &lib,
+        "half",
+        "Half Rating",
+        "rating",
+        false,
+        serde_json::json!({"allow_half_stars": true}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib,
+        "whole",
+        "Whole Rating",
+        "rating",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib,
+        "comp",
+        "Computed",
+        "composite",
+        false,
+        serde_json::json!({"composite_template": "{title}"}),
+    )
+    .unwrap();
+
+    let mut rt = test_runtime((1200., 860.));
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.select(Some(id1));
+
+    // 1. calibre://show-note: _custom -> #custom, non-notable custom column rejected, id_<digits> parsed.
+    assert_eq!(
+        crate::parse_calibre_url("calibre://show-note/_/_mytag/val_Special").unwrap(),
+        crate::CalibreUrlAction::ShowNote {
+            library: None,
+            category: "_mytag".into(),
+            item: crate::CalibreNoteItem::Value("Special".into()),
+        }
+    );
+    assert_eq!(
+        crate::parse_calibre_url("calibre://show-note/_/tags/id_42").unwrap(),
+        crate::CalibreUrlAction::ShowNote {
+            library: None,
+            category: "tags".into(),
+            item: crate::CalibreNoteItem::Id(42),
+        }
+    );
+
+    rt.state
+        .handle_calibre_url("calibre://show-note/_/_mytag/val_Special");
+    drain_ui_job(&mut rt);
+    assert!(rt.state.category_meta_dialog.as_ref().is_some_and(|d| {
+        d.kind == crate::CategoryMetaKind::Note && d.field == "#mytag" && d.value == "Special"
+    }));
+    rt.state.category_meta_dialog = None;
+
+    rt.state
+        .handle_calibre_url("calibre://show-note/_/_half/val_5");
+    assert!(
+        rt.state.category_meta_dialog.is_none(),
+        "non-notable custom rating column must not open note dialog"
+    );
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
+
+    rt.state
+        .handle_calibre_url("calibre://show-note/_/_comp/val_alpha");
+    assert!(
+        rt.state.category_meta_dialog.is_none(),
+        "non-notable composite column must not open note dialog"
+    );
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
+
+    rt.state
+        .handle_calibre_url("calibre://show-note/_/tags/id_42");
+    assert!(rt.state.category_meta_dialog.is_none());
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
+    assert!(rt.state.message.contains("#42"));
+
+    // 2. Native menu modal guards: shortcuts_open, cover_lightbox, bulk.confirm, duplicate_review.
+    rt.state.shortcuts_open = true;
+    let before_details = rt.state.details_visible;
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-toggle-details", tx)));
+    assert_eq!(rt.state.details_visible, before_details);
+    // menu-shortcuts closes shortcuts_open when no other modal is open.
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-shortcuts", tx)));
+    assert!(!rt.state.shortcuts_open);
+
+    // cover_lightbox blocks both regular menu actions and menu-shortcuts.
+    rt.state.cover_lightbox = true;
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-toggle-details", tx)));
+    assert_eq!(rt.state.details_visible, before_details);
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-shortcuts", tx)));
+    assert!(!rt.state.shortcuts_open);
+    rt.state.cover_lightbox = false;
+
+    // bulk.confirm blocks native menu actions.
+    rt.state.tools.bulk.confirm = Some((
+        vec![id1],
+        bindery_catalogue::bulk::BulkEdit::default(),
+        vec!["Test".into()],
+    ));
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-refresh", tx)));
+    assert!(!rt.state.busy);
+    rt.state.tools.bulk.confirm = None;
+
+    // duplicate_review blocks non-navigating menu actions (refresh, embed, recount, open/add, etc.).
+    rt.state.duplicate_review = Some(crate::duplicates::Batch::default());
+    for cmd in [
+        "menu-open-library",
+        "menu-create-library",
+        "menu-add-books",
+        "menu-add-folder",
+        "menu-refresh",
+        "menu-view-book",
+        "menu-embed-metadata",
+        "menu-recount-pages",
+        "menu-save-disk",
+        "menu-reveal-folder",
+        "menu-copy-metadata",
+    ] {
+        rt.update(|s, tx| assert!(crate::trigger_native_menu(s, cmd, tx)));
+        assert!(
+            !rt.state.busy,
+            "{cmd} must be blocked during duplicate_review"
+        );
+        assert!(
+            rt.file_dialog().is_none(),
+            "{cmd} must not open file dialog during duplicate_review"
+        );
+        assert!(
+            rt.state.duplicate_review.is_some(),
+            "{cmd} must leave duplicate_review open"
+        );
+    }
+    rt.state.duplicate_review = None;
+
+    // 3. Bulk Edit custom rating allow_half_stars renders Select (0.5★..5★) instead of whole-star segmented.
+    rt.state.open_bulk_editor();
+    rt.state.tools.bulk.tab = crate::bulk_edit::BulkTab::Custom;
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        rt.find("bulk-custom-rating-#half-trigger").is_some(),
+        "allow_half_stars custom rating must render Select trigger in Bulk Edit"
+    );
+    assert!(
+        rt.find("bulk-custom-rating-#whole/segment0").is_some(),
+        "whole-star custom rating must continue rendering segmented control"
+    );
+    click(&mut rt, "bulk-custom-rating-#half-trigger");
+    click(&mut rt, "bulk-custom-rating-#half-option-5");
+    assert_eq!(
+        rt.state
+            .tools
+            .bulk
+            .custom_values
+            .get("#half")
+            .map(|t| t.text.as_str()),
+        Some("5")
+    );
+    let cols = rt.state.library.as_ref().unwrap().custom_columns.clone();
+    let (spec, summary) = rt.state.tools.bulk.build_spec_with_columns(&cols);
+    assert_eq!(spec.custom.get("#half").map(String::as_str), Some("5"));
+    assert!(summary.iter().any(|s| s.contains("2.5★")));
+
+    // 4. Bulk Search & Replace empty-search case-transform step (non-regex + replace_func).
+    rt.state.tools.bulk.tab = crate::bulk_edit::BulkTab::SearchReplace;
+    rt.state.tools.bulk.sr_field = "title".into();
+    rt.state.tools.bulk.sr_search = TextEdit::new("");
+    rt.state.tools.bulk.sr_replace = TextEdit::new("");
+    rt.state.tools.bulk.sr_regex = false;
+    rt.state.tools.bulk.sr_replace_func = Some(bindery_catalogue::bulk::TitleCase::Upper);
+    rt.state.tools.bulk.sr_preset_name = TextEdit::new("Upper Title");
+    rt.invalidate();
+    rt.frame(0.5);
+    assert_eq!(rt.state.tools.bulk.collect_sr_steps().len(), 1);
+    rt.state.preview_bulk_sr();
+    drain_ui_job(&mut rt);
+    assert_eq!(rt.state.tools.bulk.sr_preview.len(), 1);
+    assert_eq!(rt.state.tools.bulk.sr_preview[0].2, "ALPHA TITLE");
+
+    // Adding the empty-search step pushes it once and clears sr_replace_func so it does not duplicate.
+    rt.state.add_sr_step();
+    assert_eq!(rt.state.tools.bulk.sr_steps.len(), 1);
+    assert!(rt.state.tools.bulk.sr_replace_func.is_none());
+    assert_eq!(rt.state.tools.bulk.collect_sr_steps().len(), 1);
+
+    // Regex mode with empty search and case transform remains invalid.
+    rt.state.tools.bulk.sr_steps.clear();
+    rt.state.tools.bulk.sr_regex = true;
+    rt.state.tools.bulk.sr_replace_func = Some(bindery_catalogue::bulk::TitleCase::Upper);
+    assert!(rt.state.tools.bulk.collect_sr_steps().is_empty());
+    rt.state.add_sr_step();
+    assert!(rt.state.tools.bulk.sr_steps.is_empty());
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
+
+    // 5. set_library validates sr_field, sr_dest, and sr_steps against editable custom columns only.
+    rt.state.tools.bulk.sr_field = "#comp".into();
+    rt.state.tools.bulk.sr_dest = Some("#comp".into());
+    rt.state.tools.bulk.sr_steps = vec![
+        bindery_catalogue::bulk::SearchReplaceStep {
+            field: "#comp".into(),
+            search: "a".into(),
+            ..Default::default()
+        },
+        bindery_catalogue::bulk::SearchReplaceStep {
+            field: "#mytag".into(),
+            destination: Some("#comp".into()),
+            search: "a".into(),
+            ..Default::default()
+        },
+        bindery_catalogue::bulk::SearchReplaceStep {
+            field: "#mytag".into(),
+            search: "a".into(),
+            ..Default::default()
+        },
+    ];
+    rt.state.set_library(Library::open(&lib).unwrap());
+    assert_eq!(rt.state.tools.bulk.sr_field, "title");
+    assert_eq!(rt.state.tools.bulk.sr_dest, None);
+    assert_eq!(rt.state.tools.bulk.sr_steps.len(), 1);
+    assert_eq!(rt.state.tools.bulk.sr_steps[0].field, "#mytag");
 }
