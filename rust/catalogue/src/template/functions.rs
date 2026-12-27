@@ -2273,6 +2273,7 @@ fn user_categories(ctx: &Context<'_>, db: Option<&rusqlite::Connection>) -> Stri
 #[derive(Clone)]
 enum SortVal {
     Text(String),
+    List(Vec<String>),
     Number(f64),
     Series(String, f64),
     Bool(u8),
@@ -2287,6 +2288,15 @@ impl SortVal {
     ) -> Ordering {
         match (self, other) {
             (Self::Text(a), Self::Text(b)) => compare_with(col, a, b),
+            (Self::List(a), Self::List(b)) => {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    let ord = compare_with(col, x, y);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                a.len().cmp(&b.len())
+            }
             (Self::Number(a), Self::Number(b)) => a.total_cmp(b),
             (Self::Series(sa, ia), Self::Series(sb, ib)) => {
                 compare_with(col, sa, sb).then_with(|| ia.total_cmp(ib))
@@ -2473,6 +2483,9 @@ fn sort_key_for_field(
             {
                 SortVal::Bool(3)
             }
+            _ if custom_col.is_some_and(|c| c.kind == "composite" && c.multiple) => {
+                SortVal::List(Vec::new())
+            }
             _ => SortVal::Text(String::new()),
         };
     };
@@ -2568,6 +2581,21 @@ fn sort_key_for_field(
                 _ => 3,
             };
             SortVal::Bool(rank)
+        }
+        _ if custom_col.is_some_and(|c| c.kind == "composite" && c.multiple) => {
+            let col_def = custom_col.expect("checked above");
+            let raw = m[key].as_str().unwrap_or_default();
+            let mut items: Vec<String> = if col_def.display["is_names"] == true {
+                bindery_formats::split_authors(raw)
+            } else {
+                raw.split(col_def.cache_separator())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            };
+            items.sort_by(|a, b| compare_with(col, a, b));
+            SortVal::List(items)
         }
         _ => {
             let s = match &m[key] {

@@ -4382,4 +4382,88 @@ mod tests {
             format!("{b_two}, {b_neg}, {missing_id}")
         );
     }
+
+    #[test]
+    fn pass11_sort_book_ids_splits_and_sorts_multi_valued_composite_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        crate::custom::create(
+            &root,
+            "raw_list",
+            "RawList",
+            "text",
+            false,
+            serde_json::json!({}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "multi_comp",
+            "MultiComp",
+            "composite",
+            true,
+            serde_json::json!({"composite_template": "{#raw_list}", "composite_sort": "text"}),
+        )
+        .unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let b_za = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "ZA".into(),
+                authors: vec!["Ada".into()],
+                fields: std::collections::BTreeMap::from([(
+                    "#raw_list".into(),
+                    "Zebra, Alpha".into(),
+                )]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let b_beta = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Beta".into(),
+                authors: vec!["Ada".into()],
+                fields: std::collections::BTreeMap::from([("#raw_list".into(), "Beta".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let stored = Stored::for_library(&root).unwrap();
+        let db = crate::connect_read(&root).unwrap();
+        let cols = crate::custom::columns(&db).unwrap();
+        let meta = crate::metadata_with_definitions(&root, b_za, true).unwrap();
+        let lookup = |k: &str| {
+            crate::composite::format_metadata_field(&meta, &cols, Some(&stored), Some(&db), k)
+        };
+        let ctx = Context {
+            metadata: &meta,
+            stored: Some(&stored),
+            field: &lookup,
+        };
+        let missing_id = 999_999;
+        // Sorted tuple ("alpha", "zebra") sorts before ("beta",); missing book () sorts first.
+        assert_eq!(
+            ctx.render_with_db(
+                &format!("program: sort_book_ids('{b_beta}, {b_za}', '#multi_comp', 1)"),
+                Some(&db)
+            )
+            .unwrap(),
+            format!("{b_za}, {b_beta}")
+        );
+        assert_eq!(
+            ctx.render_with_db(
+                &format!(
+                    "program: sort_book_ids('{b_beta}, {missing_id}, {b_za}', '#multi_comp', 1)"
+                ),
+                Some(&db)
+            )
+            .unwrap(),
+            format!("{missing_id}, {b_za}, {b_beta}")
+        );
+    }
 }

@@ -1012,13 +1012,6 @@ fn metadata_with_pending_fields(meta: &Value, fields: &BTreeMap<String, String>)
                                 Value::String(v.clone())
                             }
                         }
-                        Some("text" | "comments" | "enumeration" | "datetime" | "series") => {
-                            if trimmed.is_empty() {
-                                Value::Null
-                            } else {
-                                Value::String(v.clone())
-                            }
-                        }
                         _ => {
                             if trimmed.is_empty() {
                                 Value::Null
@@ -1030,12 +1023,36 @@ fn metadata_with_pending_fields(meta: &Value, fields: &BTreeMap<String, String>)
                     updated[custom] = val.clone();
                     if updated["user_metadata"].get(custom).is_some() {
                         updated["user_metadata"][custom]["#value#"] = val;
+                        if datatype == Some("series") && trimmed.is_empty() {
+                            let idx_key = format!("{custom}_index");
+                            if !fields.contains_key(&idx_key) {
+                                updated[&idx_key] = Value::Null;
+                                updated["user_metadata"][custom]["#extra#"] = Value::Null;
+                            }
+                        }
                     }
                 }
             }
             other => {
                 updated[other] = Value::String(v.clone());
             }
+        }
+    }
+    // Invalidate pre-rendered composite columns so template S&R re-evaluates them against
+    // the pending edits (matching Calibre's cache invalidation before bulk S&R runs).
+    let composite_keys: Vec<String> = updated["user_metadata"]
+        .as_object()
+        .map(|um| {
+            um.iter()
+                .filter(|(_, def)| def.get("datatype").and_then(Value::as_str) == Some("composite"))
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    for key in composite_keys {
+        updated[&key] = Value::Null;
+        if let Some(def) = updated["user_metadata"].get_mut(&key) {
+            def["#value#"] = Value::Null;
         }
     }
     updated
@@ -5273,5 +5290,76 @@ mod tests {
             cleared["user_metadata"]["#arc"]["#extra#"],
             serde_json::Value::Null
         );
+    }
+
+    #[test]
+    fn pass11_bulk_pending_invalidates_composites_and_clears_custom_series_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        crate::custom::create(&lib, "arc", "Arc", "series", false, serde_json::json!({})).unwrap();
+        crate::custom::create(
+            &lib,
+            "badge",
+            "Badge",
+            "composite",
+            false,
+            serde_json::json!({"composite_template": "{title}|{#arc}|{#arc_index}"}),
+        )
+        .unwrap();
+        crate::custom::create(&lib, "out", "Out", "text", false, serde_json::json!({})).unwrap();
+
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Old Title".into(),
+                authors: vec!["Ada".into()],
+                fields: BTreeMap::from([
+                    ("#arc".into(), "Foundation".into()),
+                    ("#arc_index".into(), "3.0".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let spec = BulkEdit {
+            custom: BTreeMap::from([("#arc".into(), String::new())]),
+            search_replace_steps: vec![
+                SearchReplaceStep {
+                    field: "title".into(),
+                    search: "Old".into(),
+                    replace: "New".into(),
+                    ..Default::default()
+                },
+                SearchReplaceStep {
+                    field: "{template}".into(),
+                    destination: Some("#out".into()),
+                    template: Some(
+                        "program: strcat(field('#badge'), '::', raw_field('#badge'), '::', raw_field('#arc_index', 'NONE'))".into(),
+                    ),
+                    search: r"^(.+)$".into(),
+                    replace: r"\1".into(),
+                    regex: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let preview = preview_search_replace_for_edit(&lib, &[id], &spec, 10).unwrap();
+        assert_eq!(
+            preview,
+            vec![(id, String::new(), "New Title||::New Title||::NONE".into())]
+        );
+
+        let report = apply(&lib, &[id], &spec).unwrap();
+        assert_eq!(report.updated, 1);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        let m = metadata_with_definitions(&lib, id, true).unwrap();
+        assert_eq!(m["#out"], "New Title||::New Title||::NONE");
     }
 }
