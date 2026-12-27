@@ -22,8 +22,9 @@ use bindery_formats::languages;
 #[path = "../../shared/config.rs"]
 mod config;
 pub mod library;
-mod links;
+pub mod links;
 mod metadata;
+pub mod notes;
 mod opf;
 pub mod preferences;
 pub mod recovery;
@@ -33,12 +34,13 @@ pub mod search;
 mod state;
 pub mod wireless_sync;
 pub use config::file_manager_metadata;
+pub use library::scan_pages;
 pub use metadata::{
-    Import, UNDEFINED_DATE, add, add_checked, add_unless_same_title, attach_format, display_date,
-    edit, edit_checked, import_file, is_undefined_datetime, local_today, normalize_datetime,
-    normalize_isbn, normalize_pubdate, read_import, remove, remove_format, removed,
-    removed_formats, restore_book, restore_format, same_title_editions, sort_authors,
-    split_authors, update_duplicate_with_status,
+    Import, UNDEFINED_DATE, add, add_checked, add_unless_same_title, attach_format,
+    attach_format_archived, display_date, edit, edit_checked, import_file, is_undefined_datetime,
+    local_today, normalize_datetime, normalize_isbn, normalize_pubdate, read_import, remove,
+    remove_format, removed, removed_formats, restore_book, restore_format, same_title_editions,
+    sort_authors, split_authors, update_duplicate_with_status,
 };
 use rusqlite::{Connection, OpenFlags, functions::FunctionFlags};
 use std::{fs, path::Path};
@@ -64,17 +66,166 @@ pub fn default_author_sort(authors: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(" & ")
 }
+fn icu_secondary_collator() -> Option<&'static icu_collator::CollatorBorrowed<'static>> {
+    use icu_collator::{
+        Collator,
+        options::{CollatorOptions, Strength},
+    };
+    use std::sync::LazyLock;
+    static COLLATOR: LazyLock<Option<icu_collator::CollatorBorrowed<'static>>> =
+        LazyLock::new(|| {
+            let mut opts = CollatorOptions::default();
+            opts.strength = Some(Strength::Secondary);
+            Collator::try_new(Default::default(), opts).ok()
+        });
+    COLLATOR.as_ref()
+}
+
+fn icu_collate(a: &str, b: &str) -> std::cmp::Ordering {
+    icu_secondary_collator()
+        .map(|c| c.compare(a, b))
+        .unwrap_or_else(|| a.to_lowercase().cmp(&b.to_lowercase()))
+}
+
 fn configure(db: &Connection) -> Result<()> {
+    use rusqlite::functions::{Aggregate, Context as SqlCtx};
+    use std::collections::BTreeMap;
+
+    struct ConcatAgg;
+    impl Aggregate<Vec<String>, Option<String>> for ConcatAgg {
+        fn init(&self, _: &mut SqlCtx<'_>) -> rusqlite::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn step(&self, ctx: &mut SqlCtx<'_>, acc: &mut Vec<String>) -> rusqlite::Result<()> {
+            if let Some(s) = ctx.get::<Option<String>>(0)? {
+                acc.push(s);
+            }
+            Ok(())
+        }
+        fn finalize(
+            &self,
+            _: &mut SqlCtx<'_>,
+            acc: Option<Vec<String>>,
+        ) -> rusqlite::Result<Option<String>> {
+            Ok(acc.filter(|v| !v.is_empty()).map(|v| v.join(",")))
+        }
+    }
+
+    struct SortConcatAgg(&'static str);
+    impl Aggregate<BTreeMap<i64, String>, Option<String>> for SortConcatAgg {
+        fn init(&self, _: &mut SqlCtx<'_>) -> rusqlite::Result<BTreeMap<i64, String>> {
+            Ok(BTreeMap::new())
+        }
+        fn step(
+            &self,
+            ctx: &mut SqlCtx<'_>,
+            acc: &mut BTreeMap<i64, String>,
+        ) -> rusqlite::Result<()> {
+            let key = ctx.get::<Option<i64>>(0)?.unwrap_or(0);
+            if let Some(val) = ctx.get::<Option<String>>(1)? {
+                acc.insert(key, val);
+            }
+            Ok(())
+        }
+        fn finalize(
+            &self,
+            _: &mut SqlCtx<'_>,
+            acc: Option<BTreeMap<i64, String>>,
+        ) -> rusqlite::Result<Option<String>> {
+            Ok(acc
+                .filter(|m| !m.is_empty())
+                .map(|m| m.into_values().collect::<Vec<_>>().join(self.0)))
+        }
+    }
+
+    struct IdentifiersConcatAgg;
+    impl Aggregate<Vec<String>, String> for IdentifiersConcatAgg {
+        fn init(&self, _: &mut SqlCtx<'_>) -> rusqlite::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn step(&self, ctx: &mut SqlCtx<'_>, acc: &mut Vec<String>) -> rusqlite::Result<()> {
+            let key = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+            let val = ctx.get::<Option<String>>(1)?.unwrap_or_default();
+            acc.push(format!("{key}:{val}"));
+            Ok(())
+        }
+        fn finalize(
+            &self,
+            _: &mut SqlCtx<'_>,
+            acc: Option<Vec<String>>,
+        ) -> rusqlite::Result<String> {
+            Ok(acc.map(|v| v.join(",")).unwrap_or_default())
+        }
+    }
+
+    struct AumSortConcatAgg;
+    impl Aggregate<BTreeMap<i64, String>, Option<String>> for AumSortConcatAgg {
+        fn init(&self, _: &mut SqlCtx<'_>) -> rusqlite::Result<BTreeMap<i64, String>> {
+            Ok(BTreeMap::new())
+        }
+        fn step(
+            &self,
+            ctx: &mut SqlCtx<'_>,
+            acc: &mut BTreeMap<i64, String>,
+        ) -> rusqlite::Result<()> {
+            let key = ctx.get::<Option<i64>>(0)?.unwrap_or(0);
+            if let Some(author) = ctx.get::<Option<String>>(1)? {
+                let sort = ctx.get::<Option<String>>(2)?.unwrap_or_default();
+                let link = ctx.get::<Option<String>>(3)?.unwrap_or_default();
+                acc.insert(key, format!("{author}:::{sort}:::{link}"));
+            }
+            Ok(())
+        }
+        fn finalize(
+            &self,
+            _: &mut SqlCtx<'_>,
+            acc: Option<BTreeMap<i64, String>>,
+        ) -> rusqlite::Result<Option<String>> {
+            Ok(acc
+                .filter(|m| !m.is_empty())
+                .map(|m| m.into_values().collect::<Vec<_>>().join(":#:")))
+        }
+    }
+
     db.busy_timeout(std::time::Duration::from_secs(10))?;
     db.execute_batch("PRAGMA foreign_keys=ON")?;
+    db.create_collation("PYNOCASE", icu_collate)?;
+    db.create_collation("icucollate", icu_collate)?;
     let title_order = title_order::TitleOrder::load();
     db.create_scalar_function(
         "title_sort",
-        1,
+        -1,
         FunctionFlags::SQLITE_UTF8
             | FunctionFlags::SQLITE_DETERMINISTIC
             | FunctionFlags::SQLITE_INNOCUOUS,
-        move |c| Ok(title_order.sort(&c.get::<String>(0)?)),
+        move |c| {
+            let n = c.len();
+            if n == 0 || n > 3 {
+                return Err(rusqlite::Error::UserFunctionError(
+                    "title_sort expects 1 to 3 arguments".into(),
+                ));
+            }
+            let title = c.get::<Option<String>>(0)?.unwrap_or_default();
+            let order = if n >= 2 {
+                c.get::<Option<String>>(1)?
+            } else {
+                None
+            };
+            if order.as_deref() == Some("strictly_alphabetic") {
+                return Ok(title.trim().to_owned());
+            }
+            let lang = if n >= 3 {
+                c.get::<Option<String>>(2)?
+            } else {
+                None
+            };
+            if let Some(l) = lang.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Ok(title_order::TitleOrder::for_language(Some(l))
+                    .sort_with_order(&title, order.as_deref()))
+            } else {
+                Ok(title_order.sort_with_order(&title, order.as_deref()))
+            }
+        },
     )?;
     let author_order = author_order::AuthorOrder::load();
     db.create_scalar_function(
@@ -103,6 +254,62 @@ fn configure(db: &Connection) -> Result<()> {
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
         |_| Ok(Uuid::new_v4().to_string()),
     )?;
+    db.create_scalar_function(
+        "books_list_filter",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |_| Ok(1i64),
+    )?;
+    db.create_aggregate_function(
+        "concat",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        ConcatAgg,
+    )?;
+    db.create_aggregate_function(
+        "sortconcat",
+        2,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        SortConcatAgg(","),
+    )?;
+    db.create_aggregate_function(
+        "sortconcat_amper",
+        2,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        SortConcatAgg("&"),
+    )?;
+    db.create_aggregate_function(
+        "sortconcat_bar",
+        2,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        SortConcatAgg("|"),
+    )?;
+    db.create_aggregate_function(
+        "identifiers_concat",
+        2,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        IdentifiersConcatAgg,
+    )?;
+    db.create_aggregate_function(
+        "aum_sortconcat",
+        4,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        AumSortConcatAgg,
+    )?;
     Ok(())
 }
 fn connect(root: &Path) -> Result<Connection> {
@@ -118,7 +325,7 @@ fn connect_read(root: &Path) -> Result<Connection> {
     let path = journal::path_inside(root, Path::new("metadata.db"))?;
     let open = || -> Result<Connection> {
         let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.busy_timeout(std::time::Duration::from_secs(10))?;
+        configure(&db)?;
         Ok(db)
     };
     let db = open()?;
@@ -281,7 +488,7 @@ pub(crate) fn read_metadata_fields(
         data[&col.key] = value;
     }
     if columns.iter().any(|c| c.kind == "composite") {
-        composite::evaluate(&mut data, &columns, &template::Stored::read(db)?);
+        composite::evaluate(&mut data, &columns, &template::Stored::read(db)?, Some(db));
     }
     Ok(data)
 }
@@ -292,10 +499,7 @@ pub fn backup_metadata(root: &Path, all: bool) -> Result<Vec<(i64, String)>> {
     journal::recover(root)?;
     let _lock = journal::LibraryLock::take(root)?;
     let mut db = connect(root)?;
-    let track_annotations: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='annotations_dirtied')",
-        [], |r| r.get(0)
-    )?;
+    let track_annotations = db.table_exists(None, "annotations_dirtied")?;
     let sql = if all {
         "SELECT id FROM books ORDER BY id"
     } else if track_annotations {
@@ -350,19 +554,31 @@ pub fn backup_opf(root: &Path, id: i64) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-pub(crate) fn run_with_isolated_config(test_name: &str, child_env: &str) -> bool {
+pub(crate) fn run_in_subprocess(
+    test_name: &str,
+    child_env: &str,
+    configure: impl FnOnce(&mut std::process::Command),
+) -> bool {
     if std::env::var_os(child_env).is_some() {
         return true;
     }
-    let root = tempfile::tempdir().unwrap();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test_name, "--nocapture"])
-        .env(child_env, "1")
-        .env("BINDERY_CONFIG_DIRECTORY", root.path().join("cfg"))
-        .status()
-        .unwrap();
-    assert!(status.success(), "{test_name} failed in isolated child");
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", test_name, "--nocapture"])
+        .env(child_env, "1");
+    configure(&mut cmd);
+    let status = cmd.status().unwrap();
+    assert!(status.success(), "{test_name} failed in subprocess");
     false
+}
+
+#[cfg(test)]
+pub(crate) fn run_with_isolated_config(test_name: &str, child_env: &str) -> bool {
+    let root = tempfile::tempdir().unwrap();
+    run_in_subprocess(test_name, child_env, |cmd| {
+        cmd.env("BINDERY_CONFIG_DIRECTORY", root.path().join("cfg"))
+            .env_remove("CALIBRE_CONFIG_DIRECTORY")
+            .env_remove("CALIBRE_OVERRIDE_LANG");
+    })
 }
 
 #[cfg(test)]
@@ -475,5 +691,249 @@ mod tests {
                 (3, "isbn".into(), "978-0-14-044913-6".into()),
             ]
         );
+    }
+
+    #[test]
+    fn connect_read_registers_variadic_title_sort_pynocase_and_views() {
+        if !crate::run_with_isolated_config(
+            "tests::connect_read_registers_variadic_title_sort_pynocase_and_views",
+            "BINDERY_CONNECT_READ_SORT_CHILD",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("series".into(), "The Expanse".into());
+        fields.insert("tags".into(), "SciFi, Classic".into());
+        add(
+            &root,
+            &src,
+            &Import {
+                title: "Leviathan Wakes".into(),
+                authors: vec!["James S. A. Corey".into()],
+                fields,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ro = connect_read(&root).unwrap();
+        let (title, authors, tags): (String, String, String) = ro
+            .query_row("SELECT title, authors, tags FROM meta LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(title, "Leviathan Wakes");
+        assert_eq!(authors, "James S. A. Corey");
+        assert!(tags.contains("SciFi") && tags.contains("Classic"));
+
+        let series_sort: String = ro
+            .query_row("SELECT sort FROM tag_browser_series LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(series_sort, "Expanse, The");
+
+        let fr_sort: String = ro
+            .query_row(
+                "SELECT title_sort('Le Petit Prince', 'library_order', 'fra')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fr_sort, "Petit Prince, Le");
+
+        let strict_sort: String = ro
+            .query_row(
+                "SELECT title_sort('The Book', 'strictly_alphabetic')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(strict_sort, "The Book");
+
+        let eq: bool = ro
+            .query_row("SELECT 'Étoile' = 'étoile' COLLATE PYNOCASE", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(eq);
+
+        for view in [
+            "tag_browser_filtered_authors",
+            "tag_browser_filtered_publishers",
+            "tag_browser_filtered_ratings",
+            "tag_browser_filtered_series",
+            "tag_browser_filtered_tags",
+        ] {
+            let count: i64 = ro
+                .query_row(&format!("SELECT COUNT(*) FROM {view}"), [], |r| r.get(0))
+                .unwrap();
+            assert!(count >= 0, "failed querying {view}");
+        }
+        let filtered_series: i64 = ro
+            .query_row(
+                "SELECT COUNT(*) FROM tag_browser_filtered_series",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(filtered_series, 1);
+    }
+
+    #[test]
+    fn sql_title_sort_library_order_overrides_strictly_alphabetic_tweak() {
+        if !crate::run_with_isolated_config(
+            "tests::sql_title_sort_library_order_overrides_strictly_alphabetic_tweak",
+            "BINDERY_TITLE_SORT_OVERRIDE_CHILD",
+        ) {
+            return;
+        }
+        let cfg = crate::preferences::config_dir().unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(
+            cfg.join("tweaks.json"),
+            r#"{"title_series_sorting": "strictly_alphabetic"}"#,
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        create(&root).unwrap();
+        let db = connect_read(&root).unwrap();
+        let query = |sql: &str| -> String { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+
+        assert_eq!(query("SELECT title_sort('The Book')"), "The Book");
+        assert_eq!(
+            query("SELECT title_sort('The Book', 'strictly_alphabetic')"),
+            "The Book"
+        );
+        assert_eq!(
+            query("SELECT title_sort('The Book', 'library_order')"),
+            "Book, The"
+        );
+        assert_eq!(
+            query("SELECT title_sort('Le Comte', 'library_order', 'fra')"),
+            "Comte, Le"
+        );
+        assert_eq!(
+            query("SELECT title_sort('Le Comte', NULL, 'fra')"),
+            "Le Comte"
+        );
+        assert_eq!(
+            query("SELECT title_sort('Le Comte', 'strictly_alphabetic', 'fra')"),
+            "Le Comte"
+        );
+    }
+
+    #[test]
+    fn sqlite_calibre_aggregates_and_icu_collations_match_calibre_921() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        create(&root).unwrap();
+        let db = connect_read(&root).unwrap();
+
+        let concat_v: Option<String> = db
+            .query_row(
+                "SELECT concat(x) FROM (SELECT 'a' x UNION ALL SELECT 'b' UNION ALL SELECT NULL)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(concat_v.as_deref(), Some("a,b"));
+
+        let sortconcat_v: Option<String> = db
+            .query_row(
+                "SELECT sortconcat(i, x) FROM (SELECT 2 i, 'b|c' x UNION ALL SELECT 1, 'a')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sortconcat_v.as_deref(), Some("a,b|c"));
+
+        let amper_v: Option<String> = db
+            .query_row(
+                "SELECT sortconcat_amper(i, x) FROM (SELECT 2 i, 'b' x UNION ALL SELECT 1, 'a')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(amper_v.as_deref(), Some("a&b"));
+
+        let bar_v: Option<String> = db
+            .query_row(
+                "SELECT sortconcat_bar(i, x) FROM (SELECT 2 i, 'b' x UNION ALL SELECT 1, 'a')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bar_v.as_deref(), Some("a|b"));
+
+        let idents_v: String = db
+            .query_row(
+                "SELECT identifiers_concat(k, v) FROM (SELECT 'isbn' k, '123' v UNION ALL SELECT 'doi', '10.1')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idents_v, "isbn:123,doi:10.1");
+
+        let idents_empty: String = db
+            .query_row(
+                "SELECT identifiers_concat(k, v) FROM (SELECT 'isbn' k, '123' v WHERE 0)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idents_empty, "");
+
+        let aum_v: Option<String> = db
+            .query_row(
+                "SELECT aum_sortconcat(i, a, s, l) FROM (SELECT 2 i, 'B' a, 'B' s, 'u2' l UNION ALL SELECT 1, 'A', 'A', 'u1')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(aum_v.as_deref(), Some("A:::A:::u1:#:B:::B:::u2"));
+
+        let aum_empty: Option<String> = db
+            .query_row(
+                "SELECT aum_sortconcat(i, a, s, l) FROM (SELECT 1 i, 'A' a, 'A' s, '' l WHERE 0)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(aum_empty, None);
+
+        for coll in ["PYNOCASE", "icucollate"] {
+            let eq: bool = db
+                .query_row(&format!("SELECT 'A' = 'a' COLLATE {coll}"), [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert!(eq, "{coll}: A == a");
+            let eq_accent: bool = db
+                .query_row(
+                    &format!("SELECT 'Étoile' = 'étoile' COLLATE {coll}"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(eq_accent, "{coll}: Étoile == étoile");
+            let chain: bool = db
+                .query_row(
+                    &format!(
+                        "SELECT ('a' < 'b' COLLATE {coll}) AND ('b' < 'e' COLLATE {coll}) AND ('e' < 'É' COLLATE {coll}) AND ('É' < 'f' COLLATE {coll}) AND ('ä' < 'z' COLLATE {coll})"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(chain, "{coll}: ICU ordering chain failed");
+        }
     }
 }

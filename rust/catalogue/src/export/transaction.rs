@@ -39,6 +39,10 @@ fn checksum(path: &Path) -> Result<[u8; 32]> {
     }
 }
 
+fn backup_name(index: usize) -> String {
+    format!(".backup-{index}")
+}
+
 #[derive(Serialize, Deserialize)]
 struct Pending {
     stage: PathBuf,
@@ -119,7 +123,7 @@ impl<'a> Folder<'a> {
             for (index, file) in pending.files.iter().enumerate() {
                 let target = self.target(file)?;
                 if file.replacing {
-                    fs::rename(&target, staging.join(index.to_string()))?;
+                    fs::rename(&target, staging.join(backup_name(index)))?;
                     sync_directory(&staging)?;
                 } else if target.try_exists()? {
                     return Err(format!("File appeared during export: {}", target.display()).into());
@@ -159,7 +163,17 @@ impl<'a> Folder<'a> {
     // A missing staged file has been installed. Move it back first so a second
     // interruption during rollback can safely replay the same sequence.
     fn undo(&self, staging: &Path, file: &Output, index: usize) -> Result<()> {
-        let backup = path_inside(staging, Path::new(&index.to_string()))?;
+        let preferred = path_inside(staging, Path::new(&backup_name(index)))?;
+        let backup = if preferred.try_exists()? {
+            preferred
+        } else {
+            let legacy = path_inside(staging, Path::new(&index.to_string()))?;
+            if legacy.try_exists()? && legacy.is_file() {
+                legacy
+            } else {
+                preferred
+            }
+        };
         if file.replacing && !backup.try_exists()? {
             return Ok(());
         }
@@ -284,10 +298,10 @@ mod tests {
             let stage_dir = stage.path().to_owned();
             folder.prepare(stage, files).unwrap();
             let moves = [
-                (dir.join("Book.opf"), stage_dir.join("0")),
+                (dir.join("Book.opf"), stage_dir.join(backup_name(0))),
                 (stage_dir.join("Book.opf"), dir.join("Book.opf")),
                 (stage_dir.join("Book.txt"), dir.join("Book.txt")),
-                (dir.join("data/map"), stage_dir.join("2")),
+                (dir.join("data/map"), stage_dir.join(backup_name(2))),
                 (stage_dir.join("data/map"), dir.join("data/map")),
             ];
             for (from, to) in moves.iter().take(stop) {
@@ -317,7 +331,7 @@ mod tests {
             let stage_dir = stage.path().to_owned();
             let pending = folder.prepare(stage, files).unwrap();
             let opf = dir.join("Book.opf");
-            fs::rename(&opf, stage_dir.join("0")).unwrap();
+            fs::rename(&opf, stage_dir.join(backup_name(0))).unwrap();
             fs::rename(stage_dir.join("Book.opf"), &opf).unwrap();
             fs::write(&opf, edit).unwrap();
             fs::File::options()
@@ -329,10 +343,31 @@ mod tests {
             drop(folder);
             assert!(Folder::open(&dir, &library).is_err());
             assert_eq!(fs::read(&opf).unwrap(), edit.as_bytes());
-            assert_eq!(fs::read(stage_dir.join("0")).unwrap(), b"old opf");
+            assert_eq!(
+                fs::read(stage_dir.join(backup_name(0))).unwrap(),
+                b"old opf"
+            );
             fs::rename(&opf, dir.join("manual")).unwrap();
             Folder::open(&dir, &library).unwrap();
             check_original(&dir);
         }
+    }
+
+    #[test]
+    fn recovery_supports_legacy_numeric_backup_filenames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let library = dir.join("Library");
+        let folder = Folder::open(&dir, &library).unwrap();
+        let (stage, files) = setup(&dir);
+        let stage_dir = stage.path().to_owned();
+        folder.prepare(stage, files).unwrap();
+        fs::rename(dir.join("Book.opf"), stage_dir.join("0")).unwrap();
+        fs::rename(stage_dir.join("Book.opf"), dir.join("Book.opf")).unwrap();
+        drop(folder);
+        let recovered = Folder::open(&dir, &library).unwrap();
+        check_original(&dir);
+        assert!(!stage_dir.exists());
+        assert!(!recovered.record.exists());
     }
 }

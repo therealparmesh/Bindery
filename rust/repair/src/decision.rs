@@ -252,7 +252,7 @@ fn verify_file_sha256(
     Ok(total == expected_bytes && hex_digest(&hasher.finalize()) == expected_sha256)
 }
 
-pub(crate) fn public_https_url(url: &Url) -> bool {
+fn public_https_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url.port().is_none()
         && url.username().is_empty()
@@ -558,11 +558,10 @@ fn truncate_chars(text: &str, max_chars: usize) -> &str {
     }
 }
 
-fn sanitize_inline(text: &str, extra: &[String]) -> String {
-    let cleaned = strip_special_tokens(text, extra);
-    let mut out = String::with_capacity(cleaned.len().min(MAX_INLINE_CHARS));
+fn collapse_inline(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(MAX_INLINE_CHARS));
     let mut prev_space = true;
-    for ch in cleaned.chars() {
+    for ch in text.chars() {
         if ch.is_control() || ch.is_whitespace() {
             if !prev_space {
                 out.push(' ');
@@ -579,17 +578,17 @@ fn sanitize_inline(text: &str, extra: &[String]) -> String {
     truncate_chars(&out, MAX_INLINE_CHARS).trim_end().to_owned()
 }
 
+fn sanitize_inline(text: &str, extra: &[String]) -> String {
+    collapse_inline(&strip_special_tokens(text, extra))
+}
+
 fn sanitize_state(text: &str, extra: &[String]) -> String {
-    let cleaned = strip_special_tokens(text, extra)
-        .replace("\r\n", "\n")
-        .replace(['\r', '\u{0085}', '\u{2028}', '\u{2029}'], "\n");
-    let mut lines = Vec::new();
-    for raw_line in cleaned.split('\n') {
-        let line = sanitize_inline(raw_line, extra);
-        if !line.is_empty() {
-            lines.push(line);
-        }
-    }
+    let cleaned = strip_special_tokens(text, extra);
+    let lines: Vec<String> = cleaned
+        .split(['\n', '\r', '\u{0085}', '\u{2028}', '\u{2029}'])
+        .map(collapse_inline)
+        .filter(|line| !line.is_empty())
+        .collect();
     let joined = lines.join("\n");
     truncate_chars(&joined, MAX_STATE_CHARS)
         .trim_end()
@@ -620,7 +619,7 @@ fn format_prompt_segments_with_tokens(
 }
 
 #[cfg(test)]
-pub(crate) fn format_prompt_segments(
+fn format_prompt_segments(
     state: &str,
     question: &str,
     options: &[(&str, &str)],
@@ -629,12 +628,12 @@ pub(crate) fn format_prompt_segments(
 }
 
 #[cfg(test)]
-pub(crate) fn format_prompt(state: &str, question: &str, options: &[(&str, &str)]) -> String {
+fn format_prompt(state: &str, question: &str, options: &[(&str, &str)]) -> String {
     let (header, body) = format_prompt_segments(state, question, options);
     format!("{header}{body}")
 }
 
-pub(crate) fn softmax_best(logits: &[f32]) -> Option<(usize, f32)> {
+fn softmax_best(logits: &[f32]) -> Option<(usize, f32)> {
     if logits.is_empty() || logits.iter().any(|v| !v.is_finite()) {
         return None;
     }
@@ -656,7 +655,7 @@ pub(crate) fn softmax_best(logits: &[f32]) -> Option<(usize, f32)> {
     Some((best_idx, (best_exp / sum) as f32))
 }
 
-pub struct LocalDecider {
+struct LocalDecider {
     model: ModelWeights,
     tokenizer: Tokenizer,
     device: Device,
@@ -665,7 +664,7 @@ pub struct LocalDecider {
 }
 
 impl LocalDecider {
-    pub fn load_if_installed() -> Result<Option<Self>, String> {
+    fn load_if_installed() -> Result<Option<Self>, String> {
         let dir = model_dir()?;
         let _lock = acquire_shared_model_lock(&dir)?;
         if !assets_present(&dir) {
@@ -787,18 +786,12 @@ enum LazyState {
     Failed(String),
 }
 
-pub struct LazyLocalDecider {
+pub(crate) struct LazyLocalDecider {
     state: LazyState,
 }
 
-impl Default for LazyLocalDecider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl LazyLocalDecider {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: LazyState::Unloaded,
         }

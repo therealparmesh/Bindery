@@ -11,27 +11,35 @@ fn null_as_false<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<bool, D
     Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+fn finite_opt_f32<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<f32>, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?
+        .filter(|v| v.is_finite())
+        .map(|v| v as f32))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
-pub struct LookAndFeel {
+struct LookAndFeel {
     #[serde(deserialize_with = "null_as_false")]
-    pub remove_paragraph_spacing: bool,
-    pub extra_css: Option<String>,
+    remove_paragraph_spacing: bool,
+    #[serde(deserialize_with = "finite_opt_f32")]
+    remove_paragraph_spacing_indent_size: Option<f32>,
+    extra_css: Option<String>,
     #[serde(deserialize_with = "null_as_false")]
-    pub smarten_punctuation: bool,
+    smarten_punctuation: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
-pub struct SearchAndReplace {
+struct SearchAndReplace {
     /// Calibre 9.20 GUI JSON-encoded array of `[pattern, replacement]` pairs.
-    pub search_replace: Option<String>,
-    pub sr1_search: Option<String>,
-    pub sr1_replace: Option<String>,
-    pub sr2_search: Option<String>,
-    pub sr2_replace: Option<String>,
-    pub sr3_search: Option<String>,
-    pub sr3_replace: Option<String>,
+    search_replace: Option<String>,
+    sr1_search: Option<String>,
+    sr1_replace: Option<String>,
+    sr2_search: Option<String>,
+    sr2_replace: Option<String>,
+    sr3_search: Option<String>,
+    sr3_replace: Option<String>,
 }
 
 fn parse_search_replace_rules(sr: &SearchAndReplace) -> Result<Vec<(String, String)>> {
@@ -104,13 +112,30 @@ fn unit_to_points(unit: Option<&str>) -> f32 {
 
 fn parse_custom_size(raw: &str, unit: Option<&str>) -> Option<(f32, f32)> {
     let (w, h) = raw.trim().split_once(['x', 'X'])?;
-    let w: f32 = w.trim().parse().ok()?;
-    let h: f32 = h.trim().parse().ok()?;
+    let parse_dim = |s: &str| s.trim().replace(',', ".").parse::<f32>().ok();
+    let w = parse_dim(w)?;
+    let h = parse_dim(h)?;
     if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
         return None;
     }
     let scale = unit_to_points(unit);
     Some((w * scale, h * scale))
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct PageSetup {
+    margin_left: Option<f32>,
+    margin_right: Option<f32>,
+    margin_top: Option<f32>,
+    margin_bottom: Option<f32>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct KepubOutput {
+    #[serde(deserialize_with = "null_as_false")]
+    kepub_prefer_justification: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,11 +148,18 @@ pub enum PdfPageSize {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct PdfOutput {
-    pub pdf_page_width: Option<f32>,
-    pub pdf_page_height: Option<f32>,
-    pub pdf_margin: Option<f32>,
-    pub pdf_font_size: Option<f32>,
+struct PdfOutput {
+    pdf_page_width: Option<f32>,
+    pdf_page_height: Option<f32>,
+    pdf_margin: Option<f32>,
+    pdf_margin_left: Option<f32>,
+    pdf_margin_right: Option<f32>,
+    pdf_margin_top: Option<f32>,
+    pdf_margin_bottom: Option<f32>,
+    pdf_font_size: Option<f32>,
+    pdf_page_numbers: bool,
+    pdf_header_template: Option<String>,
+    pdf_footer_template: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for PdfOutput {
@@ -157,30 +189,89 @@ impl PdfOutput {
         } else {
             (f32_key("pdf_page_width"), f32_key("pdf_page_height"))
         };
-        let margins: Vec<f32> = [
-            "pdf_page_margin_left",
-            "pdf_page_margin_right",
-            "pdf_page_margin_top",
-            "pdf_page_margin_bottom",
-        ]
-        .into_iter()
-        .filter_map(f32_key)
-        .collect();
-        let pdf_margin = if !margins.is_empty() {
-            Some(margins.iter().sum::<f32>() / margins.len() as f32)
-        } else {
-            f32_key("pdf_margin")
-        };
-        let pdf_font_size = f32_key("pdf_default_font_size").or_else(|| f32_key("pdf_font_size"));
+        let raw_left = f32_key("pdf_page_margin_left");
+        let raw_right = f32_key("pdf_page_margin_right");
+        let raw_top = f32_key("pdf_page_margin_top");
+        let raw_bottom = f32_key("pdf_page_margin_bottom");
+        let any_side =
+            raw_left.is_some() || raw_right.is_some() || raw_top.is_some() || raw_bottom.is_some();
+        let (pdf_margin_left, pdf_margin_right, pdf_margin_top, pdf_margin_bottom, pdf_margin) =
+            if any_side {
+                let l = raw_left.unwrap_or(72.0);
+                let r = raw_right.unwrap_or(72.0);
+                let t = raw_top.unwrap_or(72.0);
+                let b = raw_bottom.unwrap_or(72.0);
+                (
+                    Some(l),
+                    Some(r),
+                    Some(t),
+                    Some(b),
+                    Some((l + r + t + b) / 4.0),
+                )
+            } else {
+                (None, None, None, None, f32_key("pdf_margin"))
+            };
+        // Calibre stores `pdf_default_font_size` in CSS px (default 20px = 15pt at 96 dpi);
+        // legacy Bindery `pdf_font_size` is already in typographic points.
+        let pdf_font_size = f32_key("pdf_default_font_size")
+            .map(|px| ((f64::from(px) * 0.75 * 10.0).round() / 10.0) as f32)
+            .or_else(|| f32_key("pdf_font_size"));
+        let pdf_page_numbers = map
+            .get("pdf_page_numbers")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let pdf_header_template = map
+            .get("pdf_header_template")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let pdf_footer_template = map
+            .get("pdf_footer_template")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         Self {
             pdf_page_width: width,
             pdf_page_height: height,
             pdf_margin,
+            pdf_margin_left,
+            pdf_margin_right,
+            pdf_margin_top,
+            pdf_margin_bottom,
             pdf_font_size,
+            pdf_page_numbers,
+            pdf_header_template,
+            pdf_footer_template,
         }
     }
 
-    pub fn page_size(&self) -> PdfPageSize {
+    fn apply_page_setup(&mut self, ps: &PageSetup) {
+        let mut changed = false;
+        for (side, fallback) in [
+            (&mut self.pdf_margin_left, ps.margin_left),
+            (&mut self.pdf_margin_right, ps.margin_right),
+            (&mut self.pdf_margin_top, ps.margin_top),
+            (&mut self.pdf_margin_bottom, ps.margin_bottom),
+        ] {
+            if *side == Some(0.0)
+                && let Some(val) = fallback.filter(|v| v.is_finite() && *v >= 0.0)
+            {
+                *side = Some(val);
+                changed = true;
+            }
+        }
+        if changed {
+            let l = self.pdf_margin_left.unwrap_or(72.0);
+            let r = self.pdf_margin_right.unwrap_or(72.0);
+            let t = self.pdf_margin_top.unwrap_or(72.0);
+            let b = self.pdf_margin_bottom.unwrap_or(72.0);
+            self.pdf_margin = Some((l + r + t + b) / 4.0);
+        }
+    }
+
+    fn page_size(&self) -> PdfPageSize {
         match (self.pdf_page_width, self.pdf_page_height) {
             (None, None) => PdfPageSize::Letter,
             (Some(w), Some(h)) if (w - 612.0).abs() < 1.0 && (h - 792.0).abs() < 1.0 => {
@@ -199,15 +290,25 @@ impl PdfOutput {
     fn validate(&self) -> Result<()> {
         let width = self.pdf_page_width.unwrap_or(612.0);
         let height = self.pdf_page_height.unwrap_or(792.0);
-        let margin = self.pdf_margin.unwrap_or(54.0);
-        let font = self.pdf_font_size.unwrap_or(11.0);
+        let left = self.pdf_margin_left.or(self.pdf_margin).unwrap_or(72.0);
+        let right = self.pdf_margin_right.or(self.pdf_margin).unwrap_or(72.0);
+        let top = self.pdf_margin_top.or(self.pdf_margin).unwrap_or(72.0);
+        let bottom = self.pdf_margin_bottom.or(self.pdf_margin).unwrap_or(72.0);
+        let font = self.pdf_font_size.unwrap_or(15.0);
         if !width.is_finite() || width < 72.0 {
             return Err("PDF page width must be at least 72 pt.".into());
         }
         if !height.is_finite() || height < 72.0 {
             return Err("PDF page height must be at least 72 pt.".into());
         }
-        if !margin.is_finite() || margin < 0.0 || margin * 2.0 >= width.min(height) {
+        for margin in [left, right, top, bottom] {
+            if !margin.is_finite() || margin < 0.0 {
+                return Err(
+                    "PDF margin must be non-negative and smaller than half the page.".into(),
+                );
+            }
+        }
+        if left + right >= width || top + bottom >= height {
             return Err("PDF margin must be non-negative and smaller than half the page.".into());
         }
         if !font.is_finite() || !(1.0..=100.0).contains(&font) {
@@ -220,17 +321,21 @@ impl PdfOutput {
 /// Active conversion preferences stored in Calibre's `conversion/*.py` files.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Defaults {
-    pub look_and_feel: LookAndFeel,
-    pub search_replace: SearchAndReplace,
-    pub pdf_output: PdfOutput,
+    look_and_feel: LookAndFeel,
+    search_replace: SearchAndReplace,
+    pdf_output: PdfOutput,
 }
 
 impl Defaults {
-    pub fn load() -> Result<Self> {
+    pub(crate) fn load() -> Result<Self> {
+        let mut pdf_output: PdfOutput = load_output("pdf_output")?;
+        if let Ok(page_setup) = load_output::<PageSetup>("page_setup") {
+            pdf_output.apply_page_setup(&page_setup);
+        }
         Ok(Self {
             look_and_feel: load_output("look_and_feel")?,
             search_replace: load_output("search_and_replace")?,
-            pdf_output: load_output("pdf_output")?,
+            pdf_output,
         })
     }
 
@@ -297,7 +402,9 @@ impl Defaults {
         self.pdf_output.validate()?;
         let rules = parse_search_replace_rules(&self.search_replace)?;
         for (pat, _) in &rules {
-            regex::Regex::new(pat)
+            regex::RegexBuilder::new(pat)
+                .multi_line(true)
+                .build()
                 .map_err(|e| format!("Invalid search/replace regex {pat:?}: {e}"))?;
         }
         Ok(rules)
@@ -317,11 +424,22 @@ impl Defaults {
             extra_css,
             smarten_punctuation: lf.smarten_punctuation,
             remove_paragraph_spacing: lf.remove_paragraph_spacing,
+            remove_paragraph_spacing_indent_size: lf.remove_paragraph_spacing_indent_size,
             search_replace,
             pdf_page_width: pdf.pdf_page_width,
             pdf_page_height: pdf.pdf_page_height,
             pdf_margin: pdf.pdf_margin,
+            pdf_margin_left: pdf.pdf_margin_left,
+            pdf_margin_right: pdf.pdf_margin_right,
+            pdf_margin_top: pdf.pdf_margin_top,
+            pdf_margin_bottom: pdf.pdf_margin_bottom,
             pdf_font_size: pdf.pdf_font_size,
+            pdf_page_numbers: pdf.pdf_page_numbers,
+            pdf_header_template: pdf.pdf_header_template.clone(),
+            pdf_footer_template: pdf.pdf_footer_template.clone(),
+            kepub_prefer_justification: load_output::<KepubOutput>("kepub_output")
+                .map(|k| k.kepub_prefer_justification)
+                .unwrap_or(false),
             ..Default::default()
         })
     }
@@ -368,22 +486,16 @@ fn contents(path: &Path) -> Result<Vec<u8>> {
 
 /// Decode calibre's current JSON and historical literal conversion settings.
 pub fn decode_recommendations(data: &[u8]) -> Result<Map<String, Value>> {
-    if data.iter().all(u8::is_ascii_whitespace) {
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+    let trimmed = data.trim_ascii();
+    if trimmed.is_empty() {
         return Ok(Map::new());
     }
-    if let Some(json) = data.strip_prefix(b"json:") {
+    if let Some(json) = trimmed.strip_prefix(b"json:") {
         return Ok(serde_json::from_slice(json)?);
     }
-    let raw = std::str::from_utf8(data)?;
-    let literal = match raw.trim().parse::<py_literal::Value>() {
-        Ok(v) => v,
-        // Historical GuiRecommendations wrote one repr-escaped key/value per line.
-        Err(_) if !raw.contains("'''") && !raw.contains("\"\"\"") => {
-            raw.lines().collect::<Vec<_>>().join(" ").trim().parse()?
-        }
-        Err(e) => return Err(e.into()),
-    };
-    match json_value(literal)? {
+    let raw = std::str::from_utf8(trimmed)?;
+    match crate::preferences::parse_py_literal(raw)? {
         Value::Object(map) => Ok(map),
         _ => Err("Expected a dictionary of conversion settings".into()),
     }
@@ -566,19 +678,42 @@ mod tests {
                 "pdf_page_margin_right": 36.0,
                 "pdf_page_margin_top": 36.0,
                 "pdf_page_margin_bottom": 36.0,
-                "pdf_default_font_size": 12.0
+                "pdf_default_font_size": 16.0,
+                "pdf_page_numbers": true,
+                "pdf_header_template": "<p>_TITLE_</p>"
             }"#,
         )
         .unwrap();
         assert_eq!(from_a4.page_size(), PdfPageSize::A4);
         assert_eq!(from_a4.pdf_margin, Some(36.0));
+        assert_eq!(from_a4.pdf_margin_left, Some(36.0));
+        assert_eq!(from_a4.pdf_margin_right, Some(36.0));
+        assert_eq!(from_a4.pdf_margin_top, Some(36.0));
+        assert_eq!(from_a4.pdf_margin_bottom, Some(36.0));
         assert_eq!(from_a4.pdf_font_size, Some(12.0));
+        assert!(from_a4.pdf_page_numbers);
+        assert_eq!(
+            from_a4.pdf_header_template.as_deref(),
+            Some("<p>_TITLE_</p>")
+        );
 
         let from_custom: PdfOutput = serde_json::from_str(
-            r#"{"custom_size": "6x9", "unit": "inch", "pdf_default_font_size": 11.0}"#,
+            r#"{"custom_size": "6x9", "unit": "inch", "pdf_default_font_size": 20.0}"#,
         )
         .unwrap();
         assert_eq!(from_custom.page_size(), PdfPageSize::Trade6x9);
+        assert_eq!(from_custom.pdf_font_size, Some(15.0));
+
+        let from_comma: PdfOutput = serde_json::from_str(
+            r#"{"custom_size": "14,8x21,0", "unit": "centimeter", "pdf_page_margin_left": 24.0}"#,
+        )
+        .unwrap();
+        assert!((from_comma.pdf_page_width.unwrap() - 419.53).abs() < 0.2);
+        assert!((from_comma.pdf_page_height.unwrap() - 595.28).abs() < 0.2);
+        assert_eq!(from_comma.pdf_margin_left, Some(24.0));
+        assert_eq!(from_comma.pdf_margin_right, Some(72.0));
+        assert_eq!(from_comma.pdf_margin_top, Some(72.0));
+        assert_eq!(from_comma.pdf_margin_bottom, Some(72.0));
 
         let from_other: PdfOutput = serde_json::from_str(
             r#"{"pdf_page_width": 500.0, "pdf_page_height": 700.0, "pdf_margin": 40.0, "pdf_font_size": 10.5}"#,
@@ -587,5 +722,141 @@ mod tests {
         assert_eq!(from_other.page_size(), PdfPageSize::Custom);
         assert_eq!(from_other.pdf_margin, Some(40.0));
         assert_eq!(from_other.pdf_font_size, Some(10.5));
+    }
+
+    #[test]
+    fn page_setup_fallback_per_side_margins_and_multiline_sr_regex_work() {
+        if !crate::run_with_isolated_config(
+            "conversion_preferences::tests::page_setup_fallback_per_side_margins_and_multiline_sr_regex_work",
+            "BINDERY_CONV_PAGESETUP_CHILD",
+        ) {
+            return;
+        }
+        let conv = crate::preferences::config_dir().unwrap().join("conversion");
+        fs::create_dir_all(&conv).unwrap();
+        fs::write(
+            conv.join("pdf_output.py"),
+            br#"json:{
+                "paper_size": "a4",
+                "pdf_page_margin_left": 0.0,
+                "pdf_page_margin_right": 48.0,
+                "pdf_page_margin_top": 0.0,
+                "pdf_page_margin_bottom": 60.0,
+                "pdf_default_font_size": 20.0,
+                "pdf_page_numbers": true,
+                "pdf_header_template": "<p>_SECTION_</p>"
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            conv.join("page_setup.py"),
+            br#"json:{"margin_left": 18.0, "margin_top": 24.0}"#,
+        )
+        .unwrap();
+        fs::write(
+            conv.join("search_and_replace.py"),
+            br#"json:{"sr1_search": "^Chapter\\s+\\d+$", "sr1_replace": "Ch"}"#,
+        )
+        .unwrap();
+
+        let opts = Defaults::load().unwrap().convert_options().unwrap();
+        assert_eq!(opts.pdf_margin_left, Some(18.0));
+        assert_eq!(opts.pdf_margin_right, Some(48.0));
+        assert_eq!(opts.pdf_margin_top, Some(24.0));
+        assert_eq!(opts.pdf_margin_bottom, Some(60.0));
+        assert_eq!(opts.pdf_font_size, Some(15.0));
+        assert!(opts.pdf_page_numbers);
+        assert_eq!(
+            opts.pdf_header_template.as_deref(),
+            Some("<p>_SECTION_</p>")
+        );
+        assert_eq!(
+            opts.search_replace,
+            vec![(r"^Chapter\s+\d+$".into(), "Ch".into())]
+        );
+    }
+
+    #[test]
+    fn calibre_921_footer_template_indent_size_kepub_and_default_margins() {
+        if !crate::run_with_isolated_config(
+            "conversion_preferences::tests::calibre_921_footer_template_indent_size_kepub_and_default_margins",
+            "BINDERY_CONV_921_CHILD",
+        ) {
+            return;
+        }
+        let conv = crate::preferences::config_dir().unwrap().join("conversion");
+        fs::create_dir_all(&conv).unwrap();
+        fs::write(
+            conv.join("look_and_feel.py"),
+            br#"json:{"remove_paragraph_spacing": true, "remove_paragraph_spacing_indent_size": 2.25}"#,
+        )
+        .unwrap();
+        fs::write(
+            conv.join("pdf_output.py"),
+            br#"json:{"pdf_header_template": "<p>_SECTION_</p>", "pdf_footer_template": "<p>_PAGENUM_/_TOTAL_PAGES_</p>"}"#,
+        )
+        .unwrap();
+        fs::write(
+            conv.join("kepub_output.py"),
+            br#"json:{"kepub_prefer_justification": true}"#,
+        )
+        .unwrap();
+
+        let opts = Defaults::load().unwrap().convert_options().unwrap();
+        assert!(opts.remove_paragraph_spacing);
+        assert_eq!(opts.remove_paragraph_spacing_indent_size, Some(2.25));
+        assert_eq!(
+            opts.pdf_header_template.as_deref(),
+            Some("<p>_SECTION_</p>")
+        );
+        assert_eq!(
+            opts.pdf_footer_template.as_deref(),
+            Some("<p>_PAGENUM_/_TOTAL_PAGES_</p>")
+        );
+        assert!(opts.kepub_prefer_justification);
+        // Unset margins/font stay None so bindery_formats applies Calibre's 72pt/15pt defaults.
+        assert_eq!(opts.pdf_margin, None);
+        assert_eq!(opts.pdf_font_size, None);
+
+        // Validation uses Calibre's 72pt default margins (width=120 fails with 72+72 >= 120).
+        let mut narrow = Defaults::default();
+        narrow.pdf_output.pdf_page_width = Some(120.0);
+        assert!(narrow.convert_options().is_err());
+        narrow.pdf_output.pdf_margin = Some(0.0);
+        assert!(narrow.convert_options().is_ok());
+    }
+
+    #[test]
+    fn decode_recommendations_handles_bom_comments_py2_prefixes_and_multiline_triple_quotes() {
+        // UTF-8 BOM + whitespace before json:
+        let bom_json =
+            decode_recommendations(b"\xef\xbb\xbf  \n json:{\"paper_size\": \"a4\"}").unwrap();
+        assert_eq!(bom_json["paper_size"], "a4");
+        assert!(
+            decode_recommendations(b"\xef\xbb\xbf  \t\n")
+                .unwrap()
+                .is_empty()
+        );
+
+        // Legacy Python-2 dict with BOM, comments, u'/'r' prefixes, and multiline triple-quoted strings.
+        let legacy = concat!(
+            "\u{feff}# Legacy GuiRecommendations\n",
+            "{\n",
+            "  u'extra_css': u'''p {\n",
+            "    margin: 0;\n",
+            "  }''', # inline comment\n",
+            "  r'sr1_search': r'^Chapter\\s+\\d+',\n",
+            "  u'smarten_punctuation': True,\n",
+            "  'filter_css': set([u'font-family', u'color']),\n",
+            "}\n",
+        );
+        let decoded = decode_recommendations(legacy.as_bytes()).unwrap();
+        assert_eq!(decoded["extra_css"], "p {\n    margin: 0;\n  }");
+        assert_eq!(decoded["sr1_search"], r"^Chapter\s+\d+");
+        assert_eq!(decoded["smarten_punctuation"], true);
+        assert_eq!(
+            decoded["filter_css"],
+            serde_json::json!(["font-family", "color"])
+        );
     }
 }

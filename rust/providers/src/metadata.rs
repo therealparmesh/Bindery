@@ -1,14 +1,128 @@
 use crate::http::{FetchError, Providers, host_matches, public_web_url};
-use crate::listings::{amazon_suffix, asin, attr, dp_asin, first, parse_page, sel, text};
+use crate::listings::{
+    amazon_suffix, asin, attr, dp_asin, first, parse_page, sel, strip_amazon_series_suffix, text,
+};
+use regex::Regex;
 use roxmltree::{Document, Node};
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
+    sync::LazyLock,
     time::Duration,
 };
 use url::Url;
+
+static RATING_NUM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+(?:[.,]\d+)?)").unwrap());
+static AMAZON_SERIES_WIDGET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:Book|Part)\s+(\d+(?:\.\d+)?)\s+(?:of\s+\d+\s*(?::|in)?|in)\s*:?\s*(.+)")
+        .unwrap()
+});
+static AMAZON_BOOK_NUM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:Book|Part)\s+(\d+(?:\.\d+)?)").unwrap());
+static AMAZON_SERIES_TRAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\s*\(\d+(?:\s+books?|\s+part\s+series|-book\s+series)\)\s*$").unwrap()
+});
+static AMAZON_TITLE_SERIES_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(.+?)\s*\(([^()]+?)(?:,\s*|\s+)(?:(?:Book|Vol\.?|Volume)\s+|#)(\d+(?:\.\d+)?)\)\s*$",
+    )
+    .unwrap()
+});
+
+fn parse_amazon_rating(raw: &str) -> Option<String> {
+    let slice = raw.split_once("うち").map_or(raw, |(_, after)| after);
+    let m = RATING_NUM_RE.captures(slice)?.get(1)?.as_str();
+    let val = m.replace(',', ".").parse::<f64>().ok()?;
+    (val.is_finite() && val > 0.0 && val <= 5.0).then(|| val.to_string())
+}
+
+fn clean_amazon_series(raw: &str) -> String {
+    AMAZON_SERIES_TRAIL_RE
+        .replace(raw.trim(), "")
+        .trim()
+        .to_owned()
+}
+
+fn parse_series_index(raw: &str) -> Option<String> {
+    let val = raw.trim().parse::<f64>().ok()?;
+    (val.is_finite() && val >= 0.0).then(|| val.to_string())
+}
+
+fn amazon_series_from_dom(root: scraper::ElementRef<'_>) -> (Option<String>, Option<String>) {
+    for node in root.select(&sel(
+        "#seriesBulletWidget_feature_div, #rpi-attribute-book_details-series",
+    )) {
+        let full = text(node);
+        if let Some(cap) = AMAZON_SERIES_WIDGET_RE.captures(&full) {
+            let series = clean_amazon_series(&cap[2]);
+            if !series.is_empty() {
+                return (Some(series), parse_series_index(&cap[1]));
+            }
+        }
+        let label = first(node, "[class*='rpi-attribute-label']");
+        let value = first(node, "[class*='rpi-attribute-value']");
+        if !value.is_empty() {
+            let series = clean_amazon_series(&value);
+            if !series.is_empty() {
+                let idx = AMAZON_BOOK_NUM_RE
+                    .captures(&label)
+                    .and_then(|c| parse_series_index(&c[1]));
+                return (Some(series), idx);
+            }
+        }
+        if let Some((_, rest)) = full
+            .split_once("Part of:")
+            .or_else(|| full.split_once("part of:"))
+        {
+            let series = clean_amazon_series(rest);
+            if !series.is_empty() {
+                return (Some(series), None);
+            }
+        }
+    }
+    (None, None)
+}
+
+fn amazon_tags(root: scraper::ElementRef<'_>) -> String {
+    const IGNORED: &[&str] = &[
+        "books",
+        "kindle store",
+        "kindle ebooks",
+        "ebooks",
+        "subjects",
+        "categories",
+        "all departments",
+        "store",
+        "amazon.com",
+        "audible books & originals",
+        "audible audiobooks",
+        "prime reading",
+        "new, used & rental textbooks",
+        "specialty boutique",
+        "buy a kindle",
+        "kindle short reads",
+    ];
+    let mut tags = Vec::new();
+    let mut seen = HashSet::new();
+    for node in root.select(&sel(
+        "#wayfinding-breadcrumbs_feature_div a, #wayfinding-breadcrumbs_container a, #SalesRank .zg_hrsr a, .zg_hrsr a",
+    )) {
+        let cleaned = text(node).replace(',', ";");
+        let trimmed = cleaned
+            .trim()
+            .trim_end_matches(" (Books)")
+            .trim_end_matches(" (Kindle Store)")
+            .trim();
+        let lower = trimmed.to_lowercase();
+        if trimmed.is_empty() || IGNORED.contains(&lower.as_str()) || !seen.insert(lower) {
+            continue;
+        }
+        tags.push(trimmed.to_owned());
+    }
+    tags.join(", ")
+}
 
 pub(crate) fn google_zooms(base: &Url) -> impl Iterator<Item = Url> + '_ {
     ["0", "1"].into_iter().map(|zoom| {
@@ -100,13 +214,56 @@ pub(crate) fn image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
         .filter(|&(w, h)| w > 0 && h > 0)
 }
 
+fn is_author_suffix(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches('.');
+    matches!(
+        trimmed,
+        "jr" | "sr"
+            | "junior"
+            | "senior"
+            | "ii"
+            | "iii"
+            | "iv"
+            | "phd"
+            | "ph.d"
+            | "md"
+            | "m.d"
+            | "esq"
+            | "inc"
+    )
+}
+
+pub(crate) fn normalize_query_author(author: &str) -> String {
+    let trimmed = author.trim();
+    let Some((left, right)) = trimmed.split_once(',') else {
+        return trimmed.to_owned();
+    };
+    if right.contains(',') {
+        return trimmed.to_owned();
+    }
+    let left = left.trim();
+    let right = right.trim();
+    if left.is_empty() || right.is_empty() {
+        return trimmed.to_owned();
+    }
+    if right.split_whitespace().all(is_author_suffix) {
+        return trimmed.to_owned();
+    }
+    format!("{right} {left}")
+}
+
 fn search_query_terms(q: &Lookup) -> String {
     let mut parts = Vec::new();
     let title = q.title.trim();
     if !title.is_empty() {
         parts.push(title.to_owned());
     }
-    parts.extend(split_authors_escaped(&q.authors));
+    parts.extend(
+        split_authors_escaped(&q.authors)
+            .into_iter()
+            .map(|a| normalize_query_author(&a)),
+    );
     parts.join(" ")
 }
 
@@ -280,6 +437,7 @@ fn google_search_url(q: &Lookup) -> Option<Url> {
         let author = split_authors_escaped(&q.authors)
             .into_iter()
             .next()
+            .map(|a| normalize_query_author(&a))
             .unwrap_or_default()
             .split_whitespace()
             .map(|v| format!("inauthor:{v}"))
@@ -497,7 +655,7 @@ impl Providers {
         let bytes = self.get(url.clone())?;
         let doc = parse_page(&bytes, url.domain().unwrap_or_default())?;
         let root = doc.root_element();
-        let title = first(
+        let mut title = first(
             root,
             "#productTitle, #ebooksProductTitle, h1#title, #btAsinTitle",
         );
@@ -505,7 +663,28 @@ impl Providers {
             return Ok(None);
         }
         let mut m = BookMetadata::default();
+        let (mut series, mut series_index) = amazon_series_from_dom(root);
+        if let (Some(series_name), Some(idx)) = (&series, &series_index) {
+            strip_amazon_series_suffix(&mut title, series_name, idx);
+        } else if series.is_none()
+            && let Some(cap) = AMAZON_TITLE_SERIES_RE.captures(&title)
+            && let Some(idx) = parse_series_index(&cap[3])
+        {
+            let cleaned_title = cap[1].trim().to_owned();
+            let cleaned_series = clean_amazon_series(&cap[2]);
+            if !cleaned_title.is_empty() && !cleaned_series.is_empty() {
+                title = cleaned_title;
+                series = Some(cleaned_series);
+                series_index = Some(idx);
+            }
+        }
         m.insert("title", title);
+        if let Some(series_name) = series {
+            m.insert("series", series_name);
+            if let Some(idx) = series_index {
+                m.insert("series_index", idx);
+            }
+        }
         let mut seen = HashSet::new();
         let authors = root
             .select(&sel(
@@ -523,10 +702,31 @@ impl Providers {
                 "#rpi-attribute-book_details-publisher .rpi-attribute-value",
             ),
         );
+        let rpi_date = first(
+            root,
+            "#rpi-attribute-book_details-publication_date .rpi-attribute-value",
+        );
+        if let Some(date) = crate::parse_iso_date(&rpi_date) {
+            m.insert("pubdate", date);
+        }
         m.insert(
             "languages",
             first(root, "#rpi-attribute-language .rpi-attribute-value"),
         );
+        let rating = [
+            attr(root, "#acrPopover", "title"),
+            first(
+                root,
+                "#acrPopover .a-icon-alt, #averageCustomerReviews .a-icon-alt, span[data-hook='rating-out-of-text']",
+            ),
+            first(root, "#averageCustomerReviews span.a-size-base.a-color-base"),
+        ]
+        .into_iter()
+        .find_map(|raw| parse_amazon_rating(&raw));
+        if let Some(r) = rating {
+            m.insert("rating", r);
+        }
+        m.insert("tags", amazon_tags(root));
         for item in root.select(&sel("#detailBullets_feature_div li, #productDetailsTable li, #productDetails_detailBullets_sections1 tr")){
             let s=text(item).replace(['\u{200e}','\u{200f}'],""); let lower=s.to_lowercase();
             if lower.starts_with("isbn")
@@ -537,11 +737,48 @@ impl Providers {
             {
                 m.identifiers.insert("isbn".into(), id);
             }
-            if lower.starts_with("publisher")
-                && !m.values.contains_key("publisher")
+            if lower.starts_with("publication date")
+                && !m.values.contains_key("pubdate")
+                && let Some((_, v)) = s.split_once(':')
+                && let Some(date) = crate::parse_iso_date(v)
+            {
+                m.insert("pubdate", date);
+            }
+            if lower.starts_with("language")
+                && !m.values.contains_key("languages")
                 && let Some((_, v)) = s.split_once(':')
             {
-                m.insert("publisher", v.trim().to_owned());
+                m.insert("languages", v.trim().to_owned());
+            }
+            if lower.starts_with("publisher")
+                && let Some((_, v)) = s.split_once(':')
+            {
+                let v = v.trim();
+                if !m.values.contains_key("pubdate")
+                    && let Some(open) = v.rfind('(')
+                    && let Some(close) = v[open + 1..].find(')')
+                    && let Some(date) = crate::parse_iso_date(&v[open + 1..open + 1 + close])
+                {
+                    m.insert("pubdate", date);
+                }
+                if !m.values.contains_key("publisher") {
+                    let clean_pub = v
+                        .split(';')
+                        .next()
+                        .unwrap_or(v)
+                        .split('(')
+                        .next()
+                        .unwrap_or(v)
+                        .trim();
+                    m.insert(
+                        "publisher",
+                        if clean_pub.is_empty() {
+                            v.to_owned()
+                        } else {
+                            clean_pub.to_owned()
+                        },
+                    );
+                }
             }
         }
         let source = if region == "com" {
@@ -844,6 +1081,16 @@ impl Providers {
         editions
     }
 
+    fn source_ignores_cover(&self, source: &str) -> bool {
+        self.prefs(Path::new(&format!("metadata_sources/{source}.json")))["ignore_fields"]
+            .as_array()
+            .is_some_and(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .any(|s| s.trim().eq_ignore_ascii_case("cover"))
+            })
+    }
+
     pub fn finish_edition(
         &self,
         q: &Lookup,
@@ -872,9 +1119,8 @@ impl Providers {
                 let priority = prefs["cover_priorities"][source]
                     .as_i64()
                     .unwrap_or(match source {
-                        crate::KINDLE_COVERS => 0,
-                        "Amazon.com" => 1,
-                        _ => 2,
+                        "Google" | "Google Images" | "Big Book Search" => 2,
+                        _ => 1,
                     });
                 let area = u64::from(w) * u64::from(h);
                 let rank = (priority, std::cmp::Reverse(area));
@@ -889,7 +1135,7 @@ impl Providers {
                 q.identifiers.clone()
             };
             for source in ["Amazon.com", "Google", "Edelweiss"] {
-                if enabled(source) {
+                if enabled(source) && !self.source_ignores_cover(source) {
                     match self.cached_cover(source, &ids) {
                         Ok(Some(data)) => consider(source, data),
                         Err(err) => out.notices.push(err.to_string()),
@@ -898,6 +1144,7 @@ impl Providers {
                 }
             }
             if enabled("Open Library")
+                && !self.source_ignores_cover("Open Library")
                 && let Some(isbn) = ids.get("isbn").and_then(|s| isbn(s))
             {
                 let url = Url::parse(&format!(
@@ -909,14 +1156,14 @@ impl Providers {
                     Err(err) => out.notices.push(err.to_string()),
                 }
             }
-            if enabled("Google Images") {
+            if enabled("Google Images") && !self.source_ignores_cover("Google Images") {
                 match self.image_cover(q) {
                     Ok(Some(data)) => consider("Google Images", data),
                     Ok(None) => {}
                     Err(err) => out.notices.push(err),
                 }
             }
-            if enabled(crate::KINDLE_COVERS) {
+            if enabled(crate::KINDLE_COVERS) && !self.source_ignores_cover(crate::KINDLE_COVERS) {
                 let mut lookup = q.clone();
                 if lookup.title.trim().is_empty()
                     && let Some(title) = out.values.get("title")
@@ -1071,6 +1318,61 @@ mod tests {
         assert_eq!(
             query,
             "intitle:Night intitle:Harbor+inauthor:Barnes inauthor:& inauthor:Noble"
+        );
+    }
+
+    #[test]
+    fn search_query_swaps_last_first_authors_while_preserving_suffixes() {
+        assert_eq!(normalize_query_author("King, Stephen"), "Stephen King");
+        assert_eq!(
+            normalize_query_author("Le Guin, Ursula K."),
+            "Ursula K. Le Guin"
+        );
+        assert_eq!(normalize_query_author("Asimov, I."), "I. Asimov");
+        assert_eq!(normalize_query_author("Woolf, V."), "V. Woolf");
+        for preserved in [
+            "Martin Luther King, Jr.",
+            "Robert Woodson, Sr.",
+            "John Smith, II",
+            "John Smith, III",
+            "Jane Doe, PhD",
+            "Jane Doe, Ph.D.",
+            "Jane Doe, M.D.",
+            "Jane Doe, MD",
+            "King, Jr., Stephen",
+            "Stephen King",
+        ] {
+            assert_eq!(normalize_query_author(preserved), preserved);
+        }
+
+        let q = Lookup {
+            title: "The Talisman".into(),
+            authors: "King, Stephen & Straub, Peter".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            search_query_terms(&q),
+            "The Talisman Stephen King Peter Straub"
+        );
+        let url = google_search_url(&q).unwrap();
+        let google_q = url
+            .query_pairs()
+            .find(|(k, _)| k == "q")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
+        assert_eq!(
+            google_q,
+            "intitle:The intitle:Talisman+inauthor:Stephen inauthor:King"
+        );
+
+        let suffix_q = Lookup {
+            title: "Stride Toward Freedom".into(),
+            authors: "Martin Luther King, Jr.".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            search_query_terms(&suffix_q),
+            "Stride Toward Freedom Martin Luther King, Jr."
         );
     }
 

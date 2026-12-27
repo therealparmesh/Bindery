@@ -5,34 +5,14 @@ mod retailers;
 mod settings;
 use crate::http::{host_matches, is_verification_url, public_web_url};
 pub use crate::metadata::{normalize_isbn, usable_google_cover};
+pub use crate::state::open_path_lock;
 use serde::Serialize;
 pub use settings::{google_key_configured, set_google_key};
 use std::{
     collections::{HashMap, VecDeque},
-    env, fs, io,
-    path::{Path, PathBuf},
     time::Duration,
 };
 use url::Url;
-
-/// Open (without locking) an advisory lock file keyed by canonicalized `path`
-/// inside Bindery's user-private state `locks/` directory (falling back to temp).
-pub fn open_path_lock(prefix: &str, path: &Path) -> io::Result<fs::File> {
-    let canon = crate::state::canonicalize_for_lock(path);
-    let hash = crate::state::fnv1a64(canon.as_os_str().as_encoded_bytes());
-    let filename = format!("{prefix}-{hash:016x}.lock");
-    let open_in = |dir: PathBuf| -> io::Result<fs::File> {
-        fs::create_dir_all(&dir)?;
-        fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join(&filename))
-    };
-    open_in(crate::state::bindery_state_dir().join("locks"))
-        .or_else(|_| open_in(env::temp_dir().join("bindery-locks")))
-}
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct Edition {
@@ -47,7 +27,7 @@ pub struct Edition {
     pub covers: Vec<String>,
     pub needs_ebook_evidence: bool,
     pub listed_isbn: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub incomplete: bool,
 }
 

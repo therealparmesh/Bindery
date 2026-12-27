@@ -46,13 +46,74 @@ fn locale(language: &str) -> u32 {
         .find(|(code, _)| code.eq_ignore_ascii_case(prefix))
         .map_or(0, |row| row.1)
 }
+fn strip_calibre_annotations(mut comments: &str) -> &str {
+    for marker in [
+        r#"<div class="user_annotations">"#,
+        r#"<hr class="annotations_divider" />"#,
+    ] {
+        if let Some(offset) = comments.find(marker) {
+            comments = &comments[..offset];
+        }
+    }
+    comments
+}
+
+fn generate_uuid4() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let c = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(c);
+    let a = h1.finish().to_be_bytes();
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(c.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let b = h2.finish().to_be_bytes();
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&a);
+    bytes[8..].copy_from_slice(&b);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
+}
+
 type Fields = BTreeMap<String, String>;
 
 fn read32(data: &[u8], at: usize) -> Result<u32, String> {
-    data.get(at..at + 4)
-        .and_then(|s| s.try_into().ok())
-        .map(u32::from_be_bytes)
-        .ok_or("Truncated Kindle header".into())
+    crate::be_u32(data, at).ok_or_else(|| "Truncated Kindle header".into())
+}
+
+fn clean_isbn_for_exth(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let candidate = trimmed
+        .get(..9)
+        .filter(|p| p.eq_ignore_ascii_case("urn:isbn:"))
+        .map_or(trimmed, |_| trimmed[9..].trim());
+    crate::metadata::normalize_isbn(candidate).unwrap_or_else(|| {
+        candidate
+            .chars()
+            .filter(|&c| c != '-' && c != ' ')
+            .collect()
+    })
 }
 fn put32(data: &mut [u8], at: usize, value: usize) -> Result<(), String> {
     let value = u32::try_from(value).map_err(|_| "Kindle records exceed 4 GiB")?;
@@ -212,25 +273,30 @@ impl Header {
         let start = 16usize
             .checked_add(read32(&raw, 20)? as usize)
             .ok_or("Unsupported Kindle MOBI header length")?;
-        if start < 132 || start > raw.len() {
+        if start < 32 || start > raw.len() {
             return Err("Unsupported Kindle MOBI header length".into());
         }
         let codec = match read32(&raw, 28)? {
             65001 => encoding_rs::UTF_8,
-            1252 => encoding_rs::WINDOWS_1252,
+            0 | 1252 => encoding_rs::WINDOWS_1252,
             _ => return Err("Unsupported Kindle text encoding".into()),
         };
-        let title_pos = read32(&raw, 84)? as usize;
-        let title = title_pos
-            ..title_pos
-                .checked_add(read32(&raw, 88)? as usize)
-                .ok_or("Invalid Kindle title")?;
-        if raw.get(title.clone()).is_none() {
-            return Err("Invalid Kindle title range".into());
-        }
+        let title = if start >= 92 {
+            let title_pos = read32(&raw, 84)? as usize;
+            let range = title_pos
+                ..title_pos
+                    .checked_add(read32(&raw, 88)? as usize)
+                    .ok_or("Invalid Kindle title")?;
+            if raw.get(range.clone()).is_none() {
+                return Err("Invalid Kindle title range".into());
+            }
+            range
+        } else {
+            0..0
+        };
         let mut entries = vec![];
         let mut exth_end = start;
-        if read32(&raw, 128)? & 0x40 != 0 {
+        if start >= 132 && read32(&raw, 128)? & 0x40 != 0 {
             if raw.get(start..start + 4) != Some(b"EXTH") {
                 return Err("Missing Kindle EXTH metadata".into());
             }
@@ -315,7 +381,36 @@ impl Header {
         self.entries
             .splice(pos..pos, values.into_iter().map(|v| (code, v)));
     }
-    fn render(mut self, fields: &Fields) -> Result<Vec<u8>, String> {
+    fn render(
+        mut self,
+        fields: &Fields,
+        mobi_prefs: &crate::kindle_authors::MobiOutputSettings,
+    ) -> Result<Vec<u8>, String> {
+        if self.start < 132 {
+            return Err("Unsupported Kindle MOBI header length".into());
+        }
+        let orig_has_113 = self.entries.iter().any(|(k, _)| *k == 113);
+        let orig_501_only_ebok = {
+            let mut found = false;
+            let mut all_ebok = true;
+            for (k, v) in &self.entries {
+                if *k == 501 {
+                    found = true;
+                    if v.as_slice() != b"EBOK" {
+                        all_ebok = false;
+                    }
+                }
+            }
+            found && all_ebok
+        };
+        let existing_tags: Vec<String> = self
+            .strings(105)
+            .iter()
+            .flat_map(|s| s.split(';'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
         // When an existing MOBI has an empty full title (e.g. offset 0, length 0),
         // it sits before `exth_end` and has no region after EXTH; place the title at the end.
         let title_range = if self.title.start < self.exth_end {
@@ -353,15 +448,23 @@ impl Header {
                 drm_offset = Some(start);
             }
         }
-        if let Some(langs) = fields.get("languages")
-            && let Some(primary) = langs.split(',').map(str::trim).find(|s| !s.is_empty())
-        {
-            let value = locale(primary);
-            if value != 0 {
-                put32(&mut self.raw, 92, value as usize)?;
+        if let Some(langs) = fields.get("languages") {
+            match crate::metadata::split_comma_tags(langs)
+                .find(|s| crate::languages::canonical(s) != Some("und"))
+            {
+                None => put32(&mut self.raw, 92, 0)?,
+                Some(primary) => {
+                    let value = locale(primary);
+                    if value != 0 {
+                        put32(&mut self.raw, 92, value as usize)?;
+                    }
+                }
             }
         }
         let mut title = self.raw[self.title.clone()].to_vec();
+        let mut wrote_asin = false;
+        let mut explicitly_cleared_asin = false;
+        let mut effective_tags: Option<Vec<String>> = None;
         for (name, value) in fields {
             let (id, values) = match name.as_str() {
                 "title" => {
@@ -374,26 +477,39 @@ impl Header {
                 "authors" => (100, crate::split_authors(value)),
                 "uuid" => (112, vec![format!("calibre:{value}")]),
                 "publisher" => (101, vec![value.clone()]),
-                "comments" => (103, vec![value.clone()]),
-                "isbn" => (104, vec![value.clone()]),
-                "tags" => (
-                    105,
-                    value
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                "comments" => {
+                    let cleaned = strip_calibre_annotations(value);
+                    if cleaned.trim().is_empty() {
+                        (103, vec![])
+                    } else {
+                        (103, vec![cleaned.to_owned()])
+                    }
+                }
+                "isbn" => (104, vec![clean_isbn_for_exth(value)]),
+                "tags" => {
+                    let parsed: Vec<String> = crate::metadata::split_comma_tags(value)
                         .map(str::to_owned)
-                        .collect(),
-                ),
+                        .collect();
+                    effective_tags = Some(parsed.clone());
+                    let joined = parsed.join("; ");
+                    (
+                        105,
+                        if joined.is_empty() {
+                            vec![]
+                        } else {
+                            vec![joined]
+                        },
+                    )
+                }
                 "pubdate" => (106, vec![value.clone()]),
                 "languages" => (
                     524,
-                    value
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                    crate::metadata::split_comma_tags(value)
+                        .filter(|s| crate::languages::canonical(s) != Some("und"))
                         .take(1)
-                        .map(crate::metadata::bcp47_or_short)
+                        .map(|trimmed| {
+                            crate::languages::bcp47(trimmed).unwrap_or_else(|| trimmed.to_owned())
+                        })
                         .collect(),
                 ),
                 "identifiers" => {
@@ -402,23 +518,53 @@ impl Header {
                     if pairs.is_empty() {
                         self.set(113, vec![]);
                         self.set(504, vec![]);
+                        explicitly_cleared_asin = true;
                         continue;
                     }
+                    let mut asin_val: Option<String> = None;
+                    let mut asin_priority = 0u8;
+                    let mut saw_asin_key = false;
                     for (kind, val) in pairs {
-                        let codes: &[u32] = match kind.as_str() {
-                            "isbn" => &[104],
-                            "amazon" | "asin" | "mobi-asin" => &[113, 504],
+                        match kind.as_str() {
+                            "isbn" => {
+                                let encoded_val = clean_isbn_for_exth(&val);
+                                let values = if encoded_val.is_empty() {
+                                    vec![]
+                                } else {
+                                    vec![self.encode(&encoded_val)]
+                                };
+                                self.set(104, values);
+                            }
+                            "mobi-asin" | "asin" | "amazon" => {
+                                saw_asin_key = true;
+                                let trimmed = val.trim();
+                                if !trimmed.is_empty() {
+                                    let prio = match kind.as_str() {
+                                        "mobi-asin" => 3,
+                                        "asin" => 2,
+                                        _ => 1,
+                                    };
+                                    if prio >= asin_priority {
+                                        asin_priority = prio;
+                                        asin_val = Some(trimmed.to_owned());
+                                    }
+                                }
+                            }
                             other => {
                                 return Err(format!("Kindle cannot store identifier type {other}"));
                             }
-                        };
-                        for code in codes {
-                            let values = if val.is_empty() {
-                                vec![]
-                            } else {
-                                vec![self.encode(&val)]
-                            };
-                            self.set(*code, values);
+                        }
+                    }
+                    if saw_asin_key {
+                        if let Some(asin) = asin_val {
+                            wrote_asin = true;
+                            let enc = self.encode(&asin);
+                            self.set(113, vec![enc.clone()]);
+                            self.set(504, vec![enc]);
+                        } else {
+                            explicitly_cleared_asin = true;
+                            self.set(113, vec![]);
+                            self.set(504, vec![]);
                         }
                     }
                     continue;
@@ -431,6 +577,30 @@ impl Header {
                 .map(|s| self.encode(s))
                 .collect();
             self.set(id, bytes);
+        }
+        let mut added_501 = false;
+        if !fields.is_empty() {
+            if let Some(pdoc) = mobi_prefs.personal_doc.as_deref().filter(|s| !s.is_empty()) {
+                let tags = effective_tags.as_deref().unwrap_or(&existing_tags);
+                if pdoc == "*" || tags.iter().any(|t| t == pdoc) {
+                    added_501 = true;
+                    self.set(501, vec![b"PDOC".to_vec()]);
+                }
+            }
+            if !orig_has_113
+                && orig_501_only_ebok
+                && !added_501
+                && !mobi_prefs.share_not_sync
+                && !wrote_asin
+                && !explicitly_cleared_asin
+            {
+                self.set(113, vec![self.encode(&generate_uuid4())]);
+            }
+        }
+        if wrote_asin
+            && (added_501 || !self.entries.iter().any(|(k, v)| *k == 501 && !v.is_empty()))
+        {
+            self.set(501, vec![b"EBOK".to_vec()]);
         }
         let mut ext = b"EXTH\0\0\0\0\0\0\0\0".to_vec();
         put32(&mut ext, 8, self.entries.len())?;
@@ -546,16 +716,24 @@ fn picture(db: &mut Database, index: usize) -> Result<Option<Vec<u8>>, String> {
 }
 fn read_header_metadata(db: &mut Database, header: &Header) -> Result<BookMetadata, String> {
     let first = |k| header.strings(k).into_iter().next();
-    let title = first(503).unwrap_or_else(|| {
-        header
-            .codec
-            .decode(&header.raw[header.title.clone()])
-            .0
-            .into_owned()
-    });
+    let title = first(503)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            header
+                .codec
+                .decode(&header.raw[header.title.clone()])
+                .0
+                .into_owned()
+        });
     let mut identifiers = BTreeMap::new();
     if let Some(s) = first(104).filter(|s| !s.trim().is_empty()) {
-        identifiers.insert("isbn".into(), s);
+        let trimmed = s.trim();
+        let candidate = trimmed
+            .get(..9)
+            .filter(|p| p.eq_ignore_ascii_case("urn:isbn:"))
+            .map_or(trimmed, |_| trimmed[9..].trim());
+        let val = crate::metadata::normalize_isbn(candidate).unwrap_or_else(|| trimmed.to_owned());
+        identifiers.insert("isbn".into(), val);
     }
     if let Some(s) = first(113)
         .or_else(|| first(504))
@@ -575,32 +753,38 @@ fn read_header_metadata(db: &mut Database, header: &Header) -> Result<BookMetada
         .strings(524)
         .into_iter()
         .map(|s| crate::metadata::language(&s))
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("und"))
         .collect();
-    if languages.is_empty() {
+    if languages.is_empty() && header.start >= 96 {
         let code = read32(&header.raw, 92)?;
-        let language = locales::LOCALES
-            .iter()
-            .find(|(_, v)| *v == code)
-            .or_else(|| {
-                locales::LOCALES
-                    .iter()
-                    .find(|(_, v)| *v & 0xff == code & 0xff)
-            });
-        if let Some((name, _)) = language {
-            let base = name.split('-').next().unwrap_or(name);
-            languages.push(
-                isolang::Language::from_639_1(base)
-                    .map(|l| l.to_639_3().to_string())
-                    .unwrap_or_else(|| base.to_string()),
-            );
+        if code != 0 {
+            let language = locales::LOCALES
+                .iter()
+                .find(|(_, v)| *v == code)
+                .or_else(|| {
+                    locales::LOCALES
+                        .iter()
+                        .find(|(_, v)| *v & 0xff == code & 0xff)
+                });
+            if let Some((name, _)) = language {
+                let base = name.split('-').next().unwrap_or(name);
+                languages.push(
+                    isolang::Language::from_639_1(base)
+                        .map(|l| l.to_639_3().to_string())
+                        .unwrap_or_else(|| base.to_string()),
+                );
+            }
         }
     }
-    let cover = (read32(&header.raw, 108)? as usize)
-        .checked_add(header.index(201).unwrap_or_default())
-        .map(|index| picture(db, index))
-        .transpose()?
-        .flatten();
+    let cover = if header.start >= 112 {
+        (read32(&header.raw, 108)? as usize)
+            .checked_add(header.index(201).unwrap_or_default())
+            .map(|index| picture(db, index))
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
     let copy = crate::kindle_authors::copy_authors();
     let mut authors = Vec::new();
     let mut sorts = Vec::new();
@@ -679,6 +863,25 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
             primary.cover = kf8.cover;
         }
     }
+    if primary.title.trim().is_empty() {
+        let raw_name = &db.directory[..32];
+        let end = raw_name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(raw_name.len());
+        let slice = &raw_name[..end];
+        let fallback = if header.codec == encoding_rs::UTF_8 {
+            match std::str::from_utf8(slice) {
+                Ok(s) => s.to_owned(),
+                Err(_) => encoding_rs::WINDOWS_1252.decode(slice).0.into_owned(),
+            }
+        } else {
+            header.codec.decode(slice).0.into_owned()
+        };
+        if !fallback.trim().is_empty() {
+            primary.title = fallback;
+        }
+    }
     Ok(primary)
 }
 pub(crate) fn edit(
@@ -690,17 +893,26 @@ pub(crate) fn edit(
     if fields.is_empty() && cover.is_none() {
         return Ok(());
     }
+    let ext = crate::format(path).unwrap_or_default();
+    let mobi_prefs = crate::kindle_authors::mobi_output_settings(&ext);
     let mut db = Database::open(path)?;
     let primary = Header::parse(db.record(0, 16 << 20)?)?;
+    if primary.start < 132 {
+        return Err("Unsupported Kindle MOBI header length".into());
+    }
     let image_base = read32(&primary.raw, 108)? as usize;
     let mut changes = BTreeMap::new();
-    let secondary = primary.index(121);
+    let secondary = primary.index(121).filter(|&i| i > 0);
     let mut headers = vec![(0, primary)];
     if let Some(index) = secondary {
-        if index == 0 || db.record(index - 1, 16)?.as_slice() != b"BOUNDARY" {
+        if db.record(index - 1, 16)?.as_slice() != b"BOUNDARY" {
             return Err("Invalid joint Kindle header boundary".into());
         }
-        headers.push((index, Header::parse(db.record(index, 16 << 20)?)?));
+        let kf8 = Header::parse(db.record(index, 16 << 20)?)?;
+        if kf8.start < 132 {
+            return Err("Unsupported Kindle MOBI header length".into());
+        }
+        headers.push((index, kf8));
     }
     // Stock's send-time writer replaces existing jackets, and leaves a book
     // without a designated cover alone. Explicit edits may add a jacket.
@@ -731,30 +943,30 @@ pub(crate) fn edit(
             } else {
                 db.add_image_slot()?
             };
-            let reader = image::ImageReader::new(Cursor::new(bytes))
-                .with_guessed_format()
-                .map_err(|e| e.to_string())?;
-            let format = reader
-                .format()
-                .ok_or_else(|| "Unrecognized Kindle cover image format".to_owned())?;
-            let image = reader.decode().map_err(|e| e.to_string())?;
-            let mut full = Cursor::new(vec![]);
+            let format = image::guess_format(bytes)
+                .map_err(|_| "Unrecognized Kindle cover image format".to_owned())?;
+            let mut decoded: Option<image::DynamicImage> = None;
             let art = if matches!(
                 format,
                 image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::Gif
             ) {
+                image::ImageReader::new(Cursor::new(bytes))
+                    .with_guessed_format()
+                    .map_err(|e| format!("Could not decode cover image: {e}"))?
+                    .into_dimensions()
+                    .map_err(|e| format!("Could not decode cover image: {e}"))?;
                 bytes.to_vec()
             } else {
-                image::DynamicImage::ImageRgb8(image.to_rgb8())
-                    .write_to(&mut full, image::ImageFormat::Jpeg)
-                    .map_err(|e| e.to_string())?;
-                full.into_inner()
+                let img = crate::cover::decode_oriented(bytes)?;
+                let jpg = crate::cover::encode_jpeg(&img, 90)?;
+                decoded = Some(img);
+                jpg
             };
             changes.insert(slot, art.clone());
-            let update_thumb = |db: &mut Database,
-                                changes: &mut BTreeMap<usize, Vec<u8>>,
-                                thumb_slot: usize,
-                                cover_slot: usize|
+            let mut update_thumb = |db: &mut Database,
+                                    changes: &mut BTreeMap<usize, Vec<u8>>,
+                                    thumb_slot: usize,
+                                    cover_slot: usize|
              -> Result<(), String> {
                 if thumb_slot != cover_slot
                     && !changes.contains_key(&thumb_slot)
@@ -765,12 +977,12 @@ pub(crate) fn edit(
                         .map_err(|e| e.to_string())?
                         .into_dimensions()
                         .map_err(|e| e.to_string())?;
-                    let mut data = Cursor::new(vec![]);
+                    let image = match &decoded {
+                        Some(img) => img,
+                        None => decoded.insert(crate::cover::decode_oriented(bytes)?),
+                    };
                     let thumb_image = image.thumbnail(w.clamp(1, 1024), h.clamp(1, 1024));
-                    image::DynamicImage::ImageRgb8(thumb_image.to_rgb8())
-                        .write_to(&mut data, image::ImageFormat::Jpeg)
-                        .map_err(|e| e.to_string())?;
-                    changes.insert(thumb_slot, data.into_inner());
+                    changes.insert(thumb_slot, crate::cover::encode_jpeg(&thumb_image, 90)?);
                 }
                 Ok(())
             };
@@ -785,17 +997,21 @@ pub(crate) fn edit(
                     if dual {
                         // In a dual MOBI6+KF8 file, never lower KF8's first_image_index
                         // to a MOBI6 slot — doing so shifts every KF8 kindle:embed image.
-                        if let Some(kf8_slot) = h.index(201).and_then(|o| h_base.checked_add(o))
-                            && picture(&mut db, kf8_slot)?.is_some()
+                        let kf8_off = h.index(201).unwrap_or(0);
+                        let kf8_slot = if let Some(existing) = h_base.checked_add(kf8_off)
+                            && picture(&mut db, existing)?.is_some()
                         {
-                            changes.insert(kf8_slot, art.clone());
-                            if let Some(kf8_thumb) =
-                                h.index(202).and_then(|o| h_base.checked_add(o))
-                            {
-                                update_thumb(&mut db, &mut changes, kf8_thumb, kf8_slot)?;
-                            }
-                            h.set(203, vec![vec![0; 4]]);
+                            existing
+                        } else {
+                            db.add_image_slot()?
+                        };
+                        changes.insert(kf8_slot, art.clone());
+                        if let Some(kf8_thumb) = h.index(202).and_then(|o| h_base.checked_add(o)) {
+                            update_thumb(&mut db, &mut changes, kf8_thumb, kf8_slot)?;
                         }
+                        let kf8_offset = kf8_slot - h_base;
+                        h.set(201, vec![(kf8_offset as u32).to_be_bytes().to_vec()]);
+                        h.set(203, vec![vec![0; 4]]);
                         continue;
                     }
                     h_base = slot;
@@ -847,14 +1063,94 @@ pub(crate) fn edit(
         }
     }
     for (i, h) in headers {
-        changes.insert(i, h.render(fields)?);
+        changes.insert(i, h.render(fields, &mobi_prefs)?);
     }
     db.save(path, changes)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Header;
+    use super::{Fields, Header, edit, read, read32};
+    use crate::kindle_authors::MobiOutputSettings;
+    use std::io::Cursor;
+
+    fn build_exth(entries: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut exth = b"EXTH\0\0\0\0".to_vec();
+        exth.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for &(code, val) in entries {
+            exth.extend_from_slice(&code.to_be_bytes());
+            exth.extend_from_slice(&((val.len() + 8) as u32).to_be_bytes());
+            exth.extend_from_slice(val);
+        }
+        while !exth.len().is_multiple_of(4) {
+            exth.push(0);
+        }
+        let exth_len = exth.len() as u32;
+        exth[4..8].copy_from_slice(&exth_len.to_be_bytes());
+        exth
+    }
+
+    fn build_header_raw(
+        entries: &[(u32, &[u8])],
+        locale: u32,
+        encoding: u32,
+        first_image_index: u32,
+        full_name: &[u8],
+    ) -> Vec<u8> {
+        let mobi_len: u32 = 132;
+        let header_end = 16 + mobi_len as usize;
+        let mut raw = vec![0u8; header_end];
+        raw[16..20].copy_from_slice(b"MOBI");
+        raw[20..24].copy_from_slice(&mobi_len.to_be_bytes());
+        raw[28..32].copy_from_slice(&encoding.to_be_bytes());
+        raw[92..96].copy_from_slice(&locale.to_be_bytes());
+        raw[108..112].copy_from_slice(&first_image_index.to_be_bytes());
+        if !entries.is_empty() {
+            raw[128..132].copy_from_slice(&0x40u32.to_be_bytes());
+            raw.extend_from_slice(&build_exth(entries));
+        }
+        if !full_name.is_empty() {
+            let title_pos = raw.len() as u32;
+            raw.extend_from_slice(full_name);
+            raw[84..88].copy_from_slice(&title_pos.to_be_bytes());
+            raw[88..92].copy_from_slice(&(full_name.len() as u32).to_be_bytes());
+        }
+        raw
+    }
+
+    fn build_header(entries: &[(u32, &[u8])], locale: u32) -> Header {
+        Header::parse(build_header_raw(
+            entries,
+            locale,
+            65001,
+            0xffff_ffff,
+            b"Book",
+        ))
+        .unwrap()
+    }
+
+    fn build_bookmobi_pdb(pdb_name: &[u8], records: &[&[u8]]) -> Vec<u8> {
+        let count = records.len() as u16;
+        let mut out = vec![0u8; 78 + records.len() * 8];
+        let n = pdb_name.len().min(31);
+        out[..n].copy_from_slice(&pdb_name[..n]);
+        out[60..68].copy_from_slice(b"BOOKMOBI");
+        out[76..78].copy_from_slice(&count.to_be_bytes());
+        for (i, rec) in records.iter().enumerate() {
+            let off = out.len() as u32;
+            out[78 + i * 8..82 + i * 8].copy_from_slice(&off.to_be_bytes());
+            out[82 + i * 8..86 + i * 8].copy_from_slice(&((i as u32) + 1).to_be_bytes());
+            out.extend_from_slice(rec);
+        }
+        out
+    }
+
+    fn tiny_jpeg(r: u8, g: u8, b: u8, w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(w, h, image::Rgb([r, g, b]));
+        let mut out = Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+        out.into_inner()
+    }
 
     #[test]
     fn header_parse_rejects_overflowing_mobi_header_length() {
@@ -866,48 +1162,20 @@ mod tests {
 
     #[test]
     fn render_identifiers_empty_json_clears_exth_asin_while_empty_isbn_preserves_it() {
-        use super::Fields;
-
-        let build_header = |entries: &[(u32, &[u8])]| -> Header {
-            let mut exth = b"EXTH\0\0\0\0".to_vec();
-            exth.extend_from_slice(&(entries.len() as u32).to_be_bytes());
-            for &(code, val) in entries {
-                exth.extend_from_slice(&code.to_be_bytes());
-                exth.extend_from_slice(&((val.len() + 8) as u32).to_be_bytes());
-                exth.extend_from_slice(val);
-            }
-            while !exth.len().is_multiple_of(4) {
-                exth.push(0);
-            }
-            let exth_len = exth.len() as u32;
-            exth[4..8].copy_from_slice(&exth_len.to_be_bytes());
-
-            let mobi_len: u32 = 132;
-            let header_end = 16 + mobi_len as usize;
-            let mut raw = vec![0u8; header_end];
-            raw[16..20].copy_from_slice(b"MOBI");
-            raw[20..24].copy_from_slice(&mobi_len.to_be_bytes());
-            raw[28..32].copy_from_slice(&65001u32.to_be_bytes());
-            raw[128..132].copy_from_slice(&0x40u32.to_be_bytes());
-            raw.extend_from_slice(&exth);
-            let title_pos = raw.len() as u32;
-            let title = b"Book";
-            raw.extend_from_slice(title);
-            raw[84..88].copy_from_slice(&title_pos.to_be_bytes());
-            raw[88..92].copy_from_slice(&(title.len() as u32).to_be_bytes());
-            Header::parse(raw).unwrap()
-        };
-
         let seed = &[
             (104, b"9780140449136".as_slice()),
             (113, b"B00MOBI123".as_slice()),
             (504, b"B00MOBI123".as_slice()),
         ];
 
+        let defaults = MobiOutputSettings::default();
         // "isbn:" clears EXTH 104 but preserves EXTH 113 and 504.
         let keep_asin = Header::parse(
-            build_header(seed)
-                .render(&Fields::from([("identifiers".into(), "isbn:".into())]))
+            build_header(seed, 0)
+                .render(
+                    &Fields::from([("identifiers".into(), "isbn:".into())]),
+                    &defaults,
+                )
                 .unwrap(),
         )
         .unwrap();
@@ -917,13 +1185,454 @@ mod tests {
 
         // "{}" clears EXTH 104, 113, and 504.
         let cleared = Header::parse(
-            build_header(seed)
-                .render(&Fields::from([("identifiers".into(), "{}".into())]))
+            build_header(seed, 0)
+                .render(
+                    &Fields::from([("identifiers".into(), "{}".into())]),
+                    &defaults,
+                )
                 .unwrap(),
         )
         .unwrap();
         assert!(cleared.strings(104).is_empty());
         assert!(cleared.strings(113).is_empty());
         assert!(cleared.strings(504).is_empty());
+    }
+
+    #[test]
+    fn render_honors_personal_doc_share_not_sync_user_annotations_and_und_language_clear() {
+        let defaults = MobiOutputSettings::default();
+
+        // 1. personal_doc default "[PDOC]" tag sets EXTH 501 = PDOC.
+        let pdoc_tagged = Header::parse(
+            build_header(&[(501, b"EBOK")], 12)
+                .render(
+                    &Fields::from([("tags".into(), "Fiction, [PDOC]".into())]),
+                    &defaults,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pdoc_tagged.strings(501), vec!["PDOC"]);
+        assert!(pdoc_tagged.strings(113).is_empty());
+
+        // 2. personal_doc = "*" sets EXTH 501 = PDOC regardless of tags; explicit ASIN overrides to EBOK.
+        let wildcard_prefs = MobiOutputSettings {
+            personal_doc: Some("*".into()),
+            ..Default::default()
+        };
+        let pdoc_star = Header::parse(
+            build_header(&[(501, b"EBOK")], 9)
+                .render(
+                    &Fields::from([("title".into(), "Doc".into())]),
+                    &wildcard_prefs,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pdoc_star.strings(501), vec!["PDOC"]);
+
+        let asin_overrides = Header::parse(
+            build_header(&[(501, b"EBOK")], 9)
+                .render(
+                    &Fields::from([
+                        ("tags".into(), "[PDOC]".into()),
+                        ("identifiers".into(), "mobi-asin:B00ASIN999".into()),
+                    ]),
+                    &wildcard_prefs,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(asin_overrides.strings(501), vec!["EBOK"]);
+        assert_eq!(asin_overrides.strings(113), vec!["B00ASIN999"]);
+
+        // 3. share_not_sync = false generates a UUIDv4 sync record (EXTH 113) when EBOK lacks 113;
+        //    share_not_sync = true omits EXTH 113.
+        let synced = Header::parse(
+            build_header(&[(501, b"EBOK")], 9)
+                .render(&Fields::from([("title".into(), "Sync".into())]), &defaults)
+                .unwrap(),
+        )
+        .unwrap();
+        let sync_id = synced.strings(113);
+        assert_eq!(sync_id.len(), 1);
+        assert_eq!(sync_id[0].len(), 36, "expected UUIDv4: {}", sync_id[0]);
+
+        let no_sync_prefs = MobiOutputSettings {
+            share_not_sync: true,
+            ..Default::default()
+        };
+        let unsynced = Header::parse(
+            build_header(&[(501, b"EBOK")], 9)
+                .render(
+                    &Fields::from([("title".into(), "NoSync".into())]),
+                    &no_sync_prefs,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(unsynced.strings(113).is_empty());
+
+        // 4. Clearing languages via "" or "und" zeros offset 92 & omits EXTH 524;
+        //    non-empty unknown language preserves existing offset 92.
+        for clear_val in ["", "und"] {
+            let cleared_lang = Header::parse(
+                build_header(&[(524, b"fr")], 12)
+                    .render(
+                        &Fields::from([("languages".into(), clear_val.into())]),
+                        &defaults,
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(read32(&cleared_lang.raw, 92).unwrap(), 0);
+            assert!(cleared_lang.strings(524).is_empty());
+        }
+        let unknown_lang = Header::parse(
+            build_header(&[(524, b"fr")], 12)
+                .render(
+                    &Fields::from([("languages".into(), "xyz".into())]),
+                    &defaults,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read32(&unknown_lang.raw, 92).unwrap(), 12);
+        assert_eq!(unknown_lang.strings(524), vec!["xyz"]);
+
+        // 5. Comments with only user_annotations / annotations_divider clear EXTH 103;
+        //    comments preceding markers keep only the pre-marker content.
+        let ann_only = Header::parse(
+            build_header(&[(103, b"Old")], 9)
+                .render(
+                    &Fields::from([(
+                        "comments".into(),
+                        r#"  <hr class="annotations_divider" /><div class="user_annotations">Note</div>"#.into(),
+                    )]),
+                    &defaults,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(ann_only.strings(103).is_empty());
+
+        let with_summary = Header::parse(
+            build_header(&[(103, b"Old")], 9)
+                .render(
+                    &Fields::from([(
+                        "comments".into(),
+                        r#"Real summary<div class="user_annotations">Note</div>"#.into(),
+                    )]),
+                    &defaults,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(with_summary.strings(103), vec!["Real summary"]);
+    }
+
+    #[test]
+    fn render_normalizes_isbn_and_joins_tags_into_single_exth_105_record() {
+        let defaults = MobiOutputSettings::default();
+
+        // 1. "identifiers" isbn strips case-insensitive urn:isbn: and hyphens before writing EXTH 104.
+        let via_ids = Header::parse(
+            build_header(&[], 9)
+                .render(
+                    &Fields::from([(
+                        "identifiers".into(),
+                        "isbn:URN:ISBN:978-0-14-044913-6".into(),
+                    )]),
+                    &defaults,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(via_ids.strings(104), vec!["9780140449136"]);
+
+        // 2. Direct "isbn" field also strips urn:isbn: and hyphens (including fallback on non-checksum ISBN).
+        let via_isbn = Header::parse(
+            build_header(&[], 9)
+                .render(
+                    &Fields::from([("isbn".into(), "urn:isbn: 0-306-40615-2".into())]),
+                    &defaults,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(via_isbn.strings(104), vec!["0306406152"]);
+
+        let via_fallback = Header::parse(
+            build_header(&[], 9)
+                .render(
+                    &Fields::from([("isbn".into(), "urn:isbn:978-0-14-044913-0".into())]),
+                    &defaults,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(via_fallback.strings(104), vec!["9780140449130"]);
+
+        // 3. Tags join with "; " into a single EXTH 105 record.
+        let tagged = Header::parse(
+            build_header(&[], 9)
+                .render(
+                    &Fields::from([("tags".into(), "Sci-Fi, Space Opera, Classics".into())]),
+                    &defaults,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tagged.strings(105), vec!["Sci-Fi; Space Opera; Classics"]);
+
+        let untagged = Header::parse(
+            tagged
+                .render(&Fields::from([("tags".into(), String::new())]), &defaults)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(untagged.strings(105).is_empty());
+    }
+
+    #[test]
+    fn reads_pre_mobi6_short_headers_zero_encoding_title_fallbacks_and_exth_121_zero() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. MOBI 4 short header (header_length = 108 -> start = 124 < 132), text_encoding = 0 (CP1252).
+        let mobi4_len: u32 = 108;
+        let mut mobi4_rec0 = vec![0u8; 16 + mobi4_len as usize];
+        mobi4_rec0[16..20].copy_from_slice(b"MOBI");
+        mobi4_rec0[20..24].copy_from_slice(&mobi4_len.to_be_bytes());
+        mobi4_rec0[28..32].copy_from_slice(&0u32.to_be_bytes());
+        mobi4_rec0[92..96].copy_from_slice(&12u32.to_be_bytes()); // French
+        let title_pos = mobi4_rec0.len() as u32;
+        let cp1252_title = b"Caf\xe9 MOBI4";
+        mobi4_rec0.extend_from_slice(cp1252_title);
+        mobi4_rec0[84..88].copy_from_slice(&title_pos.to_be_bytes());
+        mobi4_rec0[88..92].copy_from_slice(&(cp1252_title.len() as u32).to_be_bytes());
+        let mobi4_path = dir.path().join("mobi4.mobi");
+        std::fs::write(
+            &mobi4_path,
+            build_bookmobi_pdb(b"Fallback", &[&mobi4_rec0, b"body"]),
+        )
+        .unwrap();
+        let m4 = read(&mobi4_path).unwrap();
+        assert_eq!(m4.title, "Café MOBI4");
+        assert_eq!(m4.languages, vec!["fra"]);
+        assert!(m4.cover.is_none());
+        assert!(
+            edit(
+                &mobi4_path,
+                &Fields::from([("title".into(), "New".into())]),
+                None,
+                false,
+            )
+            .is_err()
+        );
+
+        // 2. Minimal 32-byte MOBI header (start = 32) falls back to CP1252 PDB directory name.
+        let mut mini_rec0 = vec![0u8; 32];
+        mini_rec0[16..20].copy_from_slice(b"MOBI");
+        mini_rec0[20..24].copy_from_slice(&16u32.to_be_bytes());
+        mini_rec0[28..32].copy_from_slice(&0u32.to_be_bytes());
+        let mini_path = dir.path().join("mini.mobi");
+        std::fs::write(
+            &mini_path,
+            build_bookmobi_pdb(b"Short_Caf\xe9", &[&mini_rec0, b"body"]),
+        )
+        .unwrap();
+        assert_eq!(read(&mini_path).unwrap().title, "Short_Café");
+
+        // 3. Empty EXTH 503 falls back to full_name; empty full_name falls back to PDB directory[..32];
+        //    multi-record EXTH 105 continues to read back all tags.
+        let empty503_rec0 = build_header_raw(
+            &[(503, b"   "), (105, b"Alpha"), (105, b"Beta; Gamma")],
+            9,
+            65001,
+            0xffff_ffff,
+            b"Full Name Title",
+        );
+        let empty503_path = dir.path().join("empty503.mobi");
+        std::fs::write(
+            &empty503_path,
+            build_bookmobi_pdb(b"PDB_Fallback", &[&empty503_rec0, b"body"]),
+        )
+        .unwrap();
+        let m503 = read(&empty503_path).unwrap();
+        assert_eq!(m503.title, "Full Name Title");
+        assert_eq!(m503.tags, vec!["Alpha", "Beta", "Gamma"]);
+
+        let empty_both_rec0 = build_header_raw(&[(503, b"")], 9, 1252, 0xffff_ffff, b"");
+        let empty_both_path = dir.path().join("empty_both.mobi");
+        std::fs::write(
+            &empty_both_path,
+            build_bookmobi_pdb(b"Legacy_PDB_Title", &[&empty_both_rec0, b"body"]),
+        )
+        .unwrap();
+        assert_eq!(read(&empty_both_path).unwrap().title, "Legacy_PDB_Title");
+
+        // 4. Standalone MOBI with text_encoding == 0 and EXTH 121 == 0 reads and edits cleanly.
+        let exth121_zero_rec0 = build_header_raw(
+            &[(121, &0u32.to_be_bytes()), (503, b"Standalone")],
+            9,
+            0,
+            0xffff_ffff,
+            b"Standalone",
+        );
+        let exth121_path = dir.path().join("exth121_zero.mobi");
+        std::fs::write(
+            &exth121_path,
+            build_bookmobi_pdb(b"Standalone", &[&exth121_zero_rec0, b"body"]),
+        )
+        .unwrap();
+        assert_eq!(read(&exth121_path).unwrap().title, "Standalone");
+        edit(
+            &exth121_path,
+            &Fields::from([("title".into(), "Updated Standalone".into())]),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(read(&exth121_path).unwrap().title, "Updated Standalone");
+    }
+
+    #[test]
+    fn dual_mobi_kf8_cover_edit_updates_implicit_kf8_cover_and_appends_when_non_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_kf7_cov = tiny_jpeg(200, 20, 20, 8, 12);
+        let old_kf8_cov = tiny_jpeg(20, 200, 20, 8, 12);
+        let body_img = tiny_jpeg(20, 20, 200, 4, 4);
+        let new_cov = tiny_jpeg(220, 220, 20, 10, 14);
+
+        // Dual MOBI6+KF8 where KF7 has first_image_index=2, EXTH 201=0, and KF8 (at rec 5)
+        // has first_image_index=6 with NO EXTH 201 (implicit cover at rec 6).
+        let kf7_rec0 = build_header_raw(
+            &[
+                (121, &5u32.to_be_bytes()),
+                (201, &0u32.to_be_bytes()),
+                (503, b"Dual"),
+            ],
+            9,
+            1252,
+            2,
+            b"Dual",
+        );
+        let kf8_rec5 = build_header_raw(&[(503, b"Dual")], 9, 65001, 6, b"Dual");
+        let eof = [0xe9, 0x8e, 0x0d, 0x0a];
+
+        let dual_path = dir.path().join("dual_implicit_kf8.mobi");
+        std::fs::write(
+            &dual_path,
+            build_bookmobi_pdb(
+                b"Dual",
+                &[
+                    &kf7_rec0,
+                    b"kf7 body",
+                    &old_kf7_cov,
+                    b"kf7 extra",
+                    b"BOUNDARY",
+                    &kf8_rec5,
+                    &old_kf8_cov,
+                    &body_img,
+                    &eof,
+                ],
+            ),
+        )
+        .unwrap();
+
+        edit(&dual_path, &Fields::new(), Some(Some(&new_cov)), false).unwrap();
+
+        let mut db = super::Database::open(&dual_path).unwrap();
+        assert_eq!(db.record(2, 1 << 20).unwrap(), new_cov, "KF7 cover updated");
+        assert_eq!(
+            db.record(6, 1 << 20).unwrap(),
+            new_cov,
+            "KF8 implicit cover must not remain stale"
+        );
+        assert_eq!(
+            db.record(7, 1 << 20).unwrap(),
+            body_img,
+            "KF8 body image preserved"
+        );
+        let kf8_after = Header::parse(db.record(5, 1 << 20).unwrap()).unwrap();
+        assert_eq!(read32(&kf8_after.raw, 108).unwrap(), 6);
+        assert_eq!(kf8_after.index(201), Some(0));
+
+        // When KF8's first_image_index points at a non-image and lacks EXTH 201, append a slot
+        // and set KF8 EXTH 201 without lowering KF8's first_image_index.
+        let dual_nonimg_path = dir.path().join("dual_nonimg_kf8.mobi");
+        std::fs::write(
+            &dual_nonimg_path,
+            build_bookmobi_pdb(
+                b"Dual",
+                &[
+                    &kf7_rec0,
+                    b"kf7 body",
+                    &old_kf7_cov,
+                    b"kf7 extra",
+                    b"BOUNDARY",
+                    &kf8_rec5,
+                    b"not-an-image-resource",
+                    &eof,
+                ],
+            ),
+        )
+        .unwrap();
+
+        edit(
+            &dual_nonimg_path,
+            &Fields::new(),
+            Some(Some(&new_cov)),
+            false,
+        )
+        .unwrap();
+        let mut db2 = super::Database::open(&dual_nonimg_path).unwrap();
+        assert_eq!(db2.record(2, 1 << 20).unwrap(), new_cov);
+        assert_eq!(
+            db2.record(6, 1 << 20).unwrap(),
+            b"not-an-image-resource",
+            "existing non-image KF8 resource untouched"
+        );
+        let kf8_after2 = Header::parse(db2.record(5, 1 << 20).unwrap()).unwrap();
+        assert_eq!(read32(&kf8_after2.raw, 108).unwrap(), 6);
+        let off = kf8_after2.index(201).expect("KF8 EXTH 201 must be set");
+        assert_eq!(db2.record(6 + off, 1 << 20).unwrap(), new_cov);
+    }
+
+    #[test]
+    fn mobi_skips_und_for_header_locale_and_prioritizes_mobi_asin_over_amazon() {
+        let defaults = MobiOutputSettings::default();
+        let rendered = build_header(&[(501, b"EBOK")], 9)
+            .render(
+                &Fields::from([
+                    ("languages".into(), "und, fr".into()),
+                    ("identifiers".into(), "mobi-asin:B002,amazon:B001".into()),
+                ]),
+                &defaults,
+            )
+            .unwrap();
+        let parsed = Header::parse(rendered).unwrap();
+        assert_eq!(
+            read32(&parsed.raw, 92).unwrap(),
+            super::locale("fr"),
+            "MOBI header offset 92 must match EXTH 524 primary language"
+        );
+        assert_eq!(parsed.strings(524), vec!["fr"]);
+        assert_eq!(parsed.strings(113), vec!["B002"]);
+        assert_eq!(parsed.strings(504), vec!["B002"]);
+
+        // `asin` also beats `amazon`, and `mobi-asin` beats `asin`.
+        let rendered2 = build_header(&[(501, b"EBOK")], 9)
+            .render(
+                &Fields::from([(
+                    "identifiers".into(),
+                    "asin:B003,amazon:B001,mobi-asin:B004".into(),
+                )]),
+                &defaults,
+            )
+            .unwrap();
+        let parsed2 = Header::parse(rendered2).unwrap();
+        assert_eq!(parsed2.strings(113), vec!["B004"]);
+        assert_eq!(parsed2.strings(504), vec!["B004"]);
     }
 }

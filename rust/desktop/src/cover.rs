@@ -1,9 +1,6 @@
 //! Cover edits are staged outside the library. The editor commits them with the native catalogue.
 use crate::actions::Result;
-use image::{
-    DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader,
-    codecs::jpeg::JpegEncoder,
-};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use std::{io::Write, path::Path};
 
 fn decoder(path: &Path) -> Result<impl ImageDecoder> {
@@ -14,15 +11,13 @@ fn decoder(path: &Path) -> Result<impl ImageDecoder> {
         .map_err(|e| format!("Could not read the cover image: {e}"))
 }
 
-pub fn load(path: &Path) -> Result<DynamicImage> {
-    let mut decoder = decoder(path)?;
-    let orientation = decoder.orientation().map_err(|e| e.to_string())?;
-    let mut image = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
-    image.apply_orientation(orientation);
-    Ok(image)
+pub(crate) fn load(path: &Path) -> Result<DynamicImage> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Could not open the cover image: {e}"))?;
+    bindery_formats::cover::decode_oriented(&bytes)
+        .map_err(|e| format!("Could not read the cover image: {e}"))
 }
 
-pub fn dimensions(path: &Path) -> Result<(u32, u32)> {
+pub(crate) fn dimensions(path: &Path) -> Result<(u32, u32)> {
     use image::metadata::Orientation::{Rotate90, Rotate90FlipH, Rotate270, Rotate270FlipH};
     let mut decoder = decoder(path)?;
     let (w, h) = decoder.dimensions();
@@ -44,18 +39,8 @@ fn save(image: &DynamicImage, destination: &Path) -> Result<()> {
     let mut out = tempfile::NamedTempFile::new_in(destination.parent().unwrap_or(Path::new(".")))
         .map_err(|e| e.to_string())?;
     if format == ImageFormat::Jpeg {
-        let mut rgb = image.to_rgb8();
-        if image.color().has_alpha() {
-            for (pixel, (_, _, rgba)) in rgb.pixels_mut().zip(image.pixels()) {
-                let alpha = u16::from(rgba.0[3]);
-                for (channel, src) in pixel.0.iter_mut().zip(rgba.0) {
-                    *channel = ((u16::from(src) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
-                }
-            }
-        }
-        JpegEncoder::new_with_quality(out.as_file_mut(), 90)
-            .encode_image(&rgb)
-            .map_err(|e| e.to_string())?;
+        let jpeg = bindery_formats::cover::encode_jpeg(image, 90)?;
+        out.write_all(&jpeg).map_err(|e| e.to_string())?;
     } else {
         image
             .write_to(out.as_file_mut(), format)
@@ -66,7 +51,13 @@ fn save(image: &DynamicImage, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn rotate(source: &Path, destination: &Path, clockwise: bool) -> Result<()> {
+/// Decode cover bytes with EXIF orientation applied and write an alpha-safe JPEG atomically.
+pub(crate) fn save_bytes_as_jpeg(bytes: &[u8], destination: &Path) -> Result<()> {
+    let image = bindery_formats::cover::decode_oriented(bytes)?;
+    save(&image, destination)
+}
+
+pub(crate) fn rotate(source: &Path, destination: &Path, clockwise: bool) -> Result<()> {
     let image = load(source)?;
     save(
         &if clockwise {
@@ -78,7 +69,7 @@ pub fn rotate(source: &Path, destination: &Path, clockwise: bool) -> Result<()> 
     )
 }
 
-pub fn crop(
+pub(crate) fn crop(
     source: &Path,
     destination: &Path,
     x: u32,
@@ -98,13 +89,13 @@ pub fn crop(
 }
 
 /// Automatically trim uniform or near-uniform outer margins from a cover image.
-pub fn trim(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn trim(source: &Path, destination: &Path) -> Result<()> {
     let image = load(source)?;
     let trimmed = bindery_formats::cover::trim(&image);
     save(trimmed.as_ref().unwrap_or(&image), destination)
 }
 
-pub fn generate(title: &str, authors: &str, destination: &Path) -> Result<()> {
+pub(crate) fn generate(title: &str, authors: &str, destination: &Path) -> Result<()> {
     let image = bindery_formats::cover::generate(title, authors)?;
     save(&DynamicImage::ImageRgb8(image), destination)
 }
@@ -112,6 +103,7 @@ pub fn generate(title: &str, authors: &str, destination: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::GenericImageView;
     use std::fs;
     #[test]
     fn crop_and_rotate_cover() {
@@ -161,5 +153,29 @@ mod tests {
         generate("Atlas – première édition", "Ada North", &file).unwrap();
         let (w, h) = dimensions(&file).unwrap();
         assert_eq!((w, h), (1200, 1600));
+    }
+
+    #[test]
+    fn save_bytes_as_jpeg_composites_transparency_over_white() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("staged.jpg");
+        let rgba = image::RgbaImage::from_fn(20, 20, |x, _| {
+            if x < 10 {
+                image::Rgba([0, 0, 0, 0])
+            } else {
+                image::Rgba([20, 80, 160, 255])
+            }
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        save_bytes_as_jpeg(png.get_ref(), &dest).unwrap();
+        let decoded = load(&dest).unwrap().to_rgb8();
+        let bg = decoded.get_pixel(2, 10).0;
+        assert!(
+            bg[0] > 240 && bg[1] > 240 && bg[2] > 240,
+            "transparent PNG pixels must composite over white, got {bg:?}"
+        );
     }
 }

@@ -2,6 +2,39 @@ use crate::{BulkPanel, Library, PAGE_SIZE, Sort, State, actions, parse_cli_args,
 use rune::TextEdit;
 use std::{collections::BTreeMap, ffi::OsString, fs, path::PathBuf};
 
+pub(crate) fn test_runtime(size: (f32, f32)) -> rune::Runtime<State> {
+    test_runtime_with(State::default(), size)
+}
+
+pub(crate) fn test_runtime_with(state: State, size: (f32, f32)) -> rune::Runtime<State> {
+    test_runtime_env(state, size, rune::Env::new(false, 1.))
+}
+
+pub(crate) fn test_runtime_env(
+    state: State,
+    size: (f32, f32),
+    env: rune::Env,
+) -> rune::Runtime<State> {
+    rune::Runtime::new(state, ui::view, size, env)
+}
+
+pub(crate) fn drain_update(state: &mut State) -> crate::actions::Result<crate::Update> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        if let Some(res) = state.job.take() {
+            return res;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("Background job timed out");
+}
+
+pub(crate) fn find_element(rt: &rune::Runtime<State>, key: &str) -> Option<rune::ElementInfo> {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+}
+
 pub(crate) fn drain_job(state: &mut State) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut tx = rune::Tx::default();
@@ -421,9 +454,9 @@ fn state_set_library_and_search_filter_select_and_sort_books() {
 #[test]
 fn calibre_import_keeps_unsaved_preference_edits() {
     let mut state = State::default();
-    state.mark_adding_prefs_dirty();
-    state.mark_conversion_prefs_dirty();
-    state.mark_metadata_prefs_dirty();
+    state.mark_prefs_dirty(crate::prefs_ui::PrefsSection::Adding);
+    state.mark_prefs_dirty(crate::prefs_ui::PrefsSection::Conversion);
+    state.mark_prefs_dirty(crate::prefs_ui::PrefsSection::Metadata);
     state.tools.prefs.output_format = "KEPUB".into();
     state.calibre_migrated(bindery_catalogue::preferences::MigrationReport {
         files_migrated: vec!["global.py.json".into()],
@@ -483,31 +516,17 @@ fn system_open_command_and_library_boundary_validation() {
     assert!(actions::open_with_system(&lib, &lib.join("missing.epub"), &mut tx).is_err());
 
     // Verify View and Reveal folder emit real Rune OS path requests without spawning subprocesses.
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1100., 780.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1100., 780.));
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.invalidate();
     rt.frame(1. / 60.);
-    let (vx, vy) = rt.find("view-book").expect("missing view-book button");
-    rt.pointer_down(vx, vy);
-    rt.pointer_up(vx, vy);
-    rt.frame(2. / 60.);
+    click(&mut rt, "view-book");
     let open_reqs = rt.take_path_requests();
     assert_eq!(open_reqs.len(), 1);
     assert_eq!(open_reqs[0].action, rune::PathAction::Open);
     assert!(open_reqs[0].path.starts_with(lib.canonicalize().unwrap()));
 
-    let (fx, fy) = rt.find("open-folder").expect("missing open-folder button");
-    rt.pointer_down(fx, fy);
-    rt.pointer_up(fx, fy);
-    rt.frame(3. / 60.);
+    click(&mut rt, "open-folder");
     let reveal_reqs = rt.take_path_requests();
     assert_eq!(reveal_reqs.len(), 1);
     assert_eq!(reveal_reqs[0].action, rune::PathAction::Reveal);
@@ -517,12 +536,7 @@ fn system_open_command_and_library_boundary_validation() {
     rt.state.conversion_visible = true;
     rt.invalidate();
     rt.frame(0.5);
-    let (px, py) = rt
-        .find("open-conversion-prefs")
-        .expect("missing open-conversion-prefs button");
-    rt.pointer_down(px, py);
-    rt.pointer_up(px, py);
-    rt.frame(1.0);
+    click(&mut rt, "open-conversion-prefs");
     assert!(rt.state.tools_visible);
     assert!(rt.find("prefs-conversion-panel").is_some());
 }
@@ -556,33 +570,17 @@ fn pdf_enables_conversion_controls_and_unsupported_format_disables_them() {
         },
     )
     .unwrap();
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1100., 780.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1100., 780.));
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.state.select(Some(pdf_id));
     rt.invalidate();
     rt.frame(1. / 60.);
     assert!(rt.find("view-book").is_some());
     // PDF format enables Convert to library and opens conversion choices.
-    let (x, y) = rt.find("convert-library").expect("convert-library");
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(1. / 60.);
+    click(&mut rt, "convert-library");
     assert!(rt.state.conversion_visible);
     // Open rune_kit::Combobox for conversion target formats, verify EPUB and search-filter for PDF
-    let (x, y) = rt
-        .find("convert-target-trigger")
-        .expect("convert-target-trigger");
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(1. / 60.);
+    click(&mut rt, "convert-target-trigger");
     assert!(rt.find("convert-target-option-epub").is_some());
     rt.key(rune::Key::Text("pdf".into()).into());
     rt.frame(1. / 60.);
@@ -594,19 +592,13 @@ fn pdf_enables_conversion_controls_and_unsupported_format_disables_them() {
     rt.frame(1. / 60.);
     assert!(rt.find("view-book").is_some());
     assert!(rt.find("convert-disabled-note").is_some());
-    let convert_btn = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("convert-library"))
+    let convert_btn = find_element(&rt, "convert-library")
         .expect("convert-library button must remain rendered when disabled");
     assert!(
         !convert_btn.focusable,
         "convert-library must be disabled for LRF"
     );
-    let (x, y) = rt.find("convert-library").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(1. / 60.);
+    click(&mut rt, "convert-library");
     assert!(!rt.state.conversion_visible);
     assert!(rt.find("convert-target-trigger").is_none());
 }
@@ -726,15 +718,7 @@ fn metadata_autocomplete_picker_series_autonumber_tags_stars_sorts_and_stepping(
     )
     .unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1240., 860.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1240., 860.));
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.state.select(Some(id3));
     rt.state.edit();
@@ -873,15 +857,7 @@ fn tag_browser_virtual_libraries_multi_select_bulk_edit_and_column_sort() {
     bindery_catalogue::saved::update_virtual_library(&lib, "Sci-Fi", Some("tags:\"=Sci-Fi\""))
         .unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1280., 820.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1280., 820.));
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.invalidate();
     rt.frame(1. / 60.);
@@ -983,15 +959,7 @@ fn book_details_clickable_filters_saved_search_picker_and_merge_ui() {
     let mut tx = rune::Tx::default();
     assert!(actions::open_folder_with_system(&lib, &outside, &mut tx).is_err());
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1280., 880.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1280., 880.));
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.state.select(Some(id1));
 
@@ -1065,15 +1033,7 @@ fn metadata_editor_extracts_embedded_metadata_and_sets_pubdate_today() {
     )
     .unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1240., 880.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1240., 880.));
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.state.select(Some(id));
     rt.state.edit();
@@ -1125,15 +1085,7 @@ fn tools_custom_columns_delete_and_manage_categories_ui() {
     )
     .unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1240., 840.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1240., 840.));
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.state.open_tools();
 
@@ -1177,15 +1129,7 @@ fn live_autocomplete_click_survives_focus_within() {
     let _ = add("1.txt", "First", "Chilton");
     let id2 = add("2.txt", "Second", "");
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1240., 860.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1240., 860.));
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.state.select(Some(id2));
     rt.state.edit();
@@ -1193,16 +1137,8 @@ fn live_autocomplete_click_survives_focus_within() {
     rt.frame(0.5);
 
     // Focus Publisher input directly (WITHOUT clicking Pick…) and click the live suggestion chip
-    let (fx, fy) = rt.find("field-5").expect("missing publisher input");
-    rt.pointer_down(fx, fy);
-    rt.pointer_up(fx, fy);
-    rt.frame(0.5);
-    let (px, py) = rt
-        .find("pick-publisher-0")
-        .expect("live suggestion should appear on focus");
-    rt.pointer_down(px, py);
-    rt.pointer_up(px, py);
-    rt.frame(0.5);
+    click(&mut rt, "field-5");
+    click(&mut rt, "pick-publisher-0");
     assert_eq!(
         rt.state.editor.as_ref().unwrap().value("publisher"),
         "Chilton"
@@ -1229,51 +1165,24 @@ fn bulk_edit_focus_within_autocomplete_replaces_partial_tokens() {
     };
     bindery_catalogue::add(&lib, &src, &mi).unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1240., 860.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1240., 860.));
     rt.state.set_library(Library::open(&lib).unwrap());
-    rt.state.open_tools();
-    rt.state.tools.open_bulk_tab();
+    rt.state.open_bulk_editor();
     rt.state.tools.bulk.add_tags = rune::TextEdit::new("Classic, Sci");
     rt.invalidate();
     rt.frame(0.5);
 
     // Focusing Add tags opens live suggestions filtered by the trailing partial token "Sci",
     // excluding already-entered "Classic", and clicking "Sci-Fi" replaces "Sci" cleanly.
-    let (fx, fy) = rt
-        .find("bulk-input-add_tags")
-        .expect("missing bulk add_tags input");
-    rt.pointer_down(fx, fy);
-    rt.pointer_up(fx, fy);
-    rt.frame(0.5);
-    let (px, py) = rt
-        .find("bulk-pick-add_tags-0")
-        .expect("live bulk suggestion should appear on focus");
-    rt.pointer_down(px, py);
-    rt.pointer_up(px, py);
-    rt.frame(0.5);
+    click(&mut rt, "bulk-input-add_tags");
+    click(&mut rt, "bulk-pick-add_tags-0");
     assert_eq!(rt.state.tools.bulk.add_tags.text, "Classic, Sci-Fi");
 }
 
 #[test]
 fn preferences_tabs_adding_conversion_and_metadata_render_and_toggle() {
     let (_dir, lib) = make_library(1);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1240., 860.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1240., 860.));
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.state.open_tools();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1373,7 +1282,7 @@ fn table_column_toggle_preserves_hidden_state() {
 }
 
 #[test]
-fn preferred_convertible_format_respects_input_format_order() {
+fn convertible_formats_in_order_respects_input_format_order() {
     use bindery_catalogue::library::Format;
     let formats = vec![
         Format {
@@ -1393,27 +1302,29 @@ fn preferred_convertible_format_respects_input_format_order() {
             stem: "book".into(),
         },
     ];
-    let picked = crate::preferred_convertible_format(
+    let picked = crate::convertible_formats_in_order(
         &formats,
         &["AZW3".into(), "EPUB".into(), "TXT".into()],
     );
-    assert_eq!(picked.map(|f| f.name.as_str()), Some("AZW3"));
-    let picked2 = crate::preferred_convertible_format(&formats, &["TXT".into(), "EPUB".into()]);
-    assert_eq!(picked2.map(|f| f.name.as_str()), Some("TXT"));
-    // PDF alone is convertible; legacy LRF alone returns None.
+    assert_eq!(picked.first().map(|f| f.name.as_str()), Some("AZW3"));
+    let picked2 = crate::convertible_formats_in_order(&formats, &["TXT".into(), "EPUB".into()]);
+    assert_eq!(picked2.first().map(|f| f.name.as_str()), Some("TXT"));
+    // PDF alone is convertible; legacy LRF alone returns empty.
     let pdf_only = vec![Format {
         name: "PDF".into(),
         stem: "paper".into(),
     }];
     assert_eq!(
-        crate::preferred_convertible_format(&pdf_only, &["PDF".into()]).map(|f| f.name.as_str()),
+        crate::convertible_formats_in_order(&pdf_only, &["PDF".into()])
+            .first()
+            .map(|f| f.name.as_str()),
         Some("PDF")
     );
     let lrf_only = vec![Format {
         name: "LRF".into(),
         stem: "legacy".into(),
     }];
-    assert!(crate::preferred_convertible_format(&lrf_only, &["LRF".into()]).is_none());
+    assert!(crate::convertible_formats_in_order(&lrf_only, &["LRF".into()]).is_empty());
 }
 
 #[test]
@@ -1421,15 +1332,7 @@ fn cover_grid_columns_tag_browser_shortcuts_and_bulk_tabs() {
     let (_dir, lib) = make_library(4);
     bindery_catalogue::custom::create(&lib, "shelf", "Shelf", "text", false, serde_json::json!({}))
         .unwrap();
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1280., 820.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1280., 820.));
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.invalidate();
     rt.frame(0.5);
@@ -1504,15 +1407,7 @@ fn cover_grid_columns_tag_browser_shortcuts_and_bulk_tabs() {
 #[test]
 fn rune_kit_panes_clipboard_drag_out_and_native_menus() {
     let (_dir, lib) = make_library(3);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1280., 880.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1280., 880.));
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.state.tag_browser_open = true;
     rt.invalidate();
@@ -1529,12 +1424,7 @@ fn rune_kit_panes_clipboard_drag_out_and_native_menus() {
     );
 
     // Copy details via Details "More actions…" menu triggers Rune clipboard copy and updates status message.
-    let (mx, my) = rt
-        .find("detail-more-actions")
-        .expect("missing detail-more-actions button");
-    rt.pointer_down(mx, my);
-    rt.pointer_up(mx, my);
-    rt.frame(0.5);
+    click(&mut rt, "detail-more-actions");
     rt.resolve_popup(Some("copy-meta")).unwrap();
     rt.frame(0.6);
     assert!(
@@ -1604,15 +1494,7 @@ fn annotations_pane_renders_for_any_format_and_displays_entries() {
     )
     .unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 860.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1200., 860.));
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.state.selected = Some(id);
     rt.invalidate();
@@ -1636,10 +1518,7 @@ fn annotations_pane_renders_for_any_format_and_displays_entries() {
     let ann_id = rt.state.annotations.as_ref().unwrap().items[0].id;
     assert!(rt.find(&format!("ann-item-{ann_id}")).is_some());
 
-    let (tx, ty) = rt.find("ann-add-toggle").unwrap();
-    rt.pointer_down(tx, ty);
-    rt.pointer_up(tx, ty);
-    rt.frame(0.5);
+    click(&mut rt, "ann-add-toggle");
     assert!(rt.find("ann-add-card").is_some());
     assert!(rt.find("ann-new-format").is_some());
 }
@@ -1766,15 +1645,7 @@ fn tag_browser_custom_bool_rating_datetime_filters_and_author_sort() {
 #[test]
 fn global_shortcuts_do_not_hijack_library_inputs_and_reveal_collapsed_details() {
     let (_dir, lib_path) = make_library(3);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1280., 820.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1280., 820.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     rt.state.tag_browser_open = true;
     rt.invalidate();
@@ -1887,15 +1758,7 @@ fn date_and_rating_sort_direction_matches_ui_sort_arrows() {
         b.extra.insert("date".into(), vec![ts.into()]);
     }
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1280., 820.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1280., 820.));
     rt.state.set_library(opened);
     rt.state.toggle_list_column("date");
     rt.invalidate();
@@ -2023,12 +1886,10 @@ fn on_device_filter_clears_on_disconnect_and_conversion_prompt_opens_devices() {
 
 #[test]
 fn bulk_edit_auto_author_sort_overrides_stale_author_sort_text() {
-    let bulk = crate::bulk_edit::BulkState {
-        author_sort: TextEdit::new("Manual, Stale"),
-        auto_author_sort: true,
-        ..Default::default()
-    };
-    let (spec, summary) = bulk.build_spec();
+    let mut bulk = crate::bulk_edit::BulkState::default();
+    bulk.author_sort = TextEdit::new("Manual, Stale");
+    bulk.auto_author_sort = true;
+    let (spec, summary) = bulk.build_spec_with_columns(&[]);
     assert!(spec.auto_author_sort);
     assert!(spec.author_sort.is_none());
     assert!(summary.iter().any(|s| s.contains("Auto-set author sort")));
@@ -2096,24 +1957,13 @@ fn same_library_reload_preserves_search_focus_and_library_switch_clears_it() {
     let (_dir1, lib1) = make_library(2);
     let (_dir2, lib2) = make_library(2);
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 860.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1200., 860.));
     rt.state.set_library(Library::open(&lib1).unwrap());
     rt.invalidate();
     rt.frame(0.5);
 
     // Focus `"search"` by clicking the search box.
-    let (sx, sy) = rt.find("search").expect("missing search input");
-    rt.pointer_down(sx, sy);
-    rt.pointer_up(sx, sy);
-    rt.frame(0.5);
+    click(&mut rt, "search");
     assert!(
         rt.state.focused_inputs.contains("search"),
         "clicking search input must focus `search`"
@@ -2303,23 +2153,12 @@ fn dirty_metadata_editor_blocks_embed_menu_and_open_external_files() {
     let extra = dir.path().join("Extra.txt");
     fs::write(&extra, "extra book contents").unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 860.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1200., 860.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     rt.state.edit();
     rt.invalidate();
     rt.frame(0.5);
-    let (fx, fy) = rt.find("field-0").expect("missing title field in editor");
-    rt.pointer_down(fx, fy);
-    rt.pointer_up(fx, fy);
-    rt.frame(0.5);
+    click(&mut rt, "field-0");
     rt.key(rune::Key::Text(" Edited".into()).into());
     rt.frame(0.5);
     assert!(rt.state.editor.as_ref().unwrap().is_dirty());
@@ -2393,15 +2232,7 @@ fn navigating_away_from_devices_clears_stale_conversion_prompt() {
     let volume = dir.path().join("ReaderVol");
     fs::create_dir(&volume).unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 860.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1200., 860.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     let first_id = rt.state.library.as_ref().unwrap().books[0].id;
     let mut profile = bindery_devices::folder::Profile::folder();
@@ -2537,15 +2368,7 @@ fn metadata_typed_custom_columns_and_series_index_render_and_round_trip() {
     bindery_catalogue::custom::create(&lib_path, "note", "Notes", "comments", false, empty_display)
         .unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1280., 2200.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1280., 2200.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     rt.state.edit();
     rt.invalidate();
@@ -2693,15 +2516,7 @@ fn grid_covers_reload_on_inplace_overwrite_and_dialogs_mount_as_modals() {
     assert!(drained, "background trash/prefs loaders must settle");
 
     // Modal Dialog renders for bulk confirmation while keeping bulk-confirm-card & actions reachable.
-    let mut rt = rune::Runtime::new(
-        state,
-        ui::view,
-        (1240., 860.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime_with(state, (1240., 860.));
     rt.state.open_bulk_editor();
     rt.state.tools.bulk.confirm = Some((
         vec![book_id],
@@ -2780,15 +2595,7 @@ fn prefs_dirty_metadata_numbers_enum_escape_status_and_annotations_confirm() {
     )
     .unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1280., 1600.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime((1280., 1600.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
 
     // 1. Status banner dismiss button clears message and resets severity.
@@ -2838,20 +2645,13 @@ fn prefs_dirty_metadata_numbers_enum_escape_status_and_annotations_confirm() {
     // Uncommitted invalid text typed into #score NumberField must mark dirty and error in changes().
     {
         let ed = rt.state.editor.as_mut().unwrap();
-        ed.custom
-            .iter_mut()
-            .find(|c| c.key == "#score")
-            .unwrap()
-            .number
-            .as_mut()
+        ed.custom_number_mut("#score")
             .unwrap()
             .edit_mut()
             .replace_text("abc");
         assert!(ed.is_dirty());
         assert!(ed.changes().is_err());
-        let score = ed.custom.iter_mut().find(|c| c.key == "#score").unwrap();
-        score.number.as_mut().unwrap().set_value(Some(2.0));
-        score.draft = TextEdit::new("2.0");
+        ed.set_field_text("#score", "2.0".into());
     }
     // Open enumeration Select: legacy value is included; Escape closes popover without closing editor.
     click(&mut rt, "custom-#status-trigger");
@@ -2860,12 +2660,7 @@ fn prefs_dirty_metadata_numbers_enum_escape_status_and_annotations_confirm() {
             .editor
             .as_ref()
             .unwrap()
-            .custom
-            .iter()
-            .find(|c| c.key == "#status")
-            .unwrap()
-            .select_state
-            .is_open()
+            .custom_select_is_open("#status")
     );
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     rt.frame(0.5);
@@ -2920,15 +2715,7 @@ fn offloaded_clipboard_and_author_sort_guard() {
     };
     state.set_library(Library::open(&lib).unwrap());
     wait_cover(&mut state);
-    let mut rt = rune::Runtime::new(
-        state,
-        ui::view,
-        (1200., 860.),
-        rune::Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime_with(state, (1200., 860.));
     // 1. Copy cover to clipboard offloads decoding and copies via tx in poll_job.
     rt.state.edit();
     click(&mut rt, "toggle-cover-tools");
@@ -3045,15 +2832,7 @@ fn wave4_desktop_regression_guards() {
     assert_eq!(ui::strip_html_description("a<b <p>hi</p>"), "a<b hi");
 
     // 6. Cmd+, (menu-preferences) works even with no library open.
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1100., 760.),
-        rune::Env {
-            scale: 1.,
-            system_dark: false,
-        },
-    );
+    let mut rt = test_runtime((1100., 760.));
     rt.update(|st, tx| {
         assert!(crate::trigger_native_menu(st, "menu-preferences", tx));
     });
@@ -3080,15 +2859,7 @@ fn pass2_audit_regressions() {
     // 1. Cmd+Shift+F and Cmd+Shift+A must NOT be swallowed by handle_library_key.
     let mut s = State::default();
     s.set_library(Library::open(&root).unwrap());
-    let mut rt = rune::Runtime::new(
-        s,
-        ui::view,
-        (1100., 760.),
-        rune::Env {
-            scale: 1.,
-            system_dark: false,
-        },
-    );
+    let mut rt = test_runtime_with(s, (1100., 760.));
     rt.frame(0.5);
     let shift_cmd = rune::Mods {
         cmd: true,
@@ -3181,7 +2952,8 @@ fn pass2_audit_regressions() {
     // 4. Per-tab PrefsState dirty tracking: saving ConversionPrefs must not wipe unsaved AddingPrefs.
     rt.state.tools.prefs.loaded = false;
     rt.state.tools.prefs.adding.add_formats_to_existing = true;
-    rt.state.mark_adding_prefs_dirty();
+    rt.state
+        .mark_prefs_dirty(crate::prefs_ui::PrefsSection::Adding);
     rt.state.apply_update(
         Ok(crate::Update::ConversionPrefsSaved(
             "AZW3".into(),
@@ -3245,15 +3017,7 @@ fn pass3_audit_regressions() {
     assert_eq!(s.message_level, crate::theme::StatusLevel::Error);
 
     // 3. Repeating Open library cannot approve the prompt.
-    let mut rt = rune::Runtime::new(
-        s,
-        ui::view,
-        (1100., 1600.),
-        rune::Env {
-            scale: 1.,
-            system_dark: false,
-        },
-    );
+    let mut rt = test_runtime_with(s, (1100., 1600.));
     rt.frame(0.5);
     rt.state.select(Some(id1));
     rt.state.edit();
@@ -3314,12 +3078,7 @@ fn tag_matching_keeps_exclusions_when_switching_between_any_and_all() {
 }
 
 fn discard_draft(rt: &mut rune::Runtime<State>) {
-    rt.invalidate();
-    rt.frame(0.5);
-    let (x, y) = rt.find("metadata-discard-yes").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.5);
+    click(rt, "metadata-discard-yes");
     assert!(rt.state.editor.is_none());
 }
 
@@ -3327,12 +3086,7 @@ fn discard_draft(rt: &mut rune::Runtime<State>) {
 fn desktop_controls_fit_small_and_regular_windows() {
     let (_dir, lib) = make_library(3);
     for (width, height) in [(780., 520.), (1119., 760.), (1120., 760.), (1440., 900.)] {
-        let mut rt = rune::Runtime::new(
-            State::default(),
-            ui::view,
-            (width, height),
-            rune::Env::new(false, 1.),
-        );
+        let mut rt = test_runtime((width, height));
         rt.state.set_library(Library::open(&lib).unwrap());
         let check = |rt: &mut rune::Runtime<State>, keys: &[&str]| {
             rt.invalidate();
@@ -3428,11 +3182,7 @@ fn desktop_controls_fit_small_and_regular_windows() {
         rt.state.full_text = None;
         rt.state.annotations = Some(crate::annotations::Pane::new(None));
         check(&mut rt, &["ann-go", "annotations-close"]);
-        let scroll = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("ann-scroll"))
-            .unwrap();
+        let scroll = find_element(&rt, "ann-scroll").unwrap();
         assert!(scroll.rect[3] > 100.);
         rt.state.annotations = None;
         rt.state.edit();
@@ -3451,12 +3201,7 @@ fn desktop_controls_fit_small_and_regular_windows() {
 #[test]
 fn full_text_hit_reveals_filtered_book_and_clears_search_status() {
     let (_dir, lib) = make_library(3);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (780., 520.),
-        rune::Env::new(true, 1.),
-    );
+    let mut rt = test_runtime_env(State::default(), (780., 520.), rune::Env::new(true, 1.));
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.state.query = TextEdit::new("does-not-match");
     rt.state.filter();
@@ -3473,10 +3218,7 @@ fn full_text_hit_reveals_filtered_book_and_clears_search_status() {
         });
     rt.invalidate();
     rt.frame(0.5);
-    let (x, y) = rt.find("text-hit-1-TXT").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.5);
+    click(&mut rt, "text-hit-1-TXT");
     assert_eq!(rt.state.selected, Some(1));
     assert!(rt.state.message.is_empty());
     assert!(rt.state.full_text.is_none());
@@ -3489,7 +3231,7 @@ fn bulk_review_is_reachable_by_scrolling_the_tools_panel() {
     let mut s = State::default();
     s.set_library(Library::open(&lib).unwrap());
     s.open_bulk_editor();
-    let mut rt = rune::Runtime::new(s, ui::view, (780., 520.), rune::Env::new(false, 1.));
+    let mut rt = test_runtime_with(s, (780., 520.));
     rt.frame(0.5);
     let before = rt.find("preview-bulk").unwrap().1;
     rt.wheel(730., 340., -1400.);
@@ -3507,14 +3249,12 @@ fn pass3a_command_keys_escape_and_welcome_recent_libraries() {
     let (_dir, lib_path) = make_library(3);
 
     // 1. Welcome screen shows recent libraries when populated, and 1180px uses single-row nav.
-    let mut rt = rune::Runtime::new(
+    let mut rt = test_runtime_with(
         State {
             recent_libraries: vec![lib_path.clone()],
             ..State::default()
         },
-        ui::view,
         (1180., 760.),
-        rune::Env::new(false, 1.),
     );
     rt.frame(0.5);
     assert!(rt.find("welcome-recent-libraries").is_some());
@@ -3575,10 +3315,7 @@ fn pass3a_command_keys_escape_and_welcome_recent_libraries() {
         "Command('a') in focused search must not select all books"
     );
     // Move Rune focus out of the search TextInput before pressing Cmd+A.
-    let (dx, dy) = rt.find("toggle-details-pane").unwrap();
-    rt.pointer_down(dx, dy);
-    rt.pointer_up(dx, dy);
-    rt.frame(0.5);
+    click(&mut rt, "toggle-details-pane");
     assert!(!rt.state.focused_inputs.contains("search"));
     rt.key(rune::KeyEvent {
         key: rune::Key::Command('a'),
@@ -3696,14 +3433,11 @@ fn pass3a_wireless_autostart_background_loaders_filter_and_step_edit_guards() {
     s.editor = None;
 
     // 7. Empty full-text search query returns early without starting a job.
-    let mut rt = rune::Runtime::new(s, ui::view, (1100., 760.), rune::Env::new(false, 1.));
+    let mut rt = test_runtime_with(s, (1100., 760.));
     rt.state.full_text = Some(Default::default());
     rt.invalidate();
     rt.frame(0.5);
-    let (qx, qy) = rt.find("book-text-query").unwrap();
-    rt.pointer_down(qx, qy);
-    rt.pointer_up(qx, qy);
-    rt.frame(0.5);
+    click(&mut rt, "book-text-query");
     rt.key(rune::Key::Enter.into());
     rt.frame(0.5);
     assert!(
@@ -3733,12 +3467,7 @@ fn pass3b_tools_escape_categories_catalogue_and_devices_polish() {
     )
     .unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 860.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 860.));
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.state.open_tools();
 
@@ -3815,12 +3544,7 @@ fn round2_escape_in_tools_respects_all_bulk_popovers() {
     )
     .unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 860.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 860.));
     // ScrollArea hover updates use Tx::live_only while Combobox overlays mount/unmount during this
     // synthetic pointer sequence; disable the live-only heuristic for this Escape-routing test.
     rt.check_live_only(false);
@@ -3925,7 +3649,7 @@ fn round2_switching_to_empty_library_resets_attachments_and_details_state() {
     assert!(!state.conversion_visible);
     assert_eq!(state.format, 0);
 
-    let mut rt = rune::Runtime::new(state, ui::view, (1200., 800.), rune::Env::new(false, 1.));
+    let mut rt = test_runtime_with(state, (1200., 800.));
     rt.frame(0.5);
     assert!(rt.find("attachments-scroll").is_none());
     assert!(rt.find("detail-confirm-remove").is_none());
@@ -4047,24 +3771,14 @@ fn round3_reveal_library_book_resets_previous_book_state_and_loads_cover() {
 #[test]
 fn round3_cmd_shift_d_with_open_convert_combo_does_not_lock_library_keys() {
     let (_dir, lib_path) = make_library(2);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 820.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 820.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     let first_id = rt.state.selected.unwrap();
     rt.state.conversion_visible = true;
     rt.invalidate();
     rt.frame(0.5);
 
-    let (x, y) = rt
-        .find("convert-target-trigger")
-        .expect("convert-target-trigger");
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.5);
+    click(&mut rt, "convert-target-trigger");
     assert!(rt.state.convert_target_combo.is_open());
 
     // Cmd+Shift+D hides Details pane and closes the conversion target combobox.
@@ -4100,23 +3814,13 @@ fn round3_cmd_shift_d_with_open_convert_combo_does_not_lock_library_keys() {
 #[test]
 fn round3_cmd_comma_with_open_bulk_popover_does_not_lock_tools_keys() {
     let (_dir, lib_path) = make_library(2);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 860.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 860.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     rt.state.open_bulk_editor();
     rt.invalidate();
     rt.frame(0.5);
 
-    let (x, y) = rt
-        .find("bulk-input-pubdate-picker")
-        .expect("bulk-input-pubdate-picker");
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.5);
+    click(&mut rt, "bulk-input-pubdate-picker");
     assert!(rt.state.tools.bulk.pubdate_field.is_picker_open());
     assert!(rt.state.tools.bulk.has_open_popover());
 
@@ -4141,12 +3845,7 @@ fn round3_cmd_comma_with_open_bulk_popover_does_not_lock_tools_keys() {
 #[test]
 fn round3_manual_refresh_shows_toast_and_background_refresh_is_silent() {
     let (_dir, lib_path) = make_library(1);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 800.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 800.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
 
     rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-refresh", tx)));
@@ -4191,12 +3890,7 @@ fn driver_labels_and_transports_avoid_raw_jargon() {
 #[test]
 fn round4_tools_set_tab_clears_confirmations_and_escape_dismisses_sub_editors() {
     let (_dir, lib_path) = make_library(1);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 800.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 800.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     rt.state.open_tools();
 
@@ -4258,12 +3952,7 @@ fn round4_devices_escape_dismisses_inline_state_before_closing() {
     let book_file = device_dir.path().join("sample.epub");
     fs::write(&book_file, b"epub").unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 800.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 800.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     rt.state.devices.visible = true;
     rt.state.devices.set_mounted_folder(
@@ -4284,10 +3973,7 @@ fn round4_devices_escape_dismisses_inline_state_before_closing() {
     rt.frame(0.5);
 
     // 1. Arm inline folder removal confirmation; first Escape dismisses it without closing Devices.
-    let (rx, ry) = rt.find("mounted-remove").expect("mounted-remove");
-    rt.pointer_down(rx, ry);
-    rt.pointer_up(rx, ry);
-    rt.frame(0.5);
+    click(&mut rt, "mounted-remove");
     assert!(rt.find("mounted-confirm-remove-box").is_some());
 
     rt.key(rune::Key::Escape.into());
@@ -4326,12 +4012,7 @@ fn round4_devices_escape_dismisses_inline_state_before_closing() {
 #[test]
 fn round4_status_banners_pinned_outside_scroll_viewports() {
     let (dir, lib_path) = make_library(1);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (900., 520.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((900., 520.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     let book_id = rt.state.selected.unwrap();
 
@@ -4366,12 +4047,7 @@ fn round4_status_banners_pinned_outside_scroll_viewports() {
         );
         rt.frame(0.5);
         rt.frame(0.5);
-        let status_after = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(status_key))
-            .unwrap()
-            .rect;
+        let status_after = find_element(rt, status_key).unwrap().rect;
         assert!(
             (status_after[1] - status_before[1]).abs() < 0.5,
             "`{status_key}` should stay pinned during scroll: before={status_before:?} after={status_after:?}"
@@ -4398,12 +4074,7 @@ fn round4_status_banners_pinned_outside_scroll_viewports() {
 #[test]
 fn round5_tools_recover_escape_close_tools_and_stale_confirmations() {
     let (_dir, lib_path) = make_library(2);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 800.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 800.));
 
     // 1. With no library open, Escape in Tools dismisses recover_folder before closing Tools.
     rt.state.open_tools();
@@ -4428,10 +4099,7 @@ fn round5_tools_recover_escape_close_tools_and_stale_confirmations() {
     rt.state.conversion_visible = true;
     rt.invalidate();
     rt.frame(0.5);
-    let (cx, cy) = rt.find("convert-library").expect("convert-library");
-    rt.pointer_down(cx, cy);
-    rt.pointer_up(cx, cy);
-    rt.frame(0.5);
+    click(&mut rt, "convert-library");
     assert!(!rt.state.conversion_visible);
 
     // 3. Clearing trash via set_trash clears confirm_empty_trash so Escape closes Tools directly.
@@ -4440,10 +4108,7 @@ fn round5_tools_recover_escape_close_tools_and_stale_confirmations() {
     rt.state.tools.set_trash(vec![], vec![1]);
     rt.invalidate();
     rt.frame(0.5);
-    let (tx, ty) = rt.find("trash-empty-start").expect("trash-empty-start");
-    rt.pointer_down(tx, ty);
-    rt.pointer_up(tx, ty);
-    rt.frame(0.5);
+    click(&mut rt, "trash-empty-start");
     assert!(rt.find("trash-confirm-empty").is_some());
     rt.state.tools.set_trash(vec![], vec![]);
     rt.invalidate();
@@ -4460,10 +4125,7 @@ fn round5_tools_recover_escape_close_tools_and_stale_confirmations() {
     rt.state.tools.open_manage_category("tags", "fiction");
     rt.invalidate();
     rt.frame(0.5);
-    let (dx, dy) = rt.find("cat-delete").expect("cat-delete");
-    rt.pointer_down(dx, dy);
-    rt.pointer_up(dx, dy);
-    rt.frame(0.5);
+    click(&mut rt, "cat-delete");
     assert!(rt.find("cat-confirm-delete").is_some());
     rt.state.tools.set_cat_old("other");
     rt.invalidate();
@@ -4480,12 +4142,7 @@ fn round5_tools_recover_escape_close_tools_and_stale_confirmations() {
 #[test]
 fn round5_nested_library_escape_and_modified_escape_fullscreen() {
     let (dir, lib_path) = make_library(2);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 800.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 800.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     let book_id = rt.state.selected.unwrap();
 
@@ -4573,12 +4230,7 @@ fn round5_devices_stale_confirmations_and_xteink_collapse() {
     fs::write(device_dir.path().join("one.epub"), b"epub1").unwrap();
     fs::write(device_dir.path().join("two.epub"), b"epub2").unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 800.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 800.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     rt.state.devices.visible = true;
     rt.state.devices.storage_edit = Some(TextEdit::new("Stale"));
@@ -4615,16 +4267,10 @@ fn round5_devices_stale_confirmations_and_xteink_collapse() {
     rt.frame(0.5);
 
     // 1. Arm mounted removal on Book One, then select Book Two -> confirmation clears and Escape closes Devices.
-    let (rx, ry) = rt.find("mounted-remove").expect("mounted-remove");
-    rt.pointer_down(rx, ry);
-    rt.pointer_up(rx, ry);
-    rt.frame(0.5);
+    click(&mut rt, "mounted-remove");
     assert!(rt.find("mounted-confirm-remove-box").is_some());
 
-    let (bx, by) = rt.find("mounted-book-1").expect("mounted-book-1");
-    rt.pointer_down(bx, by);
-    rt.pointer_up(bx, by);
-    rt.frame(0.5);
+    click(&mut rt, "mounted-book-1");
     assert!(
         rt.find("mounted-confirm-remove-box").is_none(),
         "selecting another mounted book must clear confirm_mounted"
@@ -4642,10 +4288,7 @@ fn round5_devices_stale_confirmations_and_xteink_collapse() {
     rt.state.devices.arm_xteink_test_confirm(true);
     rt.invalidate();
     rt.frame(0.5);
-    let xrect = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("xteink-panel"))
+    let xrect = find_element(&rt, "xteink-panel")
         .expect("xteink-panel")
         .rect;
     rt.pointer_down(xrect[0] + 24., xrect[1] + 12.);
@@ -4672,12 +4315,7 @@ fn round5_devices_stale_confirmations_and_xteink_collapse() {
 #[test]
 fn round6_hidden_details_attachments_escape_and_format_switch() {
     let (dir, lib_path) = make_library(1);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 1200.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 1200.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     let book_id = rt.state.selected.unwrap();
 
@@ -4757,20 +4395,14 @@ fn round6_hidden_details_attachments_escape_and_format_switch() {
     rt.frame(0.5);
 
     let seg_key = format!("detail-formats/segments/#0/segment{non_conv_idx}");
-    let (fx, fy) = rt.find(&seg_key).expect("non-convertible format segment");
-    rt.pointer_down(fx, fy);
-    rt.pointer_up(fx, fy);
-    rt.frame(0.5);
+    click(&mut rt, &seg_key);
     assert!(!rt.state.busy, "click must not pick a combobox option");
     assert!(
         !rt.state.convert_target_combo.is_open(),
         "clicking detail-formats must dismiss open convert_target_combo"
     );
     if rt.state.format != non_conv_idx {
-        let (fx, fy) = rt.find(&seg_key).expect("non-convertible format segment");
-        rt.pointer_down(fx, fy);
-        rt.pointer_up(fx, fy);
-        rt.frame(0.5);
+        click(&mut rt, &seg_key);
     }
     assert_eq!(rt.state.format, non_conv_idx);
     assert!(rt.find("convert-target-trigger").is_none());
@@ -4783,12 +4415,7 @@ fn round6_close_devices_and_kobo_noop_level() {
     let device_dir = tempfile::tempdir().unwrap();
     fs::write(device_dir.path().join("one.epub"), b"epub1").unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 800.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 800.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
 
     // 1. close_devices() clears armed confirmations and inline editors consistently.
@@ -4818,10 +4445,7 @@ fn round6_close_devices_and_kobo_noop_level() {
     rt.invalidate();
     rt.frame(0.5);
 
-    let (rx, ry) = rt.find("mounted-remove").expect("mounted-remove");
-    rt.pointer_down(rx, ry);
-    rt.pointer_up(rx, ry);
-    rt.frame(0.5);
+    click(&mut rt, "mounted-remove");
     assert!(rt.find("mounted-confirm-remove-box").is_some());
 
     rt.state.close_devices();
@@ -4894,12 +4518,7 @@ fn round7_convert_add_respects_format_convertibility() {
     bindery_catalogue::remove_format(&lib_path, book2_id, "TXT").unwrap();
     bindery_catalogue::attach_format(&lib_path, book2_id, &djvu_path, true).unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 800.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 800.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
 
     // Select Book 1 ([DJVU, EPUB]) and point s.format at DJVU.
@@ -4984,12 +4603,7 @@ fn round7_convert_add_respects_format_convertibility() {
 #[test]
 fn round7_find_in_book_text_closes_devices_and_tools() {
     let (_dir, lib_path) = make_library(1);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 800.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 800.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
 
     // From Devices: Cmd+Shift+F (menu-find-book-text) closes Devices underneath.
@@ -5045,12 +4659,7 @@ fn round7_zero_import_all_skipped_status_level_info() {
     bindery_catalogue::import_file(&root, &src).unwrap();
 
     // Re-importing the same file puts it into duplicate review; skipping it leaves added==0, updated==0.
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 800.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 800.));
     rt.state.set_library(Library::open(&root).unwrap());
     let batch = crate::duplicates::Batch::read(&root, vec![src]);
     rt.state.apply_update(
@@ -5063,10 +4672,7 @@ fn round7_zero_import_all_skipped_status_level_info() {
     assert!(rt.state.duplicate_review.is_some());
     rt.invalidate();
     rt.frame(0.5);
-    let (x, y) = rt.find("duplicate-skip").expect("duplicate-skip button");
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.5);
+    click(&mut rt, "duplicate-skip");
     drain_job(&mut rt.state);
     assert!(rt.state.duplicate_review.is_none());
     assert_eq!(
@@ -5086,12 +4692,7 @@ fn round8_open_external_files_closes_transient_screens() {
     fs::write(&src, b"alpha body").unwrap();
     bindery_catalogue::import_file(&root, &src).unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1180., 760.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1180., 760.));
     rt.state.set_library(Library::open(&root).unwrap());
 
     // Open transient screens, tools, and devices, then trigger OS file open with a duplicate.
@@ -5215,12 +4816,7 @@ fn round8_zero_result_status_level_info_and_menu_embed_guard() {
         crate::annotations::import_status_level(2),
         crate::theme::StatusLevel::Success
     );
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1180., 760.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1180., 760.));
     rt.state.set_library(Library::open(&root).unwrap());
     rt.state.annotations = Some(crate::annotations::Pane::new(None));
     rt.state.apply_update(
@@ -5310,26 +4906,14 @@ fn round8_zero_result_status_level_info_and_menu_embed_guard() {
     rt.state.open_tools();
     rt.invalidate();
     rt.frame(0.5);
-    let (tx, ty) = rt.find("manage-categories").expect("manage-categories tab");
-    rt.pointer_down(tx, ty);
-    rt.pointer_up(tx, ty);
-    rt.frame(0.5);
-    let (ox, oy) = rt.find("tools-cat-old").expect("tools-cat-old");
-    rt.pointer_down(ox, oy);
-    rt.pointer_up(ox, oy);
-    rt.frame(0.5);
+    click(&mut rt, "manage-categories");
+    click(&mut rt, "tools-cat-old");
     rt.key(rune::Key::Text("nonexistent-tag-round8".into()).into());
     rt.frame(0.5);
-    let (nx, ny) = rt.find("tools-cat-new").expect("tools-cat-new");
-    rt.pointer_down(nx, ny);
-    rt.pointer_up(nx, ny);
-    rt.frame(0.5);
+    click(&mut rt, "tools-cat-new");
     rt.key(rune::Key::Text("renamed-tag".into()).into());
     rt.frame(0.5);
-    let (rx, ry) = rt.find("cat-rename").expect("cat-rename");
-    rt.pointer_down(rx, ry);
-    rt.pointer_up(rx, ry);
-    rt.frame(0.5);
+    click(&mut rt, "cat-rename");
     drain_job(&mut rt.state);
     rt.state.close_tools();
     assert_eq!(
@@ -5350,10 +4934,7 @@ fn round8_zero_result_status_level_info_and_menu_embed_guard() {
     );
     rt.invalidate();
     rt.frame(0.5);
-    let (x, y) = rt.find("duplicate-stop").expect("duplicate-stop");
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.5);
+    click(&mut rt, "duplicate-stop");
     assert!(rt.state.duplicate_review.is_none());
     assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Info);
 
@@ -5370,10 +4951,7 @@ fn round8_zero_result_status_level_info_and_menu_embed_guard() {
     );
     rt.invalidate();
     rt.frame(0.5);
-    let (x, y) = rt.find("duplicate-stop").expect("duplicate-stop");
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.5);
+    click(&mut rt, "duplicate-stop");
     assert!(rt.state.duplicate_review.is_none());
     assert_eq!(
         rt.state.message_level,
@@ -5394,12 +4972,7 @@ fn round8_bulk_edit_on_device_scope_and_empty_book_send_gate() {
     .unwrap()
     .unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1180., 760.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1180., 760.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     let first_book = rt.state.library.as_ref().unwrap().books[0].clone();
 
@@ -5467,12 +5040,7 @@ fn round8_bulk_edit_on_device_scope_and_empty_book_send_gate() {
     rt.state.clear_message();
     rt.invalidate();
     rt.frame(0.5);
-    let (x, y) = rt
-        .find("detail-send-device")
-        .expect("detail-send-device button");
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.5);
+    click(&mut rt, "detail-send-device");
     assert!(
         !rt.state.busy && rt.state.message.is_empty(),
         "disabled detail-send-device on empty book must not trigger send, got: {}",
@@ -5503,12 +5071,7 @@ fn round9_export_book_gated_on_has_formats() {
     .unwrap()
     .unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 800.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 800.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     let formatted_id = rt
         .state
@@ -5527,10 +5090,7 @@ fn round9_export_book_gated_on_has_formats() {
     rt.invalidate();
     rt.frame(0.5);
 
-    let (sx, sy) = rt.find("save-to-disk").expect("save-to-disk button");
-    rt.pointer_down(sx, sy);
-    rt.pointer_up(sx, sy);
-    rt.frame(0.5);
+    click(&mut rt, "save-to-disk");
     assert!(
         rt.file_dialog().is_none(),
         "disabled save-to-disk on empty book must not open folder dialog"
@@ -5562,10 +5122,7 @@ fn round9_export_book_gated_on_has_formats() {
     rt.invalidate();
     rt.frame(0.5);
 
-    let (sx, sy) = rt.find("save-to-disk").expect("save-to-disk button");
-    rt.pointer_down(sx, sy);
-    rt.pointer_up(sx, sy);
-    rt.frame(0.5);
+    click(&mut rt, "save-to-disk");
     assert!(
         rt.file_dialog().is_some(),
         "save-to-disk on formatted book must open folder dialog"
@@ -5612,12 +5169,7 @@ fn round9_devices_single_book_send_buttons_gated_on_has_formats() {
     .unwrap();
     let device_dir = tempfile::tempdir().unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 900.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 900.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     let formatted_id = rt
         .state
@@ -5656,10 +5208,7 @@ fn round9_devices_single_book_send_buttons_gated_on_has_formats() {
     rt.state.select(Some(formatted_id));
     rt.invalidate();
     rt.frame(0.5);
-    let (x, y) = rt.find("send").expect("send button");
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.5);
+    click(&mut rt, "send");
     assert!(
         rt.state.busy,
         "send on formatted book should start transfer"
@@ -5672,12 +5221,7 @@ fn round9_devices_single_book_send_buttons_gated_on_has_formats() {
 #[test]
 fn round9_bulk_sr_preview_clears_on_library_reload_and_toggle_changes() {
     let (_dir, lib_path) = make_library(2);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 900.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 900.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     rt.state.open_bulk_editor();
     rt.state.tools.bulk.tab = crate::bulk_edit::BulkTab::SearchReplace;
@@ -5691,10 +5235,7 @@ fn round9_bulk_sr_preview_clears_on_library_reload_and_toggle_changes() {
     rt.invalidate();
     rt.frame(0.5);
     let was_regex = rt.state.tools.bulk.sr_regex;
-    let (rx, ry) = rt.find("bulk-sr-regex").expect("bulk-sr-regex switch");
-    rt.pointer_down(rx, ry);
-    rt.pointer_up(rx, ry);
-    rt.frame(0.5);
+    click(&mut rt, "bulk-sr-regex");
     assert_eq!(rt.state.tools.bulk.sr_regex, !was_regex);
     assert!(
         rt.state.tools.bulk.sr_preview.is_empty(),
@@ -5707,10 +5248,7 @@ fn round9_bulk_sr_preview_clears_on_library_reload_and_toggle_changes() {
     rt.invalidate();
     rt.frame(0.5);
     let was_case = rt.state.tools.bulk.sr_case_sensitive;
-    let (cx, cy) = rt.find("bulk-sr-case").expect("bulk-sr-case switch");
-    rt.pointer_down(cx, cy);
-    rt.pointer_up(cx, cy);
-    rt.frame(0.5);
+    click(&mut rt, "bulk-sr-case");
     assert_eq!(rt.state.tools.bulk.sr_case_sensitive, !was_case);
     assert!(
         rt.state.tools.bulk.sr_preview.is_empty(),
@@ -5723,10 +5261,7 @@ fn round9_bulk_sr_preview_clears_on_library_reload_and_toggle_changes() {
     // Editing bulk-sr-search and bulk-sr-replace clears stale sr_preview.
     rt.invalidate();
     rt.frame(0.5);
-    let (sx, sy) = rt.find("bulk-sr-search").expect("bulk-sr-search input");
-    rt.pointer_down(sx, sy);
-    rt.pointer_up(sx, sy);
-    rt.frame(0.5);
+    click(&mut rt, "bulk-sr-search");
     rt.key(rune::Key::Text("!".into()).into());
     rt.frame(0.5);
     assert!(
@@ -5740,10 +5275,7 @@ fn round9_bulk_sr_preview_clears_on_library_reload_and_toggle_changes() {
     assert!(!rt.state.tools.bulk.sr_preview.is_empty());
     rt.invalidate();
     rt.frame(0.5);
-    let (rx, ry) = rt.find("bulk-sr-replace").expect("bulk-sr-replace input");
-    rt.pointer_down(rx, ry);
-    rt.pointer_up(rx, ry);
-    rt.frame(0.5);
+    click(&mut rt, "bulk-sr-replace");
     rt.key(rune::Key::Text("!".into()).into());
     rt.frame(0.5);
     assert!(
@@ -5766,12 +5298,7 @@ fn round9_zero_result_info_status_for_mounted_sync_backup_and_repair() {
     // 1. update_mounted_metadata with 0 updated books emits StatusLevel::Info.
     let (_dir, lib_path) = make_library(1);
     let empty_device = tempfile::tempdir().unwrap();
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 900.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 900.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     rt.state
         .devices
@@ -5780,12 +5307,7 @@ fn round9_zero_result_info_status_for_mounted_sync_backup_and_repair() {
     rt.invalidate();
     rt.frame(0.5);
 
-    let (mx, my) = rt
-        .find("mounted-update-metadata")
-        .expect("mounted-update-metadata button");
-    rt.pointer_down(mx, my);
-    rt.pointer_up(mx, my);
-    rt.frame(0.5);
+    click(&mut rt, "mounted-update-metadata");
     drain_job(&mut rt.state);
     assert_eq!(
         rt.state.message_level,
@@ -5817,12 +5339,7 @@ fn round9_zero_result_info_status_for_mounted_sync_backup_and_repair() {
     rt.state.clear_message();
     rt.invalidate();
     rt.frame(0.5);
-    let (bx, by) = rt
-        .find("backup-library-metadata")
-        .expect("backup-library-metadata button");
-    rt.pointer_down(bx, by);
-    rt.pointer_up(bx, by);
-    rt.frame(0.5);
+    click(&mut rt, "backup-library-metadata");
     assert!(
         !rt.state.busy && rt.state.message.is_empty(),
         "backup-library-metadata must be disabled on an empty library"
@@ -5832,12 +5349,7 @@ fn round9_zero_result_info_status_for_mounted_sync_backup_and_repair() {
     rt.state.open_tools();
     rt.invalidate();
     rt.frame(0.5);
-    let (bx, by) = rt
-        .find("backup-library-metadata")
-        .expect("backup-library-metadata button");
-    rt.pointer_down(bx, by);
-    rt.pointer_up(bx, by);
-    rt.frame(0.5);
+    click(&mut rt, "backup-library-metadata");
     drain_job(&mut rt.state);
     assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Success);
 }
@@ -5902,17 +5414,10 @@ fn round9_select_all_matching_empty_and_conversion_prompt_reloads_device_setting
 fn round10_repair_preview_gated_on_empty_scope_and_copy() {
     let (_empty_dir, empty_lib) = make_library(0);
     let (_dir, lib_path) = make_library(2);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 800.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 800.));
 
     let is_focusable = |rt: &rune::Runtime<State>, key: &str| {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key))
+        find_element(rt, key)
             .unwrap_or_else(|| panic!("missing {key}"))
             .focusable
     };
@@ -5922,10 +5427,7 @@ fn round10_repair_preview_gated_on_empty_scope_and_copy() {
     rt.state.open_tools();
     rt.invalidate();
     rt.frame(0.5);
-    let (rx, ry) = rt.find("edition-repair").expect("edition-repair button");
-    rt.pointer_down(rx, ry);
-    rt.pointer_up(rx, ry);
-    rt.frame(0.5);
+    click(&mut rt, "edition-repair");
     assert!(
         !is_focusable(&rt, "repair-preview"),
         "repair-preview must be disabled when selected scope has 0 books"
@@ -5945,20 +5447,14 @@ fn round10_repair_preview_gated_on_empty_scope_and_copy() {
     rt.state.open_tools();
     rt.invalidate();
     rt.frame(0.5);
-    let (rx, ry) = rt.find("edition-repair").expect("edition-repair button");
-    rt.pointer_down(rx, ry);
-    rt.pointer_up(rx, ry);
-    rt.frame(0.5);
+    click(&mut rt, "edition-repair");
     assert!(
         !is_focusable(&rt, "repair-preview"),
         "repair-preview must be disabled when Selected book is None"
     );
 
     // Switch scope to Matching books (second segment of repair-scope) -> still 0 matches -> still disabled.
-    let seg_rect = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("repair-scope"))
+    let seg_rect = find_element(&rt, "repair-scope")
         .expect("repair-scope")
         .rect;
     let mx = seg_rect[0] + seg_rect[2] * 0.75;
@@ -6022,18 +5518,11 @@ fn round10_bulk_selection_gating() {
     let (txt_id, _) = bindery_catalogue::import_file(&lib_path, &txt_path).unwrap();
 
     let device_dir = tempfile::tempdir().unwrap();
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 900.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 900.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
 
     let is_focusable = |rt: &rune::Runtime<State>, key: &str| {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key))
+        find_element(rt, key)
             .unwrap_or_else(|| panic!("missing {key}"))
             .focusable
     };
@@ -6042,10 +5531,7 @@ fn round10_bulk_selection_gating() {
     rt.state.selected_books.insert(empty1);
     rt.invalidate();
     rt.frame(0.5);
-    let (mx, my) = rt.find("bulk-more-actions").expect("bulk-more-actions");
-    rt.pointer_down(mx, my);
-    rt.pointer_up(mx, my);
-    rt.frame(0.5);
+    click(&mut rt, "bulk-more-actions");
     assert!(
         !rt.popup_menu()
             .expect("bulk more menu")
@@ -6059,10 +5545,7 @@ fn round10_bulk_selection_gating() {
     rt.state.selected_books.insert(txt_id);
     rt.invalidate();
     rt.frame(0.5);
-    let (mx, my) = rt.find("bulk-more-actions").expect("bulk-more-actions");
-    rt.pointer_down(mx, my);
-    rt.pointer_up(mx, my);
-    rt.frame(0.5);
+    click(&mut rt, "bulk-more-actions");
     assert!(
         rt.popup_menu()
             .expect("bulk more menu")
@@ -6091,10 +5574,7 @@ fn round10_bulk_selection_gating() {
     assert!(!is_focusable(&rt, "bulk-send-device"));
 
     // Bulk More… menu disables embed and save when no selected book has formats.
-    let (mx, my) = rt.find("bulk-more-actions").expect("bulk-more-actions");
-    rt.pointer_down(mx, my);
-    rt.pointer_up(mx, my);
-    rt.frame(0.5);
+    click(&mut rt, "bulk-more-actions");
     let menu = rt.popup_menu().expect("bulk more popup menu");
     assert!(!menu.find("embed").expect("embed item").is_enabled());
     assert!(!menu.find("save").expect("save item").is_enabled());
@@ -6127,10 +5607,7 @@ fn round10_bulk_selection_gating() {
         "bulk-send-device must be enabled when a selected book has formats"
     );
 
-    let (mx, my) = rt.find("bulk-more-actions").expect("bulk-more-actions");
-    rt.pointer_down(mx, my);
-    rt.pointer_up(mx, my);
-    rt.frame(0.5);
+    click(&mut rt, "bulk-more-actions");
     let menu = rt.popup_menu().expect("bulk more popup menu");
     assert!(menu.find("embed").expect("embed item").is_enabled());
     assert!(menu.find("save").expect("save item").is_enabled());
@@ -6177,12 +5654,7 @@ fn round11_stale_bulk_convert_panel_closes_when_selection_loses_convertibility()
     fs::write(&txt_file, b"Convertible text").unwrap();
     let (txt_id, _) = bindery_catalogue::import_file(&lib_path, &txt_file).unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 620.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 620.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
 
     // 1. select_all_matching closes BulkPanel::Convert when new matches have no convertible books.
@@ -6262,12 +5734,7 @@ fn round11_bulk_edit_clear_checkboxes_disable_picker_fields_and_close_popovers()
     fields.insert("tags".into(), "Fiction, Draft".into());
     bindery_catalogue::edit(&lib_path, book_id, &fields, None).unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 950.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 950.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     rt.state.open_bulk_editor();
     rt.state.tools.bulk.clear_fields_open = true;
@@ -6277,9 +5744,7 @@ fn round11_bulk_edit_clear_checkboxes_disable_picker_fields_and_close_popovers()
     rt.frame(0.5);
 
     let is_focusable = |rt: &rune::Runtime<State>, key: &str| {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key))
+        find_element(rt, key)
             .unwrap_or_else(|| panic!("missing {key}"))
             .focusable
     };
@@ -6309,7 +5774,7 @@ fn round11_bulk_edit_clear_checkboxes_disable_picker_fields_and_close_popovers()
     ] {
         assert!(can_focus_input(&mut rt, key), "{key} should start enabled");
     }
-    let (spec_before, summary_before) = rt.state.tools.bulk.build_spec();
+    let (spec_before, summary_before) = rt.state.tools.bulk.build_spec_with_columns(&[]);
     assert_eq!(spec_before.remove_tags, vec!["Draft".to_owned()]);
     assert!(summary_before.iter().any(|s| s.contains("Remove tags")));
 
@@ -6368,7 +5833,7 @@ fn round11_bulk_edit_clear_checkboxes_disable_picker_fields_and_close_popovers()
 
     // Clear tags + Add tags is a supported replace-tags workflow; remove_tags is skipped in spec.
     assert!(can_focus_input(&mut rt, "bulk-input-add_tags"));
-    let (spec_cleared, summary_cleared) = rt.state.tools.bulk.build_spec();
+    let (spec_cleared, summary_cleared) = rt.state.tools.bulk.build_spec_with_columns(&[]);
     assert!(spec_cleared.clear_tags);
     assert_eq!(spec_cleared.add_tags, vec!["Archive".to_owned()]);
     assert!(spec_cleared.remove_tags.is_empty());
@@ -6383,7 +5848,7 @@ fn round11_bulk_edit_clear_checkboxes_disable_picker_fields_and_close_popovers()
     assert!(is_focusable(&rt, "bulk-pick-toggle-publisher"));
     assert!(can_focus_input(&mut rt, "bulk-input-remove_tags"));
     assert!(is_focusable(&rt, "bulk-pick-toggle-remove_tags"));
-    let (spec_after, _) = rt.state.tools.bulk.build_spec();
+    let (spec_after, _) = rt.state.tools.bulk.build_spec_with_columns(&[]);
     assert_eq!(spec_after.remove_tags, vec!["Draft".to_owned()]);
 }
 
@@ -6407,12 +5872,7 @@ fn round12_devices_filters_stay_visible_when_active_and_clear_on_disconnect_or_s
         kobo: None,
     };
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 900.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 900.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     rt.state.devices.visible = true;
 
@@ -6505,12 +5965,7 @@ fn round12_bulk_send_to_reader_syncs_single_checked_book_selection() {
     let (book_a, _) = bindery_catalogue::import_file(&lib_path, &a_file).unwrap();
     let (book_b, _) = bindery_catalogue::import_file(&lib_path, &b_file).unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 800.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 800.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
 
     // 1. Disconnected: selected=book_a, checked={book_b} -> More… -> Send to reader… syncs selected to book_b.
@@ -6518,10 +5973,7 @@ fn round12_bulk_send_to_reader_syncs_single_checked_book_selection() {
     rt.state.selected_books.insert(book_b);
     rt.invalidate();
     rt.frame(0.5);
-    let (mx, my) = rt.find("bulk-more-actions").expect("bulk-more-actions");
-    rt.pointer_down(mx, my);
-    rt.pointer_up(mx, my);
-    rt.frame(0.5);
+    click(&mut rt, "bulk-more-actions");
     rt.resolve_popup(Some("send-device")).unwrap();
     rt.frame(0.5);
     assert!(rt.state.devices.visible);
@@ -6541,10 +5993,7 @@ fn round12_bulk_send_to_reader_syncs_single_checked_book_selection() {
         .set_mounted_folder(reader_dir, vec![], None);
     rt.invalidate();
     rt.frame(0.5);
-    let (sx, sy) = rt.find("bulk-send-device").expect("bulk-send-device");
-    rt.pointer_down(sx, sy);
-    rt.pointer_up(sx, sy);
-    rt.frame(0.5);
+    click(&mut rt, "bulk-send-device");
     assert!(rt.state.devices.visible);
     assert_eq!(
         rt.state.selected,
@@ -6558,10 +6007,7 @@ fn round12_bulk_send_to_reader_syncs_single_checked_book_selection() {
     rt.state.selected_books.insert(book_a);
     rt.invalidate();
     rt.frame(0.5);
-    let (sx, sy) = rt.find("bulk-send-device").expect("bulk-send-device");
-    rt.pointer_down(sx, sy);
-    rt.pointer_up(sx, sy);
-    rt.frame(0.5);
+    click(&mut rt, "bulk-send-device");
     assert!(rt.state.devices.visible);
     assert_eq!(rt.state.selected, Some(book_a));
 }
@@ -6569,12 +6015,7 @@ fn round12_bulk_send_to_reader_syncs_single_checked_book_selection() {
 #[test]
 fn round12_conversion_pdf_preset_segments_disabled_when_busy() {
     let (_dir, lib) = make_library(1);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1100., 900.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1100., 900.));
     rt.state.set_library(Library::open(&lib).unwrap());
     rt.state.open_conversion_preferences();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -6601,12 +6042,7 @@ fn round12_conversion_pdf_preset_segments_disabled_when_busy() {
             &format!("/pref-pdf-page-size/segment{i}")
         ));
     }
-    let (x1, y1) = rt
-        .find("pref-pdf-page-size/segment1")
-        .expect("pref-pdf-page-size/segment1");
-    rt.pointer_down(x1, y1);
-    rt.pointer_up(x1, y1);
-    rt.frame(0.5);
+    click(&mut rt, "pref-pdf-page-size/segment1");
     assert_eq!(
         rt.state.tools.prefs.pdf_page_size,
         bindery_catalogue::conversion_preferences::PdfPageSize::A4
@@ -6622,12 +6058,7 @@ fn round12_conversion_pdf_preset_segments_disabled_when_busy() {
             "pref-pdf-page-size/segment{i} must be disabled while busy"
         );
     }
-    let (x2, y2) = rt
-        .find("pref-pdf-page-size/segment2")
-        .expect("pref-pdf-page-size/segment2");
-    rt.pointer_down(x2, y2);
-    rt.pointer_up(x2, y2);
-    rt.frame(0.5);
+    click(&mut rt, "pref-pdf-page-size/segment2");
     assert_eq!(
         rt.state.tools.prefs.pdf_page_size,
         bindery_catalogue::conversion_preferences::PdfPageSize::A4,
@@ -6652,21 +6083,14 @@ fn round13_bulk_edit_autonumber_series_requires_non_empty_series() {
     )
     .unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 950.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 950.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     rt.state.open_bulk_editor();
     rt.invalidate();
     rt.frame(0.5);
 
     let is_focusable = |rt: &rune::Runtime<State>, key: &str| {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key))
+        find_element(rt, key)
             .unwrap_or_else(|| panic!("missing {key}"))
             .focusable
     };
@@ -6700,12 +6124,7 @@ fn round13_bulk_edit_autonumber_series_requires_non_empty_series() {
     );
     assert!(rt.find("bulk-series-numbering-row").is_none());
 
-    let (sx, sy) = rt
-        .find("bulk-autonumber-series")
-        .expect("bulk-autonumber-series");
-    rt.pointer_down(sx, sy);
-    rt.pointer_up(sx, sy);
-    rt.frame(0.5);
+    click(&mut rt, "bulk-autonumber-series");
     assert!(rt.state.tools.bulk.auto_number_series);
     assert!(
         rt.find("bulk-series-numbering-row").is_some(),
@@ -6755,12 +6174,7 @@ fn round13_bulk_edit_clear_fields_preserves_tab_and_resyncs_custom_columns() {
     )
     .unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 950.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 950.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     rt.state.open_bulk_editor();
     rt.state.tools.bulk.tab = crate::bulk_edit::BulkTab::Custom;
@@ -6774,10 +6188,7 @@ fn round13_bulk_edit_clear_fields_preserves_tab_and_resyncs_custom_columns() {
     rt.invalidate();
     rt.frame(0.5);
 
-    let (rx, ry) = rt.find("reset-bulk").expect("reset-bulk button");
-    rt.pointer_down(rx, ry);
-    rt.pointer_up(rx, ry);
-    rt.frame(0.5);
+    click(&mut rt, "reset-bulk");
 
     assert!(
         rt.state.tools.bulk.tab == crate::bulk_edit::BulkTab::Custom,
@@ -6805,10 +6216,7 @@ fn round13_bulk_edit_clear_fields_preserves_tab_and_resyncs_custom_columns() {
     rt.state.tools.bulk.sr_search = TextEdit::new("old");
     rt.invalidate();
     rt.frame(0.5);
-    let (rx, ry) = rt.find("reset-bulk").expect("reset-bulk button");
-    rt.pointer_down(rx, ry);
-    rt.pointer_up(rx, ry);
-    rt.frame(0.5);
+    click(&mut rt, "reset-bulk");
     assert!(
         rt.state.tools.bulk.tab == crate::bulk_edit::BulkTab::SearchReplace,
         "Clear fields must stay on the Search & replace tab"
@@ -6858,10 +6266,7 @@ fn responsive_780px_library_overlays_and_status_banner_stay_within_bounds() {
     bindery_catalogue::attach_format(&lib_path, book_id, &fmt_file, true).unwrap();
 
     let assert_key_within = |rt: &rune::Runtime<State>, key: &str| {
-        let rect = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key))
+        let rect = find_element(rt, key)
             .unwrap_or_else(|| panic!("missing {key}"))
             .rect;
         assert!(
@@ -6894,14 +6299,12 @@ fn responsive_780px_library_overlays_and_status_banner_stay_within_bounds() {
             }
         })
         .collect();
-    let mut rt = rune::Runtime::new(
+    let mut rt = test_runtime_with(
         State {
             recent_libraries: recent,
             ..State::default()
         },
-        ui::view,
         (780., 520.),
-        rune::Env::new(false, 1.),
     );
     rt.frame(0.5);
     let pane = assert_key_within(&rt, "pane-welcome");
@@ -7124,12 +6527,7 @@ fn responsive_780px_library_overlays_and_status_banner_stay_within_bounds() {
     rt.state.full_text = None;
 
     // 9. Narrow details conversion panel fits cleanly within 780px.
-    let mut conv_rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (780., 900.),
-        rune::Env::new(false, 1.),
-    );
+    let mut conv_rt = test_runtime((780., 900.));
     conv_rt.state.set_library(Library::open(&lib_path).unwrap());
     conv_rt.state.details_split = 0.72;
     conv_rt.state.conversion_visible = true;
@@ -7176,10 +6574,7 @@ fn responsive_780px_tools_and_devices_stay_within_bounds() {
     .unwrap();
 
     let assert_key_within = |rt: &rune::Runtime<State>, key: &str| {
-        let rect = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key))
+        let rect = find_element(rt, key)
             .unwrap_or_else(|| panic!("missing {key}"))
             .rect;
         assert!(
@@ -7201,12 +6596,7 @@ fn responsive_780px_tools_and_devices_stay_within_bounds() {
         );
         rect
     };
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (780., 640.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((780., 640.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     rt.state.select(Some(book_id));
 
@@ -7284,11 +6674,13 @@ fn responsive_780px_tools_and_devices_stay_within_bounds() {
     rt.state.tools.set_tab(crate::tools::Tab::Library);
     click(&mut rt, "edition-repair");
     assert_text_within(&rt, "Selected book: ", "repair setup scope");
-    let mut rows = bindery_repair::preview(
+    let mut rows = bindery_repair::preview_progress_with_model(
         &lib_path,
         &[book_id],
         bindery_repair::Mode::Merge,
+        true,
         &std::sync::atomic::AtomicBool::new(false),
+        |_, _| {},
     )
     .unwrap();
     rows[0].skipped = None;
@@ -7302,11 +6694,13 @@ fn responsive_780px_tools_and_devices_stay_within_bounds() {
     assert_text_within(&rt, &long_url, "repair preview description");
     assert_text_within(&rt, &long_note, "repair preview note");
 
-    let mut skipped_rows = bindery_repair::preview(
+    let mut skipped_rows = bindery_repair::preview_progress_with_model(
         &lib_path,
         &[999_999],
         bindery_repair::Mode::Merge,
+        true,
         &std::sync::atomic::AtomicBool::new(false),
+        |_, _| {},
     )
     .unwrap();
     skipped_rows[0].skipped = Some(long_reason.clone());
@@ -7448,12 +6842,7 @@ fn open_external_files_queues_while_busy_and_flushes_on_completion() {
     fs::write(&third, "queued book three").unwrap();
     fs::write(&fourth, "queued book four").unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1180., 760.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1180., 760.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
 
     // 1. Queue files while a real background job is running, then flush via poll_job().
@@ -7489,28 +6878,35 @@ fn open_external_files_queues_while_busy_and_flushes_on_completion() {
     drain_job(&mut rt.state);
     assert_eq!(rt.state.library.as_ref().unwrap().books.len(), 4);
 
-    // 3. Queued files still respect a dirty metadata editor when flushed and clear the queue.
+    // 3. Queued files prompt a dirty metadata editor when flushed, stay queued
+    // until the user finishes or discards editing, and then import cleanly.
     rt.state.edit();
     rt.invalidate();
     rt.frame(0.5);
-    let (fx, fy) = rt.find("field-0").expect("missing title field in editor");
-    rt.pointer_down(fx, fy);
-    rt.pointer_up(fx, fy);
-    rt.frame(0.5);
+    click(&mut rt, "field-0");
     rt.key(rune::Key::Text(" Edited".into()).into());
     rt.frame(0.5);
     assert!(rt.state.editor.as_ref().unwrap().is_dirty());
 
     rt.state.busy = true;
-    rt.state.import(vec![fourth]);
+    rt.state.import(vec![fourth.clone()]);
     assert!(!rt.state.editor.as_ref().unwrap().confirm_discard);
     rt.state.busy = false;
     assert!(rt.state.poll_background_loads());
-    assert!(rt.state.pending_external_files.is_empty());
+    assert_eq!(rt.state.pending_external_files, vec![fourth]);
     assert!(!rt.state.busy);
     assert!(rt.state.editor.as_ref().unwrap().confirm_discard);
     assert!(!rt.state.poll_background_loads());
     assert_eq!(rt.state.library.as_ref().unwrap().books.len(), 4);
+
+    // Discarding edits closes the editor and immediately imports the queued file.
+    rt.invalidate();
+    rt.frame(0.5);
+    click(&mut rt, "metadata-discard-yes");
+    assert!(rt.state.pending_external_files.is_empty());
+    assert!(rt.state.busy);
+    drain_job(&mut rt.state);
+    assert_eq!(rt.state.library.as_ref().unwrap().books.len(), 5);
 }
 
 #[test]
@@ -7521,12 +6917,7 @@ fn external_files_wait_for_duplicate_review() {
     fs::write(&first, "first").unwrap();
     fs::write(&second, "second").unwrap();
     bindery_catalogue::import_file(&library, &first).unwrap();
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1100., 760.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1100., 760.));
     rt.state.set_library(Library::open(&library).unwrap());
     rt.state.import(vec![first]);
     rt.state.import(vec![second.clone()]);
@@ -7587,12 +6978,7 @@ fn switching_library_clears_queued_imports_while_initial_open_keeps_them() {
 #[test]
 fn table_selection_and_sort_stay_synced_on_busy_and_modifier_clicks() {
     let (_dir, lib_path) = make_library(3);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1280., 820.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1280., 820.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     rt.invalidate();
     rt.frame(0.5);
@@ -7741,12 +7127,7 @@ fn audit_regressions_annotations_attachments_and_prefs() {
     .unwrap()
     .id;
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 800.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 800.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
 
     // 1. Closing unmodified annotations keeps existing status message and starts no refresh job.
@@ -7794,11 +7175,7 @@ fn audit_regressions_annotations_attachments_and_prefs() {
     rt.state.attachments.as_mut().unwrap().name = TextEdit::new("  notes.txt  ");
     rt.invalidate();
     rt.frame(0.5);
-    let rename_el = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("data-rename"))
-        .expect("data-rename button");
+    let rename_el = find_element(&rt, "data-rename").expect("data-rename button");
     assert!(
         !rename_el.focusable,
         "no-op trimmed rename must disable data-rename"
@@ -7829,12 +7206,7 @@ fn audit_regressions_annotations_attachments_and_prefs() {
 #[test]
 fn audit_regressions_tools_repair_selection_and_duplicates() {
     let (dir, lib_path) = make_library(2);
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 800.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 800.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     let book_id = rt.state.library.as_ref().unwrap().books[0].id;
     let book_id_2 = rt.state.library.as_ref().unwrap().books[1].id;
@@ -7860,11 +7232,13 @@ fn audit_regressions_tools_repair_selection_and_duplicates() {
 
     click(&mut rt, "library-settings");
     click(&mut rt, "edition-repair");
-    let rows = bindery_repair::preview(
+    let rows = bindery_repair::preview_progress_with_model(
         &lib_path,
         &[book_id],
         bindery_repair::Mode::Merge,
+        true,
         &std::sync::atomic::AtomicBool::new(false),
+        |_, _| {},
     )
     .unwrap();
     rt.state.test_set_repair_previews(rows);
@@ -7930,19 +7304,9 @@ fn audit_regressions_tools_repair_selection_and_duplicates() {
 
 #[test]
 fn top_bar_respects_titlebar_inset_before_chrome_insets_sync() {
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1180., 760.),
-        rune::Env::default(),
-    );
-    let brand_left = |rt: &rune::Runtime<State>| {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("header-brand"))
-            .expect("header-brand")
-            .rect[0]
-    };
+    let mut rt = test_runtime_env(State::default(), (1180., 760.), rune::Env::default());
+    let brand_left =
+        |rt: &rune::Runtime<State>| find_element(rt, "header-brand").expect("header-brand").rect[0];
     rt.frame(0.0);
     assert!(
         (brand_left(&rt) - 20.0).abs() < 0.5,
@@ -7994,12 +7358,7 @@ fn bulk_edit_custom_rating_and_enumeration_controls_and_escape() {
     )
     .unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 900.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 900.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
     let ids: Vec<i64> = rt
         .state
@@ -8126,12 +7485,7 @@ fn audit_ui_dup_merge_saved_searches_escape_and_toolbar_padding() {
     .unwrap();
     bindery_catalogue::saved::update(&lib_path, "Twins", Some("title:Twin")).unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1180., 800.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1180., 800.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
 
     // 1. Deleting the last saved search and reloading clears saved_searches_open; stale flag never swallows Escape.
@@ -8278,12 +7632,7 @@ fn pass2_ui_audit_regressions() {
     )
     .unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        ui::view,
-        (1200., 900.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1200., 900.));
     rt.state.set_library(Library::open(&lib_path).unwrap());
 
     // 1. Sort::Title ignores whitespace-only title_sort and falls back to title ("Alpha" before "Zulu").
@@ -8340,14 +7689,21 @@ fn pass2_ui_audit_regressions() {
     rt.state.tag_filters.clear();
     rt.state.filter();
 
-    // 4. Tag Browser filter matches displayed labels (e.g. "yes" matches custom bool "1" -> "Yes").
+    // 4. Tag Browser excludes non-category custom columns (like bool `#read`) and filters
+    //    category columns by displayed labels (e.g. "★★★½" matches rating "7").
     rt.state.tag_browser_open = true;
-    rt.state.tag_browser_filter = TextEdit::new("yes");
     rt.invalidate();
     rt.frame(0.5);
-    assert!(rt.find("tb-sec-#read").is_some());
-    assert!(rt.find("tb-item-#read-0").is_some());
-    assert!(rt.find("tb-item-#read-1").is_none());
+    assert!(
+        rt.find("tb-sec-#read").is_none(),
+        "bool custom column must not appear in Tag Browser"
+    );
+    rt.state.tag_browser_filter = TextEdit::new("★★★½");
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("tb-sec-#score").is_some());
+    assert!(rt.find("tb-item-#score-0").is_some());
+    assert!(rt.find("tb-item-#score-1").is_none());
     rt.state.tag_browser_filter = TextEdit::new("");
 
     // 5. Same-library reload clears stale format_change and confirming_removal prompts.
@@ -8381,4 +7737,3206 @@ fn pass2_ui_audit_regressions() {
     rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-refresh", tx)));
     assert!(rt.state.editor.is_none());
     drain_job(&mut rt.state);
+}
+
+#[test]
+fn audit_desktop_regressions_conversion_bulk_pickers_annotations_and_columns() {
+    let (dir, lib_path) = make_library(0);
+    let f1 = dir.path().join("alpha.txt");
+    let f2 = dir.path().join("beta.txt");
+    fs::write(&f1, "Alpha original text").unwrap();
+    fs::write(&f2, "Beta original text").unwrap();
+    let id1 = bindery_catalogue::add(
+        &lib_path,
+        &f1,
+        &bindery_catalogue::Import {
+            title: "Zebra Book".into(),
+            authors: vec!["Strunk & White".into()],
+            fields: BTreeMap::from([("series".into(), "Series 1".into())]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let id2 = bindery_catalogue::add(
+        &lib_path,
+        &f2,
+        &bindery_catalogue::Import {
+            title: "Alpha Book".into(),
+            authors: vec!["Ada North".into()],
+            fields: BTreeMap::from([("series".into(), "Series 2".into())]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "genres",
+        "Genres",
+        "text",
+        true,
+        serde_json::json!({}),
+    )
+    .unwrap();
+
+    let mut rt = test_runtime((1200., 800.));
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+
+    // 1. Convert & add replacing an existing format asks for confirmation AND archives old format to trash.
+    rt.state.select(Some(id1));
+    rt.state.request_conversion_replace("txt");
+    assert!(matches!(
+        rt.state.format_change,
+        Some(crate::attachments::FormatChange::ConvertReplace { ext: "txt", .. })
+    ));
+    rt.state.finish_format_change();
+    drain_job(&mut rt.state);
+    assert!(
+        bindery_catalogue::removed_formats(&lib_path)
+            .unwrap()
+            .contains(&(id1, "TXT".into())),
+        "Convert & replace must archive replaced format to .caltrash/f/"
+    );
+
+    // 2. Bulk conversion reports missing source files instead of silent success.
+    let lib_snap = Library::open(&lib_path).unwrap();
+    let b2 = lib_snap.books.iter().find(|b| b.id == id2).unwrap();
+    let b2_file = b2.file(&lib_path, &b2.formats[0]).unwrap();
+    fs::remove_file(&b2_file).unwrap();
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.selected_books.insert(id1);
+    rt.state.selected_books.insert(id2);
+    rt.state.bulk_convert_and_add("epub");
+    drain_job(&mut rt.state);
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
+    assert!(
+        rt.state.message.contains("1 error"),
+        "missing file error was dropped: {}",
+        rt.state.message
+    );
+
+    // 3. Multi-value Pick... comboboxes & Bulk Custom chips append instead of overwriting.
+    rt.state.select(Some(id1));
+    rt.state.edit();
+    rt.state.pick_metadata_choice("authors", "Ada North", true);
+    assert_eq!(
+        rt.state.editor.as_ref().unwrap().value("authors"),
+        "Strunk && White & Ada North"
+    );
+    rt.state.editor = None;
+    let appended =
+        crate::metadata::merge_field_value("#genres", "Classic", "Favorites", true, false, false);
+    assert_eq!(appended, "Classic, Favorites");
+
+    // 4. Bulk Edit Auto-number series follows active sort order (descending Title) when books are checked.
+    rt.state.order = Sort::Title;
+    rt.state.sort_desc = true;
+    rt.state.filter();
+    let (target_ids, _) = rt.state.bulk_target_ids();
+    assert_eq!(
+        target_ids,
+        vec![id1, id2],
+        "descending Title order puts Zebra before Alpha"
+    );
+
+    // 5. Bulk Edit S&R preview reflects pending Basic tab Series = "Series 3" before Apply.
+    rt.state.open_bulk_editor();
+    rt.state.tools.bulk.series = TextEdit::new("Series 3");
+    rt.state.tools.bulk.sr_field = "series".into();
+    rt.state.tools.bulk.sr_dest = Some("title".into());
+    rt.state.tools.bulk.sr_search = TextEdit::new("Series 3");
+    rt.state.tools.bulk.sr_replace = TextEdit::new("Lost Kingdom");
+    rt.state.preview_bulk_sr();
+    drain_job(&mut rt.state);
+    assert_eq!(rt.state.tools.bulk.sr_preview.len(), 2);
+    assert_eq!(rt.state.tools.bulk.sr_preview[0].2, "Lost Kingdom");
+    assert_eq!(rt.state.tools.bulk.sr_preview[1].2, "Lost Kingdom");
+}
+
+#[test]
+fn w3_bug_fixes_pending_external_editor_bulk_sr_enum_dedup_and_busy_guards() {
+    let (dir, lib_path) = make_library(2);
+    let incoming = dir.path().join("Incoming.txt");
+    fs::write(&incoming, "External book dropped during edit").unwrap();
+
+    let mut rt = test_runtime((1280., 1600.));
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+
+    // 1. After "Keep editing" dismisses the discard prompt, Revert, undo-to-clean,
+    //    and step_edit (Next/Previous) must NOT close the editor or flush pending files
+    //    until the editor actually closes via Save or Discard.
+    let first_id = rt.state.library.as_ref().unwrap().books[rt.state.matches[0]].id;
+    let second_id = rt.state.library.as_ref().unwrap().books[rt.state.matches[1]].id;
+    rt.state.select(Some(first_id));
+    rt.state.edit();
+    let orig_title = rt.state.editor.as_ref().unwrap().value("title").to_owned();
+    rt.state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("title", "Edited Title".into());
+    assert!(rt.state.editor.as_ref().unwrap().is_dirty());
+
+    rt.state.import(vec![incoming.clone()]);
+    assert!(rt.state.editor.as_ref().unwrap().confirm_discard);
+    assert_eq!(rt.state.pending_external_files, vec![incoming.clone()]);
+
+    // User clicks "Keep editing".
+    rt.state.editor.as_mut().unwrap().confirm_discard = false;
+
+    // Undo back to clean: editor stays open, queued file stays deferred.
+    rt.state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("title", orig_title);
+    assert!(!rt.state.editor.as_ref().unwrap().is_dirty());
+    assert!(!rt.state.flush_pending_external_files());
+    assert!(rt.state.editor.is_some());
+    assert_eq!(rt.state.pending_external_files, vec![incoming.clone()]);
+
+    // Edit again and click Revert: editor stays open, queued file stays deferred.
+    rt.state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("title", "Edited Again".into());
+    assert!(rt.state.editor.as_ref().unwrap().is_dirty());
+    click(&mut rt, "revert-metadata");
+    assert!(!rt.state.editor.as_ref().unwrap().is_dirty());
+    assert!(!rt.state.flush_pending_external_files());
+    assert!(rt.state.editor.is_some());
+    assert_eq!(rt.state.pending_external_files, vec![incoming.clone()]);
+
+    // Clean step_edit to Next book: editor stays open on second_id, file stays deferred.
+    rt.state.step_edit(1);
+    assert_eq!(rt.state.editor.as_ref().map(|e| e.book_id), Some(second_id));
+    assert!(!rt.state.flush_pending_external_files());
+    assert_eq!(rt.state.pending_external_files, vec![incoming.clone()]);
+
+    // Dirty step_edit back to Previous book: saves second_id, opens first_id's clean editor,
+    // poll_job must NOT destroy first_id's open editor.
+    rt.state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("title", "Updated Second".into());
+    rt.state.step_edit(-1);
+    drain_job(&mut rt.state);
+    assert_eq!(rt.state.editor.as_ref().map(|e| e.book_id), Some(first_id));
+    assert!(!rt.state.busy);
+    assert_eq!(rt.state.pending_external_files, vec![incoming]);
+
+    // Saving clean closes editor and immediately flushes the queued external import.
+    rt.state.save_metadata();
+    assert!(rt.state.editor.is_none());
+    assert!(rt.state.pending_external_files.is_empty());
+    assert!(rt.state.busy);
+    drain_job(&mut rt.state);
+    assert_eq!(rt.state.library.as_ref().unwrap().books.len(), 3);
+
+    // 2. Bulk Edit S&R: switching into Search & Replace clears stale preview,
+    //    and empty search text guards preview_bulk_sr with an error.
+    rt.state.open_bulk_editor();
+    rt.state.tools.bulk.tab = crate::bulk_edit::BulkTab::SearchReplace;
+    rt.state.tools.bulk.sr_search = TextEdit::new("Title");
+    rt.state.tools.bulk.sr_replace = TextEdit::new("Volume");
+    rt.state.preview_bulk_sr();
+    drain_job(&mut rt.state);
+    assert!(!rt.state.tools.bulk.sr_preview.is_empty());
+
+    // Switch to Basic tab and back to Search & Replace via the segmented tabs control.
+    rt.invalidate();
+    rt.frame(0.5);
+    click(&mut rt, "bulk-tabs/segments/#0/segment0");
+    assert!(rt.state.tools.bulk.tab == crate::bulk_edit::BulkTab::Basic);
+    click(&mut rt, "bulk-tabs/segments/#0/segment2");
+    assert!(rt.state.tools.bulk.tab == crate::bulk_edit::BulkTab::SearchReplace);
+    assert!(
+        rt.state.tools.bulk.sr_preview.is_empty(),
+        "switching into Search & Replace from another tab must clear stale preview"
+    );
+
+    // Empty search guard clears any stale rows and sets error without starting a job.
+    rt.state.tools.bulk.sr_preview = vec![(first_id, "Before".into(), "After".into())];
+    rt.state.tools.bulk.sr_search = TextEdit::new("");
+    rt.state.preview_bulk_sr();
+    assert!(!rt.state.busy);
+    assert!(rt.state.tools.bulk.sr_preview.is_empty());
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
+
+    // 3. Duplicate / empty enum_values deduplication in create_column and theme::enum_select_options.
+    rt.state.tools.open_columns_tab();
+    rt.invalidate();
+    rt.frame(0.5);
+    let opts = crate::theme::enum_select_options(
+        &[
+            "".into(),
+            "None".into(),
+            "Active".into(),
+            "Active".into(),
+            "Done".into(),
+        ],
+        "LegacyStatus",
+        "None",
+    );
+    let ids: Vec<&str> = opts.iter().map(|o| o.id()).collect();
+    let labels: Vec<&str> = opts.iter().map(|o| o.label()).collect();
+    assert_eq!(ids, vec!["", "None", "Active", "Done", "LegacyStatus"]);
+    assert_eq!(
+        labels,
+        vec!["(None)", "None", "Active", "Done", "LegacyStatus"]
+    );
+    let keep_opts = crate::theme::enum_select_options(
+        &["Keep existing".into(), "A".into(), "".into(), "A".into()],
+        "A",
+        "Keep existing",
+    );
+    assert_eq!(keep_opts[0].id(), "");
+    assert_eq!(keep_opts[0].label(), "(Keep existing)");
+    assert_eq!(keep_opts.len(), 3);
+
+    // Verify deduplicated enum Select options render cleanly in both Metadata Editor and Bulk Custom tab
+    // even when a library's metadata.db contains raw duplicate or empty enum_values.
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "priority",
+        "Priority",
+        "enumeration",
+        false,
+        serde_json::json!({"enum_values": ["", "None", "High", "High", "Low"]}),
+    )
+    .unwrap();
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.close_tools();
+    rt.state.select(Some(first_id));
+    rt.state.edit();
+    rt.invalidate();
+    rt.frame(0.5);
+    click(&mut rt, "custom-#priority-trigger");
+    click(&mut rt, "custom-#priority-option-High");
+    assert_eq!(rt.state.editor.as_ref().unwrap().value("#priority"), "High");
+    rt.state.editor = None;
+    rt.state.open_bulk_editor();
+    click(&mut rt, "bulk-tabs/segments/#0/segment1");
+    click(&mut rt, "bulk-custom-enum-#priority-trigger");
+    click(&mut rt, "bulk-custom-enum-#priority-option-Low");
+    assert_eq!(
+        rt.state
+            .tools
+            .bulk
+            .custom_values
+            .get("#priority")
+            .map(|t| t.text.as_str()),
+        Some("Low")
+    );
+
+    // 4. Busy guards prevent state mutations while another job is in flight.
+    rt.state.close_tools();
+    rt.state.select(Some(first_id));
+    rt.state.selected_books.insert(first_id);
+    rt.state.bulk_panel = Some(BulkPanel::Convert);
+    rt.state.edit();
+    rt.state.busy = true;
+    rt.state.clear_message();
+    rt.state.bulk_convert_and_add("epub");
+    assert_eq!(rt.state.bulk_panel, Some(BulkPanel::Convert));
+    rt.state.step_edit(1);
+    assert_eq!(rt.state.editor.as_ref().map(|e| e.book_id), Some(first_id));
+    rt.state.save_metadata();
+    assert!(rt.state.editor.is_some());
+    rt.state.tools.bulk.sr_search = TextEdit::new("");
+    rt.state.preview_bulk_sr();
+    assert!(rt.state.message.is_empty());
+    rt.state.busy = false;
+    rt.state.editor = None;
+}
+
+#[test]
+fn w3_calibre_919_parity_cli_bulk_autonumber_tag_browser_pages_identifiers_and_wireless_rename() {
+    // 1. CLI --with-library, --with-library=, -h/--help, --version, and -- separator.
+    let parse = |xs: &[&str]| parse_cli_args(xs.iter().map(OsString::from));
+    let parse_exit = |xs: &[&str]| crate::parse_cli_exit(xs.iter().map(OsString::from));
+    assert_eq!(
+        parse(&["--with-library", "/tmp/calibre-lib", "book.epub"]),
+        (
+            Some(OsString::from("/tmp/calibre-lib")),
+            vec![PathBuf::from("book.epub")]
+        )
+    );
+    assert_eq!(
+        parse(&["--with-library=/tmp/calibre-lib2", "a.pdf"]),
+        (
+            Some(OsString::from("/tmp/calibre-lib2")),
+            vec![PathBuf::from("a.pdf")]
+        )
+    );
+    assert_eq!(parse(&["-h"]), (None, vec![]));
+    assert_eq!(
+        parse(&["--", "-h", "--with-library", "x"]),
+        (
+            None,
+            vec![
+                PathBuf::from("-h"),
+                PathBuf::from("--with-library"),
+                PathBuf::from("x")
+            ]
+        )
+    );
+    assert_eq!(parse_exit(&["-h"]), Some(crate::CliExit::Help));
+    assert_eq!(parse_exit(&["--help"]), Some(crate::CliExit::Help));
+    assert_eq!(parse_exit(&["--version"]), Some(crate::CliExit::Version));
+    assert_eq!(parse_exit(&["--with-library", "--help"]), None);
+    assert_eq!(parse_exit(&["--", "--help"]), None);
+    assert_eq!(parse_exit(&["--", "--version"]), None);
+
+    // 2. Seed library for Bulk auto-number continuation, Tag Browser Identifiers & User Categories,
+    //    Pages column/sort/details, and clickable Book Details identifiers.
+    let (dir, lib_path) = make_library(0);
+    let make_book = |name: &str, title: &str, fields: &[(&str, &str)]| {
+        let f = dir.path().join(name);
+        fs::write(&f, title).unwrap();
+        bindery_catalogue::add(
+            &lib_path,
+            &f,
+            &bindery_catalogue::Import {
+                title: title.into(),
+                authors: vec!["Ada".into()],
+                fields: fields
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+                cover: None,
+            },
+        )
+        .unwrap()
+    };
+    let id1 = make_book(
+        "b1.txt",
+        "Alpha",
+        &[
+            ("series", "Dune"),
+            ("series_index", "3"),
+            ("tags", "SciFi"),
+            (
+                "identifiers",
+                "isbn:9780143127741, doi:10.1000/182, local:shelf-42, url:javascript:alert(1)",
+            ),
+        ],
+    );
+    let id2 = make_book(
+        "b2.txt",
+        "Beta",
+        &[("tags", "History"), ("identifiers", "amazon:B012345678")],
+    );
+    let id3 = make_book("b3.txt", "Gamma", &[("tags", "Poetry")]);
+
+    {
+        let db = rusqlite::Connection::open(lib_path.join("metadata.db")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO books_pages_link(book, pages, algorithm, format, format_size, needs_scan) VALUES(?1, 0, 0, 'TXT', 5, 1)",
+            [id1],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO books_pages_link(book, pages, algorithm, format, format_size, needs_scan) VALUES(?1, 450, 0, 'TXT', 4, 0)",
+            [id2],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO books_pages_link(book, pages, algorithm, format, format_size, needs_scan) VALUES(?1, 120, 0, 'TXT', 5, 0)",
+            [id3],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES('user_categories', ?)",
+            [serde_json::json!({
+                "Favorites": [["SciFi", "tags", 0]]
+            })
+            .to_string()],
+        )
+        .unwrap();
+    }
+    // Sync metadata_db_prefs_backup.json via saved::update (just as Calibre/Bindery maintain it).
+    bindery_catalogue::saved::update(&lib_path, "AllSciFi", Some("tags:=SciFi")).unwrap();
+
+    let mut rt = test_runtime((1280., 840.));
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+
+    // 3. Bulk Edit Auto-number series defaults series_start to None and continues after DB max (3 -> 4, 5).
+    rt.state.selected_books.insert(id2);
+    rt.state.selected_books.insert(id3);
+    rt.state.open_bulk_editor();
+    rt.state.tools.bulk.series = TextEdit::new("Dune");
+    rt.state.tools.bulk.auto_number_series = true;
+    let (spec, summary) = rt.state.tools.bulk.build_spec_with_columns(&[]);
+    assert!(
+        spec.series_start.is_none(),
+        "default auto-number series must leave series_start=None for DB max continuation"
+    );
+    assert!(summary.iter().any(|s| s.contains("next index")));
+    rt.state.preview_bulk_edit();
+    rt.state.apply_bulk_edit();
+    drain_job(&mut rt.state);
+    let reloaded = rt.state.library.as_ref().unwrap();
+    let idx_of = |id: i64| -> f64 {
+        reloaded.books.iter().find(|b| b.id == id).unwrap().extra["series_index"][0]
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(idx_of(id1), 3.0);
+    assert_eq!(idx_of(id2), 4.0);
+    assert_eq!(idx_of(id3), 5.0);
+
+    // Explicit series_start still overrides auto-continuation.
+    rt.state.tools.bulk.series_start.set_value(Some(10.0));
+    let (explicit_spec, _) = rt.state.tools.bulk.build_spec_with_columns(&[]);
+    assert_eq!(explicit_spec.series_start, Some(10.0));
+    rt.state.close_tools();
+    rt.state.clear_selection();
+
+    // 4. Tag Browser renders Identifiers & User categories sections and filters accurately.
+    rt.state.tag_browser_open = true;
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("tb-sec-identifiers").is_some());
+    assert!(rt.find("tb-sec-user_categories").is_some());
+
+    rt.state.toggle_tag_filter("identifiers", "isbn");
+    assert_eq!(rt.state.matches.len(), 1);
+    assert_eq!(
+        rt.state.library.as_ref().unwrap().books[rt.state.matches[0]].id,
+        id1
+    );
+    // Same-library reload preserves active identifiers filter.
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    assert!(
+        rt.state
+            .tag_filters
+            .contains_key(&("identifiers".into(), "isbn".into()))
+    );
+    rt.state.tag_filters.clear();
+
+    rt.state.toggle_tag_filter("user_categories", "Favorites");
+    assert_eq!(rt.state.matches.len(), 1);
+    assert_eq!(
+        rt.state.library.as_ref().unwrap().books[rt.state.matches[0]].id,
+        id1
+    );
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    assert!(
+        rt.state
+            .tag_filters
+            .contains_key(&("user_categories".into(), "Favorites".into()))
+    );
+    rt.state.tag_filters.clear();
+    rt.state.filter();
+    rt.state.tag_browser_open = false;
+
+    // 5. Pages column in table, Book Details, and Sort::Pages.
+    assert!(rt.state.book_table.is_column_hidden("pages"));
+    rt.state.toggle_list_column("pages");
+    assert!(!rt.state.book_table.is_column_hidden("pages"));
+    rt.state.set_sort(Sort::Pages, true);
+    let ordered: Vec<i64> = rt
+        .state
+        .matches
+        .iter()
+        .map(|&i| rt.state.library.as_ref().unwrap().books[i].id)
+        .collect();
+    assert_eq!(ordered, vec![id2, id3, id1]);
+    rt.state.set_sort(Sort::Pages, false);
+    let ordered_asc: Vec<i64> = rt
+        .state
+        .matches
+        .iter()
+        .map(|&i| rt.state.library.as_ref().unwrap().books[i].id)
+        .collect();
+    assert_eq!(ordered_asc, vec![id1, id3, id2]);
+
+    rt.state.select(Some(id2));
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        rt.elements()
+            .into_iter()
+            .any(|e| e.text.as_deref() == Some("450")),
+        "Book Details must display positive page count"
+    );
+
+    // 6. Book Details clickable identifiers open https URLs and reject unsafe schemes.
+    rt.state.select(Some(id1));
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("detail-identifiers").is_some());
+    assert!(rt.find("detail-id-link-0").is_some());
+    assert!(rt.find("detail-id-link-1").is_some());
+    assert!(rt.find("detail-id-link-2").is_none()); // javascript: url must not become a link
+    assert!(rt.find("detail-id-plain-0").is_some());
+    click(&mut rt, "detail-id-link-0");
+    click(&mut rt, "detail-id-link-1");
+    let opened = rt.take_url_requests();
+    assert_eq!(
+        opened,
+        vec![
+            "https://dx.doi.org/10.1000/182",
+            "https://www.worldcat.org/isbn/9780143127741",
+        ]
+    );
+    let mut tx = rune::Tx::default();
+    assert!(actions::open_external_url("https://example.com", &mut tx).is_ok());
+    assert!(actions::open_external_url("http://example.com", &mut tx).is_ok());
+    assert!(actions::open_external_url("mailto:a@example.com", &mut tx).is_err());
+    assert!(actions::open_external_url("file:///etc/passwd", &mut tx).is_err());
+    assert!(actions::open_external_url("javascript:alert(1)", &mut tx).is_err());
+
+    // 7. Connected wireless device Rename UI & Escape dismissal.
+    rt.state.devices.visible = true;
+    rt.state.devices.set_test_wireless_reader("Old Reader");
+    rt.invalidate();
+    rt.frame(0.5);
+    click(&mut rt, "wireless-rename");
+    assert!(rt.find("wireless-rename-row").is_some());
+    assert_eq!(
+        rt.state
+            .devices
+            .wireless_rename
+            .as_ref()
+            .map(|e| e.text.as_str()),
+        Some("Old Reader")
+    );
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(rt.state.devices.wireless_rename.is_none());
+    assert!(
+        rt.state.devices.visible,
+        "Escape must dismiss wireless rename row before closing Devices pane"
+    );
+    rt.state.apply_update(
+        Ok(crate::Update::WirelessRenamed("Living Room Kobo".into())),
+        None,
+    );
+    assert_eq!(rt.state.devices.reader.as_deref(), Some("Living Room Kobo"));
+    rt.state.devices.disconnect();
+}
+
+#[test]
+fn calibre_921_tag_browser_hierarchy_sort_exact_match_and_user_categories() {
+    let Some(cfg_dir) = run_isolated_config(
+        "tests::calibre_921_tag_browser_hierarchy_sort_exact_match_and_user_categories",
+        false,
+    ) else {
+        return;
+    };
+
+    // #17 + #38 item 4: exact_match protects all leading-dot text values (including ".5")
+    // from Mode::Hierarchy (`=.`).
+    assert_eq!(
+        crate::catalogue::exact_match("tags", ".NET"),
+        r#"tags:"~^\\.NET$""#
+    );
+    assert_eq!(
+        crate::catalogue::exact_match("tags", ".5"),
+        r#"tags:"~^\\.5$""#
+    );
+    assert_eq!(
+        crate::catalogue::exact_match("tags", ".C++ (2025)"),
+        r#"tags:"~^\\.C\\+\\+ \\(2025\\)$""#
+    );
+    assert_eq!(
+        crate::catalogue::exact_match("tags", "SciFi"),
+        r#"tags:"=SciFi""#
+    );
+
+    let (dir, lib_path) = make_library(0);
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "genre",
+        "Genre",
+        "text",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "editor",
+        "Editor",
+        "text",
+        true,
+        serde_json::json!({"is_names": true}),
+    )
+    .unwrap();
+
+    let add_book = |file: &str, title: &str, authors: &[&str], fields: &[(&str, &str)]| {
+        let p = dir.path().join(file);
+        fs::write(&p, title).unwrap();
+        bindery_catalogue::add(
+            &lib_path,
+            &p,
+            &bindery_catalogue::Import {
+                title: title.into(),
+                authors: authors.iter().map(|s| (*s).to_owned()).collect(),
+                fields: fields
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+                cover: None,
+            },
+        )
+        .unwrap()
+    };
+
+    let id_a = add_book(
+        "a.txt",
+        "Alpha Book",
+        &["Alice Zebra"],
+        &[
+            ("tags", "Fiction/SciFi, Fiction/Fantasy, .NET"),
+            ("#genre", "Speculative > Hard SF"),
+            ("#editor", "Alice Zebra"),
+        ],
+    );
+    let id_b = add_book(
+        "b.txt",
+        "Beta Book",
+        &["Zoe Adams"],
+        &[
+            ("tags", "Fiction/SciFi, Fiction"),
+            ("#genre", "Speculative > Space Opera"),
+            ("#editor", "Zoe Adams"),
+        ],
+    );
+    let id_c = add_book(
+        "c.txt",
+        "Gamma Book",
+        &["Zoe Adams"],
+        &[
+            ("tags", "History/Rome, NET"),
+            ("#genre", "Nonfiction"),
+            ("#editor", "Zoe Adams"),
+        ],
+    );
+
+    // Populate metadata.db preferences directly and delete metadata_db_prefs_backup.json (#15, #33).
+    {
+        let db = rusqlite::Connection::open(lib_path.join("metadata.db")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES ('categories_using_hierarchy', ?)",
+            [serde_json::json!(["tags", "#genre"]).to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES ('categories_hierarchy_separators', ?)",
+            [serde_json::json!({"tags": "/", "#genre": " > "}).to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES ('user_categories', ?)",
+            [serde_json::json!({"Spotlight": [["Fiction/SciFi", "tags", 0]]}).to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES ('grouped_search_terms', ?)",
+            [serde_json::json!({"all_people": ["authors"]}).to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES ('grouped_search_make_user_categories', ?)",
+            [serde_json::json!(["all_people"]).to_string()],
+        )
+        .unwrap();
+    }
+    let backup = lib_path.join("metadata_db_prefs_backup.json");
+    if backup.exists() {
+        fs::remove_file(&backup).unwrap();
+    }
+    assert!(!backup.exists());
+
+    let mut rt = test_runtime((1280., 900.));
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.tag_browser_open = true;
+    rt.state.tag_browser_expanded.insert("#genre".into());
+    rt.state.tag_browser_expanded.insert("#editor".into());
+    rt.state
+        .tag_browser_expanded
+        .insert("user_categories".into());
+
+    // #33: user_categories & grouped_search_make_user_categories load from metadata.db without backup JSON.
+    let uc_names: Vec<&str> = rt
+        .state
+        .all_extra_categories
+        .user_categories
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert!(
+        uc_names.contains(&"Spotlight") && uc_names.contains(&"all_people"),
+        "expected both DB user_categories and grouped_search_make_user_categories, got {uc_names:?}"
+    );
+    rt.state.toggle_tag_filter("user_categories", "Spotlight");
+    assert_eq!(rt.state.matches.len(), 2);
+    rt.state.tag_filters.clear();
+    rt.state.filter();
+
+    // #17: Leading-dot tag `.NET` matches ONLY id_a via both Tag Browser and Book Details click.
+    rt.state.toggle_tag_filter("tags", ".NET");
+    let matched_ids = |s: &State| -> Vec<i64> {
+        let lib = s.library.as_ref().unwrap();
+        s.matches.iter().map(|&i| lib.books[i].id).collect()
+    };
+    assert_eq!(matched_ids(&rt.state), vec![id_a]);
+    rt.state.tag_filters.clear();
+    rt.state.filter_by_field("tags", ".NET");
+    assert_eq!(rt.state.query.text, r#"tags:"~^\\.NET$""#);
+    assert_eq!(matched_ids(&rt.state), vec![id_a]);
+    rt.state.query = TextEdit::new("");
+    rt.state.filter();
+
+    // #15: Hierarchical queries & UI indentation + direct/aggregated counts + collapse toggle.
+    let lib_ref = rt.state.library.as_ref().unwrap();
+    assert_eq!(
+        crate::catalogue::tag_query(lib_ref, "tags", "Fiction"),
+        r#"tags:"=.Fiction""#
+    );
+    assert_eq!(
+        crate::catalogue::tag_query(lib_ref, "tags", "Fiction/SciFi"),
+        r#"tags:"=Fiction/SciFi""#
+    );
+    assert_eq!(
+        crate::catalogue::tag_query(lib_ref, "#genre", "Speculative"),
+        r#"#genre:"=.Speculative""#
+    );
+
+    // Filter by hierarchical parent "Fiction" matches both id_a and id_b (2 distinct books).
+    rt.state.toggle_tag_filter("tags", "Fiction");
+    assert_eq!(matched_ids(&rt.state), vec![id_a, id_b]);
+    rt.state.tag_filters.clear();
+
+    // Filter by synthetic parent "History" matches id_c and survives same-library reload.
+    rt.state.toggle_tag_filter("tags", "History");
+    assert_eq!(matched_ids(&rt.state), vec![id_c]);
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    assert!(
+        rt.state
+            .tag_filters
+            .contains_key(&("tags".into(), "History".into())),
+        "synthetic hierarchical parent filter must survive same-library reload"
+    );
+    rt.state.tag_filters.clear();
+
+    // Filter by custom column `#genre` with custom separator `" > "`.
+    rt.state.toggle_tag_filter("#genre", "Speculative");
+    assert_eq!(matched_ids(&rt.state), vec![id_a, id_b]);
+    rt.state.tag_filters.clear();
+    rt.state.filter();
+
+    // Render Tag Browser and verify indentation, direct/aggregated count ("1/2"), and collapse toggle.
+    rt.invalidate();
+    rt.frame(0.5);
+    let elems = rt.elements();
+    let find_text_rect = |needle: &str| {
+        elems
+            .iter()
+            .find(|e| e.text.as_deref() == Some(needle))
+            .map(|e| e.rect)
+    };
+    let fiction_rect = find_text_rect("Fiction").expect("Fiction parent row");
+    let scifi_rect = find_text_rect("SciFi").expect("SciFi child row");
+    assert!(
+        scifi_rect[0] > fiction_rect[0],
+        "child row SciFi (x={}) must be indented right of parent Fiction (x={})",
+        scifi_rect[0],
+        fiction_rect[0]
+    );
+    assert!(
+        elems.iter().any(|e| e.text.as_deref() == Some("1/2")),
+        "parent Fiction with 1 direct and 2 aggregated distinct books should show 1/2"
+    );
+
+    // Clicking the collapse toggle hides Fiction's children without toggling tag_filters.
+    let fiction_toggle_key = elems
+        .iter()
+        .find(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("tb-toggle-tags-"))
+                && e.label.as_deref() == Some("Collapse Fiction")
+        })
+        .and_then(|e| e.key.clone())
+        .expect("Fiction collapse toggle");
+    click(&mut rt, &fiction_toggle_key);
+    assert!(
+        rt.state.tag_filters.is_empty(),
+        "collapsing a hierarchical parent must not toggle its filter"
+    );
+    assert!(
+        !rt.elements()
+            .into_iter()
+            .any(|e| e.text.as_deref() == Some("SciFi")),
+        "SciFi child must be hidden while Fiction is collapsed"
+    );
+
+    // Filtering Tag Browser expands matching branches automatically.
+    rt.state.tag_browser_filter = TextEdit::new("scifi");
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(
+        rt.elements()
+            .into_iter()
+            .any(|e| e.text.as_deref() == Some("SciFi")),
+        "Tag Browser filter must reveal matching collapsed descendants"
+    );
+    rt.state.tag_browser_filter = TextEdit::new("");
+    rt.state.tag_browser_collapsed_nodes.clear();
+
+    // #16: Tag Browser preserves Library::categories() author_sort ordering when sort_count == false.
+    rt.state.tag_browser_sort_count = false;
+    rt.invalidate();
+    rt.frame(0.5);
+    let author_order_default = |rt: &rune::Runtime<State>| {
+        let mut author_rows: Vec<(f32, String)> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("tb-item-authors-"))
+            })
+            .map(|e| (e.rect[1], e.label.unwrap_or_default()))
+            .collect();
+        author_rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        author_rows
+            .into_iter()
+            .map(|(_, lbl)| lbl)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        author_order_default(&rt),
+        vec!["Zoe Adams".to_owned(), "Alice Zebra".to_owned()],
+        "default categories_sort_authors_by_name=false must sort authors by author_sort"
+    );
+    let editor_order = |rt: &rune::Runtime<State>| {
+        let mut rows: Vec<(f32, String)> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("tb-item-#editor-"))
+            })
+            .map(|e| (e.rect[1], e.label.unwrap_or_default()))
+            .collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        rows.into_iter().map(|(_, lbl)| lbl).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        editor_order(&rt),
+        vec!["Zoe Adams".to_owned(), "Alice Zebra".to_owned()],
+        "default categories_sort_authors_by_name=false must sort is_names columns by author_sort"
+    );
+
+    // Switching tweak categories_sort_authors_by_name = true orders by display name.
+    fs::write(
+        cfg_dir.join("tweaks.json"),
+        serde_json::json!({"categories_sort_authors_by_name": true}).to_string(),
+    )
+    .unwrap();
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.invalidate();
+    rt.frame(0.5);
+    assert_eq!(
+        author_order_default(&rt),
+        vec!["Alice Zebra".to_owned(), "Zoe Adams".to_owned()]
+    );
+    assert_eq!(
+        editor_order(&rt),
+        vec!["Alice Zebra".to_owned(), "Zoe Adams".to_owned()]
+    );
+}
+
+#[test]
+fn calibre_921_bulk_search_replace_chained_presets_options_and_preview() {
+    let Some(cfg_dir) = run_isolated_config(
+        "tests::calibre_921_bulk_search_replace_chained_presets_options_and_preview",
+        false,
+    ) else {
+        return;
+    };
+
+    let (dir, lib_path) = make_library(0);
+    let add_book = |file: &str, title: &str, authors: &[&str], fields: &[(&str, &str)]| {
+        let p = dir.path().join(file);
+        fs::write(&p, title).unwrap();
+        bindery_catalogue::add(
+            &lib_path,
+            &p,
+            &bindery_catalogue::Import {
+                title: title.into(),
+                authors: authors.iter().map(|s| (*s).to_owned()).collect(),
+                fields: fields
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+                cover: None,
+            },
+        )
+        .unwrap()
+    };
+
+    let id1 = add_book(
+        "b1.txt",
+        "the dune chronicle",
+        &["Frank Herbert"],
+        &[("identifiers", "doi:10.1000/draft-1, local:shelf-1")],
+    );
+    let id2 = add_book(
+        "b2.txt",
+        "a wizard of earthsea",
+        &["Ursula Le Guin"],
+        &[("identifiers", "doi:10.1000/draft-2")],
+    );
+
+    let mut rt = test_runtime((1280., 920.));
+    rt.check_live_only(false);
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.open_bulk_editor();
+    rt.state.tools.bulk.tab = crate::bulk_edit::BulkTab::SearchReplace;
+    rt.invalidate();
+    rt.frame(0.5);
+
+    // 1. Configure Step 1: update doi identifier (src_ident + dst_ident) and save preset.
+    rt.state.tools.bulk.sr_field = "identifiers".into();
+    rt.state.tools.bulk.sr_dest = None;
+    rt.state.tools.bulk.sr_src_ident = TextEdit::new("doi");
+    rt.state.tools.bulk.sr_dst_ident = TextEdit::new("doi");
+    rt.state.tools.bulk.sr_search = TextEdit::new("draft-");
+    rt.state.tools.bulk.sr_replace = TextEdit::new("v2-");
+    rt.state.tools.bulk.sr_preset_name = TextEdit::new("Normalize DOI");
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("bulk-sr-src-ident").is_some());
+    assert!(rt.find("bulk-sr-dst-ident").is_some());
+
+    rt.state.save_sr_preset();
+    drain_job(&mut rt.state);
+    assert!(cfg_dir.join("search_replace_queries.json").is_file());
+    assert_eq!(rt.state.tools.bulk.sr_saved_queries.len(), 1);
+    assert_eq!(
+        rt.state.tools.bulk.sr_selected_preset.as_deref(),
+        Some("Normalize DOI")
+    );
+
+    // Escape closes new Case transform select and Saved preset combobox before closing Tools.
+    click(&mut rt, "bulk-sr-func-trigger");
+    assert!(rt.state.tools.bulk.sr_replace_func_select.is_open());
+    assert!(rt.state.tools.bulk.has_open_popover());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(rt.state.tools_visible);
+    assert!(!rt.state.tools.bulk.sr_replace_func_select.is_open());
+
+    click(&mut rt, "bulk-sr-preset-trigger");
+    assert!(rt.state.tools.bulk.sr_preset_combo.is_open());
+    assert!(rt.state.tools.bulk.has_open_popover());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(rt.state.tools_visible);
+    assert!(!rt.state.tools.bulk.sr_preset_combo.is_open());
+
+    // 2. Append saved preset into sequence, then add Step 2 (Title Case replace_func)
+    //    and Step 3 ({template} source into tags with split_result).
+    rt.state.append_selected_sr_preset();
+    assert_eq!(rt.state.tools.bulk.sr_steps.len(), 1);
+
+    rt.state.tools.bulk.sr_field = "title".into();
+    rt.state.tools.bulk.sr_dest = None;
+    rt.state.tools.bulk.sr_search = TextEdit::new(".*");
+    rt.state.tools.bulk.sr_replace = TextEdit::new("\\0");
+    rt.state.tools.bulk.sr_regex = true;
+    rt.state.tools.bulk.sr_replace_func = Some(bindery_catalogue::bulk::TitleCase::Title);
+    rt.state.add_sr_step();
+    assert_eq!(rt.state.tools.bulk.sr_steps.len(), 2);
+
+    rt.state.tools.bulk.sr_field = "{template}".into();
+    rt.state.tools.bulk.sr_dest = Some("tags".into());
+    rt.state.tools.bulk.sr_template = TextEdit::new("{authors}, Featured");
+    rt.state.tools.bulk.sr_search = TextEdit::new("(.*)");
+    rt.state.tools.bulk.sr_replace = TextEdit::new("\\1");
+    rt.state.tools.bulk.sr_regex = true;
+    rt.state.tools.bulk.sr_replace_func = Some(bindery_catalogue::bulk::TitleCase::Upper);
+    rt.state.tools.bulk.sr_split_result = true;
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("bulk-sr-template").is_some());
+    rt.state.add_sr_step();
+    assert_eq!(rt.state.tools.bulk.sr_steps.len(), 3);
+
+    // 3. Multi-step preview exercises preview_search_replace_steps across all 3 touched fields.
+    rt.state.preview_bulk_sr();
+    drain_job(&mut rt.state);
+    assert!(
+        rt.state.tools.bulk.sr_preview.is_empty(),
+        "multi-step preview populates sr_step_preview"
+    );
+    let fields_seen: std::collections::BTreeSet<&str> = rt
+        .state
+        .tools
+        .bulk
+        .sr_step_preview
+        .iter()
+        .map(|(_, f, _, _)| f.as_str())
+        .collect();
+    assert!(
+        fields_seen.contains("identifiers")
+            && fields_seen.contains("title")
+            && fields_seen.contains("tags"),
+        "expected multi-field preview across identifiers/title/tags, got {fields_seen:?}"
+    );
+
+    // Render full Search & Replace tab (with presets, sequence, and multi-step preview) at 780px width.
+    let mut narrow = test_runtime((780., 640.));
+    narrow.state = rt.state;
+    narrow.invalidate();
+    narrow.frame(0.5);
+    assert!(narrow.find("bulk-sr-sequence").is_some());
+    assert!(narrow.find("bulk-sr-preview-list").is_some());
+    rt.state = narrow.state;
+
+    // 4. Review & apply chained sequence to the library and verify every field mutation.
+    rt.state.preview_bulk_edit();
+    assert!(rt.state.tools.bulk.confirm.is_some());
+    rt.state.apply_bulk_edit();
+    drain_job(&mut rt.state);
+
+    let lib = rt.state.library.as_ref().unwrap();
+    let b1 = lib.books.iter().find(|b| b.id == id1).unwrap();
+    let b2 = lib.books.iter().find(|b| b.id == id2).unwrap();
+    assert_eq!(b1.title, "The Dune Chronicle");
+    assert_eq!(b2.title, "A Wizard of Earthsea");
+    assert!(
+        b1.extra["identifiers"]
+            .iter()
+            .any(|v| v == "doi:10.1000/v2-1")
+            && b1.extra["identifiers"].iter().any(|v| v == "local:shelf-1"),
+        "src_ident/dst_ident must update doi while preserving other identifiers: {:?}",
+        b1.extra["identifiers"]
+    );
+    assert!(
+        b1.tags.contains(&"FRANK HERBERT".to_owned()) && b1.tags.contains(&"FEATURED".to_owned()),
+        "{{template}} + Upper Case + split_result must split tags: {:?}",
+        b1.tags
+    );
+
+    // 5. Saved presets reload from disk and delete cleanly.
+    rt.state.tools.bulk.sr_saved_queries.clear();
+    rt.state.tools.bulk.sr_saved_loaded = false;
+    rt.state.tools.bulk.reload_sr_presets();
+    assert_eq!(rt.state.tools.bulk.sr_saved_queries.len(), 1);
+    rt.state.tools.bulk.sr_selected_preset = Some("Normalize DOI".into());
+    rt.state.delete_sr_preset();
+    drain_job(&mut rt.state);
+    assert!(rt.state.tools.bulk.sr_saved_queries.is_empty());
+    assert!(bindery_catalogue::bulk::load_search_replace_queries().is_empty());
+}
+
+#[test]
+fn calibre_921_url_scheme_parsing_cli_and_dispatch() {
+    use crate::{CalibreUrlAction, parse_calibre_url};
+
+    // 1. Unit parser coverage for all 5 Calibre URL actions + percent & _hex_ decoding.
+    assert_eq!(
+        parse_calibre_url("calibre://show-book/_/42").unwrap(),
+        CalibreUrlAction::ShowBook {
+            library: None,
+            book_ids: vec![42],
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://show-book/My%20Lib/42,43").unwrap(),
+        CalibreUrlAction::ShowBook {
+            library: Some("My Lib".into()),
+            book_ids: vec![42, 43],
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://show-book/7").unwrap(),
+        CalibreUrlAction::ShowBook {
+            library: None,
+            book_ids: vec![7],
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://book-details/_hex_4d79204c6962/15").unwrap(),
+        CalibreUrlAction::BookDetails {
+            library: Some("My Lib".into()),
+            book_id: 15,
+        }
+    );
+    assert_eq!(
+        parse_calibre_url(
+            "calibre://search/_?q=tags%3A%22%3DSciFi%22+and+rating%3A%3E3&vl=Top%20Reads"
+        )
+        .unwrap(),
+        CalibreUrlAction::Search {
+            library: None,
+            query: r#"tags:"=SciFi" and rating:>3"#.into(),
+            virtual_library: Some("Top Reads".into()),
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://search/My%20Lib?eq=746167733a3d5363694669").unwrap(),
+        CalibreUrlAction::Search {
+            library: Some("My Lib".into()),
+            query: "tags:=SciFi".into(),
+            virtual_library: None,
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://switch-library/Calibre%20Library").unwrap(),
+        CalibreUrlAction::SwitchLibrary {
+            library: "Calibre Library".into(),
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://switch-library-by-path//tmp/My%20Lib").unwrap(),
+        CalibreUrlAction::SwitchLibraryByPath {
+            path: PathBuf::from("/tmp/My Lib"),
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://switch-library-by-path/_hex_2f746d702f4c6962").unwrap(),
+        CalibreUrlAction::SwitchLibraryByPath {
+            path: PathBuf::from("/tmp/Lib"),
+        }
+    );
+    assert!(parse_calibre_url("calibre://unknown-action/foo").is_err());
+    assert!(parse_calibre_url("calibre://show-book/_/not-a-number").is_err());
+
+    // 2. End-to-end dispatch across two libraries (`Lib One` and `Lib Two`).
+    let work = tempfile::tempdir().unwrap();
+    let lib1 = work.path().join("Lib One");
+    let lib2 = work.path().join("Lib Two");
+    bindery_catalogue::create(&lib1).unwrap();
+    bindery_catalogue::create(&lib2).unwrap();
+
+    let add = |root: &std::path::Path, file: &str, title: &str, tags: &str| {
+        let p = work.path().join(file);
+        fs::write(&p, title).unwrap();
+        bindery_catalogue::add(
+            root,
+            &p,
+            &bindery_catalogue::Import {
+                title: title.into(),
+                authors: vec!["Author".into()],
+                fields: [("tags".into(), tags.into())].into_iter().collect(),
+                cover: None,
+            },
+        )
+        .unwrap()
+    };
+    let b1 = add(&lib1, "one.txt", "Dune", "SciFi");
+    let b2 = add(&lib1, "two.txt", "Foundation", "Classic");
+    let _b3 = add(&lib2, "three.txt", "Odyssey", "Epic");
+    bindery_catalogue::saved::update_virtual_library(&lib1, "OnlyClassic", Some("tags:=Classic"))
+        .unwrap();
+
+    let lib1_canon = lib1.canonicalize().unwrap();
+    let lib2_canon = lib2.canonicalize().unwrap();
+
+    // CLI args parse & queue calibre:// URL alongside startup args.
+    let (cli_lib, cli_items) = parse_cli_args(
+        [
+            OsString::from("--library"),
+            lib1_canon.as_os_str().to_owned(),
+            OsString::from("calibre://search/_?q=tags%3A%22%3DSciFi%22"),
+        ]
+        .into_iter(),
+    );
+    assert_eq!(cli_lib, Some(lib1_canon.as_os_str().to_owned()));
+
+    let mut state = State::default();
+    state.set_library(Library::open(&lib1_canon).unwrap());
+    state.queue_startup_files(cli_items);
+    assert!(state.poll_background_loads());
+    assert_eq!(state.query.text, r#"tags:"=SciFi""#);
+    assert_eq!(state.matches.len(), 1);
+    assert_eq!(
+        state.library.as_ref().unwrap().books[state.matches[0]].id,
+        b1
+    );
+
+    // book-details reveals hidden book and forces details_visible = true.
+    state.details_visible = false;
+    state.handle_calibre_url(&format!("calibre://book-details/_/{b2}"));
+    assert_eq!(state.selected, Some(b2));
+    assert!(state.details_visible);
+    assert!(state.query.text.is_empty());
+
+    // show-book with multiple IDs selects first and checks all listed IDs.
+    state.handle_calibre_url(&format!("calibre://show-book/_/{b1},{b2}"));
+    assert_eq!(state.selected, Some(b1));
+    assert!(state.selected_books.contains(&b1) && state.selected_books.contains(&b2));
+
+    // search with hex-encoded query + virtual library.
+    state.handle_calibre_url("calibre://search/_?eq=466f756e646174696f6e&vl=OnlyClassic");
+    assert_eq!(state.active_virtual_library.as_deref(), Some("OnlyClassic"));
+    assert_eq!(state.query.text, "Foundation");
+    assert_eq!(state.matches.len(), 1);
+
+    // switch-library-by-path opens Lib Two.
+    let encoded_lib2 = lib2_canon.to_string_lossy().replace(' ', "%20");
+    state.handle_calibre_url(&format!("calibre://switch-library-by-path/{encoded_lib2}"));
+    assert!(state.busy);
+    drain_job(&mut state);
+    assert_eq!(
+        state.library.as_ref().map(|l| l.root.as_path()),
+        Some(lib2_canon.as_path())
+    );
+
+    // show-book targeting Lib_One (underscore normalized recent library) switches back and selects b2.
+    state.handle_calibre_url(&format!("calibre://show-book/Lib_One/{b2}"));
+    assert!(state.busy);
+    drain_job(&mut state);
+    assert_eq!(
+        state.library.as_ref().map(|l| l.root.as_path()),
+        Some(lib1_canon.as_path())
+    );
+    assert_eq!(state.selected, Some(b2));
+
+    // Dirty metadata editor defers incoming calibre:// URLs and prompts instead of losing edits.
+    state.edit();
+    state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("title", "Unsaved Edit".into());
+    state.handle_calibre_url(&format!("calibre://show-book/_/{b1}"));
+    assert!(state.editor.as_ref().unwrap().confirm_discard);
+    assert_eq!(state.selected, Some(b2));
+    assert_eq!(state.pending_calibre_urls.len(), 1);
+}
+
+#[test]
+fn desktop_bugfix_file_uri_decoding_in_startup_and_open_files() {
+    use crate::decode_file_uri;
+
+    // Neither scheme length is guaranteed to land on a UTF-8 boundary.
+    for path in ["日本語の本.epub", "/tmp/é道書.epub"] {
+        assert!(crate::parse_calibre_url(path).is_err());
+        assert!(decode_file_uri(path).is_none());
+    }
+
+    assert_eq!(
+        decode_file_uri("file:///tmp/My%20Book.epub"),
+        Some(PathBuf::from("/tmp/My Book.epub"))
+    );
+    assert_eq!(
+        decode_file_uri("file://localhost/tmp/My%20Book.epub"),
+        Some(PathBuf::from("/tmp/My Book.epub"))
+    );
+    assert_eq!(
+        decode_file_uri("FILE://LOCALHOST/tmp/caf%C3%A9%2B1%20%232.epub?k=v#frag"),
+        Some(PathBuf::from("/tmp/café+1 #2.epub"))
+    );
+    assert_eq!(
+        decode_file_uri("file:///tmp/C++%20100%25.epub"),
+        Some(PathBuf::from("/tmp/C++ 100%.epub"))
+    );
+    for rejected in [
+        "file://example.com/tmp/book.epub",
+        "file://192.168.1.5/share/book.epub",
+        "file://127.0.0.1/tmp/book.epub",
+        "file://user@localhost/tmp/book.epub",
+        "file://localhost",
+        "file://",
+        "file:///tmp/bad%00.epub",
+        "/tmp/plain-path.epub",
+    ] {
+        assert_eq!(decode_file_uri(rejected), None, "must reject {rejected}");
+    }
+
+    let (dir, lib_path) = make_library(0);
+    let book_a = dir.path().join("My Book.txt");
+    let book_b = dir.path().join("Café +1.txt");
+    let book_c = dir.path().join("Open Event #3.txt");
+    fs::write(&book_a, b"book a").unwrap();
+    fs::write(&book_b, b"book b").unwrap();
+    fs::write(&book_c, b"book c").unwrap();
+
+    let encode_uri_path = |p: &std::path::Path| -> String {
+        let mut out = String::new();
+        for b in p.to_string_lossy().as_bytes() {
+            match *b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(*b as char);
+                }
+                other => out.push_str(&format!("%{other:02X}")),
+            }
+        }
+        out
+    };
+    let uri_a = format!("file://{}", encode_uri_path(&book_a));
+    let uri_b = format!("file://localhost{}", encode_uri_path(&book_b));
+    let uri_remote = format!("file://remote.example{}", encode_uri_path(&book_a));
+    let uri_c = format!("file://{}", encode_uri_path(&book_c));
+
+    // Startup queueing decodes local file:// URIs, queues calibre:// URLs, and drops remote hosts.
+    let mut state = State::default();
+    state.set_library(Library::open(&lib_path).unwrap());
+    state.queue_startup_files(vec![
+        PathBuf::from(&uri_a),
+        PathBuf::from(&uri_b),
+        PathBuf::from(&uri_remote),
+        PathBuf::from("calibre://search/_?q=title:test"),
+    ]);
+    assert_eq!(state.pending_external_files, vec![book_a, book_b]);
+    assert_eq!(
+        state.pending_calibre_urls,
+        vec!["calibre://search/_?q=title:test".to_owned()]
+    );
+    assert!(state.poll_background_loads());
+    drain_job(&mut state);
+    assert_eq!(state.query.text, "title:test");
+    assert_eq!(state.library.as_ref().unwrap().books.len(), 2);
+
+    // Clear the startup search so the first imported book is selected before editing.
+    state.query = TextEdit::new("");
+    state.filter();
+    // on_open_files (handle_open_files) rejects non-local remote hosts without touching dirty state.
+    state.edit();
+    state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("title", "Unsaved".into());
+    state.handle_open_files(&[PathBuf::from(&uri_remote)]);
+    assert!(!state.busy);
+    assert!(state.pending_external_files.is_empty());
+    assert!(!state.editor.as_ref().unwrap().confirm_discard);
+    state.editor = None;
+
+    // on_open_files decodes local percent-encoded file:// URIs and imports them.
+    state.handle_open_files(&[PathBuf::from(&uri_c), PathBuf::from(&uri_remote)]);
+    assert!(state.busy);
+    drain_job(&mut state);
+    assert_eq!(state.library.as_ref().unwrap().books.len(), 3);
+}
+
+#[test]
+fn desktop_bugfix_chained_bulk_sr_edit_updates_in_place() {
+    let (_dir, lib_path) = make_library(1);
+    let mut rt = test_runtime((1280., 920.));
+    rt.check_live_only(false);
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let orig_title = rt.state.library.as_ref().unwrap().books[0].title.clone();
+    rt.state.open_bulk_editor();
+    rt.state.tools.bulk.tab = crate::bulk_edit::BulkTab::SearchReplace;
+
+    // Step 1: prepend "A ", Step 2: append " Z".
+    rt.state.tools.bulk.sr_field = "title".into();
+    rt.state.tools.bulk.sr_mode = bindery_catalogue::bulk::ReplaceMode::Prepend;
+    rt.state.tools.bulk.sr_search = TextEdit::new(".*");
+    rt.state.tools.bulk.sr_replace = TextEdit::new("A ");
+    rt.state.tools.bulk.sr_regex = true;
+    rt.state.add_sr_step();
+
+    rt.state.tools.bulk.sr_mode = bindery_catalogue::bulk::ReplaceMode::Append;
+    rt.state.tools.bulk.sr_search = TextEdit::new(".*");
+    rt.state.tools.bulk.sr_replace = TextEdit::new(" Z");
+    rt.state.tools.bulk.sr_regex = true;
+    rt.state.add_sr_step();
+    assert_eq!(rt.state.tools.bulk.sr_steps.len(), 2);
+
+    // Clicking Edit on Step 1 edits it in place without duplicating on Preview or Update.
+    rt.invalidate();
+    rt.frame(0.5);
+    click(&mut rt, "bulk-sr-step-load-0");
+    assert_eq!(rt.state.tools.bulk.sr_editing_step, Some(0));
+    assert_eq!(rt.state.tools.bulk.sr_replace.text, "A ");
+    rt.state.tools.bulk.sr_replace = TextEdit::new("B ");
+
+    let collected = rt.state.tools.bulk.collect_sr_steps();
+    assert_eq!(collected.len(), 2);
+    assert_eq!(collected[0].replace, "B ");
+    assert_eq!(collected[1].replace, " Z");
+
+    // Narrow layout render while editing shows Cancel edit and Editing indicator cleanly.
+    let mut narrow = test_runtime((780., 640.));
+    narrow.state = rt.state;
+    narrow.invalidate();
+    narrow.frame(0.5);
+    assert!(narrow.find("bulk-sr-cancel-edit").is_some());
+    rt.state = narrow.state;
+
+    rt.state.preview_bulk_sr();
+    drain_job(&mut rt.state);
+    assert_eq!(rt.state.tools.bulk.sr_step_preview.len(), 1);
+    assert_eq!(
+        rt.state.tools.bulk.sr_step_preview[0].3,
+        format!("B {orig_title} Z")
+    );
+
+    // Saving back to sequence updates Step 1 in place (no duplicate Step 3).
+    click(&mut rt, "bulk-sr-add-step");
+    assert_eq!(rt.state.tools.bulk.sr_steps.len(), 2);
+    assert_eq!(rt.state.tools.bulk.sr_steps[0].replace, "B ");
+    assert_eq!(rt.state.tools.bulk.sr_editing_step, None);
+    assert!(rt.state.tools.bulk.sr_search.text.is_empty());
+
+    // Reorder tracks sr_editing_step cleanly.
+    click(&mut rt, "bulk-sr-step-load-0");
+    assert_eq!(rt.state.tools.bulk.sr_editing_step, Some(0));
+    click(&mut rt, "bulk-sr-step-down-0");
+    assert_eq!(rt.state.tools.bulk.sr_editing_step, Some(1));
+    assert_eq!(rt.state.tools.bulk.sr_steps[1].replace, "B ");
+    click(&mut rt, "bulk-sr-step-up-1");
+    assert_eq!(rt.state.tools.bulk.sr_editing_step, Some(0));
+    assert_eq!(rt.state.tools.bulk.sr_steps[0].replace, "B ");
+
+    // Cancel edit restores clean non-editing form without mutating step 0.
+    rt.state.tools.bulk.sr_replace = TextEdit::new("UNSAVED ");
+    click(&mut rt, "bulk-sr-cancel-edit");
+    assert_eq!(rt.state.tools.bulk.sr_editing_step, None);
+    assert_eq!(rt.state.tools.bulk.sr_steps[0].replace, "B ");
+    assert!(rt.state.tools.bulk.sr_search.text.is_empty());
+
+    // Removing a preceding step shifts sr_editing_step; removing the edited step clears the form.
+    click(&mut rt, "bulk-sr-step-load-1");
+    assert_eq!(rt.state.tools.bulk.sr_editing_step, Some(1));
+    click(&mut rt, "bulk-sr-step-del-0");
+    assert_eq!(rt.state.tools.bulk.sr_steps.len(), 1);
+    assert_eq!(rt.state.tools.bulk.sr_editing_step, Some(0));
+    click(&mut rt, "bulk-sr-step-del-0");
+    assert!(rt.state.tools.bulk.sr_steps.is_empty());
+    assert_eq!(rt.state.tools.bulk.sr_editing_step, None);
+    assert!(rt.state.tools.bulk.collect_sr_steps().is_empty());
+
+    // Apply while editing a step in place executes the edited step ONCE (never duplicates old + new).
+    rt.state.tools.bulk.sr_field = "title".into();
+    rt.state.tools.bulk.sr_mode = bindery_catalogue::bulk::ReplaceMode::Prepend;
+    rt.state.tools.bulk.sr_search = TextEdit::new(".*");
+    rt.state.tools.bulk.sr_replace = TextEdit::new("A ");
+    rt.state.tools.bulk.sr_regex = true;
+    rt.state.add_sr_step();
+    rt.invalidate();
+    rt.frame(0.5);
+    click(&mut rt, "bulk-sr-step-load-0");
+    rt.state.tools.bulk.sr_replace = TextEdit::new("C ");
+    rt.state.preview_bulk_edit();
+    assert!(rt.state.tools.bulk.confirm.is_some());
+    rt.state.apply_bulk_edit();
+    drain_job(&mut rt.state);
+    assert_eq!(
+        rt.state.library.as_ref().unwrap().books[0].title,
+        format!("C {orig_title}")
+    );
+
+    // Clear sequence & Clear fields reset editing state cleanly.
+    rt.invalidate();
+    rt.frame(0.5);
+    click(&mut rt, "bulk-sr-step-load-0");
+    assert_eq!(rt.state.tools.bulk.sr_editing_step, Some(0));
+    click(&mut rt, "bulk-sr-steps-clear");
+    assert!(rt.state.tools.bulk.sr_steps.is_empty());
+    assert_eq!(rt.state.tools.bulk.sr_editing_step, None);
+    assert!(rt.state.tools.bulk.collect_sr_steps().is_empty());
+}
+
+#[test]
+fn desktop_bugfix_calibre_search_empty_hex_and_virtual_library_handling() {
+    use crate::{CalibreUrlAction, parse_calibre_url};
+
+    assert_eq!(
+        parse_calibre_url("calibre://search/_?eq=&vl=Sci-Fi").unwrap(),
+        CalibreUrlAction::Search {
+            library: None,
+            query: String::new(),
+            virtual_library: Some("Sci-Fi".into()),
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://search/_?q=dune&evl=").unwrap(),
+        CalibreUrlAction::Search {
+            library: None,
+            query: "dune".into(),
+            virtual_library: Some(String::new()),
+        }
+    );
+    assert_eq!(
+        parse_calibre_url("calibre://search/_?eq=&evl=").unwrap(),
+        CalibreUrlAction::Search {
+            library: None,
+            query: String::new(),
+            virtual_library: Some(String::new()),
+        }
+    );
+    assert!(parse_calibre_url("calibre://search/_?eq=zz").is_err());
+    assert!(parse_calibre_url("calibre://search/_?evl=abc").is_err());
+
+    let (dir, lib_path) = make_library(0);
+    let add = |file: &str, title: &str, tags: &str| {
+        let p = dir.path().join(file);
+        fs::write(&p, title).unwrap();
+        bindery_catalogue::add(
+            &lib_path,
+            &p,
+            &bindery_catalogue::Import {
+                title: title.into(),
+                authors: vec!["Author".into()],
+                fields: [("tags".into(), tags.into())].into_iter().collect(),
+                cover: None,
+            },
+        )
+        .unwrap()
+    };
+    let id_scifi = add("a.txt", "Dune", "SciFi");
+    let id_classic = add("b.txt", "Pride and Prejudice", "Classic");
+    bindery_catalogue::saved::update_virtual_library(&lib_path, "Sci-Fi", Some("tags:=SciFi"))
+        .unwrap();
+
+    let mut state = State::default();
+    state.set_library(Library::open(&lib_path).unwrap());
+
+    // Empty eq= with valid vl= activates the VL and clears query.
+    state.query = TextEdit::new("old query");
+    state.handle_calibre_url("calibre://search/_?eq=&vl=Sci-Fi");
+    assert_eq!(state.active_virtual_library.as_deref(), Some("Sci-Fi"));
+    assert!(state.query.text.is_empty());
+    assert_eq!(state.matches.len(), 1);
+    assert_eq!(
+        state.library.as_ref().unwrap().books[state.matches[0]].id,
+        id_scifi
+    );
+
+    // Unknown non-empty vl= or evl= reports an error without mutating active VL, query, or UI state.
+    state.query = TextEdit::new("Dune");
+    state
+        .tag_filters
+        .insert(("tags".into(), "SciFi".into()), true);
+    state.tools_visible = true;
+    state.handle_calibre_url("calibre://search/_?q=Pride&vl=NoSuchVL");
+    assert_eq!(state.message_level, crate::theme::StatusLevel::Error);
+    assert!(state.message.contains("NoSuchVL"));
+    assert_eq!(state.active_virtual_library.as_deref(), Some("Sci-Fi"));
+    assert_eq!(state.query.text, "Dune");
+    assert_eq!(state.tag_filters.len(), 1);
+    assert!(state.tools_visible);
+
+    state.clear_message();
+    // "4d697373696e67" == "Missing"
+    state.handle_calibre_url("calibre://search/_?q=Pride&evl=4d697373696e67");
+    assert_eq!(state.message_level, crate::theme::StatusLevel::Error);
+    assert!(state.message.contains("Missing"));
+    assert_eq!(state.active_virtual_library.as_deref(), Some("Sci-Fi"));
+    assert_eq!(state.query.text, "Dune");
+
+    // Omitting vl clears any previously active VL.
+    state.handle_calibre_url("calibre://search/_?q=Pride");
+    assert_eq!(state.active_virtual_library, None);
+    assert_eq!(state.query.text, "Pride");
+    assert_eq!(state.matches.len(), 1);
+    assert_eq!(
+        state.library.as_ref().unwrap().books[state.matches[0]].id,
+        id_classic
+    );
+
+    // Explicit empty vl= and evl= both clear any previously active VL.
+    state.handle_calibre_url("calibre://search/_?eq=&vl=Sci-Fi");
+    assert_eq!(state.active_virtual_library.as_deref(), Some("Sci-Fi"));
+    state.handle_calibre_url("calibre://search/_?q=Pride&vl=");
+    assert_eq!(state.active_virtual_library, None);
+    assert_eq!(state.matches.len(), 1);
+
+    state.handle_calibre_url("calibre://search/_?eq=&vl=Sci-Fi");
+    assert_eq!(state.active_virtual_library.as_deref(), Some("Sci-Fi"));
+    state.handle_calibre_url("calibre://search/_?q=Pride&evl=");
+    assert_eq!(state.active_virtual_library, None);
+    assert_eq!(state.matches.len(), 1);
+}
+
+#[test]
+fn desktop_bugfix_dot_numeric_tag_and_custom_numeric_tag_queries() {
+    let (dir, lib_path) = make_library(0);
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "rank",
+        "Rank",
+        "int",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "score",
+        "Score",
+        "float",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+
+    let add = |file: &str, title: &str, fields: &[(&str, &str)]| {
+        let p = dir.path().join(file);
+        fs::write(&p, title).unwrap();
+        bindery_catalogue::add(
+            &lib_path,
+            &p,
+            &bindery_catalogue::Import {
+                title: title.into(),
+                authors: vec!["Author".into()],
+                fields: fields
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+                cover: None,
+            },
+        )
+        .unwrap()
+    };
+    let id_dot5 = add(
+        "a.txt",
+        "Dot Five Book",
+        &[("tags", ".5"), ("#rank", "5"), ("#score", "0.5")],
+    );
+    let id_five = add(
+        "b.txt",
+        "Five Book",
+        &[("tags", "5"), ("#rank", "10"), ("#score", "1.5")],
+    );
+
+    let mut state = State::default();
+    state.set_library(Library::open(&lib_path).unwrap());
+    let matched_ids = |s: &State| -> Vec<i64> {
+        let lib = s.library.as_ref().unwrap();
+        s.matches.iter().map(|&i| lib.books[i].id).collect()
+    };
+
+    let lib_ref = state.library.as_ref().unwrap();
+    assert_eq!(
+        crate::catalogue::exact_match("tags", ".5"),
+        r#"tags:"~^\\.5$""#
+    );
+    assert_eq!(
+        crate::catalogue::tag_query(lib_ref, "tags", ".5"),
+        r#"tags:"~^\\.5$""#
+    );
+    assert_eq!(
+        crate::catalogue::tag_query(lib_ref, "#rank", "5"),
+        "#rank:=5"
+    );
+    assert_eq!(
+        crate::catalogue::tag_query(lib_ref, "#score", ".5"),
+        "#score:=.5"
+    );
+
+    // Tag Browser filter on ".5" matches ONLY the ".5" book, never the "5" book.
+    state.toggle_tag_filter("tags", ".5");
+    assert_eq!(matched_ids(&state), vec![id_dot5]);
+    state.tag_filters.clear();
+
+    // Book Details click (filter_by_field) on ".5" also matches ONLY the ".5" book.
+    state.filter_by_field("tags", ".5");
+    assert_eq!(matched_ids(&state), vec![id_dot5]);
+    state.query = TextEdit::new("");
+    state.filter();
+
+    // Custom int and float columns compile as numeric equality queries in Tag Browser.
+    state.toggle_tag_filter("#rank", "5");
+    assert_eq!(matched_ids(&state), vec![id_dot5]);
+    state.tag_filters.clear();
+    state.toggle_tag_filter("#score", "1.5");
+    assert_eq!(matched_ids(&state), vec![id_five]);
+}
+
+#[test]
+fn desktop_bugfix_declined_calibre_url_cleared_on_keep_editing_and_escape() {
+    let (_dir, lib_path) = make_library(2);
+    let mut rt = test_runtime((1200., 860.));
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let b1 = rt.state.library.as_ref().unwrap().books[0].id;
+    let b2 = rt.state.library.as_ref().unwrap().books[1].id;
+    rt.state.select(Some(b1));
+    rt.state.edit();
+
+    // 1. Keep editing clears pending_calibre_urls so Revert does not fire the declined URL.
+    rt.state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("title", "Edited Draft".into());
+    rt.state
+        .handle_calibre_url(&format!("calibre://show-book/_/{b2}"));
+    assert!(rt.state.editor.as_ref().unwrap().confirm_discard);
+    assert_eq!(rt.state.pending_calibre_urls.len(), 1);
+    rt.invalidate();
+    rt.frame(0.5);
+    click(&mut rt, "metadata-discard-no");
+    assert!(!rt.state.editor.as_ref().unwrap().confirm_discard);
+    assert!(rt.state.pending_calibre_urls.is_empty());
+
+    click(&mut rt, "revert-metadata");
+    assert!(!rt.state.editor.as_ref().unwrap().is_dirty());
+    assert!(!rt.state.poll_background_loads());
+    assert_eq!(rt.state.editor.as_ref().map(|e| e.book_id), Some(b1));
+    assert_eq!(rt.state.selected, Some(b1));
+
+    // 2. Escape dismissal clears pending_calibre_urls so Save does not fire the declined URL.
+    rt.state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("title", "Saved Title".into());
+    rt.state
+        .handle_calibre_url(&format!("calibre://show-book/_/{b2}"));
+    assert!(rt.state.editor.as_ref().unwrap().confirm_discard);
+    assert_eq!(rt.state.pending_calibre_urls.len(), 1);
+    rt.invalidate();
+    rt.frame(0.5);
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.5);
+    assert!(!rt.state.editor.as_ref().unwrap().confirm_discard);
+    assert!(rt.state.pending_calibre_urls.is_empty());
+
+    rt.state.save_metadata();
+    drain_job(&mut rt.state);
+    assert!(!rt.state.poll_background_loads());
+    assert_eq!(rt.state.selected, Some(b1));
+    assert_eq!(
+        rt.state
+            .library
+            .as_ref()
+            .unwrap()
+            .books
+            .iter()
+            .find(|b| b.id == b1)
+            .unwrap()
+            .title,
+        "Saved Title"
+    );
+
+    // 3. Approving Discard changes still dispatches the pending calibre:// URL on the next poll.
+    rt.state.edit();
+    rt.state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("title", "Discard Me".into());
+    rt.state
+        .handle_calibre_url(&format!("calibre://show-book/_/{b2}"));
+    rt.invalidate();
+    rt.frame(0.5);
+    click(&mut rt, "metadata-discard-yes");
+    assert!(rt.state.editor.is_none());
+    assert!(rt.state.poll_background_loads());
+    assert_eq!(rt.state.selected, Some(b2));
+}
+
+#[test]
+fn desktop_bugfix_template_sr_destination_resets_to_title_on_column_delete() {
+    let (_dir, lib_path) = make_library(1);
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "notes",
+        "Notes",
+        "text",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+
+    let mut state = State::default();
+    state.set_library(Library::open(&lib_path).unwrap());
+    state.open_bulk_editor();
+    state.tools.bulk.tab = crate::bulk_edit::BulkTab::SearchReplace;
+    state.tools.bulk.sr_field = "{template}".into();
+    state.tools.bulk.sr_dest = Some("#notes".into());
+    state.tools.bulk.sr_template = TextEdit::new("{title}!");
+    state.tools.bulk.sr_search = TextEdit::new("(.*)");
+    state.tools.bulk.sr_replace = TextEdit::new("\\1");
+    state.tools.bulk.sr_regex = true;
+
+    // Delete #notes and reload library -> sr_dest resets to Some("title"), not None.
+    bindery_catalogue::custom::delete(&lib_path, "#notes").unwrap();
+    state.set_library(Library::open(&lib_path).unwrap());
+    assert_eq!(state.tools.bulk.sr_dest.as_deref(), Some("title"));
+    assert_eq!(
+        state.tools.bulk.current_sr_step().destination.as_deref(),
+        Some("title")
+    );
+
+    // Preview, Review, and Add to sequence all work without destination desync error.
+    state.preview_bulk_sr();
+    assert!(state.busy, "preview must start cleanly: {}", state.message);
+    drain_job(&mut state);
+    assert_ne!(state.message_level, crate::theme::StatusLevel::Error);
+
+    state.preview_bulk_edit();
+    assert!(state.tools.bulk.confirm.is_some());
+    state.tools.bulk.confirm = None;
+
+    state.add_sr_step();
+    assert_eq!(state.tools.bulk.sr_steps.len(), 1);
+    assert_eq!(
+        state.tools.bulk.sr_steps[0].destination.as_deref(),
+        Some("title")
+    );
+
+    // Even if sr_dest is programmatically None under {template}, current_sr_step stays consistent.
+    state.tools.bulk.sr_dest = None;
+    assert_eq!(
+        state.tools.bulk.current_sr_step().destination.as_deref(),
+        Some("title")
+    );
+
+    // Non-template field still resets deleted custom column destination to None ("Same as search").
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "notes2",
+        "Notes 2",
+        "text",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    state.set_library(Library::open(&lib_path).unwrap());
+    state.tools.bulk.sr_field = "title".into();
+    state.tools.bulk.sr_dest = Some("#notes2".into());
+    bindery_catalogue::custom::delete(&lib_path, "#notes2").unwrap();
+    state.set_library(Library::open(&lib_path).unwrap());
+    assert_eq!(state.tools.bulk.sr_dest, None);
+}
+
+#[test]
+fn desktop_bugfix_hierarchical_virtual_parent_user_categories_counts_and_queries() {
+    let (dir, lib_path) = make_library(0);
+    let add = |file: &str, title: &str, tags: &str| {
+        let p = dir.path().join(file);
+        fs::write(&p, title).unwrap();
+        bindery_catalogue::add(
+            &lib_path,
+            &p,
+            &bindery_catalogue::Import {
+                title: title.into(),
+                authors: vec!["Author".into()],
+                fields: [("tags".into(), tags.into())].into_iter().collect(),
+                cover: None,
+            },
+        )
+        .unwrap()
+    };
+    let id1 = add("a.txt", "Dune", "SciFi");
+    let id2 = add("b.txt", "Book of the New Sun", "SciFi, Fantasy");
+    let id3 = add("c.txt", "SPQR", "History");
+
+    // 1. Default "." separator with virtual parent "Books" (no direct "Books" key).
+    {
+        let db = rusqlite::Connection::open(lib_path.join("metadata.db")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES ('categories_using_hierarchy', ?)",
+            [serde_json::json!(["user_categories"]).to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES ('user_categories', ?)",
+            [serde_json::json!({
+                "Books.SciFi": [["SciFi", "tags", 0]],
+                "Books.Fantasy": [["Fantasy", "tags", 0]],
+            })
+            .to_string()],
+        )
+        .unwrap();
+    }
+
+    let mut rt = test_runtime((1280., 900.));
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.tag_browser_open = true;
+    rt.state
+        .tag_browser_expanded
+        .insert("user_categories".into());
+
+    assert_eq!(
+        rt.state
+            .all_extra_categories
+            .hierarchical_counts
+            .get(&("user_categories".into(), "books".into())),
+        Some(&2),
+        "virtual parent Books must count 2 distinct books, not 0 or 3"
+    );
+    assert_eq!(
+        crate::catalogue::tag_query(
+            rt.state.library.as_ref().unwrap(),
+            "user_categories",
+            "Books"
+        ),
+        r#""@Books":.true"#
+    );
+
+    rt.invalidate();
+    rt.frame(0.5);
+    let elems = rt.elements();
+    let books_row = elems
+        .iter()
+        .find(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("tb-item-user_categories-"))
+                && e.label.as_deref() == Some("Books")
+        })
+        .expect("Books sidebar row");
+    let scifi_row = elems
+        .iter()
+        .find(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("tb-item-user_categories-"))
+                && e.label.as_deref() == Some("SciFi")
+        })
+        .expect("SciFi user_categories child row");
+    let books_rect = elems
+        .iter()
+        .find(|e| {
+            e.text.as_deref() == Some("Books")
+                && e.rect[1] >= books_row.rect[1] - 2.
+                && e.rect[1] + e.rect[3] <= books_row.rect[1] + books_row.rect[3] + 2.
+        })
+        .expect("virtual parent Books text")
+        .rect;
+    let scifi_rect = elems
+        .iter()
+        .find(|e| {
+            e.text.as_deref() == Some("SciFi")
+                && e.rect[1] >= scifi_row.rect[1] - 2.
+                && e.rect[1] + e.rect[3] <= scifi_row.rect[1] + scifi_row.rect[3] + 2.
+        })
+        .expect("child SciFi text")
+        .rect;
+    assert!(
+        scifi_rect[0] > books_rect[0],
+        "child SciFi (x={}) must be indented right of virtual parent Books (x={})",
+        scifi_rect[0],
+        books_rect[0]
+    );
+    assert!(
+        elems.iter().any(|e| {
+            e.text.as_deref() == Some("2")
+                && e.rect[1] >= books_row.rect[1] - 2.
+                && e.rect[1] + e.rect[3] <= books_row.rect[1] + books_row.rect[3] + 2.
+        }),
+        "virtual parent Books row must display distinct count 2"
+    );
+
+    let matched_ids = |s: &State| -> Vec<i64> {
+        let lib = s.library.as_ref().unwrap();
+        let mut ids: Vec<i64> = s.matches.iter().map(|&i| lib.books[i].id).collect();
+        ids.sort();
+        ids
+    };
+    rt.state.toggle_tag_filter("user_categories", "Books");
+    assert_eq!(matched_ids(&rt.state), vec![id1, id2]);
+    // Virtual parent filter survives same-library reload.
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    assert!(
+        rt.state
+            .tag_filters
+            .contains_key(&("user_categories".into(), "Books".into()))
+    );
+    assert_eq!(matched_ids(&rt.state), vec![id1, id2]);
+    // Second toggle excludes virtual parent Books -> only History book remains.
+    rt.state.toggle_tag_filter("user_categories", "Books");
+    assert_eq!(matched_ids(&rt.state), vec![id3]);
+    rt.state.tag_filters.clear();
+
+    // 2. Custom separator " > " for user_categories with virtual parent "Books".
+    {
+        let db = rusqlite::Connection::open(lib_path.join("metadata.db")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES ('categories_hierarchy_separators', ?)",
+            [serde_json::json!({"user_categories": " > "}).to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES ('user_categories', ?)",
+            [serde_json::json!({
+                "Books > SciFi": [["SciFi", "tags", 0]],
+                "Books > Fantasy": [["Fantasy", "tags", 0]],
+                "Other.History": [["History", "tags", 0]],
+            })
+            .to_string()],
+        )
+        .unwrap();
+    }
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    assert_eq!(
+        rt.state
+            .all_extra_categories
+            .hierarchical_counts
+            .get(&("user_categories".into(), "books".into())),
+        Some(&2)
+    );
+    assert!(
+        !rt.state
+            .all_extra_categories
+            .hierarchical_counts
+            .contains_key(&("user_categories".into(), "other".into())),
+        "dot-separated name must not split when user_categories separator is ' > '"
+    );
+    rt.invalidate();
+    rt.frame(0.5);
+    let custom_elems = rt.elements();
+    let custom_books_row = custom_elems
+        .iter()
+        .find(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("tb-item-user_categories-"))
+                && e.label.as_deref() == Some("Books")
+        })
+        .expect("custom-separator virtual parent Books row");
+    assert!(
+        custom_elems.iter().any(|e| {
+            e.text.as_deref() == Some("2")
+                && e.rect[1] >= custom_books_row.rect[1] - 2.
+                && e.rect[1] + e.rect[3] <= custom_books_row.rect[1] + custom_books_row.rect[3] + 2.
+        }),
+        "custom-separator virtual parent Books row must display distinct count 2"
+    );
+    assert!(
+        custom_elems.iter().any(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("tb-item-user_categories-"))
+                && e.label.as_deref() == Some("Other.History")
+        }),
+        "Other.History must remain a top-level user category under ' > ' separator"
+    );
+    rt.state.toggle_tag_filter("user_categories", "Books");
+    assert_eq!(matched_ids(&rt.state), vec![id1, id2]);
+    rt.state.tag_filters.clear();
+    rt.state
+        .toggle_tag_filter("user_categories", "Other.History");
+    assert_eq!(matched_ids(&rt.state), vec![id3]);
+}
+
+#[test]
+fn calibre_url_while_busy_prompts_never_ambushes_and_clear_message_reannounces() {
+    let (_dir, lib_path) = make_library(3);
+    let mut rt = test_runtime((1180., 800.));
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    let book1 = rt.state.library.as_ref().unwrap().books[0].id;
+    let book2 = rt.state.library.as_ref().unwrap().books[1].id;
+    let book3 = rt.state.library.as_ref().unwrap().books[2].id;
+
+    // 1. Bug #11: clearing message clears last_announced_message so identical error re-announces.
+    let mut tx = rune::Tx::default();
+    rt.state.set_error("Enter a book title.");
+    rt.state.sync_window(&mut tx);
+    assert_eq!(rt.state.last_announced_message, "Enter a book title.");
+    rt.state.clear_message();
+    assert!(
+        rt.state.last_announced_message.is_empty(),
+        "clear_message must reset last_announced_message"
+    );
+    rt.state.set_error("Enter a book title.");
+    rt.state.sync_window(&mut tx);
+    assert_eq!(rt.state.last_announced_message, "Enter a book title.");
+
+    // 2. Bug #4: calibre:// arriving while busy with dirty Metadata Editor prompts once busy clears,
+    //    and clicking Revert clears the queued URL instead of ambushing the editor.
+    rt.state.select(Some(book1));
+    rt.state.edit();
+    rt.state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("title", "Unsaved Title".into());
+    rt.state.busy = true;
+    rt.state
+        .handle_calibre_url(&format!("calibre://show-book/_/{book3}"));
+    assert!(rt.state.pending_calibre_needs_prompt);
+    assert!(!rt.state.editor.as_ref().unwrap().confirm_discard);
+
+    rt.state.busy = false;
+    assert!(rt.state.poll_background_loads());
+    assert!(
+        rt.state.editor.as_ref().unwrap().confirm_discard,
+        "flush must show discard confirmation once busy clears on dirty editor"
+    );
+    assert!(!rt.state.pending_calibre_needs_prompt);
+
+    // Clicking Revert clears the queued calibre:// URL and keeps the editor on book1.
+    click(&mut rt, "revert-metadata");
+    assert!(rt.state.pending_calibre_urls.is_empty());
+    assert!(!rt.state.poll_background_loads());
+    assert_eq!(rt.state.editor.as_ref().unwrap().book_id, book1);
+
+    // 3. Bug #4: step_edit (Next) while a calibre:// prompt is pending must NOT ambush book2.
+    rt.state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("title", "Saved Before Next".into());
+    rt.state
+        .handle_calibre_url(&format!("calibre://show-book/_/{book3}"));
+    assert!(rt.state.editor.as_ref().unwrap().confirm_discard);
+    assert!(!rt.state.pending_calibre_needs_prompt);
+    rt.state.step_edit(1);
+    drain_job(&mut rt.state);
+    assert!(
+        !rt.state.poll_background_loads(),
+        "step_edit into clean next book must not be ambushed by queued calibre:// URL"
+    );
+    assert_eq!(rt.state.editor.as_ref().unwrap().book_id, book2);
+
+    // 4. Discarding/closing the editor dispatches the pending calibre:// URL cleanly.
+    click(&mut rt, "cancel");
+    assert!(rt.state.editor.is_none());
+    assert!(rt.state.poll_background_loads());
+    assert_eq!(rt.state.selected, Some(book3));
+}
+
+#[test]
+fn tag_browser_filters_non_category_columns_and_partitions_per_gui_prefs() {
+    let Some(cfg) = run_isolated_config(
+        "tests::tag_browser_filters_non_category_columns_and_partitions_per_gui_prefs",
+        false,
+    ) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Lib");
+    bindery_catalogue::create(&lib).unwrap();
+
+    // Non-category columns (must be excluded from Tag Browser) + category columns (included).
+    bindery_catalogue::custom::create(
+        &lib,
+        "notes",
+        "Notes",
+        "comments",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(&lib, "flag", "Flag", "bool", false, serde_json::json!({}))
+        .unwrap();
+    bindery_catalogue::custom::create(
+        &lib,
+        "pages_c",
+        "Custom Int",
+        "int",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib,
+        "weight",
+        "Weight",
+        "float",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib,
+        "readdate",
+        "Read Date",
+        "datetime",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib,
+        "comp_plain",
+        "Plain Comp",
+        "composite",
+        false,
+        serde_json::json!({"composite_template": "{title}", "make_category": false}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib,
+        "comp_cat",
+        "Cat Comp",
+        "composite",
+        false,
+        serde_json::json!({"composite_template": "{authors}", "make_category": true}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(&lib, "genre", "Genre", "text", false, serde_json::json!({}))
+        .unwrap();
+
+    let tags = [
+        "Alpha", "Amber", "Beta", "Cedar", "Delta", "Echo", "Frost", "Gale", "Harbor", "Ivory",
+    ];
+    for (idx, tag) in tags.iter().enumerate() {
+        let src = dir.path().join(format!("b{idx}.txt"));
+        fs::write(&src, format!("content {idx}")).unwrap();
+        bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: format!("Book {idx}"),
+                authors: vec![format!("Author {idx}")],
+                fields: BTreeMap::from([
+                    ("tags".into(), (*tag).into()),
+                    ("publisher".into(), format!("Pub {idx}")),
+                    ("#notes".into(), "<p>Secret note</p>".into()),
+                    ("#flag".into(), "true".into()),
+                    ("#pages_c".into(), "42".into()),
+                    ("#weight".into(), "1.5".into()),
+                    ("#readdate".into(), "2025-01-01".into()),
+                    ("#genre".into(), format!("Genre {idx}")),
+                ]),
+                cover: None,
+            },
+        )
+        .unwrap();
+    }
+
+    // Configure gui.json: first-letter partitioning above 5 items, merge buckets < 3, skip publisher.
+    fs::write(
+        cfg.join("gui.json"),
+        r#"{
+            "tags_browser_partition_method": "first letter",
+            "tags_browser_collapse_at": 5,
+            "tags_browser_collapse_fl_at": 3,
+            "tag_browser_dont_collapse": ["publisher"]
+        }"#,
+    )
+    .unwrap();
+
+    let mut rt = test_runtime((1280., 860.));
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.tag_browser_open = true;
+    rt.state.tag_browser_expanded.insert("#genre".into());
+    rt.state.tag_browser_expanded.insert("#comp_cat".into());
+    rt.invalidate();
+    rt.frame(0.5);
+
+    // Non-category custom columns are excluded; category custom columns are included.
+    for excluded in [
+        "tb-sec-#notes",
+        "tb-sec-#flag",
+        "tb-sec-#pages_c",
+        "tb-sec-#weight",
+        "tb-sec-#readdate",
+        "tb-sec-#comp_plain",
+    ] {
+        assert!(rt.find(excluded).is_none(), "{excluded} must be hidden");
+    }
+    assert!(rt.find("tb-sec-#genre").is_some());
+    assert!(rt.find("tb-sec-#comp_cat").is_some());
+
+    // Tags (10 > collapse_at=5) are partitioned into collapsible letter buckets; publisher is not.
+    assert!(
+        rt.find("tb-part-tags-0").is_some(),
+        "tags above collapse_at must render partition bucket"
+    );
+    assert!(
+        rt.find("tb-item-tags-0").is_none(),
+        "partition bucket items start collapsed"
+    );
+    assert!(
+        rt.find("tb-part-publisher-0").is_none() && rt.find("tb-item-publisher-0").is_some(),
+        "tag_browser_dont_collapse must keep publisher flat"
+    );
+
+    // Clicking a partition bucket expands its items inline.
+    click(&mut rt, "tb-part-tags-0");
+    assert!(
+        rt.find("tb-item-tags-0").is_some(),
+        "expanding partition bucket must reveal its tag rows"
+    );
+
+    // Filtering bypasses partitions and reveals matching tag directly.
+    rt.state.tag_browser_expanded_partitions.clear();
+    rt.state.tag_browser_filter = TextEdit::new("Ivory");
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("tb-part-tags-0").is_none());
+    assert!(rt.find("tb-item-tags-0").is_some());
+    rt.state.tag_browser_filter = TextEdit::new("");
+
+    // Switch gui.json to "disable" and reload -> tags render flat without partitions.
+    fs::write(
+        cfg.join("gui.json"),
+        r#"{"tags_browser_partition_method": "disable", "tags_browser_collapse_at": 5}"#,
+    )
+    .unwrap();
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("tb-part-tags-0").is_none());
+    assert!(rt.find("tb-item-tags-0").is_some());
+}
+
+#[test]
+fn bulk_edit_date_comments_swap_case_transform_rules_and_three_mode_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Lib");
+    bindery_catalogue::create(&lib).unwrap();
+
+    let f1 = dir.path().join("b1.txt");
+    let f2 = dir.path().join("b2.html");
+    fs::write(&f1, b"first book text").unwrap();
+    fs::write(&f2, b"<p>second book html</p>").unwrap();
+
+    let id1 = bindery_catalogue::add(
+        &lib,
+        &f1,
+        &bindery_catalogue::Import {
+            title: "Hello World".into(),
+            authors: vec!["ada lovelace".into()],
+            fields: BTreeMap::from([
+                ("tags".into(), "sci-fi, old-tag".into()),
+                ("publisher".into(), "old press".into()),
+                ("series".into(), "beta arc".into()),
+            ]),
+            cover: None,
+        },
+    )
+    .unwrap();
+    let id2 = bindery_catalogue::add(
+        &lib,
+        &f2,
+        &bindery_catalogue::Import {
+            title: "Second Book".into(),
+            authors: vec!["Other Author".into()],
+            fields: BTreeMap::from([
+                ("tags".into(), "ExtraTag".into()),
+                ("publisher".into(), "Source Press".into()),
+            ]),
+            cover: None,
+        },
+    )
+    .unwrap();
+
+    let mut rt = test_runtime((1280., 900.));
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.selected_books.insert(id1);
+    rt.state.open_bulk_editor();
+
+    // (a) Date added (timestamp) set + (b) Comments set + (c) SwapCase.
+    rt.state
+        .tools
+        .bulk
+        .timestamp_field
+        .set_value(rune_kit::DateValue::parse("2024-03-15"));
+    rt.state.tools.bulk.comments = TextEdit::new("<p>Bulk editorial note</p>");
+    rt.state.tools.bulk.title_case = Some(bindery_catalogue::bulk::TitleCase::SwapCase);
+
+    // (d) Transform rules tab for tags, authors, publisher, series.
+    click(&mut rt, "bulk-tabs/segments/#0/segment3");
+    assert!(rt.find("bulk-tab-transform").is_some());
+    // Tag rule: Replace "sci-fi" -> "Science Fiction"
+    rt.state.tools.bulk.tr_query = TextEdit::new("sci-fi");
+    rt.state.tools.bulk.tr_replace = TextEdit::new("Science Fiction");
+    click(&mut rt, "bulk-tr-add");
+    // Tag rule 2: Remove "old-tag"
+    rt.state.tools.bulk.tr_action = bindery_catalogue::bulk::TransformAction::Remove;
+    rt.state.tools.bulk.tr_query = TextEdit::new("old-tag");
+    click(&mut rt, "bulk-tr-add");
+    assert_eq!(rt.state.tools.bulk.tr_tags.len(), 2);
+    // Authors rule: Capitalize "ada lovelace"
+    click(&mut rt, "bulk-tr-target/segment1");
+    rt.state.tools.bulk.tr_action = bindery_catalogue::bulk::TransformAction::Capitalize;
+    rt.state.tools.bulk.tr_match = bindery_catalogue::bulk::TransformMatch::Has;
+    rt.state.tools.bulk.tr_query = TextEdit::new("ada");
+    click(&mut rt, "bulk-tr-add");
+    // Publisher rule: Upper "old press"
+    click(&mut rt, "bulk-tr-target/segment2");
+    rt.state.tools.bulk.tr_action = bindery_catalogue::bulk::TransformAction::Upper;
+    rt.state.tools.bulk.tr_match = bindery_catalogue::bulk::TransformMatch::OneOf;
+    rt.state.tools.bulk.tr_query = TextEdit::new("old press");
+    click(&mut rt, "bulk-tr-add");
+    // Series rule: TitleCase "beta arc"
+    click(&mut rt, "bulk-tr-target/segment3");
+    rt.state.tools.bulk.tr_action = bindery_catalogue::bulk::TransformAction::TitleCase;
+    rt.state.tools.bulk.tr_match = bindery_catalogue::bulk::TransformMatch::OneOf;
+    rt.state.tools.bulk.tr_query = TextEdit::new("beta arc");
+    click(&mut rt, "bulk-tr-add");
+
+    click(&mut rt, "preview-bulk");
+    assert!(rt.state.tools.bulk.confirm.is_some());
+    click(&mut rt, "apply-bulk");
+    drain_ui_job(&mut rt);
+
+    let meta1 = bindery_catalogue::metadata(&lib, id1).unwrap();
+    assert_eq!(meta1["title"], "hELLO wORLD");
+    assert_eq!(meta1["comments"], "<p>Bulk editorial note</p>");
+    assert!(
+        meta1["timestamp"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("2024-03-15")),
+        "timestamp should update to 2024-03-15: {:?}",
+        meta1["timestamp"]
+    );
+    assert_eq!(meta1["tags"], serde_json::json!(["Science Fiction"]));
+    assert_eq!(meta1["authors"], serde_json::json!(["Ada Lovelace"]));
+    assert_eq!(meta1["publisher"], "OLD PRESS");
+    assert_eq!(meta1["series"], "Beta Arc");
+
+    // Verify clear_timestamp + clear_comments.
+    rt.state.tools.bulk.tab = crate::bulk_edit::BulkTab::Basic;
+    rt.state.tools.bulk.clear_timestamp = true;
+    rt.state.tools.bulk.clear_comments = true;
+    rt.state.tools.bulk.comments = TextEdit::new("");
+    rt.state.tools.bulk.title_case = None;
+    rt.state.tools.bulk.tr_tags.clear();
+    rt.state.tools.bulk.tr_authors.clear();
+    rt.state.tools.bulk.tr_publisher.clear();
+    rt.state.tools.bulk.tr_series.clear();
+    rt.state.preview_bulk_edit();
+    rt.state.apply_bulk_edit();
+    drain_ui_job(&mut rt);
+    let meta1_cleared = bindery_catalogue::metadata(&lib, id1).unwrap();
+    assert_eq!(meta1_cleared["comments"], "");
+    assert!(
+        meta1_cleared["timestamp"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("0101-")),
+        "cleared timestamp should reset to Calibre undefined date: {:?}",
+        meta1_cleared["timestamp"]
+    );
+
+    // (e) 3-mode Merge: "Merge only formats — delete others" attaches HTML format and deletes id2
+    //     WITHOUT modifying id1's tags/publisher metadata.
+    rt.state.close_tools();
+    rt.state.select(Some(id1));
+    rt.state.selected_books.insert(id1);
+    rt.state.selected_books.insert(id2);
+    rt.state.toggle_bulk_panel(BulkPanel::Merge);
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("bulk-merge-keep").is_some());
+    assert!(rt.find("bulk-merge-only-formats").is_some());
+    assert!(rt.find("bulk-merge-delete").is_some());
+    click(&mut rt, "bulk-merge-only-formats");
+    drain_ui_job(&mut rt);
+
+    let reloaded = Library::open(&lib).unwrap();
+    assert_eq!(reloaded.books.len(), 1);
+    let merged = &reloaded.books[0];
+    assert_eq!(merged.id, id1);
+    assert!(merged.formats.iter().any(|f| f.name == "TXT"));
+    assert!(merged.formats.iter().any(|f| f.name == "HTML"));
+    assert_eq!(
+        merged.tags,
+        vec!["Science Fiction".to_owned()],
+        "OnlyFormatsDeleteOthers must not alter target metadata"
+    );
+}
+
+#[test]
+fn background_page_scan_and_recount_pages_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Lib");
+    bindery_catalogue::create(&lib).unwrap();
+    let src = dir.path().join("story.txt");
+    fs::write(&src, "word ".repeat(600)).unwrap();
+    let (id1, _) = bindery_catalogue::import_file(&lib, &src).unwrap();
+
+    let mut rt = test_runtime((1180., 800.));
+    rt.state.page_scan_enabled = true;
+    rt.state.set_library(Library::open(&lib).unwrap());
+    assert!(
+        !rt.state.busy,
+        "background page scan must never block interactive UI with busy=true"
+    );
+
+    // Poll background page_scan_loader until it updates pages in-place.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while crate::catalogue::book_pages(rt.state.book().unwrap()).is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background scan_pages timed out"
+        );
+        rt.state.poll_background_loads();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let initial_pages = crate::catalogue::book_pages(rt.state.book().unwrap()).unwrap();
+    assert!(initial_pages >= 1);
+
+    // Modify stored book text so recount changes page count, then trigger Recount Pages via menu.
+    let book = rt.state.book().unwrap().clone();
+    let file_path = book.file(&lib, &book.formats[0]).unwrap();
+    fs::write(&file_path, "paragraph ".repeat(2500)).unwrap();
+    rt.state.selected_books.insert(id1);
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-recount-pages", tx)));
+    drain_ui_job(&mut rt);
+    let recounted_pages = crate::catalogue::book_pages(rt.state.book().unwrap()).unwrap();
+    assert!(
+        recounted_pages > initial_pages,
+        "Recount pages must recompute page count ({recounted_pages} > {initial_pages})"
+    );
+    assert!(rt.state.message.contains("Recounted pages for 1 book"));
+}
+
+#[test]
+fn tag_browser_category_link_and_note_dialogs_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Lib");
+    bindery_catalogue::create(&lib).unwrap();
+    let src = dir.path().join("solaris.txt");
+    fs::write(&src, b"ocean planet").unwrap();
+    bindery_catalogue::add(
+        &lib,
+        &src,
+        &bindery_catalogue::Import {
+            title: "Solaris".into(),
+            authors: vec!["Stanislaw Lem".into()],
+            fields: BTreeMap::from([("tags".into(), "SciFi".into())]),
+            cover: None,
+        },
+    )
+    .unwrap();
+
+    let mut rt = test_runtime((1180., 800.));
+    rt.state.set_library(Library::open(&lib).unwrap());
+
+    // 1. Manage link dialog: open, load, save URL, reopen to verify, then clear.
+    rt.state.open_category_link_dialog("tags", "Tags", "SciFi");
+    drain_ui_job(&mut rt);
+    assert!(rt.find("category-meta-dialog").is_some());
+    assert!(rt.find("cat-meta-clear").is_none());
+    rt.state.category_meta_dialog.as_mut().unwrap().input =
+        TextEdit::new("https://example.org/scifi");
+    click(&mut rt, "cat-meta-save");
+    drain_ui_job(&mut rt);
+    assert!(rt.state.category_meta_dialog.is_none());
+    assert_eq!(
+        bindery_catalogue::links::get(&lib, "tags", "SciFi")
+            .unwrap()
+            .as_deref(),
+        Some("https://example.org/scifi")
+    );
+
+    rt.state.open_category_link_dialog("tags", "Tags", "SciFi");
+    drain_ui_job(&mut rt);
+    assert_eq!(
+        rt.state.category_meta_dialog.as_ref().unwrap().input.text,
+        "https://example.org/scifi"
+    );
+    assert!(rt.find("cat-link-open").is_some());
+    assert!(rt.find("cat-meta-clear").is_some());
+    click(&mut rt, "cat-meta-clear");
+    drain_ui_job(&mut rt);
+    assert_eq!(
+        bindery_catalogue::links::get(&lib, "tags", "SciFi").unwrap(),
+        None
+    );
+
+    // 2. View/edit note dialog: open, save note, verify notes DB + has_note: search, then delete.
+    rt.state.open_category_note_dialog("tags", "Tags", "SciFi");
+    drain_ui_job(&mut rt);
+    assert!(rt.find("category-meta-dialog").is_some());
+    rt.state.category_meta_dialog.as_mut().unwrap().input =
+        TextEdit::new("Classic philosophical science fiction");
+    click(&mut rt, "cat-meta-save");
+    drain_ui_job(&mut rt);
+    assert!(rt.state.category_meta_dialog.is_none());
+    let saved_note = bindery_catalogue::notes::get(&lib, "tags", "SciFi")
+        .unwrap()
+        .expect("saved category note");
+    assert_eq!(saved_note.html, "Classic philosophical science fiction");
+    rt.state.query = TextEdit::new("has_note:tags");
+    rt.state.filter();
+    assert_eq!(rt.state.matches.len(), 1);
+
+    rt.state.open_category_note_dialog("tags", "Tags", "SciFi");
+    drain_ui_job(&mut rt);
+    assert_eq!(
+        rt.state.category_meta_dialog.as_ref().unwrap().input.text,
+        "Classic philosophical science fiction"
+    );
+    assert!(rt.find("cat-meta-clear").is_some());
+    click(&mut rt, "cat-meta-clear");
+    drain_ui_job(&mut rt);
+    assert_eq!(
+        bindery_catalogue::notes::get(&lib, "tags", "SciFi").unwrap(),
+        None
+    );
+    rt.state.query = TextEdit::new("has_note:tags");
+    rt.state.filter();
+    assert!(rt.state.matches.is_empty());
+}
+
+#[test]
+fn p2_rating_categories_disable_notes_in_tag_browser() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Lib");
+    bindery_catalogue::create(&lib).unwrap();
+    bindery_catalogue::custom::create(
+        &lib,
+        "crating",
+        "My Rating",
+        "rating",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(&lib, "genre", "Genre", "text", false, serde_json::json!({}))
+        .unwrap();
+    let src = dir.path().join("book.txt");
+    fs::write(&src, b"chapter one").unwrap();
+    bindery_catalogue::add(
+        &lib,
+        &src,
+        &bindery_catalogue::Import {
+            title: "Rated Book".into(),
+            authors: vec!["Author One".into()],
+            fields: BTreeMap::from([
+                ("rating".into(), "4".into()),
+                ("tags".into(), "SciFi".into()),
+                ("#crating".into(), "4".into()),
+                ("#genre".into(), "Fiction".into()),
+            ]),
+            cover: None,
+        },
+    )
+    .unwrap();
+
+    let opened = Library::open(&lib).unwrap();
+    let crating_col = opened
+        .custom_columns
+        .iter()
+        .find(|c| c.key == "#crating")
+        .unwrap();
+    let genre_col = opened
+        .custom_columns
+        .iter()
+        .find(|c| c.key == "#genre")
+        .unwrap();
+    assert!(!ui::category_supports_notes("rating", None));
+    assert!(!ui::category_supports_notes("#crating", Some(crating_col)));
+    assert!(ui::category_supports_notes("tags", None));
+    assert!(ui::category_supports_notes("languages", None));
+    assert!(ui::category_supports_notes("#genre", Some(genre_col)));
+
+    let mut rt = test_runtime((1280., 900.));
+    rt.state.set_library(opened);
+    rt.state.tag_browser_open = true;
+    rt.state.tag_browser_expanded.insert("rating".into());
+    rt.state.tag_browser_expanded.insert("#crating".into());
+    rt.state.tag_browser_expanded.insert("#genre".into());
+    rt.state.tag_browser_expanded.insert("tags".into());
+    rt.invalidate();
+    rt.frame(0.5);
+
+    for (key, expect_note) in [
+        ("tb-item-rating-0", false),
+        ("tb-item-#crating-0", false),
+        ("tb-item-tags-0", true),
+        ("tb-item-#genre-0", true),
+    ] {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing `{key}`"));
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.5);
+        let menu = rt
+            .popup_menu()
+            .unwrap_or_else(|| panic!("missing context menu for `{key}`"));
+        assert_eq!(
+            menu.find("edit-note").is_some(),
+            expect_note,
+            "`{key}` edit-note presence mismatch"
+        );
+        rt.resolve_popup(None).unwrap();
+        rt.frame(0.5);
+    }
+}
+
+#[test]
+fn p2_authors_and_is_names_first_letter_partition_uses_sort_key() {
+    let Some(cfg) = run_isolated_config(
+        "tests::p2_authors_and_is_names_first_letter_partition_uses_sort_key",
+        false,
+    ) else {
+        return;
+    };
+
+    fs::write(
+        cfg.join("gui.json"),
+        r#"{
+            "tags_browser_partition_method": "first letter",
+            "tags_browser_collapse_at": 4,
+            "tags_browser_collapse_fl_at": 2
+        }"#,
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Lib");
+    bindery_catalogue::create(&lib).unwrap();
+    bindery_catalogue::custom::create(
+        &lib,
+        "editor",
+        "Editor",
+        "text",
+        true,
+        serde_json::json!({"is_names": true}),
+    )
+    .unwrap();
+
+    // First-name initials descend (Z..Q) while last-name sort keys ascend (A..J).
+    let people = [
+        "Zoe Adams",
+        "Yara Baker",
+        "Xander Clark",
+        "Wendy Davis",
+        "Victor Evans",
+        "Uma Frost",
+        "Toby Grant",
+        "Sara Hill",
+        "Ryan Ivory",
+        "Quinn Jones",
+    ];
+    for (idx, person) in people.iter().enumerate() {
+        let src = dir.path().join(format!("p{idx}.txt"));
+        fs::write(&src, format!("Book by {person}")).unwrap();
+        bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: format!("Book {idx}"),
+                authors: vec![(*person).to_owned()],
+                fields: BTreeMap::from([("#editor".into(), (*person).to_owned())]),
+                cover: None,
+            },
+        )
+        .unwrap();
+    }
+
+    let mut rt = test_runtime((1280., 900.));
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.tag_browser_open = true;
+    rt.state.tag_browser_expanded.insert("authors".into());
+    rt.state.tag_browser_expanded.insert("#editor".into());
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let bucket_labels = |rt: &rune::Runtime<State>, field: &str| -> Vec<String> {
+        let prefix = format!("tb-part-{field}-");
+        let mut rows: Vec<(f32, String)> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with(&prefix)))
+            .map(|e| (e.rect[1], e.label.unwrap_or_default()))
+            .collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        rows.into_iter().map(|(_, l)| l).collect()
+    };
+
+    let assert_monotonic = |labels: &[String], context: &str| {
+        assert!(
+            labels.len() >= 2,
+            "{context}: expected multiple partition buckets, got {labels:?}"
+        );
+        let mut prev_end: Option<char> = None;
+        for lbl in labels {
+            let parts: Vec<&str> = lbl.split(" – ").collect();
+            let first = parts[0].chars().next().unwrap();
+            let last = parts.last().unwrap().chars().next().unwrap();
+            assert!(
+                first <= last,
+                "{context}: reversed bucket `{lbl}` in {labels:?}"
+            );
+            if let Some(pe) = prev_end {
+                assert!(
+                    pe < first,
+                    "{context}: overlapping/non-monotonic buckets after `{pe}` -> `{lbl}` in {labels:?}"
+                );
+            }
+            prev_end = Some(last);
+        }
+    };
+
+    let author_buckets_sort = bucket_labels(&rt, "authors");
+    let editor_buckets_sort = bucket_labels(&rt, "#editor");
+    assert_monotonic(&author_buckets_sort, "authors by author_sort");
+    assert_monotonic(&editor_buckets_sort, "#editor by author_sort");
+    assert!(
+        author_buckets_sort[0].starts_with('A'),
+        "author_sort buckets must start at A (Adams), got {author_buckets_sort:?}"
+    );
+    assert!(
+        editor_buckets_sort[0].starts_with('A'),
+        "is_names buckets must start at A (Adams), got {editor_buckets_sort:?}"
+    );
+
+    // Switching categories_sort_authors_by_name = true partitions monotonically on display name (Q..Z).
+    fs::write(
+        cfg.join("tweaks.json"),
+        serde_json::json!({"categories_sort_authors_by_name": true}).to_string(),
+    )
+    .unwrap();
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.invalidate();
+    rt.frame(0.5);
+
+    let author_buckets_name = bucket_labels(&rt, "authors");
+    let editor_buckets_name = bucket_labels(&rt, "#editor");
+    assert_monotonic(&author_buckets_name, "authors by display name");
+    assert_monotonic(&editor_buckets_name, "#editor by display name");
+    assert!(
+        author_buckets_name[0].starts_with('Q'),
+        "display-name buckets must start at Q (Quinn), got {author_buckets_name:?}"
+    );
+    assert!(
+        editor_buckets_name[0].starts_with('Q'),
+        "display-name is_names buckets must start at Q (Quinn), got {editor_buckets_name:?}"
+    );
+}
+
+#[test]
+fn p2_category_meta_dialog_error_lifecycle_and_same_library_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Lib");
+    bindery_catalogue::create(&lib).unwrap();
+    let src = dir.path().join("book.txt");
+    fs::write(&src, b"hello").unwrap();
+    bindery_catalogue::add(
+        &lib,
+        &src,
+        &bindery_catalogue::Import {
+            title: "Book".into(),
+            authors: vec!["Author".into()],
+            fields: BTreeMap::from([("tags".into(), "SciFi".into())]),
+            cover: None,
+        },
+    )
+    .unwrap();
+
+    let mut rt = test_runtime((1180., 800.));
+    rt.state.set_library(Library::open(&lib).unwrap());
+
+    // 1. Guard save_category_meta_dialog on dlg.loaded, and close modal on load error (!dlg.loaded).
+    rt.state.category_meta_dialog = Some(crate::CategoryMetaDialog {
+        kind: crate::CategoryMetaKind::Link,
+        field: "tags".into(),
+        field_label: "Tags".into(),
+        value: "SciFi".into(),
+        input: TextEdit::new("https://example.com"),
+        original: String::new(),
+        loaded: false,
+        error: None,
+    });
+    rt.state.save_category_meta_dialog(false);
+    assert!(
+        !rt.state.busy,
+        "save_category_meta_dialog must be a no-op while !dlg.loaded"
+    );
+    rt.state
+        .apply_update(Err("Could not read metadata.db".into()), None);
+    assert!(
+        rt.state.category_meta_dialog.is_none(),
+        "load error while !dlg.loaded must close category_meta_dialog"
+    );
+    assert_eq!(rt.state.message, "Could not read metadata.db");
+
+    // 2. Save error renders inline Callout::danger inside mount_category_meta_dialog.
+    rt.state
+        .open_category_link_dialog("tags", "Tags", "MissingTag");
+    drain_ui_job(&mut rt);
+    assert!(rt.state.category_meta_dialog.as_ref().unwrap().loaded);
+    rt.state.category_meta_dialog.as_mut().unwrap().input =
+        TextEdit::new("https://example.com/missing");
+    click(&mut rt, "cat-meta-save");
+    drain_ui_job(&mut rt);
+    let dlg = rt
+        .state
+        .category_meta_dialog
+        .as_ref()
+        .expect("dialog stays open on save error so user can recover");
+    assert!(
+        dlg.error
+            .as_deref()
+            .is_some_and(|e| e.contains("was not found")),
+        "save error must be stored on dialog: {:?}",
+        dlg.error
+    );
+    assert!(
+        find_element(&rt, "cat-meta-error").is_some(),
+        "inline Callout::danger must render inside category_meta_dialog on save error"
+    );
+
+    // 3. Same-library reload (Cmd+R / menu-refresh) clears category_meta_dialog unconditionally.
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-refresh", tx)));
+    drain_ui_job(&mut rt);
+    assert!(
+        rt.state.category_meta_dialog.is_none(),
+        "same-library reload must clear category_meta_dialog"
+    );
+}
+
+#[test]
+fn p2_page_scan_defers_while_editor_or_busy_and_refilters_pages_queries_and_vls() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Lib");
+    bindery_catalogue::create(&lib).unwrap();
+    let src = dir.path().join("novel.txt");
+    fs::write(&src, "word ".repeat(700)).unwrap();
+    let (id1, _) = bindery_catalogue::import_file(&lib, &src).unwrap();
+    let id2 = bindery_catalogue::add_checked(
+        &lib,
+        None,
+        &bindery_catalogue::Import {
+            title: "Empty Entry".into(),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    bindery_catalogue::saved::update_virtual_library(&lib, "Unscanned", Some("pages:false"))
+        .unwrap();
+
+    // Part A: Active search `pages:false` under default Sort::Title + open dirty editor.
+    let mut rt = test_runtime((1180., 800.));
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.order = Sort::Title;
+    rt.state.query = TextEdit::new("pages:false");
+    rt.state.filter();
+    rt.state.select(Some(id1));
+    rt.state.edit();
+    rt.invalidate();
+    rt.frame(0.5);
+    click(&mut rt, "field-0");
+    rt.key(rune::Key::Text(" Draft".into()).into());
+    rt.frame(0.5);
+    assert!(rt.state.editor.as_ref().unwrap().is_dirty());
+
+    rt.state.page_scan_enabled = true;
+    rt.state.schedule_page_scan();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while rt.state.pending_page_scan.is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background page scan timed out"
+        );
+        rt.state.poll_background_loads();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Editor must stay open with unsaved changes intact while pending_page_scan is deferred.
+    assert!(
+        rt.state
+            .editor
+            .as_ref()
+            .is_some_and(|ed| ed.book_id == id1 && ed.is_dirty()),
+        "background page scan must never discard unsaved Metadata Editor edits"
+    );
+    assert!(
+        rt.state
+            .matches
+            .iter()
+            .any(|&i| rt.state.library.as_ref().unwrap().books[i].id == id1),
+        "matches must stay unchanged while page scan is deferred"
+    );
+
+    // Also stays deferred while `busy == true` even after editor closes.
+    rt.state.editor = None;
+    rt.state.busy = true;
+    assert!(!rt.state.poll_background_loads());
+    assert!(rt.state.pending_page_scan.is_some());
+
+    // Once `!busy && editor.is_none()`, scan flushes and re-filters `pages:false` even under Sort::Title!
+    rt.state.busy = false;
+    assert!(rt.state.poll_background_loads());
+    assert!(rt.state.pending_page_scan.is_none());
+    let matched_ids: Vec<i64> = rt
+        .state
+        .matches
+        .iter()
+        .map(|&i| rt.state.library.as_ref().unwrap().books[i].id)
+        .collect();
+    assert_eq!(
+        matched_ids,
+        vec![id2],
+        "flushed page scan must re-filter `pages:false` under Sort::Title"
+    );
+
+    // Part B: Active Virtual Library referencing `pages:false` under default Sort::Title.
+    let mut rt2 = test_runtime((1180., 800.));
+    let mut opened = Library::open(&lib).unwrap();
+    // Simulate pre-scan state for id1 in memory, then inject a pending scan result.
+    for b in &mut opened.books {
+        b.extra.remove("pages");
+    }
+    rt2.state.set_library(opened);
+    rt2.state.order = Sort::Title;
+    rt2.state.active_virtual_library = Some("Unscanned".into());
+    rt2.state.filter();
+    assert_eq!(rt2.state.matches.len(), 2);
+    rt2.state.pending_page_scan = Some(crate::PageScanLoaded {
+        root: rt2.state.root().unwrap(),
+        pages: BTreeMap::from([(id1, vec!["5".into()])]),
+    });
+    assert!(rt2.state.poll_background_loads());
+    let vl_ids: Vec<i64> = rt2
+        .state
+        .matches
+        .iter()
+        .map(|&i| rt2.state.library.as_ref().unwrap().books[i].id)
+        .collect();
+    assert_eq!(
+        vl_ids,
+        vec![id2],
+        "flushed page scan must re-filter active virtual library referencing `pages`"
+    );
+}
+
+#[test]
+fn p2_recount_pages_reports_info_for_unreadable_and_menu_never_falls_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Lib");
+    bindery_catalogue::create(&lib).unwrap();
+
+    let readable = dir.path().join("good.txt");
+    fs::write(&readable, "word ".repeat(600)).unwrap();
+    let (good_id, _) = bindery_catalogue::import_file(&lib, &readable).unwrap();
+
+    let corrupt = dir.path().join("broken.pdf");
+    fs::write(&corrupt, b"not a valid pdf file").unwrap();
+    let corrupt_id = bindery_catalogue::add(
+        &lib,
+        &corrupt,
+        &bindery_catalogue::Import {
+            title: "Broken PDF".into(),
+            authors: vec!["Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let empty_id = bindery_catalogue::add_checked(
+        &lib,
+        None,
+        &bindery_catalogue::Import {
+            title: "Empty Book".into(),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+
+    let mut rt = test_runtime((1180., 800.));
+    rt.state.set_library(Library::open(&lib).unwrap());
+
+    // 1. Recount on empty book -> Info ("No readable pages found..."), not Success.
+    rt.state.recount_pages_for(vec![empty_id]);
+    drain_ui_job(&mut rt);
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Info);
+    assert!(
+        rt.state.message.contains("No readable pages"),
+        "unexpected message: {}",
+        rt.state.message
+    );
+
+    // 2. Recount on corrupt/unreadable PDF -> Info, not false Success.
+    rt.state.recount_pages_for(vec![corrupt_id]);
+    drain_ui_job(&mut rt);
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Info);
+    assert!(
+        rt.state.message.contains("No readable pages"),
+        "unexpected message: {}",
+        rt.state.message
+    );
+
+    // 3. Mixed recount [corrupt_id, good_id] -> Success reporting only 1 book (not 2).
+    rt.state.recount_pages_for(vec![corrupt_id, good_id]);
+    drain_ui_job(&mut rt);
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Success);
+    assert_eq!(rt.state.message, "Recounted pages for 1 book.");
+
+    // 4. Native menu Recount Pages: checked empty book must NOT fall through to unchecked focused formatted book.
+    rt.state.select(Some(good_id));
+    rt.state.selected_books.clear();
+    rt.state.selected_books.insert(empty_id);
+    rt.state.clear_message();
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-recount-pages", tx)));
+    assert!(
+        !rt.state.busy,
+        "menu-recount-pages must not fall through to unchecked focused book when checked books lack formats"
+    );
+
+    // When no books are checked, focused formatted book IS recounted.
+    rt.state.selected_books.clear();
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-recount-pages", tx)));
+    assert!(rt.state.busy);
+    drain_ui_job(&mut rt);
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Success);
+    assert_eq!(rt.state.message, "Recounted pages for 1 book.");
+}
+
+#[test]
+fn p2_bulk_transform_validation_and_single_value_comma_preservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Lib");
+    bindery_catalogue::create(&lib).unwrap();
+    let src = dir.path().join("book.txt");
+    fs::write(&src, b"text").unwrap();
+    let id = bindery_catalogue::add(
+        &lib,
+        &src,
+        &bindery_catalogue::Import {
+            title: "Book".into(),
+            authors: vec!["Ada Lovelace".into()],
+            fields: BTreeMap::from([
+                ("publisher".into(), "Old, Press".into()),
+                ("series".into(), "First, Arc".into()),
+            ]),
+            cover: None,
+        },
+    )
+    .unwrap();
+
+    let mut rt = test_runtime((1180., 800.));
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.selected_books.insert(id);
+    rt.state.open_bulk_editor();
+    rt.state.tools.bulk.tab = crate::bulk_edit::BulkTab::Transform;
+
+    // Invalid regex rejected on Publisher (TransformTarget::Single) and Tags (TransformTarget::Tags).
+    for target in [
+        crate::bulk_edit::TransformTarget::Tags,
+        crate::bulk_edit::TransformTarget::Authors,
+        crate::bulk_edit::TransformTarget::Publisher,
+        crate::bulk_edit::TransformTarget::Series,
+    ] {
+        rt.state.tools.bulk.tr_target = target;
+        rt.state.tools.bulk.tr_action = bindery_catalogue::bulk::TransformAction::Remove;
+        rt.state.tools.bulk.tr_match = bindery_catalogue::bulk::TransformMatch::Matches;
+        rt.state.tools.bulk.tr_query = TextEdit::new("[unclosed");
+        rt.state.add_tr_rule();
+        assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
+    }
+
+    // Single-value Publisher/Series rules preserve commas in OneOf query and Replace value.
+    rt.state.tools.bulk.tr_target = crate::bulk_edit::TransformTarget::Publisher;
+    rt.state.tools.bulk.tr_action = bindery_catalogue::bulk::TransformAction::Replace;
+    rt.state.tools.bulk.tr_match = bindery_catalogue::bulk::TransformMatch::OneOf;
+    rt.state.tools.bulk.tr_query = TextEdit::new("Old, Press");
+    rt.state.tools.bulk.tr_replace = TextEdit::new("Acme, Inc.");
+    rt.state.add_tr_rule();
+    assert!(rt.state.message.is_empty());
+
+    rt.state.tools.bulk.tr_target = crate::bulk_edit::TransformTarget::Series;
+    rt.state.tools.bulk.tr_action = bindery_catalogue::bulk::TransformAction::Replace;
+    rt.state.tools.bulk.tr_match = bindery_catalogue::bulk::TransformMatch::OneOf;
+    rt.state.tools.bulk.tr_query = TextEdit::new("First, Arc");
+    rt.state.tools.bulk.tr_replace = TextEdit::new("Second, Arc");
+    rt.state.add_tr_rule();
+    assert!(rt.state.message.is_empty());
+
+    rt.state.preview_bulk_edit();
+    assert!(rt.state.tools.bulk.confirm.is_some());
+    rt.state.apply_bulk_edit();
+    drain_ui_job(&mut rt);
+
+    let meta = bindery_catalogue::metadata(&lib, id).unwrap();
+    assert_eq!(meta["publisher"], "Acme, Inc.");
+    assert_eq!(meta["series"], "Second, Arc");
 }

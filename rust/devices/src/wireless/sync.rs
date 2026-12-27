@@ -170,17 +170,14 @@ impl Peer {
                     files.push((index, path, book));
                 } else {
                     let fresh = match candidate {
-                        Ok(book) => {
-                            let fmt = if ext.is_empty() { &book.format } else { ext };
-                            self.metadata_for_format(&book, fmt)
-                        }
+                        Ok(book) => self.wire_metadata(&book),
                         Err(_) => {
                             // A reader can retain a book after its format was removed locally.
                             let book = TransferBook::from_wireless_metadata(&root, id)?;
                             if !same_uuid(&book.metadata["uuid"], &item["uuid"]) {
                                 continue;
                             }
-                            self.metadata_for_format(&book, ext)
+                            self.wire_metadata(&book)
                         }
                     };
                     if !decision.metadata_due && fresh.get("thumbnail") == item.get("thumbnail") {

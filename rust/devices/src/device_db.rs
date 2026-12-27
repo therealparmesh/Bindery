@@ -156,7 +156,7 @@ pub(crate) fn kobo(
         card,
         settings,
     )
-    .map_err(io::Error::other)
+    .map_err(crate::kobo_db::map_error)
 }
 
 pub(crate) fn sony_books(root: &Path) -> io::Result<(Vec<DeviceBook>, i64)> {

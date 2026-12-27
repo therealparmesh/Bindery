@@ -39,12 +39,12 @@ jobs:
             "$dir/calibredb" --version
           }
           install_calibre 8.16.2 319cf6c085dbe612bf460f6a60e6f226359864fef5f07051adc96d3e07380dc0b3cd98f86c261b68492e37eb93d06aaf4209b0ae40281e972f3fb678af4b1d88
-          install_calibre 9.20.0 0768f5651f00e47d5531cbc8d3365194d95a39dbc1d07e319610c9d9ed45d6383b8c179a4e8aec79c03b7b0ed5eff6ca0d456eeecf4faffa9e27e8661224f197
+          install_calibre 9.21.0 392525a7a29c96c58e81ba427fe005f92ed31d43012f98ea2005d6b9f963e2d99c88543300ae1cfb48b33bcdc0fbd080fa9fa3c0205f8c7f9dd3de060b318ffe
 
       - name: Check library upgrades, OPF recovery and device metadata
         env:
           CALIBRE_LEGACY_BIN: ${{ runner.temp }}/calibre-8.16.2
-          CALIBRE_CURRENT_BIN: ${{ runner.temp }}/calibre-9.20.0
+          CALIBRE_CURRENT_BIN: ${{ runner.temp }}/calibre-9.21.0
           BINDERY_CONFIG_DIRECTORY: ${{ runner.temp }}/bindery-test
           QT_QPA_PLATFORM: offscreen
         working-directory: rust/devices

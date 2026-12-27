@@ -40,7 +40,7 @@ All repair network calls enforce an HTTPS-only trusted domain allowlist (no cust
 
 ## Edition Merging, Rate Limiting & Configuration
 
-- **Multi-edition merging:** Matches Calibre 9.20.0's identification merger—grouping candidates by exact ISBN and normalized title/author order, honoring per-source field exclusions and global merge rules (tag limits, author inversion, comment appending, field mappings). When multiple editions match in the editor, Bindery lets you pick one before downloading its cover.
+- **Multi-edition merging:** Matches Calibre 9.21.0's identification merger—grouping candidates by exact ISBN and normalized title/author order, honoring per-source field exclusions and global merge rules (tag limits, author inversion, comment appending, field mappings). When multiple editions match in the editor, Bindery lets you pick one before downloading its cover.
 - **Rate limits & challenge handling:** HTTP `403`, `429`, `503`, CAPTCHA pages, or verification/sign-in redirects (`/sorry/`, `/ap/`, `consent.google.com`) stop querying that provider immediately. `Retry-After` deadlines persist across runs in SQLite (`retailer-retry-after.sqlite`), web search pacing reserves 2-second slots per engine, and the metadata editor caches identical queries for 2 minutes.
 - **Shared configuration & caches:** Reads and writes Calibre-compatible preference files (`customize.py.json`, `metadata_sources/Amazon.com.json`, and `plugins/ebook_metadata_repair.json` with owner-only `0600` permissions on Unix). Honors `BINDERY_CONFIG_DIRECTORY` / `CALIBRE_CONFIG_DIRECTORY` and `BINDERY_CACHE_DIRECTORY` / `CALIBRE_CACHE_DIRECTORY`.
 

@@ -296,14 +296,47 @@ pub(crate) fn bytes(db: &Connection, id: i64, dir: &Path) -> Result<Vec<u8>> {
             escaped(&annot_json)
         );
     }
+    let base_managed = |n: Node<'_, '_>| {
+        managed(n)
+            || (n.tag_name().name() == "meta"
+                && n.attribute("name").is_some_and(|v| {
+                    v.starts_with("calibre:user_metadata:") || v == "calibre:annotation"
+                }))
+    };
+    let mut removed_ids: std::collections::HashSet<&str> = metadata
+        .children()
+        .filter(|n| n.is_element() && base_managed(*n))
+        .filter_map(|n| n.attribute("id").map(str::trim).filter(|s| !s.is_empty()))
+        .collect();
+    loop {
+        let mut added_any = false;
+        for child in metadata.children().filter(|n| n.is_element()) {
+            if child.tag_name().name() == "meta"
+                && let Some(target) = child
+                    .attribute("refines")
+                    .and_then(|r| r.trim().strip_prefix('#'))
+                && removed_ids.contains(target)
+                && let Some(id) = child
+                    .attribute("id")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && removed_ids.insert(id)
+            {
+                added_any = true;
+            }
+        }
+        if !added_any {
+            break;
+        }
+    }
     let mut edits = vec![(
         metadata.range(),
         replace_children(source, metadata, &contents, |n| {
-            managed(n)
+            base_managed(n)
                 || (n.tag_name().name() == "meta"
-                    && n.attribute("name").is_some_and(|v| {
-                        v.starts_with("calibre:user_metadata:") || v == "calibre:annotation"
-                    }))
+                    && n.attribute("refines")
+                        .and_then(|r| r.trim().strip_prefix('#'))
+                        .is_some_and(|target| removed_ids.contains(target)))
         })?,
     )];
     let cover = if dir.join("cover.jpg").is_file() {
@@ -455,5 +488,56 @@ mod tests {
             creators,
             vec![("Editor", Some("edt")), ("Bob", Some("aut"))]
         );
+    }
+
+    #[test]
+    fn opf_bytes_strips_orphaned_meta_refines_for_replaced_dc_elements_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let id = crate::add_checked(
+            &root,
+            None,
+            &crate::Import {
+                title: "Refined".into(),
+                authors: vec!["Alice".into()],
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let meta = crate::metadata(&root, id).unwrap();
+        let book_dir = root.join(meta["path"].as_str().unwrap());
+        let opf_path = book_dir.join("metadata.opf");
+        fs::write(
+            &opf_path,
+            format!(
+                r##"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="{OPF}" unique-identifier="uuid_id" version="3.0">
+  <metadata xmlns:dc="{DC}" xmlns:opf="{OPF}">
+    <dc:title id="t1">Refined</dc:title>
+    <meta id="t1_ref" refines="#t1" property="title-type">main</meta>
+    <meta refines="#t1_ref" property="display-seq">1</meta>
+    <dc:creator id="c1">Alice</dc:creator>
+    <meta refines="#c1" property="file-as">Alice</meta>
+    <dc:creator id="e1" opf:role="edt">Jane Editor</dc:creator>
+    <meta refines="#e1" property="file-as">Editor, Jane</meta>
+    <meta id="col1" property="belongs-to-collection">Keep Series</meta>
+    <meta refines="#col1" property="collection-type">series</meta>
+  </metadata>
+</package>"##
+            ),
+        )
+        .unwrap();
+
+        let db = crate::connect_read(&root).unwrap();
+        let rewritten = String::from_utf8(bytes(&db, id, &book_dir).unwrap()).unwrap();
+        assert!(Document::parse(&rewritten).is_ok(), "{rewritten}");
+        assert!(!rewritten.contains("refines=\"#t1\""), "{rewritten}");
+        assert!(!rewritten.contains("refines=\"#t1_ref\""), "{rewritten}");
+        assert!(!rewritten.contains("refines=\"#c1\""), "{rewritten}");
+        assert!(rewritten.contains("refines=\"#e1\""), "{rewritten}");
+        assert!(rewritten.contains("refines=\"#col1\""), "{rewritten}");
     }
 }

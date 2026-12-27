@@ -1,5 +1,11 @@
+mod common;
+
 use bindery_formats::{
-    MetadataTarget, convert, edit_epub, edit_library_metadata, edit_metadata, read_metadata,
+    MetadataTarget, convert, edit_library_metadata, edit_metadata, read_metadata,
+};
+use common::{
+    CONTAINER_XML, build_pdb, jpeg_bytes, png_bytes, read_zip_bytes, read_zip_string, sample_pdf,
+    solid_image, write_epub, write_zip,
 };
 use lopdf::dictionary;
 use std::{
@@ -10,70 +16,77 @@ use std::{
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-fn png_bytes(w: u32, h: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    image::RgbImage::from_pixel(w, h, image::Rgb([20, 110, 200]))
-        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
-        .unwrap();
-    out
-}
-
 fn gif_bytes(w: u32, h: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    image::RgbImage::from_pixel(w, h, image::Rgb([200, 40, 80]))
-        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Gif)
-        .unwrap();
-    out
+    solid_image(w, h, [200, 40, 80], image::ImageFormat::Gif)
 }
 
 fn webp_bytes(w: u32, h: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    image::RgbImage::from_pixel(w, h, image::Rgb([40, 180, 90]))
-        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::WebP)
-        .unwrap();
+    solid_image(w, h, [40, 180, 90], image::ImageFormat::WebP)
+}
+
+fn exif6_jpeg(plain_jpg: &[u8]) -> Vec<u8> {
+    const TIFF_EXIF6: &[u8] = &[
+        b'I', b'I', 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x12, 0x01, 0x03, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let mut app1 = b"Exif\0\0".to_vec();
+    app1.extend_from_slice(TIFF_EXIF6);
+    let seg_len = (app1.len() + 2) as u16;
+    let mut out = Vec::with_capacity(plain_jpg.len() + app1.len() + 4);
+    out.extend_from_slice(&plain_jpg[..2]);
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&seg_len.to_be_bytes());
+    out.extend_from_slice(&app1);
+    out.extend_from_slice(&plain_jpg[2..]);
     out
 }
 
-fn jpeg_bytes(w: u32, h: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    image::RgbImage::from_pixel(w, h, image::Rgb([100, 50, 150]))
-        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Jpeg)
-        .unwrap();
-    out
-}
-
-fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
-    let file = fs::File::create(path).unwrap();
-    let mut writer = ZipWriter::new(file);
-    for (name, data) in entries {
-        writer
-            .start_file(*name, SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(data).unwrap();
+fn build_kfx_v2(
+    doc_symbols: &[u8],
+    entities: &[(u32, u32, &[u8])],
+    symbols_first: bool,
+) -> Vec<u8> {
+    use bindery_formats::ebook_rs::kfx::ion::{IonValue, encode_stream};
+    let mut payload = Vec::new();
+    let mut table = Vec::with_capacity(entities.len() * 24);
+    for &(eid, tid, raw) in entities {
+        let off = payload.len() as u64;
+        payload.extend_from_slice(raw);
+        table.extend_from_slice(&eid.to_le_bytes());
+        table.extend_from_slice(&tid.to_le_bytes());
+        table.extend_from_slice(&off.to_le_bytes());
+        table.extend_from_slice(&(raw.len() as u64).to_le_bytes());
     }
-    writer.finish().unwrap();
+    let (sym_off, idx_off) = if symbols_first {
+        (18usize, 18 + doc_symbols.len())
+    } else {
+        (18 + table.len(), 18usize)
+    };
+    let info_off = 18 + doc_symbols.len() + table.len();
+    let container_info = encode_stream(&[IonValue::Struct(vec![
+        (413, IonValue::Int(idx_off as i64)),
+        (414, IonValue::Int(table.len() as i64)),
+        (415, IonValue::Int(sym_off as i64)),
+        (416, IonValue::Int(doc_symbols.len() as i64)),
+    ])]);
+    let header_len = info_off + container_info.len();
+    let mut out = Vec::with_capacity(header_len + payload.len());
+    out.extend_from_slice(b"CONT");
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&(header_len as u32).to_le_bytes());
+    out.extend_from_slice(&(info_off as u32).to_le_bytes());
+    out.extend_from_slice(&(container_info.len() as u32).to_le_bytes());
+    if symbols_first {
+        out.extend_from_slice(doc_symbols);
+        out.extend_from_slice(&table);
+    } else {
+        out.extend_from_slice(&table);
+        out.extend_from_slice(doc_symbols);
+    }
+    out.extend_from_slice(&container_info);
+    out.extend_from_slice(&payload);
+    out
 }
-
-fn read_zip_string(path: &Path, name: &str) -> String {
-    let mut z = ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
-    let mut s = String::new();
-    z.by_name(name).unwrap().read_to_string(&mut s).unwrap();
-    s
-}
-
-fn read_zip_bytes(path: &Path, name: &str) -> Vec<u8> {
-    let mut z = ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
-    let mut v = Vec::new();
-    z.by_name(name).unwrap().read_to_end(&mut v).unwrap();
-    v
-}
-
-const CONTAINER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
-  <rootfiles>
-    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
-  </rootfiles>
-</container>"#;
 
 #[test]
 fn epub2_custom_identifiers_and_empty_identifier_element() {
@@ -89,19 +102,13 @@ fn epub2_custom_identifiers_and_empty_identifier_element() {
   <manifest/>
   <spine/>
 </package>"#;
-    write_zip(
-        &path,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf.as_bytes()),
-        ],
-    );
+    write_epub(&path, opf, &[]);
 
     let fields = BTreeMap::from([(
         "identifiers".into(),
         "isbn:9780140449136,goodreads:12345,amazon:B001XYZ".into(),
     )]);
-    edit_epub(&path, &fields, None).unwrap();
+    edit_metadata(&path, &fields, None).unwrap();
 
     let updated = read_zip_string(&path, "content.opf");
     assert!(updated.contains("9780140449136"));
@@ -141,13 +148,7 @@ fn epub3_bare_identifiers_read_and_write_and_ignore_urls() {
   <manifest/>
   <spine/>
 </package>"#;
-    write_zip(
-        &path,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf.as_bytes()),
-        ],
-    );
+    write_epub(&path, opf, &[]);
 
     let initial = read_metadata(&path).unwrap();
     assert_eq!(
@@ -164,7 +165,7 @@ fn epub3_bare_identifiers_read_and_write_and_ignore_urls() {
         "identifiers".into(),
         "goodreads:999,isbn:9780140449136,doi:10.1000/test".into(),
     )]);
-    edit_epub(&path, &fields, None).unwrap();
+    edit_metadata(&path, &fields, None).unwrap();
 
     let updated = read_zip_string(&path, "content.opf");
     assert!(updated.contains(">goodreads:999<"));
@@ -200,15 +201,9 @@ fn epub_with_dtd_edits_without_crashing() {
   <manifest/>
   <spine/>
 </package>"#;
-    write_zip(
-        &path,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf.as_bytes()),
-        ],
-    );
+    write_epub(&path, opf, &[]);
 
-    edit_epub(
+    edit_metadata(
         &path,
         &BTreeMap::from([("title".into(), "After DTD".into())]),
         None,
@@ -237,13 +232,10 @@ fn epub3_native_series_title_sort_rating_modified_and_targeting() {
   <manifest/>
   <spine/>
 </package>"##;
-    write_zip(
-        &path,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf.as_bytes()),
-        ],
-    );
+    write_epub(&path, opf, &[]);
+
+    let before = read_metadata(&path).unwrap();
+    assert_eq!(before.title, "Old Main: A Subtitle");
 
     let fields = BTreeMap::from([
         ("title".into(), "The New Main".into()),
@@ -253,10 +245,17 @@ fn epub3_native_series_title_sort_rating_modified_and_targeting() {
         ("rating".into(), "8".into()),
         ("pubdate".into(), "2025-06-15".into()),
     ]);
-    edit_epub(&path, &fields, None).unwrap();
+    edit_metadata(&path, &fields, None).unwrap();
 
     let updated = read_zip_string(&path, "content.opf");
-    assert!(updated.contains(r#"<dc:title id="sub">A Subtitle</dc:title>"#));
+    assert!(
+        !updated.contains("A Subtitle"),
+        "old subtitle must be removed on title write: {updated}"
+    );
+    assert!(
+        !updated.contains(r##"refines="#sub""##),
+        "subtitle refinement must be removed: {updated}"
+    );
     assert!(updated.contains(r#"<dc:title id="main">The New Main</dc:title>"#));
     assert!(updated.contains(r##"<meta refines="#main" property="file-as">New Main, The</meta>"##));
     assert!(
@@ -303,20 +302,14 @@ fn prefixed_opf_emits_prefixed_meta_and_item() {
   <opf:manifest/>
   <opf:spine/>
 </opf:package>"#;
-    write_zip(
-        &path,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf.as_bytes()),
-        ],
-    );
+    write_epub(&path, opf, &[]);
 
     let cover = jpeg_bytes(10, 20);
     let fields = BTreeMap::from([
         ("series".into(), "Prefixed Series".into()),
         ("series_index".into(), "1".into()),
     ]);
-    edit_epub(&path, &fields, Some(Some(&cover))).unwrap();
+    edit_metadata(&path, &fields, Some(Some(&cover))).unwrap();
 
     let updated = read_zip_string(&path, "content.opf");
     assert!(updated.contains("<opf:meta property=\"belongs-to-collection\""));
@@ -356,18 +349,17 @@ fn epub_cover_png_into_jpg_transcodes_and_updates_svg_wrapper() {
 </body>
 </html>"#;
     let old_jpg = jpeg_bytes(100, 150);
-    write_zip(
+    write_epub(
         &path,
+        opf,
         &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf.as_bytes()),
             ("titlepage.xhtml", titlepage.as_bytes()),
             ("cover.jpg", &old_jpg),
         ],
     );
 
     let new_png = png_bytes(42, 64);
-    edit_epub(&path, &BTreeMap::new(), Some(Some(&new_png))).unwrap();
+    edit_metadata(&path, &BTreeMap::new(), Some(Some(&new_png))).unwrap();
 
     let stored_cover = read_zip_bytes(&path, "cover.jpg");
     assert_eq!(
@@ -467,14 +459,8 @@ fn custom_columns_user_metadata_epub2_epub3_and_pdf() {
   <manifest/>
   <spine/>
 </package>"#;
-    write_zip(
-        &epub2,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf2.as_bytes()),
-        ],
-    );
-    edit_epub(
+    write_epub(&epub2, opf2, &[]);
+    edit_metadata(
         &epub2,
         &BTreeMap::from([("user_metadata".into(), user_meta.into())]),
         None,
@@ -494,14 +480,8 @@ fn custom_columns_user_metadata_epub2_epub3_and_pdf() {
   <manifest/>
   <spine/>
 </package>"#;
-    write_zip(
-        &epub3,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf3.as_bytes()),
-        ],
-    );
-    edit_epub(
+    write_epub(&epub3, opf3, &[]);
+    edit_metadata(
         &epub3,
         &BTreeMap::from([("user_metadata".into(), user_meta.into())]),
         None,
@@ -660,8 +640,23 @@ fn kindle_primary_language_preserve_asin_and_cover_without_eof_marker() {
         m2.identifiers.get("isbn").map(String::as_str),
         Some("9780000000002")
     );
-    // Offset 92 locale preserved (fra) when languages was empty
-    assert_eq!(m2.languages, ["fra"]);
+    // Calibre 9.21: empty languages clears EXTH 524 AND zeros offset 92 locale.
+    assert!(
+        m2.languages.is_empty(),
+        "expected cleared languages, got {:?}",
+        m2.languages
+    );
+    let raw_cleared = fs::read(&mobi).unwrap();
+    let rec0_off = u32::from_be_bytes(raw_cleared[78..82].try_into().unwrap()) as usize;
+    let loc = u32::from_be_bytes(
+        raw_cleared[rec0_off + 92..rec0_off + 96]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(
+        loc, 0,
+        "offset 92 locale must be zeroed when clearing languages"
+    );
 
     // Strip standard 4-byte EOF marker [0xe9, 0x8e, 0x0d, 0x0a] if present and test adding cover
     let mut raw = fs::read(&mobi).unwrap();
@@ -880,7 +875,8 @@ fn rtf_ansi_without_ansicpg_and_multiline_comments_roundtrip() {
 
     let meta = read_metadata(&rtf).unwrap();
     assert_eq!(meta.title, "Café é");
-    assert_eq!(meta.comments.as_deref(), Some("First\nSecond\n\n\\linear"));
+    // `\linear` is an unrecognized control word (not `\line` + "ar") and is discarded.
+    assert_eq!(meta.comments.as_deref(), Some("First\nSecond\n\n"));
 
     // Round-trip multiline comments through edit + read.
     edit_metadata(
@@ -913,7 +909,7 @@ fn epub_edit_conflicts_merged_isbn_cleared_title_and_mixed_case_title() {
     );
 
     // 1. Both identifiers + isbn together + mixed-case <dc:Title> replaced with title_sort.
-    edit_epub(
+    edit_metadata(
         &epub,
         &BTreeMap::from([
             ("identifiers".into(), "goodreads:42,isbn:0000000000".into()),
@@ -937,7 +933,7 @@ fn epub_edit_conflicts_merged_isbn_cleared_title_and_mixed_case_title() {
     );
 
     // 2. Clearing title on EPUB 3 while title_sort is passed skips emitting dangling file-as.
-    edit_epub(
+    edit_metadata(
         &epub,
         &BTreeMap::from([
             ("title".into(), String::new()),
@@ -966,7 +962,7 @@ fn epub_edit_conflicts_merged_isbn_cleared_title_and_mixed_case_title() {
             ),
         ],
     );
-    edit_epub(
+    edit_metadata(
         &mixed,
         &BTreeMap::from([("title_sort".into(), "Only, Mixed".into())]),
         None,
@@ -994,7 +990,7 @@ fn epub_edit_conflicts_merged_isbn_cleared_title_and_mixed_case_title() {
         ],
     );
     let cov = jpeg_bytes(16, 24);
-    edit_epub(
+    edit_metadata(
         &sc,
         &BTreeMap::from([("title".into(), "Created".into())]),
         Some(Some(&cov)),
@@ -1131,17 +1127,10 @@ fn opf12_dc_metadata_and_x_metadata_replace_in_place() {
   <spine/>
 </package>"#;
     let old_cover = jpeg_bytes(10, 10);
-    write_zip(
-        &epub,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf.as_bytes()),
-            ("cover.jpg", &old_cover),
-        ],
-    );
+    write_epub(&epub, opf, &[("cover.jpg", &old_cover)]);
 
     let new_cover = jpeg_bytes(24, 32);
-    edit_epub(
+    edit_metadata(
         &epub,
         &BTreeMap::from([
             ("title".into(), "New OPF12".into()),
@@ -1192,7 +1181,8 @@ fn opf12_dc_metadata_and_x_metadata_replace_in_place() {
 fn epub3_series_omitted_type_legacy_index_and_translator_only_author() {
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. Omitted collection-type accepted, explicit "set" excluded.
+    // 1. Untyped belongs-to-collection and explicit "set" are ignored as series (Calibre 9.21 parity);
+    //    falls back to calibre:series when present.
     let epub_untyped = dir.path().join("untyped_series.epub");
     let opf_untyped = r##"<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
@@ -1206,27 +1196,35 @@ fn epub3_series_omitted_type_legacy_index_and_translator_only_author() {
   <manifest/>
   <spine/>
 </package>"##;
-    write_zip(
-        &epub_untyped,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf_untyped.as_bytes()),
-        ],
-    );
-    assert_eq!(
-        read_metadata(&epub_untyped).unwrap().series.as_deref(),
-        Some("Untyped Saga")
-    );
-    edit_epub(
-        &epub_untyped,
+    write_epub(&epub_untyped, opf_untyped, &[]);
+    assert_eq!(read_metadata(&epub_untyped).unwrap().series, None);
+    let epub_fallback = dir.path().join("fallback_series.epub");
+    let opf_fallback = r##"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Book</dc:title>
+    <dc:identifier id="uid">urn:uuid:s1b</dc:identifier>
+    <meta name="calibre:series" content="Fallback Series"/>
+    <meta name="calibre:series_index" content="2"/>
+    <meta property="belongs-to-collection">Untyped Imprint</meta>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>"##;
+    write_epub(&epub_fallback, opf_fallback, &[]);
+    let mf = read_metadata(&epub_fallback).unwrap();
+    assert_eq!(mf.series.as_deref(), Some("Fallback Series"));
+    assert_eq!(mf.series_index, Some(2.0));
+    edit_metadata(
+        &epub_fallback,
         &BTreeMap::from([("series_index".into(), "3".into())]),
         None,
     )
     .unwrap();
-    let m1 = read_metadata(&epub_untyped).unwrap();
-    assert_eq!(m1.series.as_deref(), Some("Untyped Saga"));
+    let m1 = read_metadata(&epub_fallback).unwrap();
+    assert_eq!(m1.series.as_deref(), Some("Fallback Series"));
     assert_eq!(m1.series_index, Some(3.0));
-    assert!(read_zip_string(&epub_untyped, "content.opf").contains("Box Set"));
+    assert!(read_zip_string(&epub_fallback, "content.opf").contains("Untyped Imprint"));
 
     // 2. Legacy calibre:series preserved when editing series_index alone on EPUB 3.
     let epub_legacy = dir.path().join("legacy_series.epub");
@@ -1241,14 +1239,8 @@ fn epub3_series_omitted_type_legacy_index_and_translator_only_author() {
   <manifest/>
   <spine/>
 </package>"#;
-    write_zip(
-        &epub_legacy,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf_legacy.as_bytes()),
-        ],
-    );
-    edit_epub(
+    write_epub(&epub_legacy, opf_legacy, &[]);
+    edit_metadata(
         &epub_legacy,
         &BTreeMap::from([("series_index".into(), "4.5".into())]),
         None,
@@ -1271,14 +1263,8 @@ fn epub3_series_omitted_type_legacy_index_and_translator_only_author() {
   <manifest/>
   <spine/>
 </package>"##;
-    write_zip(
-        &epub_trl,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf_trl.as_bytes()),
-        ],
-    );
-    edit_epub(
+    write_epub(&epub_trl, opf_trl, &[]);
+    edit_metadata(
         &epub_trl,
         &BTreeMap::from([("author_sort".into(), "Sort, Ignored".into())]),
         None,
@@ -1308,15 +1294,9 @@ fn epub2_case_insensitive_role_secondary_file_as_and_chinese_unknown_languages()
   <manifest/>
   <spine/>
 </package>"#;
-    write_zip(
-        &epub,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf.as_bytes()),
-        ],
-    );
+    write_epub(&epub, opf, &[]);
 
-    edit_epub(
+    edit_metadata(
         &epub,
         &BTreeMap::from([
             ("authors".into(), "Charlie New & Dana New".into()),
@@ -1336,7 +1316,7 @@ fn epub2_case_insensitive_role_secondary_file_as_and_chinese_unknown_languages()
     assert!(opf1.contains(">zh-Hant-TW<"), "{opf1}");
 
     // Clearing author_sort clears all file-as; zh-Hans / zh-Hant preserved; unknown language does not wipe existing.
-    edit_epub(
+    edit_metadata(
         &epub,
         &BTreeMap::from([
             ("author_sort".into(), String::new()),
@@ -1350,7 +1330,7 @@ fn epub2_case_insensitive_role_secondary_file_as_and_chinese_unknown_languages()
     assert!(opf2.contains(">zh-Hant<"), "{opf2}");
     assert_eq!(read_metadata(&epub).unwrap().author_sort, None);
 
-    edit_epub(
+    edit_metadata(
         &epub,
         &BTreeMap::from([("languages".into(), "not_a_real_lang".into())]),
         None,
@@ -1411,14 +1391,8 @@ fn kfx_container_info_index_offset_and_explicit_cover_resolution() {
     let kfx_path = dir.path().join("custom_offset_cover.kfx");
 
     // Create two distinct images: body image (red) first, actual cover image (blue) second.
-    let mut red_jpg = Vec::new();
-    image::RgbImage::from_pixel(8, 8, image::Rgb([220, 20, 20]))
-        .write_to(&mut Cursor::new(&mut red_jpg), image::ImageFormat::Jpeg)
-        .unwrap();
-    let mut blue_jpg = Vec::new();
-    image::RgbImage::from_pixel(12, 16, image::Rgb([20, 60, 230]))
-        .write_to(&mut Cursor::new(&mut blue_jpg), image::ImageFormat::Jpeg)
-        .unwrap();
+    let red_jpg = solid_image(8, 8, [220, 20, 20], image::ImageFormat::Jpeg);
+    let blue_jpg = solid_image(12, 16, [20, 60, 230], image::ImageFormat::Jpeg);
 
     // Local symbols start at YJ_MAX_ID + 1 = 852:
     // 852 = "e_body", 853 = "rsrc_body", 854 = "e_cover", 855 = "rsrc_cover"
@@ -1433,31 +1407,14 @@ fn kfx_container_info_index_offset_and_explicit_cover_resolution() {
     )])]);
 
     let enty_hdr = b"ENTY\x01\x00\x0a\x00\x00\x00";
-    let mut payload = Vec::new();
-    let mut entries: Vec<(u32, u32, u64, u64)> = Vec::new();
-    let mut push_entity = |entity_id: u32, type_id: u32, body: &[u8]| {
-        let off = payload.len() as u64;
-        payload.extend_from_slice(enty_hdr);
-        payload.extend_from_slice(body);
-        entries.push((
-            entity_id,
-            type_id,
-            off,
-            (enty_hdr.len() + body.len()) as u64,
-        ));
-    };
-
-    // Put body 417 image FIRST so naive first-417 fallback would pick the wrong image!
-    push_entity(853, 417, &red_jpg);
-    push_entity(855, 417, &blue_jpg);
-    // Entity 164 external_resource mapping e_cover (854) -> location "rsrc_cover"
-    let ext_cover = encode_stream(&[IonValue::Struct(vec![
+    let wrap = |body: &[u8]| [enty_hdr.as_slice(), body].concat();
+    let e_body = wrap(&red_jpg);
+    let e_cov_img = wrap(&blue_jpg);
+    let ext_cover = wrap(&encode_stream(&[IonValue::Struct(vec![
         (165, IonValue::String("rsrc_cover".into())),
         (175, IonValue::Symbol(854)),
-    ])]);
-    push_entity(854, 164, &ext_cover);
-    // Entity 490 book_metadata pointing cover_image -> "e_cover"
-    let book_meta = encode_stream(&[IonValue::Struct(vec![(
+    ])]));
+    let book_meta = wrap(&encode_stream(&[IonValue::Struct(vec![(
         491,
         IonValue::List(vec![IonValue::Struct(vec![(
             258,
@@ -1472,39 +1429,19 @@ fn kfx_container_info_index_offset_and_explicit_cover_resolution() {
                 ]),
             ]),
         )])]),
-    )])]);
-    push_entity(490, 490, &book_meta);
+    )])]));
 
-    // Place doc_symbols at offset 18, index table AFTER doc_symbols (NOT at offset 18!),
-    // and container_info AFTER the index table.
-    let sym_offset = 18usize;
-    let idx_offset = sym_offset + doc_symbols.len();
-    let idx_len = entries.len() * 24;
-    let info_offset = idx_offset + idx_len;
-    let container_info = encode_stream(&[IonValue::Struct(vec![
-        (413, IonValue::Int(idx_offset as i64)),
-        (414, IonValue::Int(idx_len as i64)),
-        (415, IonValue::Int(sym_offset as i64)),
-        (416, IonValue::Int(doc_symbols.len() as i64)),
-    ])]);
-    assert!(container_info.starts_with(&ION_BVM));
-    let header_len = info_offset + container_info.len();
-
-    let mut out = Vec::new();
-    out.extend_from_slice(b"CONT");
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&(header_len as u32).to_le_bytes());
-    out.extend_from_slice(&(info_offset as u32).to_le_bytes());
-    out.extend_from_slice(&(container_info.len() as u32).to_le_bytes());
-    out.extend_from_slice(&doc_symbols);
-    for (eid, tid, off, len) in entries {
-        out.extend_from_slice(&eid.to_le_bytes());
-        out.extend_from_slice(&tid.to_le_bytes());
-        out.extend_from_slice(&off.to_le_bytes());
-        out.extend_from_slice(&len.to_le_bytes());
-    }
-    out.extend_from_slice(&container_info);
-    out.extend_from_slice(&payload);
+    let out = build_kfx_v2(
+        &doc_symbols,
+        &[
+            (853, 417, &e_body),
+            (855, 417, &e_cov_img),
+            (854, 164, &ext_cover),
+            (490, 490, &book_meta),
+        ],
+        true,
+    );
+    assert!(doc_symbols.starts_with(&ION_BVM));
     fs::write(&kfx_path, &out).unwrap();
 
     let meta = read_metadata(&kfx_path).unwrap();
@@ -1763,7 +1700,7 @@ fn extra_css_breakout_sanitized_in_epub_and_oeb_replaces_existing() {
 fn epub3_hybrid_series_index_edit_and_unique_collection_ids() {
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. EPUB 3 with BOTH legacy calibre:series and belongs-to-collection:
+    // 1. EPUB 3 with BOTH legacy calibre:series and typed belongs-to-collection:
     //    readback must not lose group-position, and series_index-only edit must not lose data.
     let hybrid = dir.path().join("hybrid_series.epub");
     let opf_hybrid = r##"<?xml version="1.0" encoding="utf-8"?>
@@ -1773,23 +1710,18 @@ fn epub3_hybrid_series_index_edit_and_unique_collection_ids() {
     <dc:identifier id="uid">urn:uuid:hyb1</dc:identifier>
     <meta name="calibre:series" content="Hybrid Saga"/>
     <meta property="belongs-to-collection" id="c1">Hybrid Saga</meta>
+    <meta refines="#c1" property="collection-type">series</meta>
     <meta refines="#c1" property="group-position">2.5</meta>
   </metadata>
   <manifest/>
   <spine/>
 </package>"##;
-    write_zip(
-        &hybrid,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf_hybrid.as_bytes()),
-        ],
-    );
+    write_epub(&hybrid, opf_hybrid, &[]);
     let before = read_metadata(&hybrid).unwrap();
     assert_eq!(before.series.as_deref(), Some("Hybrid Saga"));
     assert_eq!(before.series_index, Some(2.5));
 
-    edit_epub(
+    edit_metadata(
         &hybrid,
         &BTreeMap::from([("series_index".into(), "7.5".into())]),
         None,
@@ -1805,14 +1737,14 @@ fn epub3_hybrid_series_index_edit_and_unique_collection_ids() {
     assert_eq!(after.series_index, Some(7.5));
 
     // Renaming preserves an omitted index. Explicitly clearing it removes the refinement.
-    edit_epub(
+    edit_metadata(
         &hybrid,
         &BTreeMap::from([("series".into(), "New Saga".into())]),
         None,
     )
     .unwrap();
     assert_eq!(read_metadata(&hybrid).unwrap().series_index, Some(7.5));
-    edit_epub(
+    edit_metadata(
         &hybrid,
         &BTreeMap::from([("series_index".into(), String::new())]),
         None,
@@ -1822,27 +1754,23 @@ fn epub3_hybrid_series_index_edit_and_unique_collection_ids() {
     assert!(cleared.contains("New Saga"));
     assert!(!cleared.contains("group-position"));
 
-    // 2. Multiple belongs-to-collection nodes lacking id must receive distinct XML IDs.
+    // 2. Multiple typed series belongs-to-collection nodes both receive updated group-position.
     let multi = dir.path().join("multi_collection.epub");
-    let opf_multi = r#"<?xml version="1.0" encoding="utf-8"?>
+    let opf_multi = r##"<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:title>Multi</dc:title>
     <dc:identifier id="uid">urn:uuid:multi1</dc:identifier>
-    <meta property="belongs-to-collection">First Saga</meta>
-    <meta property="belongs-to-collection">Second Saga</meta>
+    <meta property="belongs-to-collection" id="s1">First Saga</meta>
+    <meta refines="#s1" property="collection-type">series</meta>
+    <meta property="belongs-to-collection" id="s2">Second Saga</meta>
+    <meta refines="#s2" property="collection-type">series</meta>
   </metadata>
   <manifest/>
   <spine/>
-</package>"#;
-    write_zip(
-        &multi,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf_multi.as_bytes()),
-        ],
-    );
-    edit_epub(
+</package>"##;
+    write_epub(&multi, opf_multi, &[]);
+    edit_metadata(
         &multi,
         &BTreeMap::from([("series_index".into(), "4".into())]),
         None,
@@ -1850,25 +1778,12 @@ fn epub3_hybrid_series_index_edit_and_unique_collection_ids() {
     .unwrap();
     let multi_opf = read_zip_string(&multi, "content.opf");
     let doc = roxmltree::Document::parse(&multi_opf).unwrap();
-    let ids: Vec<_> = doc
-        .descendants()
-        .filter(|n| n.attribute("property") == Some("belongs-to-collection"))
-        .filter_map(|n| n.attribute("id"))
-        .collect();
-    assert_eq!(ids.len(), 2, "expected 2 collection IDs: {multi_opf}");
-    assert_ne!(
-        ids[0], ids[1],
-        "duplicate XML id emitted on belongs-to-collection: {multi_opf}"
-    );
     let refines: Vec<_> = doc
         .descendants()
         .filter(|n| n.attribute("property") == Some("group-position"))
         .filter_map(|n| n.attribute("refines"))
         .collect();
-    assert_eq!(
-        refines,
-        vec![format!("#{}", ids[0]), format!("#{}", ids[1])]
-    );
+    assert_eq!(refines, vec!["#s1", "#s2"]);
 }
 
 #[test]
@@ -1953,36 +1868,14 @@ fn kfx_dynamic_symbol_table_base_and_small_unrelated_entities() {
     let build_kfx = |sym_table: IonValue, local_start: u32, path: &Path| {
         let doc_symbols = encode_stream(&[sym_table]);
         let enty_hdr = b"ENTY\x01\x00\x0a\x00\x00\x00";
-        let mut payload = Vec::new();
-        let mut entries: Vec<(u32, u32, u64, u64)> = Vec::new();
-
-        // Add unrelated small entities (< 10 bytes) that must NOT abort parsing.
-        let small_off = payload.len() as u64;
-        payload.extend_from_slice(b"TINY");
-        entries.push((999, 999, small_off, 4));
-        entries.push((998, 998, payload.len() as u64, 0));
-
-        let mut push_entity = |entity_id: u32, type_id: u32, body: &[u8]| {
-            let off = payload.len() as u64;
-            payload.extend_from_slice(enty_hdr);
-            payload.extend_from_slice(body);
-            entries.push((
-                entity_id,
-                type_id,
-                off,
-                (enty_hdr.len() + body.len()) as u64,
-            ));
-        };
-
-        // Body image first, actual cover second.
-        push_entity(local_start + 1, 417, &red_jpg);
-        push_entity(local_start + 3, 417, &blue_jpg);
-        let ext_cover = encode_stream(&[IonValue::Struct(vec![
+        let wrap = |body: &[u8]| [enty_hdr.as_slice(), body].concat();
+        let e_body = wrap(&red_jpg);
+        let e_cov_img = wrap(&blue_jpg);
+        let ext_cover = wrap(&encode_stream(&[IonValue::Struct(vec![
             (165, IonValue::String("rsrc_cover".into())),
             (175, IonValue::Symbol((local_start + 2) as u64)),
-        ])]);
-        push_entity(local_start + 2, 164, &ext_cover);
-        let book_meta = encode_stream(&[IonValue::Struct(vec![(
+        ])]));
+        let book_meta = wrap(&encode_stream(&[IonValue::Struct(vec![(
             491,
             IonValue::List(vec![IonValue::Struct(vec![(
                 258,
@@ -1997,36 +1890,19 @@ fn kfx_dynamic_symbol_table_base_and_small_unrelated_entities() {
                     ]),
                 ]),
             )])]),
-        )])]);
-        push_entity(490, 490, &book_meta);
-
-        let sym_offset = 18usize;
-        let idx_offset = sym_offset + doc_symbols.len();
-        let idx_len = entries.len() * 24;
-        let info_offset = idx_offset + idx_len;
-        let container_info = encode_stream(&[IonValue::Struct(vec![
-            (413, IonValue::Int(idx_offset as i64)),
-            (414, IonValue::Int(idx_len as i64)),
-            (415, IonValue::Int(sym_offset as i64)),
-            (416, IonValue::Int(doc_symbols.len() as i64)),
-        ])]);
-        let header_len = info_offset + container_info.len();
-
-        let mut out = Vec::new();
-        out.extend_from_slice(b"CONT");
-        out.extend_from_slice(&2u16.to_le_bytes());
-        out.extend_from_slice(&(header_len as u32).to_le_bytes());
-        out.extend_from_slice(&(info_offset as u32).to_le_bytes());
-        out.extend_from_slice(&(container_info.len() as u32).to_le_bytes());
-        out.extend_from_slice(&doc_symbols);
-        for (eid, tid, off, len) in entries {
-            out.extend_from_slice(&eid.to_le_bytes());
-            out.extend_from_slice(&tid.to_le_bytes());
-            out.extend_from_slice(&off.to_le_bytes());
-            out.extend_from_slice(&len.to_le_bytes());
-        }
-        out.extend_from_slice(&container_info);
-        out.extend_from_slice(&payload);
+        )])]));
+        let out = build_kfx_v2(
+            &doc_symbols,
+            &[
+                (999, 999, b"TINY"),
+                (998, 998, b""),
+                (local_start + 1, 417, &e_body),
+                (local_start + 3, 417, &e_cov_img),
+                (local_start + 2, 164, &ext_cover),
+                (490, 490, &book_meta),
+            ],
+            true,
+        );
         fs::write(path, &out).unwrap();
     };
 
@@ -2270,19 +2146,8 @@ fn dual_mobi_kf8_cover_edit_preserves_kf8_first_image_index() {
         vec![0xe9, 0x8e, 0x0d, 0x0a],
     ];
 
-    let mut pdb = vec![0u8; 78 + records.len() * 8];
-    pdb[60..68].copy_from_slice(b"BOOKMOBI");
-    pdb[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
-    let mut offset = pdb.len() as u32;
-    for (i, rec) in records.iter().enumerate() {
-        let entry_at = 78 + i * 8;
-        pdb[entry_at..entry_at + 4].copy_from_slice(&offset.to_be_bytes());
-        pdb[entry_at + 5..entry_at + 8].copy_from_slice(&((i as u32 + 1).to_be_bytes()[1..4]));
-        offset += rec.len() as u32;
-    }
-    for rec in &records {
-        pdb.extend_from_slice(rec);
-    }
+    let recs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    let pdb = build_pdb(b"", *b"BOOKMOBI", &recs);
     fs::write(&mobi_path, &pdb).unwrap();
 
     edit_metadata(&mobi_path, &BTreeMap::new(), Some(Some(&new_cover))).unwrap();
@@ -2745,7 +2610,7 @@ fn kfx_writer_preserves_alt_encoding_syncs_258_updates_sha1_and_transcodes_webp(
 }
 
 #[test]
-fn mobi_and_azw3_emit_one_exth_105_record_per_tag() {
+fn mobi_and_azw3_emit_single_semicolon_joined_exth_105_record() {
     let dir = tempfile::tempdir().unwrap();
     let txt = dir.path().join("tags.txt");
     fs::write(&txt, "Chapter 1\n\nSome prose about space.").unwrap();
@@ -2767,7 +2632,7 @@ fn mobi_and_azw3_emit_one_exth_105_record_per_tag() {
             "{ext} tags roundtrip"
         );
 
-        // Inspect record 0 EXTH block directly to confirm 3 distinct EXTH 105 records.
+        // Inspect record 0 EXTH block directly to confirm single "; "-joined EXTH 105 record (Calibre 9.21 parity).
         let bytes = fs::read(&path).unwrap();
         let rec0_off = u32::from_be_bytes(bytes[78..82].try_into().unwrap()) as usize;
         let rec1_off = u32::from_be_bytes(bytes[86..90].try_into().unwrap()) as usize;
@@ -2789,14 +2654,14 @@ fn mobi_and_azw3_emit_one_exth_105_record_per_tag() {
         }
         assert_eq!(
             exth_105,
-            vec!["Sci-Fi", "Space Opera", "Classics"],
-            "{ext} must emit one EXTH 105 record per tag"
+            vec!["Sci-Fi; Space Opera; Classics"],
+            "{ext} must emit a single '; '-joined EXTH 105 record"
         );
     }
 }
 
 #[test]
-fn epub2_user_metadata_preserves_is_multiple2_while_epub3_keeps_dict() {
+fn epub2_and_epub3_user_metadata_normalize_is_multiple2() {
     let dir = tempfile::tempdir().unwrap();
     let user_meta = r##"{
         "#shelf": {
@@ -2823,14 +2688,8 @@ fn epub2_user_metadata_preserves_is_multiple2_while_epub3_keeps_dict() {
   <manifest/>
   <spine/>
 </package>"#;
-    write_zip(
-        &epub2,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf2.as_bytes()),
-        ],
-    );
-    edit_epub(
+    write_epub(&epub2, opf2, &[]);
+    edit_metadata(
         &epub2,
         &BTreeMap::from([("user_metadata".into(), user_meta.into())]),
         None,
@@ -2861,7 +2720,7 @@ fn epub2_user_metadata_preserves_is_multiple2_while_epub3_keeps_dict() {
     assert!(notes_json["is_multiple"].is_null());
     assert_eq!(notes_json["is_multiple2"], serde_json::json!({}));
 
-    // EPUB 3 keeps is_multiple as a dict without rewriting to is_multiple2.
+    // EPUB 3 ALSO normalizes is_multiple -> separator string alongside is_multiple2 (Calibre 9.21 parity).
     let epub3 = dir.path().join("um3_mult.epub");
     let opf3 = r#"<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
@@ -2872,14 +2731,8 @@ fn epub2_user_metadata_preserves_is_multiple2_while_epub3_keeps_dict() {
   <manifest/>
   <spine/>
 </package>"#;
-    write_zip(
-        &epub3,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf3.as_bytes()),
-        ],
-    );
-    edit_epub(
+    write_epub(&epub3, opf3, &[]);
+    edit_metadata(
         &epub3,
         &BTreeMap::from([("user_metadata".into(), user_meta.into())]),
         None,
@@ -2894,8 +2747,11 @@ fn epub2_user_metadata_preserves_is_multiple2_while_epub3_keeps_dict() {
         .text()
         .unwrap();
     let um3_json: serde_json::Value = serde_json::from_str(meta3_text).unwrap();
-    assert_eq!(um3_json["#shelf"]["is_multiple"]["cache_to_list"], "|");
-    assert!(um3_json["#shelf"].get("is_multiple2").is_none());
+    assert_eq!(um3_json["#shelf"]["is_multiple"], "|");
+    assert_eq!(um3_json["#shelf"]["is_multiple2"]["cache_to_list"], "|");
+    assert_eq!(um3_json["#shelf"]["is_multiple2"]["ui_to_list"], ",");
+    assert!(um3_json["#notes"]["is_multiple"].is_null());
+    assert_eq!(um3_json["#notes"]["is_multiple2"], serde_json::json!({}));
 }
 
 #[test]
@@ -3010,37 +2866,11 @@ fn kfx_multi_group_metadata_and_asin_clearing() {
     let mut e490 = preamble.to_vec();
     e490.extend_from_slice(&ent_490_body);
 
-    let entities: Vec<(u32, u32, &[u8])> =
-        vec![(852, 164, &e164), (853, 417, &e417), (348, 490, &e490)];
-    let idx_off = 18usize;
-    let idx_len = entities.len() * 24;
-    let sym_off = idx_off + idx_len;
-    let info_off = sym_off + sym_table.len();
-    let info_bytes = encode_stream(&[IonValue::Struct(vec![
-        (413, IonValue::Int(idx_off as i64)),
-        (414, IonValue::Int(idx_len as i64)),
-        (415, IonValue::Int(sym_off as i64)),
-        (416, IonValue::Int(sym_table.len() as i64)),
-    ])]);
-    let header_len = info_off + info_bytes.len();
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"CONT");
-    buf.extend_from_slice(&2u16.to_le_bytes());
-    buf.extend_from_slice(&(header_len as u32).to_le_bytes());
-    buf.extend_from_slice(&(info_off as u32).to_le_bytes());
-    buf.extend_from_slice(&(info_bytes.len() as u32).to_le_bytes());
-    let mut payload = Vec::new();
-    for (eid, tid, raw) in &entities {
-        let off = payload.len() as u64;
-        payload.extend_from_slice(raw);
-        buf.extend_from_slice(&eid.to_le_bytes());
-        buf.extend_from_slice(&tid.to_le_bytes());
-        buf.extend_from_slice(&off.to_le_bytes());
-        buf.extend_from_slice(&(raw.len() as u64).to_le_bytes());
-    }
-    buf.extend_from_slice(&sym_table);
-    buf.extend_from_slice(&info_bytes);
-    buf.extend_from_slice(&payload);
+    let buf = build_kfx_v2(
+        &sym_table,
+        &[(852, 164, &e164), (853, 417, &e417), (348, 490, &e490)],
+        false,
+    );
     fs::write(&kfx_path, &buf).unwrap();
 
     let before = read_metadata(&kfx_path).unwrap();
@@ -3166,14 +2996,8 @@ fn epub2_apply_file_as_empty_and_multinode_and_urn_no_doubling() {
   <manifest/>
   <spine/>
 </package>"##;
-    write_zip(
-        &epub,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf.as_bytes()),
-        ],
-    );
-    edit_epub(
+    write_epub(&epub, opf, &[]);
+    edit_metadata(
         &epub,
         &BTreeMap::from([
             ("author_sort".into(), "Lovelace, Ada".into()),
@@ -3206,14 +3030,8 @@ fn epub2_apply_file_as_empty_and_multinode_and_urn_no_doubling() {
   <manifest/>
   <spine/>
 </package>"##;
-    write_zip(
-        &epub_multi,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf_multi.as_bytes()),
-        ],
-    );
-    edit_epub(
+    write_epub(&epub_multi, opf_multi, &[]);
+    edit_metadata(
         &epub_multi,
         &BTreeMap::from([("author_sort".into(), "Lovelace, Ada".into())]),
         None,
@@ -3620,15 +3438,9 @@ fn epub_xml_id_comment_nodes_and_tab_prefix_and_docx_odt_pdf_rtf_fb2_edge_cases(
   <manifest/>
   <spine/>
 </package>"#;
-    write_zip(
-        &epub,
-        &[
-            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
-            ("content.opf", opf.as_bytes()),
-        ],
-    );
+    write_epub(&epub, opf, &[]);
     assert_eq!(read_metadata(&epub).unwrap().authors, vec!["Ada Lovelace"]);
-    edit_epub(
+    edit_metadata(
         &epub,
         &BTreeMap::from([
             ("title_sort".into(), "Lantern, The".into()),
@@ -3855,20 +3667,8 @@ fn kindle_short_encrypted_header_dual_thumbs_and_cover_removal_edge_cases() {
     };
 
     let build_pdb = |records: &[Vec<u8>]| -> Vec<u8> {
-        let mut pdb = vec![0u8; 78 + records.len() * 8];
-        pdb[60..68].copy_from_slice(b"BOOKMOBI");
-        pdb[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
-        let mut offset = pdb.len() as u32;
-        for (i, rec) in records.iter().enumerate() {
-            let entry_at = 78 + i * 8;
-            pdb[entry_at..entry_at + 4].copy_from_slice(&offset.to_be_bytes());
-            pdb[entry_at + 5..entry_at + 8].copy_from_slice(&((i as u32 + 1).to_be_bytes()[1..4]));
-            offset += rec.len() as u32;
-        }
-        for rec in records {
-            pdb.extend_from_slice(rec);
-        }
-        pdb
+        let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+        common::build_pdb(b"", *b"BOOKMOBI", &refs)
     };
 
     let rec_slice = |pdb: &[u8], idx: usize| -> Vec<u8> {
@@ -4033,7 +3833,7 @@ fn epub2_empty_role_and_event_attributes_read_and_edit_without_duplicating() {
     assert_eq!(before.authors, vec!["Ada Lovelace", "Grace Hopper"]);
     assert_eq!(before.pubdate.as_deref(), Some("2024-06-15"));
 
-    edit_epub(
+    edit_metadata(
         &path,
         &BTreeMap::from([
             ("authors".into(), "Margaret Hamilton".into()),
@@ -4052,4 +3852,1356 @@ fn epub2_empty_role_and_event_attributes_read_and_edit_without_duplicating() {
     assert!(updated_opf.contains("Editor Person"));
     assert!(updated_opf.contains("2025-01-01"));
     assert!(!updated_opf.contains("2024-06-15"));
+}
+
+#[test]
+fn epub_kepub_extz_oebzip_clear_languages_writes_und_and_reads_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let opf2 = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Lang Clear 2</dc:title>
+    <dc:language>fr</dc:language>
+    <dc:language>de</dc:language>
+    <dc:identifier id="uid">urn:uuid:lang2</dc:identifier>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>"#;
+    let opf3 = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Lang Clear 3</dc:title>
+    <dc:language>en-US</dc:language>
+    <dc:language>es</dc:language>
+    <dc:identifier id="uid">urn:uuid:lang3</dc:identifier>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>"#;
+
+    for (filename, opf, opf_member, with_container) in [
+        ("v2.epub", opf2, "content.opf", true),
+        ("v3.epub", opf3, "content.opf", true),
+        ("book.kepub.epub", opf3, "content.opf", true),
+        ("book.htmlz", opf2, "metadata.opf", false),
+        ("book.txtz", opf2, "metadata.opf", false),
+        ("book.oebzip", opf2, "content.opf", false),
+    ] {
+        let path = dir.path().join(filename);
+        if with_container {
+            write_zip(
+                &path,
+                &[
+                    ("mimetype", b"application/epub+zip"),
+                    ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
+                    (opf_member, opf.as_bytes()),
+                ],
+            );
+        } else {
+            write_zip(
+                &path,
+                &[(opf_member, opf.as_bytes()), ("index.html", b"<p>Hi</p>")],
+            );
+        }
+
+        // Unknown non-empty language must preserve existing dc:language.
+        edit_metadata(
+            &path,
+            &BTreeMap::from([("languages".into(), "zzzz_invalid".into())]),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !read_metadata(&path).unwrap().languages.is_empty(),
+            "{filename}: unknown language must preserve existing"
+        );
+
+        // Clearing languages via "" writes a single <dc:language>und</dc:language> and reads back as [].
+        edit_metadata(
+            &path,
+            &BTreeMap::from([("languages".into(), String::new())]),
+            None,
+        )
+        .unwrap();
+        let after_opf = read_zip_string(&path, opf_member);
+        let doc = roxmltree::Document::parse(&after_opf).unwrap();
+        let langs: Vec<String> = doc
+            .descendants()
+            .filter(|n| n.tag_name().name() == "language")
+            .map(|n| n.text().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(langs, vec!["und"], "{filename}: {after_opf}");
+        assert!(
+            read_metadata(&path).unwrap().languages.is_empty(),
+            "{filename}: und must read back as []"
+        );
+    }
+}
+
+#[test]
+fn mobi_and_azw3_clear_languages_and_strip_user_annotations_markers() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.txt");
+    fs::write(&src, "Kindle 9.21 parity.\n").unwrap();
+
+    for ext in ["mobi", "azw3"] {
+        let path = dir.path().join(format!("book.{ext}"));
+        convert(&src, &path).unwrap();
+        edit_metadata(
+            &path,
+            &BTreeMap::from([
+                ("languages".into(), "deu".into()),
+                ("comments".into(), "Initial summary".into()),
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(read_metadata(&path).unwrap().languages, vec!["deu"]);
+        assert_eq!(
+            read_metadata(&path).unwrap().comments.as_deref(),
+            Some("Initial summary")
+        );
+
+        // Clear language with "und" + clear comments with only user_annotations divider/div.
+        edit_metadata(
+            &path,
+            &BTreeMap::from([
+                ("languages".into(), "und".into()),
+                (
+                    "comments".into(),
+                    r#"  <hr class="annotations_divider" /><div class="user_annotations">Highlight</div>"#
+                        .into(),
+                ),
+            ]),
+            None,
+        )
+        .unwrap();
+        let cleared = read_metadata(&path).unwrap();
+        assert!(
+            cleared.languages.is_empty(),
+            "{ext}: {:?}",
+            cleared.languages
+        );
+        assert_eq!(cleared.comments, None, "{ext}: {:?}", cleared.comments);
+
+        // Comments before marker survive while marker tail is stripped.
+        edit_metadata(
+            &path,
+            &BTreeMap::from([(
+                "comments".into(),
+                r#"Keep this<div class="user_annotations">Drop this</div>"#.into(),
+            )]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            read_metadata(&path).unwrap().comments.as_deref(),
+            Some("Keep this")
+        );
+    }
+}
+
+#[test]
+fn docx_921_clearing_spurious_app_case_insensitive_opc_and_cjk_keywords() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Clearing removes elements, skips creating app.xml when publisher="" and no app.xml exists,
+    //    and normalizes Content_Types Override without leading '/'.
+    let clear_doc = dir.path().join("clear.docx");
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#;
+    let types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>"#;
+    let core = r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Keep</dc:title><dc:description>Old desc</dc:description><cp:keywords>文学，科幻；历史</cp:keywords><dc:subject>Extra</dc:subject><dc:language>fr</dc:language></cp:coreProperties>"#;
+    write_zip(
+        &clear_doc,
+        &[
+            ("_rels/.rels", rels.as_bytes()),
+            ("[Content_Types].xml", types.as_bytes()),
+            ("docProps/core.xml", core.as_bytes()),
+        ],
+    );
+
+    // Full-width CJK keyword separators (， and ；) are split on read.
+    let before = read_metadata(&clear_doc).unwrap();
+    assert_eq!(before.tags, vec!["文学", "科幻", "历史", "Extra"]);
+    assert_eq!(before.languages, vec!["fra"]);
+
+    edit_metadata(
+        &clear_doc,
+        &BTreeMap::from([
+            ("comments".into(), String::new()),
+            ("tags".into(), String::new()),
+            ("languages".into(), "und".into()),
+            ("publisher".into(), String::new()),
+        ]),
+        None,
+    )
+    .unwrap();
+    let after = read_metadata(&clear_doc).unwrap();
+    assert_eq!(after.comments, None);
+    assert!(after.tags.is_empty());
+    assert!(after.languages.is_empty());
+    assert_eq!(after.publisher, None);
+
+    let core_after = read_zip_string(&clear_doc, "docProps/core.xml");
+    assert!(!core_after.contains("description"), "{core_after}");
+    assert!(!core_after.contains("keywords"), "{core_after}");
+    assert!(!core_after.contains("subject"), "{core_after}");
+    assert!(!core_after.contains("language"), "{core_after}");
+
+    let z = ZipArchive::new(fs::File::open(&clear_doc).unwrap()).unwrap();
+    assert!(
+        z.index_for_name("docProps/app.xml").is_none(),
+        "empty publisher must not create docProps/app.xml"
+    );
+    let types_after = read_zip_string(&clear_doc, "[Content_Types].xml");
+    let types_doc = roxmltree::Document::parse(&types_after).unwrap();
+    let core_overrides: Vec<_> = types_doc
+        .descendants()
+        .filter(|n| {
+            n.tag_name().name() == "Override"
+                && n.attribute("PartName")
+                    .is_some_and(|p| p.eq_ignore_ascii_case("/docProps/core.xml"))
+        })
+        .collect();
+    assert_eq!(
+        core_overrides.len(),
+        1,
+        "must not duplicate Override when PartName lacked leading '/': {types_after}"
+    );
+
+    // Invalid language also removes <dc:language> instead of writing garbage.
+    edit_metadata(
+        &clear_doc,
+        &BTreeMap::from([("languages".into(), "fra".into())]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(read_metadata(&clear_doc).unwrap().languages, vec!["fra"]);
+    edit_metadata(
+        &clear_doc,
+        &BTreeMap::from([("languages".into(), "zzzz_invalid".into())]),
+        None,
+    )
+    .unwrap();
+    assert!(read_metadata(&clear_doc).unwrap().languages.is_empty());
+    assert!(!read_zip_string(&clear_doc, "docProps/core.xml").contains("language"));
+
+    // 2. Case-insensitive ZIP part lookup (rel Target="docProps/core.xml", entry="docProps/Core.xml").
+    let case_doc = dir.path().join("case.docx");
+    write_zip(
+        &case_doc,
+        &[
+            ("_rels/.rels", rels.as_bytes()),
+            ("[Content_Types].xml", types.as_bytes()),
+            ("docProps/Core.xml", core.as_bytes()),
+        ],
+    );
+    assert_eq!(read_metadata(&case_doc).unwrap().title, "Keep");
+    edit_metadata(
+        &case_doc,
+        &BTreeMap::from([("title".into(), "Updated Case".into())]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(read_metadata(&case_doc).unwrap().title, "Updated Case");
+    let z_case = ZipArchive::new(fs::File::open(&case_doc).unwrap()).unwrap();
+    let core_entries: Vec<String> = (0..z_case.len())
+        .filter_map(|i| {
+            let mut z2 = ZipArchive::new(fs::File::open(&case_doc).unwrap()).unwrap();
+            let name = z2.by_index(i).ok()?.name().ok()?.into_owned();
+            name.eq_ignore_ascii_case("docProps/core.xml")
+                .then_some(name)
+        })
+        .collect();
+    assert_eq!(
+        core_entries,
+        vec!["docProps/Core.xml"],
+        "must update existing cased ZIP part in place without duplicating"
+    );
+
+    // 3. Dangling relationship (relationship_without_part) does not error on read or edit.
+    let dangling = dir.path().join("dangling.docx");
+    write_zip(
+        &dangling,
+        &[
+            ("_rels/.rels", rels.as_bytes()),
+            ("[Content_Types].xml", types.as_bytes()),
+        ],
+    );
+    assert_eq!(read_metadata(&dangling).unwrap().title, "");
+    edit_metadata(
+        &dangling,
+        &BTreeMap::from([("title".into(), "Created Core".into())]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(read_metadata(&dangling).unwrap().title, "Created Core");
+
+    // 4. Unregistered docProps/core.xml (part_without_relationship) is read and registered on edit.
+    let unreg = dir.path().join("unreg.docx");
+    let empty_rels =
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
+    let empty_types =
+        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#;
+    write_zip(
+        &unreg,
+        &[
+            ("_rels/.rels", empty_rels.as_bytes()),
+            ("[Content_Types].xml", empty_types.as_bytes()),
+            ("docProps/core.xml", core.as_bytes()),
+        ],
+    );
+    assert_eq!(read_metadata(&unreg).unwrap().title, "Keep");
+    edit_metadata(
+        &unreg,
+        &BTreeMap::from([("title".into(), "Registered".into())]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(read_metadata(&unreg).unwrap().title, "Registered");
+    assert!(read_zip_string(&unreg, "_rels/.rels").contains("docProps/core.xml"));
+}
+
+#[test]
+fn rtf_921_clear_authors_macroman_controls_upr_and_dbcs_lead_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Clearing removes all matching tag groups (including duplicates and \upr wrapper)
+    //    and authors use & separator (preserving commas in "Martin Luther King, Jr.").
+    let clear_rtf = dir.path().join("clear.rtf");
+    fs::write(
+        &clear_rtf,
+        br"{\rtf1\ansi{\info{\title Book}{\author Martin Luther King, Jr. & Jane Doe}{\upr{\subject Old}{\*\ud{\subject OldU}}}{\manager Pub1}{\manager Pub2}{\category a, b}}\pard Body}",
+    )
+    .unwrap();
+    let before = read_metadata(&clear_rtf).unwrap();
+    assert_eq!(before.authors, vec!["Martin Luther King, Jr.", "Jane Doe"]);
+    assert_eq!(before.comments.as_deref(), Some("OldU"));
+
+    edit_metadata(
+        &clear_rtf,
+        &BTreeMap::from([
+            (
+                "authors".into(),
+                "Martin Luther King, Jr. & Ada Lovelace".into(),
+            ),
+            ("comments".into(), String::new()),
+            ("publisher".into(), String::new()),
+            ("tags".into(), String::new()),
+        ]),
+        None,
+    )
+    .unwrap();
+    let raw_after = fs::read_to_string(&clear_rtf).unwrap();
+    assert!(!raw_after.contains(r"\subject"), "{raw_after}");
+    assert!(
+        !raw_after.contains(r"\upr"),
+        "empty upr wrapper must be stripped: {raw_after}"
+    );
+    assert!(!raw_after.contains(r"\manager"), "{raw_after}");
+    assert!(!raw_after.contains(r"\category"), "{raw_after}");
+    assert!(
+        raw_after.contains(r"{\author Martin Luther King, Jr. & Ada Lovelace}"),
+        "{raw_after}"
+    );
+    let after = read_metadata(&clear_rtf).unwrap();
+    assert_eq!(
+        after.authors,
+        vec!["Martin Luther King, Jr.", "Ada Lovelace"]
+    );
+    assert_eq!(after.comments, None);
+    assert_eq!(after.publisher, None);
+    assert!(after.tags.is_empty());
+
+    // 2. \mac (MacRoman) + CONTROL_WORD_TEXT + CONTROL_SYMBOL_TEXT + inline \upr.
+    let mac_rtf = dir.path().join("mac.rtf");
+    fs::write(
+        &mac_rtf,
+        br"{\rtf1\mac{\info{\title Caf\'8e\~A\_B\emdash\endash\lquote\rquote\ldblquote\rdblquote\bullet\tab\par End}{\subject {\upr{Fallback}{\*\ud{Uni\u233?}}}}}\pard Body}",
+    )
+    .unwrap();
+    let mac_meta = read_metadata(&mac_rtf).unwrap();
+    assert_eq!(
+        mac_meta.title,
+        "Café\u{00A0}A\u{2011}B\u{2014}\u{2013}\u{2018}\u{2019}\u{201C}\u{201D}\u{2022}\t\nEnd"
+    );
+    assert_eq!(mac_meta.comments.as_deref(), Some("Unié"));
+
+    // 3. DBCS lead bytes whose trail bytes are 0x5c ('\') and 0x7d ('}') in CP932 Shift-JIS.
+    let sjis_rtf = dir.path().join("sjis_lead.rtf");
+    let mut sjis = Vec::new();
+    sjis.extend_from_slice(br"{\rtf1\ansi\ansicpg932{\info{\title ");
+    sjis.extend_from_slice(&[0x83, 0x5c, 0x83, 0x7d]); // "ソマ"
+    sjis.extend_from_slice(br"}{\author A}}\pard Body}");
+    fs::write(&sjis_rtf, &sjis).unwrap();
+    let sjis_meta = read_metadata(&sjis_rtf).unwrap();
+    assert_eq!(sjis_meta.title, "ソマ");
+    assert_eq!(sjis_meta.authors, vec!["A"]);
+    edit_metadata(
+        &sjis_rtf,
+        &BTreeMap::from([("publisher".into(), "Pub".into())]),
+        None,
+    )
+    .unwrap();
+    let sjis_after = read_metadata(&sjis_rtf).unwrap();
+    assert_eq!(sjis_after.title, "ソマ");
+    assert_eq!(sjis_after.publisher.as_deref(), Some("Pub"));
+}
+
+#[test]
+fn fb2_and_fbz_publish_info_xsd_order_lang_preservation_and_deterministic_year() {
+    let dir = tempfile::tempdir().unwrap();
+    let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+  <description>
+    <title-info>
+      <book-title>Book</book-title>
+      <lang>fr</lang>
+    </title-info>
+    <publish-info>
+      <book-name>Original Edition</book-name>
+      <city>Paris</city>
+      <year>2020</year>
+      <sequence name="PubSeries" number="2"/>
+    </publish-info>
+  </description>
+  <body><section><p>Text</p></section></body>
+</FictionBook>"#;
+
+    let fb2 = dir.path().join("book.fb2");
+    fs::write(&fb2, xml).unwrap();
+    assert_eq!(
+        read_metadata(&fb2).unwrap().pubdate.as_deref(),
+        Some("2020-06-02")
+    );
+
+    // Year <= 101 must be rejected as None on read.
+    for bad_year in ["0000", "0101"] {
+        let bad = dir.path().join(format!("bad_{bad_year}.fb2"));
+        fs::write(
+            &bad,
+            xml.replace("<year>2020</year>", &format!("<year>{bad_year}</year>")),
+        )
+        .unwrap();
+        assert_eq!(read_metadata(&bad).unwrap().pubdate, None);
+    }
+
+    // Empty, und, mul, zxx languages must preserve existing <lang>fr</lang>.
+    for ignored in ["", "und", "mul", "zxx"] {
+        edit_metadata(
+            &fb2,
+            &BTreeMap::from([("languages".into(), ignored.into())]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            read_metadata(&fb2).unwrap().languages,
+            vec!["fra"],
+            "ignored language {ignored:?} must preserve existing <lang>"
+        );
+    }
+
+    // Editing publisher, pubdate, identifiers must emit <publish-info> in strict XSD order:
+    // book-name, publisher, city, year, isbn, sequence.
+    edit_metadata(
+        &fb2,
+        &BTreeMap::from([
+            ("publisher".into(), "Gallimard".into()),
+            ("pubdate".into(), "2024-03-10".into()),
+            ("identifiers".into(), "isbn:9780140449136".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+    let after_fb2 = fs::read_to_string(&fb2).unwrap();
+    let doc = roxmltree::Document::parse(&after_fb2).unwrap();
+    let pi = doc
+        .descendants()
+        .find(|n| n.tag_name().name() == "publish-info")
+        .unwrap();
+    let pi_order: Vec<&str> = pi
+        .children()
+        .filter(|n| n.is_element())
+        .map(|n| n.tag_name().name())
+        .collect();
+    assert_eq!(
+        pi_order,
+        vec!["book-name", "publisher", "city", "year", "isbn", "sequence"]
+    );
+    assert_eq!(
+        read_metadata(&fb2).unwrap().pubdate.as_deref(),
+        Some("2024-06-02")
+    );
+
+    // Same XSD order and lang preservation on FBZ.
+    let fbz = dir.path().join("book.fbz");
+    write_zip(&fbz, &[("book.fb2", xml.as_bytes())]);
+    edit_metadata(
+        &fbz,
+        &BTreeMap::from([
+            ("languages".into(), String::new()),
+            ("publisher".into(), "Press".into()),
+            ("pubdate".into(), "1999-01-01".into()),
+            ("identifiers".into(), "isbn:9780140449136".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+    let fbz_meta = read_metadata(&fbz).unwrap();
+    assert_eq!(fbz_meta.languages, vec!["fra"]);
+    assert_eq!(fbz_meta.pubdate.as_deref(), Some("1999-06-02"));
+    let fbz_xml = read_zip_string(&fbz, "book.fb2");
+    let fbz_doc = roxmltree::Document::parse(&fbz_xml).unwrap();
+    let fbz_pi = fbz_doc
+        .descendants()
+        .find(|n| n.tag_name().name() == "publish-info")
+        .unwrap();
+    let fbz_order: Vec<&str> = fbz_pi
+        .children()
+        .filter(|n| n.is_element())
+        .map(|n| n.tag_name().name())
+        .collect();
+    assert_eq!(
+        fbz_order,
+        vec!["book-name", "publisher", "city", "year", "isbn", "sequence"]
+    );
+}
+
+#[test]
+fn odt_reads_and_clears_plural_keywords_opf_language_and_und() {
+    let dir = tempfile::tempdir().unwrap();
+    let odt = dir.path().join("alt.odt");
+    let meta_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/" office:version="1.3">
+  <office:meta>
+    <dc:title>Alt ODT</dc:title>
+    <dc:language>en</dc:language>
+    <meta:keywords>alpha, beta</meta:keywords>
+    <meta:user-defined meta:name="opf.metadata" meta:value-type="boolean">true</meta:user-defined>
+    <meta:user-defined meta:name="opf.language" meta:value-type="string">fra</meta:user-defined>
+  </office:meta>
+</office:document-meta>"#;
+    write_zip(&odt, &[("meta.xml", meta_xml.as_bytes())]);
+
+    let before = read_metadata(&odt).unwrap();
+    assert_eq!(before.tags, vec!["alpha", "beta"]);
+    assert_eq!(before.languages, vec!["fra"]);
+
+    edit_metadata(
+        &odt,
+        &BTreeMap::from([
+            ("tags".into(), String::new()),
+            ("languages".into(), "und".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+    let after = read_metadata(&odt).unwrap();
+    assert!(after.tags.is_empty());
+    assert!(after.languages.is_empty());
+    let after_xml = read_zip_string(&odt, "meta.xml");
+    assert!(!after_xml.contains("meta:keywords"), "{after_xml}");
+    assert!(!after_xml.contains("opf.language"), "{after_xml}");
+    assert!(!after_xml.contains("dc:language"), "{after_xml}");
+}
+
+#[test]
+fn epub_cover_preserves_existing_webp_and_honors_exif_orientation() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Replacing an existing cover.webp preserves raw WebP bytes and image/webp media-type.
+    let epub_webp = dir.path().join("webp.epub");
+    let opf_webp = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>WebP Cover</dc:title>
+    <dc:language>en</dc:language>
+    <dc:identifier id="uid">urn:uuid:webp1</dc:identifier>
+    <meta name="cover" content="cov"/>
+  </metadata>
+  <manifest>
+    <item id="cov" href="cover.webp" media-type="image/webp" properties="cover-image"/>
+  </manifest>
+  <spine/>
+</package>"#;
+    let old_webp = webp_bytes(16, 24);
+    let new_webp = webp_bytes(20, 30);
+    write_epub(&epub_webp, opf_webp, &[("cover.webp", &old_webp)]);
+    edit_metadata(&epub_webp, &BTreeMap::new(), Some(Some(&new_webp))).unwrap();
+    let stored_webp = read_zip_bytes(&epub_webp, "cover.webp");
+    assert_eq!(stored_webp, new_webp, "cover.webp bytes must stay WebP");
+    assert_eq!(
+        image::guess_format(&stored_webp).unwrap(),
+        image::ImageFormat::WebP
+    );
+    let opf_after = read_zip_string(&epub_webp, "content.opf");
+    assert!(
+        opf_after.contains(r#"media-type="image/webp""#),
+        "{opf_after}"
+    );
+
+    // 2. EXIF Orientation=6 (Rotate 90° CW) on a 40x20 JPEG updates SVG cover wrapper viewBox to 20x40.
+    let epub_exif = dir.path().join("exif.epub");
+    let opf_exif = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>EXIF Cover</dc:title>
+    <dc:language>en</dc:language>
+    <dc:identifier id="uid">urn:uuid:exif1</dc:identifier>
+    <meta name="cover" content="cov"/>
+  </metadata>
+  <manifest>
+    <item id="cov" href="cover.jpg" media-type="image/jpeg"/>
+    <item id="titlepage" href="titlepage.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="titlepage"/></spine>
+  <guide><reference type="cover" title="Cover" href="titlepage.xhtml"/></guide>
+</package>"#;
+    let titlepage = r#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Cover</title></head><body>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 100">
+  <image width="100" height="100" xlink:href="cover.jpg"/>
+</svg>
+</body></html>"#;
+    let rotated_jpg = exif6_jpeg(&jpeg_bytes(40, 20));
+    write_epub(
+        &epub_exif,
+        opf_exif,
+        &[
+            ("titlepage.xhtml", titlepage.as_bytes()),
+            ("cover.jpg", &jpeg_bytes(10, 10)),
+        ],
+    );
+    edit_metadata(&epub_exif, &BTreeMap::new(), Some(Some(&rotated_jpg))).unwrap();
+    let tp_after = read_zip_string(&epub_exif, "titlepage.xhtml");
+    assert!(
+        tp_after.contains(r#"viewBox="0 0 20 40""#),
+        "expected oriented viewBox 0 0 20 40: {tp_after}"
+    );
+    assert!(
+        tp_after.contains(r#"width="20""#) && tp_after.contains(r#"height="40""#),
+        "expected oriented image dims 20x40: {tp_after}"
+    );
+}
+
+#[test]
+fn pdf_xmp_end_to_end_filters_undefined_pubdate_on_read_and_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("undef_date.pdf");
+    sample_pdf(&pdf, "Undef date");
+
+    edit_metadata(
+        &pdf,
+        &BTreeMap::from([
+            ("title".into(), "Dated".into()),
+            ("pubdate".into(), "2024-06-01T00:00:00Z".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_metadata(&pdf).unwrap().pubdate.as_deref(),
+        Some("2024-06-01T00:00:00Z")
+    );
+
+    // Writing undefined sentinel <= 0101 removes dc:date and reads back as None.
+    edit_metadata(
+        &pdf,
+        &BTreeMap::from([("pubdate".into(), "0101-01-01T00:00:00Z".into())]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(read_metadata(&pdf).unwrap().pubdate, None);
+    let loaded = lopdf::Document::load(&pdf).unwrap();
+    let xmp_ref = loaded.catalog().unwrap().get(b"Metadata").unwrap();
+    let xmp_plain = loaded
+        .dereference(xmp_ref)
+        .unwrap()
+        .1
+        .as_stream()
+        .unwrap()
+        .get_plain_content()
+        .unwrap();
+    let xmp_text = String::from_utf8_lossy(&xmp_plain);
+    assert!(!xmp_text.contains("<dc:date"), "{xmp_text}");
+}
+
+#[test]
+fn epub3_and_guideless_epub2_cover_removal_strips_image_only_spine0_page() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Standard EPUB 3 (no <guide>) with image-only cover.xhtml as spine[0].
+    let epub3 = dir.path().join("epub3_cover.epub");
+    let opf3 = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>EPUB3 Cover Test</dc:title>
+    <dc:language>en</dc:language>
+    <dc:identifier id="uid">urn:uuid:e3cov</dc:identifier>
+  </metadata>
+  <manifest>
+    <item id="cov-img" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/>
+    <item id="cov-page" href="cover.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="cov-page"/>
+    <itemref idref="ch1"/>
+  </spine>
+</package>"#;
+    write_epub(
+        &epub3,
+        opf3,
+        &[
+            ("cover.jpg", &jpeg_bytes(20, 30)),
+            (
+                "cover.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Cover</title></head><body><img src="cover.jpg"/></body></html>"#,
+            ),
+            (
+                "ch1.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Chapter one prose.</p></body></html>"#,
+            ),
+        ],
+    );
+    assert!(read_metadata(&epub3).unwrap().cover.is_some());
+    edit_metadata(&epub3, &BTreeMap::new(), Some(None)).unwrap();
+    assert!(
+        read_metadata(&epub3).unwrap().cover.is_none(),
+        "EPUB 3 cover must stay removed after clearing cover"
+    );
+    let opf3_after = read_zip_string(&epub3, "content.opf");
+    assert!(!opf3_after.contains(r#"idref="cov-page""#), "{opf3_after}");
+    assert!(opf3_after.contains(r#"idref="ch1""#), "{opf3_after}");
+
+    // 2. Guide-less EPUB 2 with <meta name="cover"> + image-only SVG wrapper at spine[0].
+    let epub2 = dir.path().join("epub2_guideless.epub");
+    let opf2 = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>EPUB2 Guideless</dc:title>
+    <dc:language>en</dc:language>
+    <dc:identifier id="uid">urn:uuid:e2cov</dc:identifier>
+    <meta name="cover" content="cov-img"/>
+  </metadata>
+  <manifest>
+    <item id="cov-img" href="cover.jpg" media-type="image/jpeg"/>
+    <item id="cov-page" href="cover.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="cov-page"/>
+    <itemref idref="ch1"/>
+  </spine>
+</package>"#;
+    write_epub(
+        &epub2,
+        opf2,
+        &[
+            ("cover.jpg", &jpeg_bytes(20, 30)),
+            (
+                "cover.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><image xlink:href="cover.jpg"/></svg></body></html>"#,
+            ),
+            (
+                "ch1.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Body text.</p></body></html>"#,
+            ),
+        ],
+    );
+    edit_metadata(&epub2, &BTreeMap::new(), Some(None)).unwrap();
+    assert!(read_metadata(&epub2).unwrap().cover.is_none());
+
+    // 3. Spine[0] containing BOTH cover image and prose text must NOT be removed from spine.
+    let epub_mixed = dir.path().join("epub3_mixed_spine0.epub");
+    write_epub(
+        &epub_mixed,
+        opf3,
+        &[
+            ("cover.jpg", &jpeg_bytes(20, 30)),
+            (
+                "cover.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="cover.jpg"/><p>Opening chapter text.</p></body></html>"#,
+            ),
+            (
+                "ch1.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Chapter two.</p></body></html>"#,
+            ),
+        ],
+    );
+    edit_metadata(&epub_mixed, &BTreeMap::new(), Some(None)).unwrap();
+    assert!(read_metadata(&epub_mixed).unwrap().cover.is_none());
+    let opf_mixed_after = read_zip_string(&epub_mixed, "content.opf");
+    assert!(
+        opf_mixed_after.contains(r#"idref="cov-page""#),
+        "text-bearing spine[0] must stay in spine: {opf_mixed_after}"
+    );
+}
+
+#[test]
+fn kfx_exif_rotated_webp_and_jpeg_covers_write_oriented_dimensions_and_pixels() {
+    use bindery_formats::ebook_rs::kfx::ion::decode_stream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let epub = dir.path().join("src.epub");
+    write_zip(
+        &epub,
+        &[
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
+            (
+                "content.opf",
+                br#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>KFX EXIF</dc:title><dc:identifier id="u">urn:uuid:kfxexif</dc:identifier><dc:language>en</dc:language></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#,
+            ),
+            (
+                "ch1.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Hello KFX.</p></body></html>"#,
+            ),
+        ],
+    );
+    let kfx = dir.path().join("book.kfx");
+    convert(&epub, &kfx).unwrap();
+
+    let mut raw_img = image::RgbImage::new(12, 6);
+    for y in 0..6 {
+        for x in 0..12 {
+            raw_img.put_pixel(
+                x,
+                y,
+                if x < 6 {
+                    image::Rgb([220, 20, 20])
+                } else {
+                    image::Rgb([20, 20, 220])
+                },
+            );
+        }
+    }
+    let tiff_exif: Vec<u8> = vec![
+        b'I', b'I', 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x12, 0x01, 0x03, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    // Rotated 12x6 WebP with EXIF Orientation=6.
+    let mut plain_webp = Vec::new();
+    image::DynamicImage::ImageRgb8(raw_img.clone())
+        .write_to(
+            &mut std::io::Cursor::new(&mut plain_webp),
+            image::ImageFormat::WebP,
+        )
+        .unwrap();
+    let mut body = Vec::new();
+    body.extend_from_slice(b"VP8X");
+    body.extend_from_slice(&10u32.to_le_bytes());
+    body.extend_from_slice(&[0x08, 0x00, 0x00, 0x00, 11, 0, 0, 5, 0, 0]);
+    body.extend_from_slice(&plain_webp[12..]);
+    if !body.len().is_multiple_of(2) {
+        body.push(0);
+    }
+    body.extend_from_slice(b"EXIF");
+    body.extend_from_slice(&(tiff_exif.len() as u32).to_le_bytes());
+    body.extend_from_slice(&tiff_exif);
+    let mut rotated_webp = Vec::new();
+    rotated_webp.extend_from_slice(b"RIFF");
+    rotated_webp.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+    rotated_webp.extend_from_slice(b"WEBP");
+    rotated_webp.extend_from_slice(&body);
+
+    edit_metadata(&kfx, &BTreeMap::new(), Some(Some(&rotated_webp))).unwrap();
+    let stored_webp_cover = read_metadata(&kfx).unwrap().cover.unwrap();
+    let decoded = image::load_from_memory(&stored_webp_cover)
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(decoded.dimensions(), (6, 12));
+
+    // Rotated 12x6 JPEG with EXIF Orientation=6 must record $422=6, $423=12 in KFX $164 entity.
+    let mut plain_jpg = Vec::new();
+    image::DynamicImage::ImageRgb8(raw_img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut plain_jpg),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+    let rotated_jpg = exif6_jpeg(&plain_jpg);
+
+    edit_metadata(&kfx, &BTreeMap::new(), Some(Some(&rotated_jpg))).unwrap();
+    let kfx_bytes = fs::read(&kfx).unwrap();
+    let header_len = u32::from_le_bytes(kfx_bytes[6..10].try_into().unwrap()) as usize;
+    let info_off = u32::from_le_bytes(kfx_bytes[10..14].try_into().unwrap()) as usize;
+    let info_len = u32::from_le_bytes(kfx_bytes[14..18].try_into().unwrap()) as usize;
+    let info_vals = decode_stream(&kfx_bytes[info_off..info_off + info_len]).unwrap();
+    let idx_off = info_vals[0].get_field(413).unwrap().as_i64().unwrap() as usize;
+    let idx_len = info_vals[0].get_field(414).unwrap().as_i64().unwrap() as usize;
+    let mut found_dims = None;
+    for chunk in kfx_bytes[idx_off..idx_off + idx_len].as_chunks::<24>().0 {
+        let type_id = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+        if type_id != 164 {
+            continue;
+        }
+        let off = header_len + u64::from_le_bytes(chunk[8..16].try_into().unwrap()) as usize;
+        let len = u64::from_le_bytes(chunk[16..24].try_into().unwrap()) as usize;
+        let ent = &kfx_bytes[off..off + len];
+        let enty_hdr = u32::from_le_bytes(ent[6..10].try_into().unwrap()) as usize;
+        for v in decode_stream(&ent[enty_hdr..]).unwrap() {
+            if let (Some(w), Some(h)) = (
+                v.get_field(422).and_then(|x| x.as_i64()),
+                v.get_field(423).and_then(|x| x.as_i64()),
+            ) {
+                found_dims = Some((w, h));
+            }
+        }
+    }
+    assert_eq!(
+        found_dims,
+        Some((6, 12)),
+        "KFX $164 resource dimensions must reflect EXIF orientation"
+    );
+}
+
+#[test]
+fn pdf_xmp_clears_create_date_and_filters_und_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("xmp_create_und.pdf");
+    let initial_xmp = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:CreateDate="2023-05-10T00:00:00Z"><dc:date><rdf:Seq><rdf:li>2024-01-01</rdf:li></rdf:Seq></dc:date></rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="w"?>"#;
+    let mut doc = lopdf::Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+    });
+    doc.objects.insert(
+        pages_id,
+        lopdf::Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let meta_id = doc.add_object(lopdf::Stream::new(
+        dictionary! { "Type" => "Metadata", "Subtype" => "XML" },
+        initial_xmp.to_vec(),
+    ));
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "Metadata" => meta_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    doc.save(&pdf).unwrap();
+
+    edit_metadata(
+        &pdf,
+        &BTreeMap::from([
+            ("pubdate".into(), String::new()),
+            ("languages".into(), "und".into()),
+        ]),
+        None,
+    )
+    .unwrap();
+    let after = read_metadata(&pdf).unwrap();
+    assert_eq!(after.pubdate, None);
+    assert!(after.languages.is_empty());
+}
+
+#[test]
+fn epub2_and_opf12_backwards_compatibility_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let cov = jpeg_bytes(20, 30);
+
+    // 1. Single-spine EPUB 2.0 <guide type="cover"> removal must NOT destroy sole <itemref>.
+    let single_spine = dir.path().join("single_spine.epub");
+    let opf_single = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Single Spine</dc:title>
+    <dc:identifier id="uid">urn:uuid:ss1</dc:identifier>
+    <meta name="cover" content="cov"/>
+  </metadata>
+  <manifest>
+    <item id="cov" href="cover.jpg" media-type="image/jpeg"/>
+    <item id="book" href="book.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="book"/></spine>
+  <guide><reference type="cover" href="book.xhtml"/></guide>
+</package>"#;
+    write_epub(
+        &single_spine,
+        opf_single,
+        &[
+            ("cover.jpg", &cov),
+            (
+                "book.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="cover.jpg"/><p>Entire book text!</p></body></html>"#,
+            ),
+        ],
+    );
+    edit_metadata(&single_spine, &BTreeMap::new(), Some(None)).unwrap();
+    let opf_single_after = read_zip_string(&single_spine, "content.opf");
+    assert!(
+        opf_single_after.contains(r#"idref="book""#),
+        "sole spine itemref must not be deleted: {opf_single_after}"
+    );
+
+    // 2. EPUB 2.0 <meta name="cover"> href-valued content, dangling fallback, empty + padded IDs.
+    let href_cov = dir.path().join("href_cov.epub");
+    write_epub(
+        &href_cov,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Href Cover</dc:title>
+    <dc:identifier id="uid">urn:uuid:hc1</dc:identifier>
+    <meta name="cover" content="images/cover.jpg"/>
+  </metadata>
+  <manifest>
+    <item id="img1" href="images/cover.jpg" media-type="image/jpeg"/>
+  </manifest>
+  <spine/>
+</package>"#,
+        &[("images/cover.jpg", &cov)],
+    );
+    assert_eq!(
+        read_metadata(&href_cov).unwrap().cover.as_deref(),
+        Some(cov.as_slice())
+    );
+
+    let dangling_cov = dir.path().join("dangling_cov.epub");
+    write_epub(
+        &dangling_cov,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Dangling Cover</dc:title>
+    <dc:identifier id="uid">urn:uuid:dc1</dc:identifier>
+    <meta name="cover" content=""/>
+    <meta name="cover" content=" bad-img "/>
+  </metadata>
+  <manifest>
+    <item id="bad-img" href="missing.jpg" media-type="image/jpeg"/>
+    <item id="tp" href="cover.xhtml" media-type="application/xhtml+xml"/>
+    <item id="real" href="real.jpg" media-type="image/jpeg"/>
+  </manifest>
+  <spine><itemref idref="tp"/></spine>
+  <guide><reference type="cover" href="cover.xhtml"/></guide>
+</package>"#,
+        &[
+            (
+                "cover.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="real.jpg"/></body></html>"#,
+            ),
+            ("real.jpg", &cov),
+        ],
+    );
+    assert_eq!(
+        read_metadata(&dangling_cov).unwrap().cover.as_deref(),
+        Some(cov.as_slice())
+    );
+
+    let padded_cov = dir.path().join("padded_cov.epub");
+    write_epub(
+        &padded_cov,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Padded Cover</dc:title>
+    <dc:identifier id="uid">urn:uuid:pc1</dc:identifier>
+    <meta name="cover" content=""/>
+    <meta name="cover" content=" cov-id "/>
+  </metadata>
+  <manifest>
+    <item id="cov-id" href="c.jpg" media-type="image/jpeg"/>
+  </manifest>
+  <spine/>
+</package>"#,
+        &[("c.jpg", &cov)],
+    );
+    assert_eq!(
+        read_metadata(&padded_cov).unwrap().cover.as_deref(),
+        Some(cov.as_slice())
+    );
+
+    // 3. EPUB 2.0 opf:file-as cleared on title_sort="" and cleared across title rename;
+    //    editor-only opf:role="edt" fallback on read + write;
+    //    clearing pubdate must NOT resurrect opf:event="modification";
+    //    preserve calibre & uuid identifiers on identifier edits;
+    //    legacy scalar string is_multiple="|" upgraded with is_multiple2.
+    let legacy2 = dir.path().join("legacy2.epub");
+    write_epub(
+        &legacy2,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:title opf:file-as="Hobbit, The">The Hobbit</dc:title>
+    <dc:creator opf:role="edt" opf:file-as="Editor, Jane">Jane Editor</dc:creator>
+    <dc:date opf:event="publication">1813-01-28</dc:date>
+    <dc:date opf:event="modification">2024-05-01</dc:date>
+    <dc:date opf:event="creation">2020-01-01</dc:date>
+    <dc:identifier id="uid">urn:uuid:1111-2222</dc:identifier>
+    <dc:identifier id="calibre_id" opf:scheme="calibre">99</dc:identifier>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>"#,
+        &[],
+    );
+    let m0 = read_metadata(&legacy2).unwrap();
+    assert_eq!(m0.authors, vec!["Jane Editor"]);
+    assert_eq!(m0.author_sort.as_deref(), Some("Editor, Jane"));
+    assert_eq!(m0.title_sort.as_deref(), Some("Hobbit, The"));
+
+    edit_metadata(
+        &legacy2,
+        &BTreeMap::from([
+            ("title_sort".into(), String::new()),
+            ("pubdate".into(), String::new()),
+            ("identifiers".into(), "isbn:9780140449136".into()),
+            (
+                "user_metadata".into(),
+                r##"{"#tags":{"datatype":"text","name":"Tags","is_multiple":"|","#value#":["a","b"]}}"##
+                    .into(),
+            ),
+        ]),
+        None,
+    )
+    .unwrap();
+    let m1 = read_metadata(&legacy2).unwrap();
+    assert_eq!(m1.title_sort, None);
+    assert_eq!(m1.pubdate, None);
+    let opf_m1 = read_zip_string(&legacy2, "content.opf");
+    assert!(
+        opf_m1.contains(r#"opf:scheme="calibre">99</dc:identifier>"#),
+        "calibre identifier must be preserved: {opf_m1}"
+    );
+    let doc_m1 = bindery_formats::xml::Document::parse(&opf_m1).unwrap();
+    let um_tags: serde_json::Value = serde_json::from_str(
+        doc_m1
+            .descendants()
+            .find(|n| n.attribute("name") == Some("calibre:user_metadata:#tags"))
+            .unwrap()
+            .attribute("content")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(um_tags["is_multiple"], "|");
+    assert_eq!(um_tags["is_multiple2"]["cache_to_list"], "|");
+    assert_eq!(um_tags["is_multiple2"]["ui_to_list"], ",");
+
+    edit_metadata(
+        &legacy2,
+        &BTreeMap::from([("authors".into(), "Tolkien".into())]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(read_metadata(&legacy2).unwrap().authors, vec!["Tolkien"]);
+    assert!(!read_zip_string(&legacy2, "content.opf").contains("Jane Editor"));
+
+    let rename2 = dir.path().join("rename2.epub");
+    write_epub(
+        &rename2,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:title opf:file-as="Hobbit, The">The Hobbit</dc:title>
+    <dc:identifier id="uid">urn:uuid:rn2</dc:identifier>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>"#,
+        &[],
+    );
+    edit_metadata(
+        &rename2,
+        &BTreeMap::from([("title".into(), "The Silmarillion".into())]),
+        None,
+    )
+    .unwrap();
+    let rn_meta = read_metadata(&rename2).unwrap();
+    assert_eq!(rn_meta.title, "The Silmarillion");
+    assert_eq!(rn_meta.title_sort, None);
+
+    // 4. OPF 1.2 direct <dc-metadata> (no <metadata> wrapper) supports cover editing.
+    let opf12 = dir.path().join("opf12.epub");
+    write_epub(
+        &opf12,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://openebook.org/namespaces/oeb-package/1.0/" unique-identifier="uid">
+  <dc-metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:Title>OPF 1.2 Book</dc:Title>
+    <dc:Identifier id="uid">urn:uuid:o12</dc:Identifier>
+  </dc-metadata>
+  <manifest/>
+  <spine/>
+</package>"#,
+        &[],
+    );
+    edit_metadata(&opf12, &BTreeMap::new(), Some(Some(&cov))).unwrap();
+    assert_eq!(
+        read_metadata(&opf12).unwrap().cover.as_deref(),
+        Some(cov.as_slice())
+    );
+
+    // 5. EPUB 3 title rename clears stale <meta property="file-as"> when title_sort is omitted.
+    let rename3 = dir.path().join("rename3.epub");
+    write_epub(
+        &rename3,
+        r##"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title id="t1">The Hobbit</dc:title>
+    <meta refines="#t1" property="file-as">Hobbit, The</meta>
+    <dc:identifier id="uid">urn:uuid:rn3</dc:identifier>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>"##,
+        &[],
+    );
+    edit_metadata(
+        &rename3,
+        &BTreeMap::from([("title".into(), "The Silmarillion".into())]),
+        None,
+    )
+    .unwrap();
+    let rn3_meta = read_metadata(&rename3).unwrap();
+    assert_eq!(rn3_meta.title, "The Silmarillion");
+    assert_eq!(rn3_meta.title_sort, None);
+    assert!(
+        !read_zip_string(&rename3, "content.opf").contains(r#"property="file-as""#),
+        "stale EPUB 3 file-as must be removed on title rename"
+    );
+
+    // 6. normalize_user_metadata_is_multiple fixes non-canonical empty/null is_multiple2.
+    let um_edge = dir.path().join("um_edge.epub");
+    write_epub(
+        &um_edge,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>UM Edge</dc:title>
+    <dc:identifier id="uid">urn:uuid:ume</dc:identifier>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>"#,
+        &[],
+    );
+    let edge_um_json = r##"{
+        "#custom_authors": {
+            "datatype": "text",
+            "name": "Custom Authors",
+            "is_multiple": {"cache_to_list": "&", "ui_to_list": "&", "list_to_ui": " & "},
+            "is_multiple2": {},
+            "#value#": ["Alice", "Bob"]
+        },
+        "#plain": {
+            "datatype": "text",
+            "name": "Plain",
+            "is_multiple": {},
+            "is_multiple2": {},
+            "#value#": "Note"
+        },
+        "#legacy_null": {
+            "datatype": "text",
+            "name": "Legacy Null",
+            "is_multiple": "|",
+            "is_multiple2": null,
+            "#value#": ["X", "Y"]
+        }
+    }"##;
+    edit_metadata(
+        &um_edge,
+        &BTreeMap::from([("user_metadata".into(), edge_um_json.into())]),
+        None,
+    )
+    .unwrap();
+    let um_edge_opf = read_zip_string(&um_edge, "content.opf");
+    let um_edge_doc = bindery_formats::xml::Document::parse(&um_edge_opf).unwrap();
+    let um_edge_val: serde_json::Value = serde_json::from_str(
+        um_edge_doc
+            .descendants()
+            .find(|n| n.attribute("property") == Some("calibre:user_metadata"))
+            .unwrap()
+            .text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(um_edge_val["#custom_authors"]["is_multiple"], "&");
+    assert_eq!(
+        um_edge_val["#custom_authors"]["is_multiple2"]["cache_to_list"],
+        "&"
+    );
+    assert!(um_edge_val["#plain"]["is_multiple"].is_null());
+    assert_eq!(um_edge_val["#plain"]["is_multiple2"], serde_json::json!({}));
+    assert_eq!(um_edge_val["#legacy_null"]["is_multiple"], "|");
+    assert_eq!(
+        um_edge_val["#legacy_null"]["is_multiple2"]["cache_to_list"],
+        "|"
+    );
+
+    // 7. OPF 1.2 with sibling <dc-metadata> and <x-metadata> under <package>:
+    //    reading, editing fields, and replacing/removing covers all update sibling <x-metadata>.
+    let opf12_sib = dir.path().join("opf12_sibling.epub");
+    let cov2 = {
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            4,
+            4,
+            image::Rgb([20, 180, 40]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+        .unwrap();
+        buf
+    };
+    write_epub(
+        &opf12_sib,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://openebook.org/namespaces/oeb-package/1.0/" unique-identifier="uid">
+  <dc-metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:Title>Sibling Cover Book</dc:Title>
+    <dc:Identifier id="uid">urn:uuid:o12sib</dc:Identifier>
+  </dc-metadata>
+  <x-metadata>
+    <meta name="cover" content="oldcov"/>
+    <meta name="calibre:series" content="Old Series"/>
+    <meta name="calibre:series_index" content="1"/>
+  </x-metadata>
+  <manifest>
+    <item id="oldcov" href="old.png" media-type="image/png"/>
+  </manifest>
+  <spine/>
+</package>"#,
+        &[("old.png", &cov)],
+    );
+    let sib_before = read_metadata(&opf12_sib).unwrap();
+    assert_eq!(sib_before.series.as_deref(), Some("Old Series"));
+    assert_eq!(sib_before.series_index, Some(1.0));
+    assert_eq!(sib_before.cover.as_deref(), Some(cov.as_slice()));
+
+    // Replace cover & update series -> updates sibling <x-metadata> cleanly without duplicates.
+    edit_metadata(
+        &opf12_sib,
+        &BTreeMap::from([("series".into(), "New Series".into())]),
+        Some(Some(&cov2)),
+    )
+    .unwrap();
+    let sib_mid = read_metadata(&opf12_sib).unwrap();
+    assert_eq!(sib_mid.series.as_deref(), Some("New Series"));
+    assert_eq!(sib_mid.cover.as_deref(), Some(cov2.as_slice()));
+    let opf_mid = read_zip_string(&opf12_sib, "content.opf");
+    assert_eq!(opf_mid.matches(r#"name="cover""#).count(), 1, "{opf_mid}");
+    assert_eq!(
+        opf_mid.matches(r#"name="calibre:series""#).count(),
+        1,
+        "{opf_mid}"
+    );
+
+    // Remove cover -> deletes <meta name="cover"/> from sibling <x-metadata>.
+    edit_metadata(&opf12_sib, &BTreeMap::new(), Some(None)).unwrap();
+    assert_eq!(read_metadata(&opf12_sib).unwrap().cover, None);
+    let opf_removed = read_zip_string(&opf12_sib, "content.opf");
+    assert!(
+        !opf_removed.contains(r#"name="cover""#),
+        "stale <meta name=\"cover\"/> remained in sibling <x-metadata>: {opf_removed}"
+    );
 }

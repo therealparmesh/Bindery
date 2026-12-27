@@ -2,6 +2,7 @@
 use crate::{
     Result, connect, custom, journal,
     library::{Format, format_file},
+    metadata::local_naive_to_utc,
 };
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -26,14 +27,15 @@ fn timestamp(raw: &str) -> Option<DateTime<Utc>> {
         .ok()
         .or_else(|| {
             NaiveDateTime::parse_from_str(&raw, "%Y-%m-%dT%H:%M:%S%.f")
+                .or_else(|_| NaiveDateTime::parse_from_str(&raw, "%Y-%m-%dT%H:%M"))
                 .ok()
-                .map(|d| d.and_utc())
+                .map(local_naive_to_utc)
         })
         .or_else(|| {
             NaiveDate::parse_from_str(&raw, "%Y-%m-%d")
                 .ok()?
                 .and_hms_opt(0, 0, 0)
-                .map(|d| d.and_utc())
+                .map(local_naive_to_utc)
         })
 }
 
@@ -77,9 +79,10 @@ fn values_equal(a: Option<&Value>, b: &Value, kind: &str) -> bool {
     }
     match (a, b) {
         (Some(Value::Null), Value::Null) => true,
-        (Some(Value::String(sa)), Value::String(sb)) => {
-            timestamp(sa).map(|d| d.date_naive()) == timestamp(sb).map(|d| d.date_naive())
-        }
+        (Some(Value::String(sa)), Value::String(sb)) => match (timestamp(sa), timestamp(sb)) {
+            (Some(ta), Some(tb)) => ta.timestamp() == tb.timestamp(),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -202,14 +205,50 @@ fn decide(
     let Some(uuid) = book["uuid"].as_str().filter(|s| !s.is_empty()) else {
         return Ok(result);
     };
-    let Some((id, modified)) = tx
-        .prepare_cached("SELECT id,last_modified FROM books WHERE uuid=? COLLATE NOCASE")?
-        .query_row([uuid], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })
-        .optional()?
-    else {
-        return Ok(result);
+    let mut stmt = tx
+        .prepare_cached("SELECT id, title, last_modified FROM books WHERE uuid=? COLLATE NOCASE")?;
+    let matches: Vec<(i64, String, String)> = stmt
+        .query_map([uuid], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let (id, modified) = match matches.as_slice() {
+        [] => return Ok(result),
+        [(id, _, modified)] => (*id, modified.clone()),
+        many => {
+            // Multiple library rows share this UUID (e.g., imported/moved from another
+            // tool). Disambiguate strictly within the UUID-matching set using
+            // application_id or exact case-insensitive title; never guess blindly.
+            let app_id = book["application_id"].as_i64();
+            let dev_title = book["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let by_app = app_id.and_then(|aid| many.iter().find(|(id, _, _)| *id == aid));
+            let by_title = if by_app.is_none() {
+                dev_title.and_then(|t| {
+                    let needle = t.to_lowercase();
+                    let matching: Vec<_> = many
+                        .iter()
+                        .filter(|(_, bt, _)| bt.trim().to_lowercase() == needle)
+                        .collect();
+                    (matching.len() == 1).then(|| matching[0])
+                })
+            } else {
+                None
+            };
+            let Some((id, _, modified)) = by_app.or(by_title) else {
+                result.warnings.push(format!(
+                    "Multiple books in this library share UUID {uuid}; skipping sync to avoid updating the wrong book."
+                ));
+                return Ok(result);
+            };
+            (*id, modified.clone())
+        }
     };
     result.id = Some(id);
     if device["willAskForUpdateBooks"] == true {
@@ -283,7 +322,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn read_date_sync_compares_calendar_date_and_preserves_full_timestamp_on_write() {
+    fn read_date_sync_compares_full_timestamps_and_parses_naive_local_times() {
         let lib = tempfile::tempdir().unwrap();
         crate::create(lib.path()).unwrap();
         crate::custom::create(
@@ -316,42 +355,61 @@ mod tests {
             "setTempMarkWhenReadInfoSynced": true,
         });
 
-        // Same calendar date (2026-03-10) with a different time of day must not trigger a write.
-        let same_day = json!({
+        // Equivalent UTC instant in another timezone offset must not trigger a write.
+        let same_instant = json!({
             "uuid": uuid,
             "last_modified": last_mod,
             "_sync_type_": 2,
-            "_last_read_date_": "2026-03-10T22:45:00+00:00",
+            "_last_read_date_": "2026-03-10T03:15:00-05:00",
         });
-        let decision = synchronize(lib.path(), None, &device, &same_day, Utc::now()).unwrap();
+        let decision = synchronize(lib.path(), None, &device, &same_instant, Utc::now()).unwrap();
         assert!(!decision.changed);
         assert!(!decision.marked);
 
-        // Different calendar date must write and preserve the full timestamp.
-        let next_day = json!({
+        // Same calendar date with a different time of day must trigger a write (Calibre 9.21 parity).
+        let later_same_day = json!({
             "uuid": uuid,
             "last_modified": last_mod,
             "_sync_type_": 2,
-            "_last_read_date_": "2026-03-11T19:45:30+00:00",
+            "_last_read_date_": "2026-03-10T22:45:30+00:00",
         });
-        let decision = synchronize(lib.path(), None, &device, &next_day, Utc::now()).unwrap();
+        let decision = synchronize(lib.path(), None, &device, &later_same_day, Utc::now()).unwrap();
         assert!(decision.changed);
         assert!(decision.marked);
         let updated = crate::metadata(lib.path(), id).unwrap();
-        assert_eq!(updated["#readdate"], "2026-03-11 19:45:30+00:00");
+        assert_eq!(updated["#readdate"], "2026-03-10 22:45:30+00:00");
         let updated_mod = updated["last_modified"].as_str().unwrap().to_owned();
+
+        // Naive timestamp is parsed in local timezone and converted to UTC.
+        let naive =
+            NaiveDateTime::parse_from_str("2026-03-11 14:20:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let expected_utc = local_naive_to_utc(naive);
+        let naive_payload = json!({
+            "uuid": uuid,
+            "last_modified": updated_mod,
+            "_sync_type_": 2,
+            "_last_read_date_": "2026-03-11 14:20:00",
+        });
+        let decision = synchronize(lib.path(), None, &device, &naive_payload, Utc::now()).unwrap();
+        assert!(decision.changed);
+        let updated2 = crate::metadata(lib.path(), id).unwrap();
+        assert_eq!(
+            updated2["#readdate"],
+            expected_utc.format("%Y-%m-%d %H:%M:%S+00:00").to_string()
+        );
+        let updated_mod2 = updated2["last_modified"].as_str().unwrap().to_owned();
 
         // Mode 3 and mode 2 with null reader on a populated column force metadata_due without writing.
         for payload in [
             json!({
                 "uuid": uuid,
-                "last_modified": updated_mod,
+                "last_modified": updated_mod2,
                 "_sync_type_": 3,
                 "_last_read_date_": "2026-03-12T00:00:00+00:00",
             }),
             json!({
                 "uuid": uuid,
-                "last_modified": updated_mod,
+                "last_modified": updated_mod2,
                 "_sync_type_": 2,
                 "_last_read_date_": null,
             }),
@@ -360,5 +418,36 @@ mod tests {
             assert!(!decision.changed);
             assert!(decision.metadata_due);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn naive_timestamps_respect_local_timezone_and_dst_transitions() {
+        if !crate::run_in_subprocess(
+            "wireless_sync::tests::naive_timestamps_respect_local_timezone_and_dst_transitions",
+            "BINDERY_WIRELESS_TZ_CHILD",
+            |cmd| {
+                cmd.env("TZ", "America/New_York");
+            },
+        ) {
+            return;
+        }
+        // Standard winter EST (UTC-5): 2026-01-15 10:00:00 local == 15:00:00Z.
+        assert_eq!(
+            timestamp("2026-01-15 10:00:00").unwrap().to_rfc3339(),
+            "2026-01-15T15:00:00+00:00"
+        );
+        // Summer EDT (UTC-4): 2026-07-15 10:00:00 local == 14:00:00Z.
+        assert_eq!(
+            timestamp("2026-07-15T10:00:00").unwrap().to_rfc3339(),
+            "2026-07-15T14:00:00+00:00"
+        );
+        // Non-existent spring-forward DST gap (2026-03-08 02:30:00 in America/New_York) must not fail.
+        assert_eq!(
+            timestamp("2026-03-08 02:30:00").unwrap().to_rfc3339(),
+            "2026-03-08T07:30:00+00:00"
+        );
+        // Ambiguous fall-back DST hour (2026-11-01 01:30:00 in America/New_York) resolves cleanly.
+        assert!(timestamp("2026-11-01 01:30:00").is_some());
     }
 }

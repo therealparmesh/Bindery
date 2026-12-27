@@ -14,11 +14,17 @@ pub(crate) struct Plan {
     pub files: Vec<PathBuf>,
     pub rewrites: Vec<(PathBuf, String)>,
     db: Option<Connection>,
+    is_kobo: bool,
 }
 impl Plan {
     pub(crate) fn commit(&self) -> io::Result<()> {
         if let Some(db) = &self.db {
-            db.execute_batch("COMMIT").map_err(io::Error::other)?;
+            if self.is_kobo {
+                db.execute_batch("COMMIT")
+                    .map_err(crate::kobo_db::map_error)?;
+            } else {
+                db.execute_batch("COMMIT").map_err(io::Error::other)?;
+            }
         }
         Ok(())
     }
@@ -108,15 +114,13 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
             .ok_or("Select Kobo main storage to remove a book from the card")?
             .canonicalize()?
     };
-    let db = crate::kobo_db::write(&main)?;
-    db.execute_batch("BEGIN IMMEDIATE")?;
-    let ver: i64 = db.query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))?;
+    let (db, ctx) = crate::kobo_db::open_write_immediate(&main)?;
+    let ver = ctx.db_version;
     let legacy = profile.config == "KOBO";
     let prefs = crate::folder::config_file(&format!("device_drivers_{}.py.json", profile.config))
         .unwrap_or(serde_json::Value::Null);
-    let fw = crate::kobo_catalogue::firmware(&main);
     let pre_shelf = crate::kobo_catalogue::pre_shelf(legacy, ver);
-    crate::kobo_catalogue::check_database(ver, &fw, &prefs, legacy)?;
+    ctx.check(&prefs, legacy)?;
 
     let raw = format!(
         "/mnt/{}/{}",
@@ -128,18 +132,22 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
         path
     );
     let url = format!("file://{raw}");
-    let has_image = column(&db, "content", "ImageID")?;
+    let has_image = column(&db, "content", "ImageID").map_err(crate::kobo_db::map_error)?;
     let image = if has_image { "ImageID" } else { "NULL" };
-    let has_accessibility = column(&db, "content", "Accessibility")?;
-    let has_downloaded = column(&db, "content", "IsDownloaded")?;
+    let has_accessibility =
+        column(&db, "content", "Accessibility").map_err(crate::kobo_db::map_error)?;
+    let has_downloaded =
+        column(&db, "content", "IsDownloaded").map_err(crate::kobo_db::map_error)?;
     let mut query = format!(
         "SELECT ContentID,{image} FROM content WHERE BookID IS NULL AND ContentID IN (?,?)"
     );
-    let count: i64 = db.query_row(
-        "SELECT count(*) FROM content WHERE BookID IS NULL AND ContentID IN (?,?)",
-        params![url, raw],
-        |r| r.get(0),
-    )?;
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM content WHERE BookID IS NULL AND ContentID IN (?,?)",
+            params![url, raw],
+            |r| r.get(0),
+        )
+        .map_err(crate::kobo_db::map_error)?;
     if pre_shelf {
         // Old firmware lacks modern download flags. Require a recognized
         // sideloaded type before editing a matching catalogue entry.
@@ -158,11 +166,14 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
         }
     }
     let ids = db
-        .prepare(&query)?
+        .prepare(&query)
+        .map_err(crate::kobo_db::map_error)?
         .query_map(params![url, raw], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        })
+        .map_err(crate::kobo_db::map_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(crate::kobo_db::map_error)?;
     if count != ids.len() as i64 {
         return Err("Kobo catalogue entry is protected or ambiguous".into());
     }
@@ -174,17 +185,20 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
             ("volume_shortcovers", "volumeid"),
             ("content_keys", "volumeid"),
         ] {
-            if exists(&db, table)? {
-                db.execute(&format!("DELETE FROM {table} WHERE {col}=?"), [id])?;
+            if exists(&db, table).map_err(crate::kobo_db::map_error)? {
+                db.execute(&format!("DELETE FROM {table} WHERE {col}=?"), [id])
+                    .map_err(crate::kobo_db::map_error)?;
             }
         }
-        db.execute("DELETE FROM content WHERE BookID=?", [id])?;
+        db.execute("DELETE FROM content WHERE BookID=?", [id])
+            .map_err(crate::kobo_db::map_error)?;
         // Legacy KOBO sideloaded EPUB/PDF files are content type 16. KoboTouch
         // removes the selected parent and its firmware records after the base driver.
         db.execute(
             "DELETE FROM content WHERE BookID IS NULL AND ContentID=?",
             [id],
-        )?;
+        )
+        .map_err(crate::kobo_db::map_error)?;
         if profile.config == "KOBOTOUCH" && ver >= 53 {
             for (table, col) in [
                 ("Bookmark", "VolumeID"),
@@ -193,8 +207,11 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
                 ("ratings", "ContentID"),
                 ("Activity", "Id"),
             ] {
-                if (table != "Activity" || ver >= 77) && exists(&db, table)? {
-                    db.execute(&format!("DELETE FROM {table} WHERE {col}=?"), [id])?;
+                if (table != "Activity" || ver >= 77)
+                    && exists(&db, table).map_err(crate::kobo_db::map_error)?
+                {
+                    db.execute(&format!("DELETE FROM {table} WHERE {col}=?"), [id])
+                        .map_err(crate::kobo_db::map_error)?;
                 }
             }
         }
@@ -213,56 +230,27 @@ fn kobo(root: &Path, profile: &Profile, slot: Storage, path: &str) -> Result<Pla
     for image in cover_images {
         if crate::kobo_covers::valid_image_id(&image) {
             let shared: bool = has_image
-                && db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM content WHERE ImageID=?)",
-                    [&image],
-                    |r| r.get(0),
-                )?;
+                && db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM content WHERE ImageID=?)",
+                        [&image],
+                        |r| r.get(0),
+                    )
+                    .map_err(crate::kobo_db::map_error)?;
             if !shared {
-                let mut variants = vec![image.clone()];
-                if tolino {
-                    variants.push(image.replace('.', "_"));
-                    if let Some((stem, ext)) = image.rsplit_once('.') {
-                        variants.push(format!("{}.{ext}", stem.replace('.', "_")));
-                    }
-                }
-                variants.sort();
-                variants.dedup();
-                for name in variants {
-                    for folder in [
-                        main.join(".kobo/images"),
-                        main.join(".kobo-images"),
-                        root.join("koboExtStorage/images"),
-                        root.join("koboExtStorage/images-cache"),
-                    ] {
-                        for dir in [
-                            folder.clone(),
-                            crate::kobo_covers::image_hash_dir(&folder, &name),
-                        ] {
-                            for suffix in crate::kobo_covers::COVER_SUFFIXES {
-                                let p = dir.join(format!("{name} - {suffix}.parsed"));
-                                if p.try_exists()? {
-                                    files.push(p);
-                                }
-                            }
-                            if tolino {
-                                for candidate in
-                                    [dir.join(format!("{name}.parsed")), dir.join(&name)]
-                                {
-                                    if candidate.try_exists()? {
-                                        files.push(candidate);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                files.extend(crate::kobo_covers::cached_cover_paths(
+                    &main,
+                    (slot != Storage::Main).then_some(root),
+                    &image,
+                    tolino,
+                )?);
             }
         }
     }
     Ok(Plan {
         files,
         db: Some(db),
+        is_kobo: true,
         ..Default::default()
     })
 }
@@ -335,5 +323,110 @@ mod tests {
             "invalid ImageID '..' must be skipped rather than enqueued: {:?}",
             plan.files
         );
+    }
+
+    #[test]
+    fn kobo_removal_handles_empty_dbversion_and_collects_tolino_cover_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = dir.path().join("Tolino");
+        std::fs::create_dir_all(dev.join(".kobo")).unwrap();
+        let images = dev.join(".kobo-images");
+        std::fs::create_dir_all(&images).unwrap();
+        let db_path = dev.join(".kobo/KoboReader.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dbversion (version INTEGER);
+             CREATE TABLE content (ContentID TEXT, BookID TEXT, ImageID TEXT, Accessibility INTEGER, IsDownloaded TEXT);
+             INSERT INTO content VALUES ('file:///mnt/onboard/a.b.epub', NULL, NULL, -1, 'true');",
+        )
+        .unwrap();
+
+        let mut profile = crate::DRIVERS
+            .iter()
+            .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
+            .unwrap()
+            .clone();
+        profile.usb_product = 0x5237;
+        let root = dev.canonicalize().unwrap();
+
+        // 0-row dbversion produces a clean unsupported-version error instead of QueryReturnedNoRows.
+        let err = kobo(&root, &profile, Storage::Main, "a.b.epub")
+            .err()
+            .expect("empty dbversion must fail version guard");
+        assert!(
+            err.to_string()
+                .contains("Unsupported Kobo database version 0"),
+            "{err}"
+        );
+
+        conn.execute("INSERT INTO dbversion VALUES (208)", [])
+            .unwrap();
+        drop(conn);
+
+        let v208 = images.join("file____mnt_onboard_a.b.epub");
+        let v191 = images.join("file____mnt_onboard_a_b.epub.parsed");
+        let v_old = images.join("file____mnt_onboard_a_b_epub - N3_FULL.parsed");
+        for p in [&v208, &v191, &v_old] {
+            std::fs::write(p, b"img").unwrap();
+        }
+
+        let plan = kobo(&root, &profile, Storage::Main, "a.b.epub").unwrap();
+        let expected: std::collections::BTreeSet<_> = [&v208, &v191, &v_old]
+            .into_iter()
+            .map(|p| p.canonicalize().unwrap())
+            .collect();
+        let actual: std::collections::BTreeSet<_> = plan
+            .files
+            .iter()
+            .map(|p| p.canonicalize().unwrap())
+            .collect();
+        assert_eq!(actual, expected);
+        // Transactional prepare must not delete files before folder.rs commits the plan.
+        assert!(v208.exists() && v191.exists() && v_old.exists());
+    }
+
+    #[test]
+    fn kobo_main_removal_does_not_probe_kobo_ext_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("KoboMain");
+        std::fs::create_dir_all(main.join(".kobo")).unwrap();
+        std::fs::create_dir_all(main.join(".kobo-images")).unwrap();
+        // A regular file named koboExtStorage on Main storage must NOT abort removal.
+        std::fs::write(main.join("koboExtStorage"), b"not a dir").unwrap();
+
+        let db_path = main.join(".kobo/KoboReader.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dbversion (version INTEGER);
+             INSERT INTO dbversion VALUES (175);
+             CREATE TABLE content (ContentID TEXT, BookID TEXT, ImageID TEXT, Accessibility INTEGER, IsDownloaded TEXT);
+             INSERT INTO content VALUES ('file:///mnt/onboard/Dune.epub', NULL, 'img_dune', -1, 'true');
+             INSERT INTO content VALUES ('file:///mnt/sd/Card.epub', NULL, 'img_card', -1, 'true');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let main_cover = main.join(".kobo-images/img_dune - N3_FULL.parsed");
+        std::fs::write(&main_cover, b"cover").unwrap();
+
+        let mut profile = crate::DRIVERS
+            .iter()
+            .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
+            .unwrap()
+            .clone();
+        let main_canon = main.canonicalize().unwrap();
+        let plan = kobo(&main_canon, &profile, Storage::Main, "Dune.epub").unwrap();
+        assert_eq!(plan.files, vec![main_cover.canonicalize().unwrap()]);
+        drop(plan);
+
+        // CardA still probes card_root/koboExtStorage/images-cache.
+        let card = dir.path().join("KoboCard");
+        std::fs::create_dir_all(card.join("koboExtStorage/images-cache")).unwrap();
+        let card_cover = card.join("koboExtStorage/images-cache/img_card - N3_FULL.parsed");
+        std::fs::write(&card_cover, b"card-cover").unwrap();
+        profile.main_storage = Some(main_canon);
+        let card_canon = card.canonicalize().unwrap();
+        let card_plan = kobo(&card_canon, &profile, Storage::CardA, "Card.epub").unwrap();
+        assert_eq!(card_plan.files, vec![card_cover.canonicalize().unwrap()]);
     }
 }

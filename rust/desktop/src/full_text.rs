@@ -8,7 +8,7 @@ use bindery_catalogue::full_text::Results;
 use rune::{El, ScrollSpec, TextEdit, col, row};
 use rune_kit::{ScrollBar, Toolbar};
 
-pub struct Pane {
+pub(crate) struct Pane {
     query: TextEdit,
     stemming: bool,
     result: Option<Results>,
@@ -41,7 +41,7 @@ impl State {
             Ok(Update::FullText(result))
         });
     }
-    pub fn text_results(&mut self, results: Results) {
+    pub(crate) fn text_results(&mut self, results: Results) {
         if let Some(p) = &mut self.full_text {
             let count = results.hits.len();
             p.page = 0;
@@ -54,7 +54,7 @@ impl State {
     }
 }
 
-pub fn view(s: &State, pane: &Pane, insets: rune::ChromeInsets, p: Palette) -> El {
+pub(crate) fn view(s: &State, pane: &Pane, insets: rune::ChromeInsets, p: Palette) -> El {
     let ready = !s.busy;
     let bar = Toolbar::new()
         .leading(headline("Find in book text", p))

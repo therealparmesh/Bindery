@@ -91,10 +91,10 @@ pub(crate) fn collections(root: &Path, books: &mut [DeviceBook]) {
     {
         return;
     }
-    let Some(data) = File::open(file)
-        .ok()
-        .and_then(|f| serde_json::from_reader::<_, BTreeMap<String, Value>>(f).ok())
-    else {
+    let Some(data) = fs::read(file).ok().and_then(|bytes| {
+        serde_json::from_slice::<BTreeMap<String, Value>>(crate::folder::strip_utf8_bom(&bytes))
+            .ok()
+    }) else {
         return;
     };
     let mut items: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -115,7 +115,10 @@ pub(crate) fn collections(root: &Path, books: &mut [DeviceBook]) {
         }
     }
     for b in books {
-        let hash = format!("{:x}", Sha1::digest(format!("/mnt/us/{}", b.path)));
+        let hash = format!(
+            "{:x}",
+            Sha1::digest(format!("/mnt/us/{}", crate::normalize_lpath(&b.path)))
+        );
         if let Some(mut names) = items.remove(&hash) {
             names.sort();
             names.dedup();
@@ -363,10 +366,10 @@ pub(crate) fn upload(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn build_mobi_with_exth(records_in: &[(u32, &[u8])]) -> Vec<u8> {
+    pub(crate) fn build_test_mobi(text_length: u32, records_in: &[(u32, &[u8])]) -> Vec<u8> {
         let mut header = vec![0u8; 94];
         header[..4].copy_from_slice(b"TEST");
         header[60..68].copy_from_slice(b"BOOKMOBI");
@@ -387,7 +390,7 @@ mod tests {
 
         let mobi_hdr_len: u32 = 232;
         let mut rec0 = vec![0u8; 16 + mobi_hdr_len as usize];
-        rec0[4..8].copy_from_slice(&1024u32.to_be_bytes());
+        rec0[4..8].copy_from_slice(&text_length.to_be_bytes());
         rec0[16..20].copy_from_slice(b"MOBI");
         rec0[20..24].copy_from_slice(&mobi_hdr_len.to_be_bytes());
         rec0[0x68..0x6c].copy_from_slice(&6u32.to_be_bytes());
@@ -400,6 +403,10 @@ mod tests {
         let mut out = header;
         out.extend_from_slice(&rec0);
         out
+    }
+
+    fn build_mobi_with_exth(records_in: &[(u32, &[u8])]) -> Vec<u8> {
+        build_test_mobi(1024, records_in)
     }
 
     #[test]
@@ -468,5 +475,33 @@ mod tests {
         assert_eq!(pages::offsets(&book, &opts, len, &file), [5, 2248]);
         book.metadata["#count"] = json!(2);
         assert_eq!(pages::offsets(&book, &opts, len, &file), [0, len / 2]);
+    }
+
+    #[test]
+    fn collections_strips_utf8_bom_from_collections_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("system");
+        fs::create_dir_all(&system).unwrap();
+        let hash = format!("{:x}", Sha1::digest("/mnt/us/documents/Dune.azw3"));
+        let mut payload = b"\xEF\xBB\xBF".to_vec();
+        payload.extend_from_slice(
+            serde_json::json!({
+                "SciFi@en-US": {"items": [format!("*{hash}")]}
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        fs::write(system.join("collections.json"), payload).unwrap();
+
+        let mut books = vec![
+            DeviceBook::from_metadata(&serde_json::json!({
+                "lpath": "documents/Dune.azw3",
+                "title": "Dune",
+                "authors": ["Frank Herbert"]
+            }))
+            .unwrap(),
+        ];
+        collections(dir.path(), &mut books);
+        assert_eq!(books[0].collections, vec!["SciFi"]);
     }
 }

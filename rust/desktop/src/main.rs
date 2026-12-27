@@ -35,7 +35,7 @@ use std::{
 
 const PAGE_SIZE: usize = 40;
 pub(crate) const APP_NAME: &str = "Bindery";
-pub(crate) const APP_ID: &str = "io.github.therealparmesh.bindery";
+const APP_ID: &str = "io.github.therealparmesh.bindery";
 pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 enum Update {
     FullText(bindery_catalogue::full_text::Results),
@@ -93,8 +93,17 @@ enum Update {
     ),
     WirelessStarted(Box<bindery_devices::wireless::Wireless>),
     WirelessAutostart(bool),
+    WirelessRenamed(String),
     ReplaceDuplicateFormats(bool),
-    BulkSrPreview(Vec<(i64, String, String)>),
+    BulkSrPreview(
+        Vec<(i64, String, String)>,
+        Vec<(i64, String, String, String)>,
+    ),
+    BulkSrQueriesSaved(
+        Vec<bindery_catalogue::bulk::SavedSearchReplace>,
+        Option<String>,
+        String,
+    ),
     XteinkMatch(Option<i64>),
     Notice(String, theme::StatusLevel),
     Lookup(i64, metadata::LookupQuery, metadata::Downloaded),
@@ -102,6 +111,36 @@ enum Update {
     CoverDraftReady(i64, PathBuf, String),
     CoverClipboardReady(rune::ClipboardImage),
     AuthorSortComputed(i64, String),
+    CategoryLinkLoaded(PathBuf, String, String, Option<String>),
+    CategoryNoteLoaded(
+        PathBuf,
+        String,
+        String,
+        Option<bindery_catalogue::notes::CategoryNote>,
+    ),
+    CategoryMetaSaved(PathBuf, Option<Library>, String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CategoryMetaKind {
+    Link,
+    Note,
+}
+
+pub(crate) struct CategoryMetaDialog {
+    pub(crate) kind: CategoryMetaKind,
+    pub(crate) field: String,
+    pub(crate) field_label: String,
+    pub(crate) value: String,
+    pub(crate) input: TextEdit,
+    pub(crate) original: String,
+    pub(crate) loaded: bool,
+    pub(crate) error: Option<String>,
+}
+
+struct PageScanLoaded {
+    root: PathBuf,
+    pages: BTreeMap<i64, Vec<String>>,
 }
 
 pub(crate) fn book_error_label(id: i64, title: &str) -> String {
@@ -190,76 +229,54 @@ impl Default for UiState {
 impl UiState {
     fn from_prefs(prefs: &rune::prefs::Prefs) -> Self {
         let mut st = Self::default();
-        if let Some(v) = prefs.get::<Option<bool>>("theme_override") {
-            st.theme_override = v;
+        macro_rules! load {
+            ($($field:ident),+ $(,)?) => {
+                $(if let Some(v) = prefs.get(stringify!($field)) {
+                    st.$field = v;
+                })+
+            };
         }
-        if let Some(v) = prefs.get::<bool>("cover_grid") {
-            st.cover_grid = v;
-        }
-        if let Some(v) = prefs.get::<bool>("details_visible") {
-            st.details_visible = v;
-        }
-        if let Some(v) = prefs.get::<bool>("tag_browser_open") {
-            st.tag_browser_open = v;
-        }
-        if let Some(v) = prefs.get::<bool>("tag_browser_sort_count") {
-            st.tag_browser_sort_count = v;
-        }
-        if let Some(v) = prefs.get::<bool>("tag_browser_match_any") {
-            st.tag_browser_match_any = v;
-        }
-        if let Some(v) = prefs.get::<String>("sort_order") {
-            st.sort_order = v;
-        }
-        if let Some(v) = prefs.get::<bool>("sort_desc") {
-            st.sort_desc = v;
-        }
+        load!(
+            theme_override,
+            cover_grid,
+            details_visible,
+            tag_browser_open,
+            tag_browser_sort_count,
+            tag_browser_match_any,
+            sort_order,
+            sort_desc,
+            tag_split,
+            details_split,
+        );
         if let Some(v) = prefs.get::<Vec<String>>("list_columns") {
             st.list_columns = v.into_iter().collect();
-        }
-        if let Some(v) = prefs.get::<f32>("tag_split") {
-            st.tag_split = v;
-        }
-        if let Some(v) = prefs.get::<f32>("details_split") {
-            st.details_split = v;
         }
         st
     }
 
     fn save_to_prefs(&self, prev: Option<&Self>, prefs: &mut rune::prefs::Prefs) {
-        if prev.is_none_or(|p| p.theme_override != self.theme_override) {
-            let _ = prefs.set("theme_override", &self.theme_override);
+        macro_rules! save {
+            ($($field:ident),+ $(,)?) => {
+                $(if prev.is_none_or(|p| p.$field != self.$field) {
+                    let _ = prefs.set(stringify!($field), &self.$field);
+                })+
+            };
         }
-        if prev.is_none_or(|p| p.cover_grid != self.cover_grid) {
-            let _ = prefs.set("cover_grid", &self.cover_grid);
-        }
-        if prev.is_none_or(|p| p.details_visible != self.details_visible) {
-            let _ = prefs.set("details_visible", &self.details_visible);
-        }
-        if prev.is_none_or(|p| p.tag_browser_open != self.tag_browser_open) {
-            let _ = prefs.set("tag_browser_open", &self.tag_browser_open);
-        }
-        if prev.is_none_or(|p| p.tag_browser_sort_count != self.tag_browser_sort_count) {
-            let _ = prefs.set("tag_browser_sort_count", &self.tag_browser_sort_count);
-        }
-        if prev.is_none_or(|p| p.tag_browser_match_any != self.tag_browser_match_any) {
-            let _ = prefs.set("tag_browser_match_any", &self.tag_browser_match_any);
-        }
-        if prev.is_none_or(|p| p.sort_order != self.sort_order) {
-            let _ = prefs.set("sort_order", &self.sort_order);
-        }
-        if prev.is_none_or(|p| p.sort_desc != self.sort_desc) {
-            let _ = prefs.set("sort_desc", &self.sort_desc);
-        }
+        save!(
+            theme_override,
+            cover_grid,
+            details_visible,
+            tag_browser_open,
+            tag_browser_sort_count,
+            tag_browser_match_any,
+            sort_order,
+            sort_desc,
+            tag_split,
+            details_split,
+        );
         if prev.is_none_or(|p| p.list_columns != self.list_columns) {
             let cols: Vec<String> = self.list_columns.iter().cloned().collect();
             let _ = prefs.set("list_columns", &cols);
-        }
-        if prev.is_none_or(|p| p.tag_split != self.tag_split) {
-            let _ = prefs.set("tag_split", &self.tag_split);
-        }
-        if prev.is_none_or(|p| p.details_split != self.details_split) {
-            let _ = prefs.set("details_split", &self.details_split);
         }
     }
 }
@@ -317,9 +334,12 @@ struct State {
     tag_browser_filter: TextEdit,
     tag_browser_sort_count: bool,
     tag_browser_match_any: bool,
-    tag_browser_show_all: BTreeSet<String>,
+    tag_browser_partition: catalogue::TagBrowserPartitionConfig,
+    tag_browser_expanded_partitions: BTreeSet<(String, String)>,
     tag_filters: BTreeMap<(String, String), bool>,
     tag_browser_expanded: BTreeSet<String>,
+    tag_browser_collapsed_nodes: BTreeSet<(String, String)>,
+    category_meta_dialog: Option<CategoryMetaDialog>,
     details_visible: bool,
     cover_grid: bool,
     grid_covers: BTreeMap<i64, rune::Image>,
@@ -331,11 +351,17 @@ struct State {
     active_virtual_library: Option<String>,
     all_categories: bindery_catalogue::library::Categories,
     scoped_categories: Option<(String, bindery_catalogue::library::Categories)>,
+    all_extra_categories: catalogue::ExtraCategories,
+    scoped_extra_categories: Option<(String, catalogue::ExtraCategories)>,
     on_device_book_ids: BTreeSet<i64>,
     pending_edit_book: Option<i64>,
     saving_editor: bool,
     pending_refresh: bool,
     pending_external_files: Vec<PathBuf>,
+    pending_external_needs_prompt: bool,
+    pending_calibre_urls: Vec<String>,
+    pending_calibre_needs_prompt: bool,
+    pending_calibre_action: Option<CalibreUrlAction>,
     recent_libraries: Vec<PathBuf>,
     editor: Option<metadata::Editor>,
     page: usize,
@@ -346,6 +372,9 @@ struct State {
     repair_cover_loader: Latest<RepairCoverLoaded>,
     trash_loader: Latest<Result<TrashLoaded>>,
     prefs_loader: Latest<Box<prefs_ui::LoadedPrefs>>,
+    page_scan_enabled: bool,
+    page_scan_loader: Latest<PageScanLoaded>,
+    pending_page_scan: Option<PageScanLoaded>,
     busy: bool,
     message: String,
     message_level: theme::StatusLevel,
@@ -402,7 +431,7 @@ impl Default for State {
             book_table: {
                 let mut t = rune_kit::TableState::new().key("book-table");
                 t.set_sort("title", rune_kit::SortDir::Ascending);
-                for col in ["pubdate", "date", "publisher", "tags", "size"] {
+                for col in ["pubdate", "date", "publisher", "tags", "pages", "size"] {
                     t.set_column_hidden(col, true);
                 }
                 t
@@ -413,12 +442,15 @@ impl Default for State {
             tag_browser_filter: TextEdit::new(""),
             tag_browser_sort_count: false,
             tag_browser_match_any: false,
-            tag_browser_show_all: BTreeSet::new(),
+            tag_browser_partition: catalogue::TagBrowserPartitionConfig::default(),
+            tag_browser_expanded_partitions: BTreeSet::new(),
             tag_filters: BTreeMap::new(),
             tag_browser_expanded: ["authors", "series", "tags", "publisher", "formats"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
+            tag_browser_collapsed_nodes: BTreeSet::new(),
+            category_meta_dialog: None,
             details_visible: true,
             cover_grid: false,
             grid_covers: BTreeMap::new(),
@@ -433,11 +465,17 @@ impl Default for State {
             active_virtual_library: None,
             all_categories: Default::default(),
             scoped_categories: None,
+            all_extra_categories: Default::default(),
+            scoped_extra_categories: None,
             on_device_book_ids: BTreeSet::new(),
             pending_edit_book: None,
             saving_editor: false,
             pending_refresh: false,
             pending_external_files: Vec::new(),
+            pending_external_needs_prompt: false,
+            pending_calibre_urls: Vec::new(),
+            pending_calibre_needs_prompt: false,
+            pending_calibre_action: None,
             recent_libraries: Vec::new(),
             editor: None,
             page: 0,
@@ -448,6 +486,9 @@ impl Default for State {
             repair_cover_loader: Latest::default(),
             trash_loader: Latest::default(),
             prefs_loader: Latest::default(),
+            page_scan_enabled: false,
+            page_scan_loader: Latest::default(),
+            pending_page_scan: None,
             busy: false,
             message: String::new(),
             message_level: theme::StatusLevel::Info,
@@ -480,6 +521,399 @@ fn strip_os_prefix(arg: &std::ffi::OsStr, prefix: &str) -> Option<std::ffi::OsSt
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CalibreUrlAction {
+    SwitchLibrary {
+        library: String,
+    },
+    SwitchLibraryByPath {
+        path: PathBuf,
+    },
+    ShowBook {
+        library: Option<String>,
+        book_ids: Vec<i64>,
+    },
+    BookDetails {
+        library: Option<String>,
+        book_id: i64,
+    },
+    Search {
+        library: Option<String>,
+        query: String,
+        virtual_library: Option<String>,
+    },
+}
+
+fn is_calibre_url(raw: &str) -> bool {
+    raw.get(..10)
+        .is_some_and(|s| s.eq_ignore_ascii_case("calibre://"))
+}
+
+fn is_file_uri(raw: &str) -> bool {
+    raw.get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+}
+
+pub(crate) fn decode_file_uri(raw: &str) -> Option<PathBuf> {
+    if !is_file_uri(raw) {
+        return None;
+    }
+    let location = raw[7..].split(['?', '#']).next()?;
+    let (host, _) = location.split_once('/')?;
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let out = percent_decode_bytes(&location[host.len()..], false);
+    if out.contains(&0) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let decoded = String::from_utf8(out).ok()?;
+        let trimmed = if decoded.len() >= 3
+            && decoded.starts_with('/')
+            && decoded.as_bytes()[1].is_ascii_alphabetic()
+            && decoded.as_bytes()[2] == b':'
+            && (decoded.len() == 3
+                || decoded.as_bytes()[3] == b'/'
+                || decoded.as_bytes()[3] == b'\\')
+        {
+            &decoded[1..]
+        } else {
+            decoded.as_str()
+        };
+        if trimmed.starts_with("//") || trimmed.starts_with("\\\\") {
+            return None;
+        }
+        Some(PathBuf::from(trimmed))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        String::from_utf8(out).ok().map(PathBuf::from)
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_bytes(raw: &str, plus_as_space: bool) -> Vec<u8> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b'+' if plus_as_space => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn percent_decode(raw: &str, plus_as_space: bool) -> String {
+    String::from_utf8_lossy(&percent_decode_bytes(raw, plus_as_space)).into_owned()
+}
+
+fn hex_decode_utf8(hex: &str) -> Option<String> {
+    let bytes = hex.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for &[hi_b, lo_b] in pairs {
+        let hi = hex_nibble(hi_b)?;
+        let lo = hex_nibble(lo_b)?;
+        out.push((hi << 4) | lo);
+    }
+    String::from_utf8(out).ok()
+}
+
+fn decode_calibre_segment(raw: &str) -> String {
+    let decoded = percent_decode(raw, false);
+    if let Some(hex) = decoded.strip_prefix("_hex_")
+        && let Some(val) = hex_decode_utf8(hex)
+    {
+        return val;
+    }
+    decoded
+}
+
+fn normalize_calibre_lib_id(raw: &str) -> Option<String> {
+    let decoded = decode_calibre_segment(raw);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() || trimmed == "_" {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn parse_query_params(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.split_once('=') {
+            Some((k, v)) => (percent_decode(k, true), percent_decode(v, true)),
+            None => (percent_decode(part, true), String::new()),
+        })
+        .collect()
+}
+
+fn parse_book_id_list(segments: &[&str]) -> std::result::Result<Vec<i64>, String> {
+    let mut ids = Vec::new();
+    for seg in segments {
+        let decoded = percent_decode(seg, false);
+        for token in decoded.split(',') {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let id = trimmed
+                .parse::<i64>()
+                .map_err(|_| format!("Invalid book id “{trimmed}” in calibre:// URL."))?;
+            if id <= 0 {
+                return Err(format!("Invalid book id “{trimmed}” in calibre:// URL."));
+            }
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Err("Missing book id in calibre:// URL.".into());
+    }
+    Ok(ids)
+}
+
+pub(crate) fn parse_calibre_url(raw: &str) -> std::result::Result<CalibreUrlAction, String> {
+    let trimmed = raw.trim();
+    if !is_calibre_url(trimmed) {
+        return Err(format!("Not a calibre:// URL: {trimmed}"));
+    }
+    let after_scheme = &trimmed[10..];
+    let without_frag = after_scheme
+        .split_once('#')
+        .map_or(after_scheme, |(head, _)| head);
+    let (path_part, query_part) = without_frag
+        .split_once('?')
+        .map_or((without_frag, ""), |(p, q)| (p, q));
+    let (action_raw, rest_raw) = path_part
+        .split_once('/')
+        .map_or((path_part, ""), |(a, r)| (a, r));
+    let action = action_raw.trim().to_ascii_lowercase();
+    let params = parse_query_params(query_part);
+
+    match action.as_str() {
+        "switch-library" => {
+            let lib_seg = rest_raw
+                .split('/')
+                .find(|s| !s.is_empty())
+                .map(decode_calibre_segment)
+                .unwrap_or_default();
+            if lib_seg.trim().is_empty() {
+                return Err("Missing library name in calibre://switch-library URL.".into());
+            }
+            Ok(CalibreUrlAction::SwitchLibrary {
+                library: lib_seg.trim().to_owned(),
+            })
+        }
+        "switch-library-by-path" => {
+            let raw_path = if !rest_raw.is_empty() {
+                decode_calibre_segment(rest_raw)
+            } else {
+                params
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("path"))
+                    .map(|(_, v)| {
+                        if let Some(hex) = v.strip_prefix("_hex_")
+                            && let Some(decoded) = hex_decode_utf8(hex)
+                        {
+                            decoded
+                        } else {
+                            v.clone()
+                        }
+                    })
+                    .unwrap_or_default()
+            };
+            let cleaned = raw_path.trim();
+            if cleaned.is_empty() {
+                return Err("Missing path in calibre://switch-library-by-path URL.".into());
+            }
+            let mut path = PathBuf::from(cleaned);
+            #[cfg(unix)]
+            if !path.is_absolute() && !path.join("metadata.db").is_file() {
+                let rooted = PathBuf::from(format!("/{cleaned}"));
+                if rooted.exists() {
+                    path = rooted;
+                }
+            }
+            Ok(CalibreUrlAction::SwitchLibraryByPath { path })
+        }
+        "show-book" => {
+            let segments: Vec<&str> = rest_raw.split('/').filter(|s| !s.is_empty()).collect();
+            if segments.is_empty() {
+                return Err("Missing book id in calibre://show-book URL.".into());
+            }
+            let (library, id_segments) = if segments.len() == 1 {
+                (None, &segments[..])
+            } else {
+                (normalize_calibre_lib_id(segments[0]), &segments[1..])
+            };
+            let book_ids = parse_book_id_list(id_segments)?;
+            Ok(CalibreUrlAction::ShowBook { library, book_ids })
+        }
+        "book-details" => {
+            let segments: Vec<&str> = rest_raw.split('/').filter(|s| !s.is_empty()).collect();
+            if segments.is_empty() {
+                return Err("Missing book id in calibre://book-details URL.".into());
+            }
+            let (library, id_segments) = if segments.len() == 1 {
+                (None, &segments[..])
+            } else {
+                (normalize_calibre_lib_id(segments[0]), &segments[1..])
+            };
+            let book_ids = parse_book_id_list(id_segments)?;
+            Ok(CalibreUrlAction::BookDetails {
+                library,
+                book_id: book_ids[0],
+            })
+        }
+        "search" => {
+            let segments: Vec<&str> = rest_raw.split('/').filter(|s| !s.is_empty()).collect();
+            let library = segments
+                .first()
+                .and_then(|seg| normalize_calibre_lib_id(seg));
+            let mut query = None;
+            let mut virtual_library = None;
+            for (k, v) in &params {
+                match k.to_ascii_lowercase().as_str() {
+                    "eq" => {
+                        if v.is_empty() {
+                            query = Some(String::new());
+                        } else if let Some(decoded) = hex_decode_utf8(v) {
+                            query = Some(decoded);
+                        } else {
+                            return Err("Invalid hex-encoded query in calibre://search URL.".into());
+                        }
+                    }
+                    "q" if query.is_none() => {
+                        query = Some(v.clone());
+                    }
+                    "evl" => {
+                        if v.is_empty() {
+                            virtual_library = Some(String::new());
+                        } else if let Some(decoded) = hex_decode_utf8(v) {
+                            virtual_library = Some(decoded);
+                        } else {
+                            return Err(
+                                "Invalid hex-encoded virtual library in calibre://search URL."
+                                    .into(),
+                            );
+                        }
+                    }
+                    "vl" if virtual_library.is_none() => {
+                        virtual_library = Some(v.clone());
+                    }
+                    _ => {}
+                }
+            }
+            let query = query.unwrap_or_else(|| {
+                if segments.len() > 1 {
+                    segments[1..]
+                        .iter()
+                        .map(|s| decode_calibre_segment(s))
+                        .collect::<Vec<_>>()
+                        .join("/")
+                } else {
+                    String::new()
+                }
+            });
+            Ok(CalibreUrlAction::Search {
+                library,
+                query,
+                virtual_library,
+            })
+        }
+        _ => Err(format!("Unsupported calibre:// action “{action}”.")),
+    }
+}
+
+fn library_path_matches_id(path: &Path, id: &str) -> bool {
+    if path == Path::new(id) {
+        return true;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case(id) {
+        return true;
+    }
+    name.replace(' ', "_")
+        .eq_ignore_ascii_case(&id.replace(' ', "_"))
+}
+
+fn paths_same_library(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CliExit {
+    Help,
+    Version,
+}
+
+fn parse_cli_exit(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<CliExit> {
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--library" || arg == "--with-library" {
+            let _ = iter.next();
+            continue;
+        }
+        if arg == "-h" || arg == "--help" {
+            return Some(CliExit::Help);
+        }
+        if arg == "--version" {
+            return Some(CliExit::Version);
+        }
+    }
+    None
+}
+
 fn parse_cli_args(
     mut args: impl Iterator<Item = std::ffi::OsString>,
 ) -> (Option<std::ffi::OsString>, Vec<PathBuf>) {
@@ -497,19 +931,25 @@ fn parse_cli_args(
             after_double_dash = true;
             continue;
         }
-        if arg == "--library" {
-            if let Some(val) = args.next() {
+        if arg == "--library" || arg == "--with-library" {
+            if let Some(val) = args.next()
+                && !val.is_empty()
+            {
                 library = Some(val);
             }
             continue;
         }
-        if let Some(val) = strip_os_prefix(&arg, "--library=") {
+        if let Some(val) =
+            strip_os_prefix(&arg, "--library=").or_else(|| strip_os_prefix(&arg, "--with-library="))
+        {
             if !val.is_empty() {
                 library = Some(val);
             }
             continue;
         }
-        if arg.as_encoded_bytes().starts_with(b"--") || arg.as_encoded_bytes().starts_with(b"-psn_")
+        if arg == "-h"
+            || arg.as_encoded_bytes().starts_with(b"--")
+            || arg.as_encoded_bytes().starts_with(b"-psn_")
         {
             continue;
         }
@@ -557,9 +997,289 @@ impl State {
     }
 
     pub(crate) fn queue_startup_files(&mut self, files: Vec<PathBuf>) {
-        let existing: Vec<PathBuf> = files.into_iter().filter(|p| p.is_file()).collect();
+        let mut existing = Vec::new();
+        for path in files {
+            if path.is_file() {
+                existing.push(path);
+            } else if let Some(raw) = path.to_str() {
+                if is_calibre_url(raw) {
+                    self.pending_calibre_urls.push(raw.to_owned());
+                    self.pending_calibre_needs_prompt = true;
+                } else if let Some(decoded) = decode_file_uri(raw)
+                    && decoded.is_file()
+                {
+                    existing.push(decoded);
+                }
+            }
+        }
         if !existing.is_empty() && (self.library.is_some() || self.message.is_empty()) {
             self.pending_external_files.extend(existing);
+        }
+    }
+
+    pub(crate) fn handle_open_files(&mut self, files: &[PathBuf]) {
+        let mut book_files = Vec::new();
+        let mut urls = Vec::new();
+        for path in files {
+            if path.is_file() {
+                book_files.push(path.clone());
+            } else if let Some(raw) = path.to_str() {
+                if is_calibre_url(raw) {
+                    urls.push(raw.to_owned());
+                } else if is_file_uri(raw) {
+                    if let Some(decoded) = decode_file_uri(raw) {
+                        book_files.push(decoded);
+                    }
+                } else {
+                    book_files.push(path.clone());
+                }
+            } else {
+                book_files.push(path.clone());
+            }
+        }
+        if !book_files.is_empty() {
+            self.import(book_files);
+        }
+        for url in urls {
+            self.handle_calibre_url(&url);
+        }
+    }
+
+    pub(crate) fn clear_pending_calibre_urls(&mut self) {
+        self.pending_calibre_urls.clear();
+        self.pending_calibre_needs_prompt = false;
+    }
+
+    pub(crate) fn handle_calibre_url(&mut self, raw: &str) {
+        let url = raw.trim();
+        if url.is_empty() {
+            return;
+        }
+        if self.busy || self.duplicate_review.is_some() {
+            self.pending_calibre_urls.push(url.to_owned());
+            self.pending_calibre_needs_prompt = true;
+            return;
+        }
+        if let Some(ed) = self.editor.as_mut()
+            && ed.is_dirty()
+        {
+            self.pending_calibre_urls.push(url.to_owned());
+            self.pending_calibre_needs_prompt = false;
+            ed.confirm_discard = true;
+            return;
+        }
+        self.dispatch_calibre_url(url);
+    }
+
+    fn flush_pending_calibre_urls(&mut self) -> bool {
+        if self.pending_calibre_urls.is_empty() || self.busy || self.duplicate_review.is_some() {
+            return false;
+        }
+        if let Some(ed) = self.editor.as_mut() {
+            if ed.is_dirty() {
+                if self.pending_calibre_needs_prompt {
+                    self.pending_calibre_needs_prompt = false;
+                    ed.confirm_discard = true;
+                    return true;
+                }
+                return false;
+            }
+            if !self.pending_calibre_needs_prompt {
+                return false;
+            }
+        }
+        self.pending_calibre_needs_prompt = false;
+        let next = self.pending_calibre_urls.remove(0);
+        self.dispatch_calibre_url(&next);
+        true
+    }
+
+    fn resolve_calibre_library(&self, id: &str) -> Option<PathBuf> {
+        if let Some(lib) = &self.library
+            && library_path_matches_id(&lib.root, id)
+        {
+            return Some(lib.root.clone());
+        }
+        for path in &self.recent_libraries {
+            if library_path_matches_id(path, id) && path.join("metadata.db").is_file() {
+                return Some(path.clone());
+            }
+        }
+        for path in bindery_catalogue::preferences::recent_libraries() {
+            if library_path_matches_id(&path, id) && path.join("metadata.db").is_file() {
+                return Some(path);
+            }
+        }
+        let direct = PathBuf::from(id);
+        if direct.join("metadata.db").is_file() {
+            return Some(direct);
+        }
+        None
+    }
+
+    fn dispatch_calibre_url(&mut self, raw: &str) {
+        match parse_calibre_url(raw) {
+            Ok(action) => self.apply_calibre_action(action),
+            Err(err) => self.set_error(err),
+        }
+    }
+
+    fn apply_calibre_action(&mut self, action: CalibreUrlAction) {
+        match action {
+            CalibreUrlAction::SwitchLibrary { library } => {
+                if library == "_" {
+                    if self.library.is_none() {
+                        self.set_error("No library is currently open.");
+                    }
+                    return;
+                }
+                let Some(target) = self.resolve_calibre_library(&library) else {
+                    self.set_error(format!("No known library matching “{library}”."));
+                    return;
+                };
+                if self
+                    .root()
+                    .is_some_and(|cur| paths_same_library(&cur, &target))
+                {
+                    self.clear_message();
+                } else {
+                    self.open_library_path(target, false);
+                }
+            }
+            CalibreUrlAction::SwitchLibraryByPath { path } => {
+                if self
+                    .root()
+                    .is_some_and(|cur| paths_same_library(&cur, &path))
+                {
+                    self.clear_message();
+                } else {
+                    self.open_library_path(path, false);
+                }
+            }
+            CalibreUrlAction::ShowBook { library, book_ids } => {
+                if let Some(lib_id) = library {
+                    let Some(target) = self.resolve_calibre_library(&lib_id) else {
+                        self.set_error(format!("No known library matching “{lib_id}”."));
+                        return;
+                    };
+                    if !self
+                        .root()
+                        .is_some_and(|cur| paths_same_library(&cur, &target))
+                    {
+                        self.pending_calibre_action = Some(CalibreUrlAction::ShowBook {
+                            library: None,
+                            book_ids,
+                        });
+                        self.open_library_path(target, false);
+                        return;
+                    }
+                }
+                let Some(lib) = &self.library else {
+                    self.set_error("Open a library before opening a calibre:// book link.");
+                    return;
+                };
+                let valid_ids: Vec<i64> = book_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| lib.books.iter().any(|b| b.id == *id))
+                    .collect();
+                if valid_ids.is_empty() {
+                    self.set_error(format!(
+                        "Book #{} was not found in this library.",
+                        book_ids[0]
+                    ));
+                    return;
+                }
+                self.reveal_library_book(valid_ids[0]);
+                if valid_ids.len() > 1 {
+                    self.selected_books = valid_ids.iter().copied().collect();
+                    self.last_checked = valid_ids.last().copied();
+                }
+            }
+            CalibreUrlAction::BookDetails { library, book_id } => {
+                if let Some(lib_id) = library {
+                    let Some(target) = self.resolve_calibre_library(&lib_id) else {
+                        self.set_error(format!("No known library matching “{lib_id}”."));
+                        return;
+                    };
+                    if !self
+                        .root()
+                        .is_some_and(|cur| paths_same_library(&cur, &target))
+                    {
+                        self.pending_calibre_action = Some(CalibreUrlAction::BookDetails {
+                            library: None,
+                            book_id,
+                        });
+                        self.open_library_path(target, false);
+                        return;
+                    }
+                }
+                let Some(lib) = &self.library else {
+                    self.set_error("Open a library before opening a calibre:// book link.");
+                    return;
+                };
+                if !lib.books.iter().any(|b| b.id == book_id) {
+                    self.set_error(format!("Book #{book_id} was not found in this library."));
+                    return;
+                }
+                self.reveal_library_book(book_id);
+                self.details_visible = true;
+            }
+            CalibreUrlAction::Search {
+                library,
+                query,
+                virtual_library,
+            } => {
+                if let Some(lib_id) = library {
+                    let Some(target) = self.resolve_calibre_library(&lib_id) else {
+                        self.set_error(format!("No known library matching “{lib_id}”."));
+                        return;
+                    };
+                    if !self
+                        .root()
+                        .is_some_and(|cur| paths_same_library(&cur, &target))
+                    {
+                        self.pending_calibre_action = Some(CalibreUrlAction::Search {
+                            library: None,
+                            query,
+                            virtual_library,
+                        });
+                        self.open_library_path(target, false);
+                        return;
+                    }
+                }
+                let Some(lib) = &self.library else {
+                    self.set_error("Open a library before running a calibre:// search link.");
+                    return;
+                };
+                let resolved_vl = match virtual_library.as_deref().map(str::trim) {
+                    None | Some("") => None,
+                    Some(vl) => {
+                        let lower = vl.to_lowercase();
+                        let Some(found) = lib
+                            .virtual_libraries
+                            .keys()
+                            .find(|k| k.to_lowercase() == lower)
+                            .cloned()
+                        else {
+                            self.set_error(format!(
+                                "Virtual library “{vl}” was not found in this library."
+                            ));
+                            return;
+                        };
+                        Some(found)
+                    }
+                };
+                self.leave_transient_screens();
+                self.close_devices();
+                self.close_tools();
+                self.tag_filters.clear();
+                self.on_device_only = false;
+                self.active_virtual_library = resolved_vl;
+                self.query = TextEdit::new(query);
+                self.filter();
+                self.clear_message();
+            }
         }
     }
 
@@ -641,6 +1361,7 @@ impl State {
 
     pub(crate) fn clear_message(&mut self) {
         self.message.clear();
+        self.last_announced_message.clear();
         self.message_level = theme::StatusLevel::Info;
     }
 
@@ -654,7 +1375,7 @@ impl State {
         }
     }
 
-    pub(crate) fn record_recent_library(&mut self, path: &Path) {
+    fn record_recent_library(&mut self, path: &Path) {
         if let Some(pos) = self.recent_libraries.iter().position(|p| p == path) {
             let item = self.recent_libraries.remove(pos);
             self.recent_libraries.insert(0, item);
@@ -666,6 +1387,7 @@ impl State {
     fn set_library(&mut self, lib: Library) {
         let all_indices: Vec<usize> = (0..lib.books.len()).collect();
         let cats = lib.categories(&all_indices);
+        let extra_cats = catalogue::collect_extra_categories(&lib, &all_indices);
         let switching_root = self.root().as_deref() != Some(&lib.root);
         let was_saving_editor = std::mem::take(&mut self.saving_editor);
         let preserved_editor = if !switching_root
@@ -686,6 +1408,7 @@ impl State {
             self.devices.disconnect();
             if self.library.is_some() {
                 self.pending_external_files.clear();
+                self.pending_external_needs_prompt = false;
             }
             self.reset_repair();
             let prefs = std::mem::take(&mut self.tools.prefs);
@@ -698,11 +1421,13 @@ impl State {
             self.details_tags_expanded = false;
             self.tag_filters.clear();
             self.tag_browser_filter = TextEdit::new("");
-            self.tag_browser_show_all.clear();
+            self.tag_browser_expanded_partitions.clear();
+            self.tag_browser_collapsed_nodes.clear();
             self.cover_loader.cancel();
             self.grid_cover_loader.cancel();
             self.repair_cover_loader.cancel();
             self.trash_loader.cancel();
+            self.page_scan_loader.cancel();
             self.on_device_only = false;
             self.drop_hover_library = false;
             self.active_virtual_library = None;
@@ -749,10 +1474,20 @@ impl State {
                     "formats" => Some(&cats.formats),
                     "languages" => Some(&cats.languages),
                     "rating" => Some(&cats.ratings),
+                    "identifiers" => Some(&extra_cats.identifiers),
+                    "user_categories" => Some(&extra_cats.user_categories),
                     k if k.starts_with('#') => cats.custom.get(k).map(Vec::as_slice),
                     _ => None,
                 };
-                items.is_some_and(|list| list.iter().any(|(v, _)| v == value))
+                items.is_some_and(|list| {
+                    list.iter().any(|(v, _)| v == value)
+                        || (lib.is_hierarchical(field)
+                            && catalogue::has_hierarchical_descendant(
+                                list,
+                                value,
+                                lib.hierarchy_separator(field),
+                            ))
+                })
             });
             self.list_columns
                 .retain(|k| !k.starts_with('#') || valid_custom.contains(k.as_str()));
@@ -784,13 +1519,19 @@ impl State {
                 .as_deref()
                 .is_some_and(|d| d.starts_with('#') && !valid_custom.contains(d))
             {
-                self.tools.bulk.sr_dest = None;
+                self.tools.bulk.sr_dest = (self.tools.bulk.sr_field
+                    == crate::bulk_edit::SR_TEMPLATE_FIELD)
+                    .then(|| "title".into());
             }
+            self.tools.bulk.retain_valid_sr_steps(&valid_custom);
         }
         self.pending_refresh = false;
         self.record_recent_library(&lib.root);
+        self.tag_browser_partition = catalogue::TagBrowserPartitionConfig::load();
         self.all_categories = cats;
         self.scoped_categories = None;
+        self.all_extra_categories = extra_cats;
+        self.scoped_extra_categories = None;
         self.library = Some(lib);
         self.sync_table_columns();
         self.grid_covers.clear();
@@ -798,10 +1539,12 @@ impl State {
         self.refresh_on_device_ids();
         self.tools.check_report = None;
         self.tools.duplicate_groups = None;
-        self.tools.bulk.sr_preview.clear();
+        self.tools.bulk.clear_sr_preview();
         self.tools.bulk.confirm = None;
         self.format_change = None;
         self.confirming_removal = false;
+        self.category_meta_dialog = None;
+        self.pending_page_scan = None;
         self.reset_repair();
         if self.tools_visible {
             self.refresh_trash();
@@ -841,6 +1584,212 @@ impl State {
             }
             self.select(Some(target_id));
             self.edit();
+        }
+        if let Some(action) = self.pending_calibre_action.take() {
+            self.apply_calibre_action(action);
+        }
+        self.schedule_page_scan();
+    }
+
+    pub(crate) fn schedule_page_scan(&mut self) {
+        if !self.page_scan_enabled {
+            return;
+        }
+        let Some(root) = self.root() else {
+            self.page_scan_loader.cancel();
+            self.pending_page_scan = None;
+            return;
+        };
+        self.page_scan_loader.request(root, |root| {
+            let updated = bindery_catalogue::scan_pages(&root, &[]).unwrap_or(0);
+            let mut pages = BTreeMap::new();
+            if updated > 0
+                && let Ok(lib) = Library::open(&root)
+            {
+                for book in lib.books {
+                    if let Some(vals) = book.extra.get("pages") {
+                        pages.insert(book.id, vals.clone());
+                    }
+                }
+            }
+            PageScanLoaded { root, pages }
+        });
+    }
+
+    pub(crate) fn recount_pages_for(&mut self, ids: Vec<i64>) {
+        if self.busy || ids.is_empty() {
+            return;
+        }
+        let Some(root) = self.root() else { return };
+        self.page_scan_loader.cancel();
+        self.pending_page_scan = None;
+        let requested: BTreeSet<i64> = ids.iter().copied().collect();
+        let count = requested.len();
+        self.run("Recounting pages…", move || {
+            bindery_catalogue::scan_pages(&root, &ids).map_err(|e| e.to_string())?;
+            let lib = Library::open(&root)?;
+            let counted = lib
+                .books
+                .iter()
+                .filter(|b| requested.contains(&b.id) && catalogue::book_pages(b).is_some())
+                .count();
+            let (msg, level) = if counted == 0 {
+                (
+                    format!(
+                        "No readable pages found in {}.",
+                        theme::plural(count, "selected book", "selected books")
+                    ),
+                    theme::StatusLevel::Info,
+                )
+            } else {
+                (
+                    format!(
+                        "Recounted pages for {}.",
+                        theme::plural(counted, "book", "books")
+                    ),
+                    theme::StatusLevel::Success,
+                )
+            };
+            Ok(Update::Catalogue(lib, msg, level))
+        });
+    }
+
+    pub(crate) fn open_category_link_dialog(
+        &mut self,
+        field: &str,
+        field_label: &str,
+        value: &str,
+    ) {
+        if self.busy {
+            return;
+        }
+        let Some(root) = self.root() else { return };
+        let field_owned = field.to_owned();
+        let value_owned = value.to_owned();
+        self.category_meta_dialog = Some(CategoryMetaDialog {
+            kind: CategoryMetaKind::Link,
+            field: field_owned.clone(),
+            field_label: field_label.to_owned(),
+            value: value_owned.clone(),
+            input: TextEdit::new(""),
+            original: String::new(),
+            loaded: false,
+            error: None,
+        });
+        self.run("Loading category link…", move || {
+            let link = bindery_catalogue::links::get(&root, &field_owned, &value_owned)
+                .map_err(|e| e.to_string())?;
+            Ok(Update::CategoryLinkLoaded(
+                root,
+                field_owned,
+                value_owned,
+                link,
+            ))
+        });
+    }
+
+    pub(crate) fn open_category_note_dialog(
+        &mut self,
+        field: &str,
+        field_label: &str,
+        value: &str,
+    ) {
+        if self.busy {
+            return;
+        }
+        let Some(root) = self.root() else { return };
+        let field_owned = field.to_owned();
+        let value_owned = value.to_owned();
+        self.category_meta_dialog = Some(CategoryMetaDialog {
+            kind: CategoryMetaKind::Note,
+            field: field_owned.clone(),
+            field_label: field_label.to_owned(),
+            value: value_owned.clone(),
+            input: TextEdit::new(""),
+            original: String::new(),
+            loaded: false,
+            error: None,
+        });
+        self.run("Loading category note…", move || {
+            let note = bindery_catalogue::notes::get(&root, &field_owned, &value_owned)
+                .map_err(|e| e.to_string())?;
+            Ok(Update::CategoryNoteLoaded(
+                root,
+                field_owned,
+                value_owned,
+                note,
+            ))
+        });
+    }
+
+    pub(crate) fn save_category_meta_dialog(&mut self, clear: bool) {
+        if self.busy {
+            return;
+        }
+        let (Some(root), Some(dlg)) = (self.root(), self.category_meta_dialog.as_mut()) else {
+            return;
+        };
+        if !dlg.loaded {
+            return;
+        }
+        dlg.error = None;
+        let kind = dlg.kind;
+        let field = dlg.field.clone();
+        let value = dlg.value.clone();
+        let text = if clear {
+            String::new()
+        } else {
+            dlg.input.text.trim().to_owned()
+        };
+        match kind {
+            CategoryMetaKind::Link => {
+                let status = if text.is_empty() {
+                    "Clearing category link…"
+                } else {
+                    "Saving category link…"
+                };
+                self.run(status, move || {
+                    let updated = bindery_catalogue::links::set(&root, &field, &value, &text)
+                        .map_err(|e| e.to_string())?;
+                    if !updated {
+                        return Err(format!("“{value}” was not found in this library."));
+                    }
+                    let msg = if text.is_empty() {
+                        format!("Cleared link for “{value}”.")
+                    } else {
+                        format!("Saved link for “{value}”.")
+                    };
+                    Ok(Update::CategoryMetaSaved(root, None, msg))
+                });
+            }
+            CategoryMetaKind::Note => {
+                let status = if text.is_empty() {
+                    "Deleting category note…"
+                } else {
+                    "Saving category note…"
+                };
+                self.run(status, move || {
+                    let updated = if text.is_empty() {
+                        bindery_catalogue::notes::delete(&root, &field, &value)
+                    } else {
+                        bindery_catalogue::notes::set(&root, &field, &value, &text, None)
+                    }
+                    .map_err(|e| e.to_string())?;
+                    if !updated {
+                        return Err(format!("“{value}” was not found in this library."));
+                    }
+                    let msg = if text.is_empty() {
+                        format!("Deleted note for “{value}”.")
+                    } else {
+                        format!("Saved note for “{value}”.")
+                    };
+                    Ok(Update::CategoryMetaSaved(
+                        root.clone(),
+                        Some(Library::open(&root)?),
+                        msg,
+                    ))
+                });
+            }
         }
     }
 
@@ -1019,8 +1968,49 @@ impl State {
         if self.pending_external_files.is_empty() || self.busy || self.duplicate_review.is_some() {
             return false;
         }
+        if let Some(ed) = self.editor.as_mut() {
+            if ed.is_dirty() {
+                if self.pending_external_needs_prompt {
+                    self.pending_external_needs_prompt = false;
+                    ed.confirm_discard = true;
+                    return true;
+                }
+                return false;
+            }
+            if !self.pending_external_needs_prompt {
+                return false;
+            }
+        }
+        self.pending_external_needs_prompt = false;
         let files = std::mem::take(&mut self.pending_external_files);
         self.import(files);
+        true
+    }
+
+    pub(crate) fn flush_pending_page_scan(&mut self) -> bool {
+        if self.busy || self.editor.is_some() {
+            return false;
+        }
+        let Some(scanned) = self.pending_page_scan.take() else {
+            return false;
+        };
+        if scanned.pages.is_empty() || self.root().as_deref() != Some(scanned.root.as_path()) {
+            return false;
+        }
+        if let Some(lib) = self.library.as_mut() {
+            for book in &mut lib.books {
+                if let Some(vals) = scanned.pages.get(&book.id) {
+                    book.extra.insert("pages".into(), vals.clone());
+                }
+            }
+        }
+        if self.order == Sort::Pages || self.active_filters_reference_pages() {
+            if self.active_virtual_library_references_pages() {
+                self.scoped_categories = None;
+                self.scoped_extra_categories = None;
+            }
+            self.filter();
+        }
         true
     }
 
@@ -1042,6 +2032,18 @@ impl State {
             self.apply_loaded_prefs(*loaded);
             changed = true;
         }
+        if let Some(scanned) = self.page_scan_loader.take()
+            && !scanned.pages.is_empty()
+            && self.root().as_deref() == Some(scanned.root.as_path())
+        {
+            self.pending_page_scan = Some(scanned);
+        }
+        if self.flush_pending_page_scan() {
+            changed = true;
+        }
+        if self.flush_pending_calibre_urls() {
+            changed = true;
+        }
         if self.flush_pending_external_files() {
             changed = true;
         }
@@ -1057,6 +2059,14 @@ impl State {
             Err(m) => {
                 self.saving_editor = false;
                 self.pending_edit_book = None;
+                self.pending_calibre_action = None;
+                if let Some(dlg) = self.category_meta_dialog.as_mut() {
+                    if !dlg.loaded {
+                        self.category_meta_dialog = None;
+                    } else {
+                        dlg.error = Some(m.clone());
+                    }
+                }
                 self.set_error(m);
                 return;
             }
@@ -1126,7 +2136,7 @@ impl State {
             }
             Update::CalibreMigrated(report) => self.calibre_migrated(report),
             Update::DriverPrefsSaved => {
-                self.devices.driver_editor = None;
+                self.devices.close_driver_editor();
                 self.devices.refresh_reading_apps();
                 self.set_success("Saved transfer settings.");
             }
@@ -1138,6 +2148,11 @@ impl State {
                 self.on_wireless_started(*service);
             }
             Update::WirelessAutostart(desired) => self.apply_wireless_autostart(desired),
+            Update::WirelessRenamed(name) => {
+                if self.devices.apply_wireless_renamed(name.clone()) {
+                    self.set_success(format!("Renamed device to “{name}”."));
+                }
+            }
             Update::ReplaceDuplicateFormats(value) => {
                 if let Some(batch) = self.duplicate_review.as_mut() {
                     batch.replace = value;
@@ -1148,14 +2163,26 @@ impl State {
                     "Existing duplicate formats will be kept."
                 });
             }
-            Update::BulkSrPreview(rows) => {
-                let empty = rows.is_empty();
-                self.tools.bulk.sr_preview = rows;
+            Update::BulkSrPreview(single, steps) => {
+                let empty = single.is_empty() && steps.is_empty();
+                self.tools.bulk.sr_preview = single;
+                self.tools.bulk.sr_step_preview = steps;
                 if empty {
                     self.set_info("No books matched the preview.");
                 } else {
                     self.clear_message();
                 }
+            }
+            Update::BulkSrQueriesSaved(queries, selected, msg) => {
+                self.tools.bulk.sr_saved_queries = queries;
+                self.tools.bulk.sr_saved_loaded = true;
+                self.tools.bulk.sr_selected_preset = selected.clone();
+                if let Some(name) = selected {
+                    self.tools.bulk.sr_preset_name = TextEdit::new(name);
+                } else {
+                    self.tools.bulk.sr_preset_name = TextEdit::new("");
+                }
+                self.set_success(msg);
             }
             Update::XteinkMatch(matched) => self.apply_xteink_match(matched),
             Update::Xteink(response) => self.apply_xteink(response),
@@ -1209,6 +2236,45 @@ impl State {
                 }
             }
             Update::AuthorSortComputed(book_id, sort) => self.apply_author_sort(book_id, sort),
+            Update::CategoryLinkLoaded(root, field, value, link) => {
+                if self.root().as_deref() == Some(root.as_path())
+                    && let Some(dlg) = self.category_meta_dialog.as_mut()
+                    && dlg.kind == CategoryMetaKind::Link
+                    && dlg.field == field
+                    && dlg.value == value
+                {
+                    let raw = link.unwrap_or_default();
+                    dlg.input = TextEdit::new(&raw);
+                    dlg.original = raw;
+                    dlg.loaded = true;
+                    dlg.error = None;
+                }
+                self.clear_message();
+            }
+            Update::CategoryNoteLoaded(root, field, value, note) => {
+                if self.root().as_deref() == Some(root.as_path())
+                    && let Some(dlg) = self.category_meta_dialog.as_mut()
+                    && dlg.kind == CategoryMetaKind::Note
+                    && dlg.field == field
+                    && dlg.value == value
+                {
+                    let raw = note.map(|n| n.html).unwrap_or_default();
+                    dlg.input = TextEdit::new(&raw);
+                    dlg.original = raw;
+                    dlg.loaded = true;
+                    dlg.error = None;
+                }
+                self.clear_message();
+            }
+            Update::CategoryMetaSaved(root, refreshed, msg) => {
+                if self.root().as_deref() == Some(root.as_path()) {
+                    self.category_meta_dialog = None;
+                    if let Some(lib) = refreshed {
+                        self.set_library(lib);
+                    }
+                    self.set_success(msg);
+                }
+            }
             Update::Repair(path, result) => self.received_repair(path, result),
             Update::RepairSettingsLoaded(configured, model_status) => {
                 self.on_repair_settings_loaded(configured, model_status)
@@ -1290,6 +2356,7 @@ impl State {
         self.duplicate_review = None;
         self.editor = None;
         self.cover_lightbox = false;
+        self.category_meta_dialog = None;
         self.popup_menu = None;
         self.convert_target_combo.close();
         self.bulk_convert_combo.close();
@@ -1297,7 +2364,7 @@ impl State {
         self.focused_inputs.clear();
     }
 
-    pub(crate) fn sync_table_columns(&mut self) {
+    fn sync_table_columns(&mut self) {
         for col in [
             "series",
             "rating",
@@ -1306,6 +2373,7 @@ impl State {
             "date",
             "publisher",
             "tags",
+            "pages",
             "size",
         ] {
             self.book_table
@@ -1461,7 +2529,7 @@ impl State {
         self.selected_books.iter().next().copied()
     }
 
-    pub(crate) fn merge_selected_books(&mut self, delete_others: bool) {
+    pub(crate) fn merge_selected_books(&mut self, mode: bindery_catalogue::bulk::MergeMode) {
         if self.busy {
             return;
         }
@@ -1480,21 +2548,26 @@ impl State {
         self.clear_selection();
         self.run("Merging books…", move || {
             let rep =
-                bindery_catalogue::bulk::merge_books(&root, target_id, &sources, delete_others)
+                bindery_catalogue::bulk::merge_books_with_mode(&root, target_id, &sources, mode)
                     .map_err(|e| e.to_string())?;
-            let msg = if delete_others {
-                format!(
+            let msg = match mode {
+                bindery_catalogue::bulk::MergeMode::DeleteOthers => format!(
                     "Merged {} ({} added, {} moved to library trash).",
                     theme::plural(rep.merged_books, "book", "books"),
                     theme::plural(rep.added_formats, "format", "formats"),
                     theme::plural(rep.removed_books, "book", "books")
-                )
-            } else {
-                format!(
+                ),
+                bindery_catalogue::bulk::MergeMode::KeepOthers => format!(
                     "Merged {} ({} added; original books kept).",
                     theme::plural(rep.merged_books, "book", "books"),
                     theme::plural(rep.added_formats, "format", "formats")
-                )
+                ),
+                bindery_catalogue::bulk::MergeMode::OnlyFormatsDeleteOthers => format!(
+                    "Merged formats from {} ({} added, {} moved to library trash).",
+                    theme::plural(rep.merged_books, "book", "books"),
+                    theme::plural(rep.added_formats, "format", "formats"),
+                    theme::plural(rep.removed_books, "book", "books")
+                ),
             };
             Ok(Update::Catalogue(
                 Library::open(&root)?,
@@ -1550,6 +2623,9 @@ impl State {
             .filter(|s| !s.is_empty())
         {
             lines.push(format!("Published: {pd}"));
+        }
+        if let Some(pages) = catalogue::book_pages(book) {
+            lines.push(format!("Pages: {pages}"));
         }
         if let Some(ids) = book.extra.get("identifiers").filter(|v| !v.is_empty()) {
             lines.push(format!("Identifiers: {}", ids.join(", ")));
@@ -1787,29 +2863,7 @@ impl State {
     }
 
     pub(crate) fn completion_values(&self, field: &str) -> Vec<String> {
-        let cats = self.all_categories();
-        match field {
-            "authors" => cats.authors.iter().map(|(k, _)| k.clone()).collect(),
-            "series" => cats.series.iter().map(|(k, _)| k.clone()).collect(),
-            "tags" => cats.tags.iter().map(|(k, _)| k.clone()).collect(),
-            "publisher" => cats.publishers.iter().map(|(k, _)| k.clone()).collect(),
-            "languages" => {
-                let mut langs: Vec<String> =
-                    cats.languages.iter().map(|(k, _)| k.clone()).collect();
-                for code in crate::metadata::COMMON_LANGUAGES {
-                    if !langs.iter().any(|l| l.eq_ignore_ascii_case(code)) {
-                        langs.push(code.to_owned());
-                    }
-                }
-                langs
-            }
-            k if k.starts_with('#') => cats
-                .custom
-                .get(k)
-                .map(|v| v.iter().map(|(name, _)| name.clone()).collect())
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        }
+        crate::metadata::categories_completion_values(self.all_categories(), field)
     }
 
     pub(crate) fn scoped_categories(&self) -> &bindery_catalogue::library::Categories {
@@ -1820,6 +2874,16 @@ impl State {
             return cats;
         }
         &self.all_categories
+    }
+
+    pub(crate) fn scoped_extra_categories(&self) -> &catalogue::ExtraCategories {
+        if let (Some(vl), Some((cached_vl, cats))) =
+            (&self.active_virtual_library, &self.scoped_extra_categories)
+            && vl == cached_vl
+        {
+            return cats;
+        }
+        &self.all_extra_categories
     }
 
     pub(crate) fn refresh_on_device_ids(&mut self) {
@@ -2215,6 +3279,9 @@ impl State {
     }
 
     pub(crate) fn bulk_convert_and_add(&mut self, ext: &'static str) {
+        if self.busy {
+            return;
+        }
         let Some(lib) = &self.library else { return };
         let root = lib.root.clone();
         let candidates: Vec<Book> = lib
@@ -2235,14 +3302,42 @@ impl State {
         }
         self.run("Converting selected books…", move || {
             let order = bindery_catalogue::preferences::input_format_order();
-            let jobs: Vec<(i64, String, PathBuf)> = candidates
-                .iter()
-                .filter_map(|b| {
-                    let fmt = preferred_convertible_format(&b.formats, &order)?;
-                    Some((b.id, b.title.clone(), b.file(&root, fmt).ok()?))
-                })
-                .collect();
+            let mut jobs: Vec<(i64, String, PathBuf)> = Vec::new();
+            let mut errors = Vec::new();
+            for b in &candidates {
+                let convertible = convertible_formats_in_order(&b.formats, &order);
+                if convertible.is_empty() {
+                    continue;
+                }
+                let mut resolved = None;
+                let mut first_err = None;
+                for fmt in convertible {
+                    match b.file(&root, fmt) {
+                        Ok(path) => {
+                            resolved = Some(path);
+                            break;
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e.to_string());
+                            }
+                        }
+                    }
+                }
+                if let Some(src) = resolved {
+                    jobs.push((b.id, b.title.clone(), src));
+                } else if let Some(err) = first_err {
+                    errors.push(format!("{}: {err}", book_error_label(b.id, &b.title)));
+                }
+            }
             if jobs.is_empty() {
+                if !errors.is_empty() {
+                    return Err(format!(
+                        "Could not convert selected books ({}: {}).",
+                        theme::plural(errors.len(), "error", "errors"),
+                        errors.join("; ")
+                    ));
+                }
                 return Err(format!(
                     "All selected books already have {} (or no convertible format).",
                     ext.to_uppercase()
@@ -2250,7 +3345,6 @@ impl State {
             }
             let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
             let mut converted = 0usize;
-            let mut errors = Vec::new();
             for (id, title, src) in jobs {
                 let out = temp.path().join(format!("book-{id}.{ext}"));
                 match bindery_catalogue::conversion::convert(&root, id, &src, &out)
@@ -2285,7 +3379,26 @@ impl State {
         });
     }
 
-    fn attach_conversion(&mut self, ext: &'static str, replace: bool) {
+    fn request_conversion_replace(&mut self, ext: &'static str) {
+        if self.busy {
+            return;
+        }
+        let (Some(root), Some(id), Some(source)) =
+            (self.root(), self.selected, self.selected_path())
+        else {
+            return;
+        };
+        self.conversion_visible = false;
+        self.convert_target_combo.close();
+        self.format_change = Some(attachments::FormatChange::ConvertReplace {
+            root,
+            id,
+            ext,
+            source,
+        });
+    }
+
+    fn attach_conversion(&mut self, ext: &'static str) {
         if self.busy {
             return;
         }
@@ -2297,16 +3410,10 @@ impl State {
         self.conversion_visible = false;
         self.convert_target_combo.close();
         self.run("Converting for the library…", move || {
-            let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
-            let out = temp.path().join(format!("book.{ext}"));
-            bindery_catalogue::conversion::convert(&root, id, &source, &out)
-                .map_err(|e| e.to_string())?;
-            bindery_catalogue::attach_format(&root, id, &out, replace)
-                .map_err(|e| e.to_string())?;
-            let verb = if replace { "Updated" } else { "Added" };
+            let msg = convert_and_attach_format(&root, id, &source, ext, false)?;
             Ok(Update::Catalogue(
                 Library::open(&root)?,
-                format!("{verb} {} for this book.", ext.to_uppercase()),
+                msg,
                 theme::StatusLevel::Success,
             ))
         });
@@ -2358,6 +3465,22 @@ impl State {
     }
 }
 
+pub(crate) fn convert_and_attach_format(
+    root: &Path,
+    id: i64,
+    source: &Path,
+    ext: &str,
+    replace: bool,
+) -> Result<String> {
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let out = temp.path().join(format!("book.{ext}"));
+    bindery_catalogue::conversion::convert(root, id, source, &out).map_err(|e| e.to_string())?;
+    bindery_catalogue::attach_format_archived(root, id, &out, replace)
+        .map_err(|e| e.to_string())?;
+    let verb = if replace { "Updated" } else { "Added" };
+    Ok(format!("{verb} {} for this book.", ext.to_uppercase()))
+}
+
 pub(crate) fn dialog(title: &str) -> FileDialogOptions {
     FileDialogOptions {
         title: title.into(),
@@ -2366,6 +3489,20 @@ pub(crate) fn dialog(title: &str) -> FileDialogOptions {
 }
 
 fn main() {
+    if let Some(exit) = parse_cli_exit(std::env::args_os().skip(1)) {
+        match exit {
+            CliExit::Help => {
+                println!(
+                    "{APP_NAME} {}\n\nUsage: bindery [OPTIONS] [FILES...]\n\nOptions:\n  --library, --with-library <PATH>  Open the specified library\n  -h, --help                        Print help and exit\n  --version                         Print version and exit",
+                    env!("CARGO_PKG_VERSION")
+                );
+            }
+            CliExit::Version => {
+                println!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"));
+            }
+        }
+        return;
+    }
     rune::set_app_id(APP_ID);
     let _ = rune::set_app_icon(APP_ICON_PNG);
     let spec = AppSpec {
@@ -2379,9 +3516,12 @@ fn main() {
             s.repair_cover_loader.set_waker(w.clone());
             s.trash_loader.set_waker(w.clone());
             s.prefs_loader.set_waker(w.clone());
+            s.page_scan_loader.set_waker(w.clone());
+            s.page_scan_enabled = true;
             s.images = Some(rune::ImageCache::new(w));
             s.load_cover();
             s.refresh_grid_covers();
+            s.schedule_page_scan();
         }),
         poll: Some(|s: &mut State, now, tx| {
             let zoom_changed = s.cover_lightbox && s.cover_zoom.poll(now, tx);
@@ -2403,8 +3543,11 @@ fn main() {
         .on_popup_menu(|s: &mut State, req, _| {
             s.popup_menu = Some(req);
         })
+        .on_open_url(|s: &mut State, url, _| {
+            s.handle_calibre_url(url);
+        })
         .on_open_files(|s: &mut State, files, _| {
-            s.import(files.to_vec());
+            s.handle_open_files(files);
         })
         .on_close_request(|s: &mut State, _| {
             if !s.can_leave_editor() {
@@ -2433,7 +3576,7 @@ fn main() {
     app.run();
 }
 
-pub(crate) fn is_importable_extension(ext: &str) -> bool {
+fn is_importable_extension(ext: &str) -> bool {
     ext.eq_ignore_ascii_case("kfx-zip")
         || bindery_formats::INPUT_FORMATS
             .iter()
@@ -2530,20 +3673,22 @@ pub(crate) fn format_is_convertible(name: &str) -> bool {
         .any(|ext| ext.eq_ignore_ascii_case(name))
 }
 
-pub(crate) fn preferred_convertible_format<'a>(
+fn convertible_formats_in_order<'a>(
     formats: &'a [bindery_catalogue::library::Format],
     order: &[String],
-) -> Option<&'a bindery_catalogue::library::Format> {
-    formats
+) -> Vec<&'a bindery_catalogue::library::Format> {
+    let mut convertible: Vec<&bindery_catalogue::library::Format> = formats
         .iter()
         .filter(|f| format_is_convertible(&f.name))
-        .min_by_key(|f| {
-            (
-                order
-                    .iter()
-                    .position(|p| p.eq_ignore_ascii_case(&f.name))
-                    .unwrap_or(usize::MAX),
-                f.name.to_ascii_lowercase(),
-            )
-        })
+        .collect();
+    convertible.sort_by_key(|f| {
+        (
+            order
+                .iter()
+                .position(|p| p.eq_ignore_ascii_case(&f.name))
+                .unwrap_or(usize::MAX),
+            f.name.to_ascii_lowercase(),
+        )
+    });
+    convertible
 }

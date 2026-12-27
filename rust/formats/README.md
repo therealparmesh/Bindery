@@ -15,11 +15,11 @@
 | **Classic E-Readers** | `lit`, `pdb` *(PalmDOC)*, `pmlz`, `rb` *(RocketBook)*, `tcr` |
 | **Plain Text** | `txt`, `txtz` |
 
-### Input Formats (47 Extensions)
+### Input Formats (48 Extensions)
 
 | Family | Extensions |
 | --- | --- |
-| **Ebooks & Packages** | `azw`, `azw3`, `azw4`, `cbz`, `epub`, `fb2`, `fbz`, `kepub`, `kfx`, `lit`, `mobi`, `oeb`, `oebzip`, `opf`, `pdb`, `pmlz`, `pobi`, `prc`, `rb`, `tcr` |
+| **Ebooks & Packages** | `azw`, `azw3`, `azw4`, `cbz`, `epub`, `fb2`, `fbz`, `kepub`, `kfx`, `lit`, `mobi`, `oeb`, `oebzip`, `opf`, `pdb`, `pmlz`, `pobi`, `prc`, `rb`, `tcr`, `updb` |
 | **Documents & Web** | `docm`, `docx`, `htm`, `html`, `htmlz`, `odt`, `pdf`, `pptx`, `rtf`, `shtm`, `shtml`, `xhtm`, `xhtml`, `zip` |
 | **Markup & Text** | `adoc`, `asciidoc`, `latex`, `markdown`, `md`, `org`, `rst`, `tex`, `text`, `txt`, `txtz`, `typ`, `typst` |
 
@@ -28,7 +28,7 @@
 
 ---
 
-## Embedded Metadata (20 Writable Extensions)
+## Embedded Metadata (21 Writable Extensions)
 
 > [!IMPORTANT]
 > **Update metadata inside files** atomically rewrites the selected books' writable files in your library. Back up any originals you want to keep. Format conversions, **Save single format copy…**, and device transfers embed metadata into a separate outgoing copy instead. Standalone `metadata.opf` sidecars are also read directly.
@@ -42,7 +42,7 @@
 | **DOCX / DOCM** | Updates Word document properties and package thumbnails without touching body XML. |
 | **HTMLZ / TXTZ / OEBZIP** | Updates the embedded OPF sidecar and cover image inside the archive. |
 | **FB2 / FBZ** | Updates FictionBook metadata and embedded binary cover art. |
-| **ODT / RTF / PDB** | Reads and writes native document metadata fields. |
+| **ODT / RTF / PDB / UPDB** | Reads and writes native document metadata fields. |
 
 ---
 

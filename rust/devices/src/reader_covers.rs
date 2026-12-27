@@ -23,17 +23,33 @@ fn generated(book: &TransferBook) -> io::Result<DynamicImage> {
         .map_err(io::Error::other)
 }
 
-fn encode(image: &DynamicImage, format: ImageFormat) -> io::Result<Vec<u8>> {
-    let mut data = Cursor::new(Vec::new());
-    if format == ImageFormat::Jpeg {
-        DynamicImage::ImageRgb8(image.to_rgb8())
-            .write_to(&mut data, format)
-            .map_err(io::Error::other)?;
-    } else {
-        image
-            .write_to(&mut data, format)
-            .map_err(io::Error::other)?;
+fn flatten_alpha_white(image: &DynamicImage) -> DynamicImage {
+    if !image.color().has_alpha() {
+        return image.clone();
     }
+    let rgba = image.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut out = image::RgbImage::new(w, h);
+    for (src, dst) in rgba.pixels().zip(out.pixels_mut()) {
+        let a = u16::from(src[3]);
+        let inv = 255 - a;
+        dst.0 = [
+            ((u16::from(src[0]) * a + 255 * inv + 127) / 255) as u8,
+            ((u16::from(src[1]) * a + 255 * inv + 127) / 255) as u8,
+            ((u16::from(src[2]) * a + 255 * inv + 127) / 255) as u8,
+        ];
+    }
+    DynamicImage::ImageRgb8(out)
+}
+
+fn encode(image: &DynamicImage, format: ImageFormat) -> io::Result<Vec<u8>> {
+    if format == ImageFormat::Jpeg {
+        return bindery_formats::cover::encode_jpeg(image, 75).map_err(io::Error::other);
+    }
+    let mut data = Cursor::new(Vec::new());
+    image
+        .write_to(&mut data, format)
+        .map_err(io::Error::other)?;
     Ok(data.into_inner())
 }
 
@@ -50,7 +66,7 @@ fn bookeen(img: Option<DynamicImage>, four: bool) -> io::Result<Vec<u8>> {
     } else {
         img
     };
-    let img = img.to_luma8();
+    let img = flatten_alpha_white(&img).to_luma8();
     let mut gray = GrayImage::from_pixel(96, 144, Luma([255]));
     gray.copy_from(&img, (96 - img.width()) / 2, (144 - img.height()) / 2)
         .map_err(io::Error::other)?;
@@ -253,5 +269,64 @@ mod tests {
         )
         .unwrap();
         assert_eq!((tiny_med.width(), tiny_med.height()), (80, 100));
+    }
+
+    #[test]
+    fn transparent_rgba_and_exif_rotated_covers_render_white_and_upright() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib");
+        let dev = dir.path().join("dev");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&dev).unwrap();
+        let book = TransferBook {
+            file: lib.join("book.epub"),
+            format: "epub".into(),
+            metadata: serde_json::json!({"title":"Harbour","authors":["A Writer"]}),
+            plugboards: Default::default(),
+            stored: Default::default(),
+            template_fields: Default::default(),
+        };
+
+        // Transparent RGBA cover must composite over white on both NOOK JPEG and Bookeen .t2b/.thn.
+        let transparent = image::RgbaImage::from_pixel(96, 144, image::Rgba([0, 0, 0, 0]));
+        transparent
+            .save_with_format(lib.join("cover.jpg"), ImageFormat::Png)
+            .unwrap();
+        write(&dev, Path::new("my documents/Alpha.epub"), &book, "NOOK").unwrap();
+        let nook =
+            image::load_from_memory(&std::fs::read(dev.join("my documents/Alpha.jpg")).unwrap())
+                .unwrap()
+                .to_rgb8();
+        let px = nook.get_pixel(48, 72);
+        assert!(
+            px[0] >= 245 && px[1] >= 245 && px[2] >= 245,
+            "NOOK transparent cover should be white, got {px:?}"
+        );
+
+        write(&dev, Path::new("books/Alpha.epub"), &book, "CYBOOK").unwrap();
+        let t2b = std::fs::read(dev.join("books/Alpha_6090.t2b")).unwrap();
+        assert!(
+            t2b.iter().all(|&b| b == 0xFF),
+            "Bookeen 2-bit transparent cover should be all white (0xFF)"
+        );
+
+        write(&dev, Path::new("books/Alpha.epub"), &book, "ORIZON").unwrap();
+        let thn = std::fs::read(dev.join("books/Alpha.epub.thn")).unwrap();
+        assert!(
+            thn[4..].iter().all(|&b| b == 0xFF),
+            "Bookeen 4-bit transparent cover should be all white (0xFF)"
+        );
+
+        // Landscape 120x60 JPEG with EXIF Orientation 6 -> 60x120 portrait on NOOK.
+        std::fs::write(
+            lib.join("cover.jpg"),
+            covers::tests::jpeg_with_exif_orientation(120, 60, 6),
+        )
+        .unwrap();
+        write(&dev, Path::new("my documents/Exif.epub"), &book, "NOOK").unwrap();
+        let exif =
+            image::load_from_memory(&std::fs::read(dev.join("my documents/Exif.jpg")).unwrap())
+                .unwrap();
+        assert_eq!((exif.width(), exif.height()), (60, 120));
     }
 }

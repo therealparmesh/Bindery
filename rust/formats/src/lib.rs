@@ -16,20 +16,22 @@ mod config;
 mod docx_metadata;
 mod edit;
 mod fb2_metadata;
+mod kfx_ion;
 mod kindle_authors;
 mod kindle_metadata;
 mod metadata;
 mod odt_metadata;
 mod pdb_metadata;
+mod pdf_export;
 mod pdf_metadata;
 mod rtf_metadata;
 mod search_text;
 
-pub use edit::{edit_epub, join_authors, split_authors, split_identifier_pairs};
+pub use edit::{join_authors, split_authors, split_authors_with_tweak, split_identifier_pairs};
 pub use metadata::{
-    BookMetadata, epub_has_encrypted_content, opf_metadata as metadata_from_opf_node,
-    package_path as epub_package_path, parse_xml_dtd, read_metadata, read_opf_text,
-    resolve as resolve_package_href,
+    BookMetadata, epub_has_encrypted_content, normalize_isbn,
+    opf_metadata as metadata_from_opf_node, package_path as epub_package_path, parse_xml_dtd,
+    read_metadata, read_opf_text, resolve as resolve_package_href,
 };
 pub use search_text::searchable_text;
 
@@ -74,7 +76,8 @@ pub const INPUT_FORMATS: &[&str] = &[
     "adoc", "asciidoc", "azw", "azw3", "azw4", "cbz", "docm", "docx", "epub", "fb2", "fbz", "htm",
     "html", "htmlz", "kepub", "kfx", "latex", "lit", "markdown", "md", "mobi", "odt", "oeb",
     "oebzip", "opf", "org", "pdb", "pdf", "pmlz", "pobi", "pptx", "prc", "rb", "rst", "rtf",
-    "shtm", "shtml", "tcr", "tex", "text", "txt", "txtz", "typ", "typst", "xhtm", "xhtml", "zip",
+    "shtm", "shtml", "tcr", "tex", "text", "txt", "txtz", "typ", "typst", "updb", "xhtm", "xhtml",
+    "zip",
 ];
 
 /// All canonical output formats supported natively by `ebook-rs`.
@@ -108,14 +111,90 @@ pub struct ConvertOptions {
     pub extra_css: Option<String>,
     pub smarten_punctuation: bool,
     pub remove_paragraph_spacing: bool,
+    pub remove_paragraph_spacing_indent_size: Option<f32>,
     pub search_replace: Vec<(String, String)>,
     pub pdf_page_width: Option<f32>,
     pub pdf_page_height: Option<f32>,
     pub pdf_margin: Option<f32>,
+    pub pdf_margin_left: Option<f32>,
+    pub pdf_margin_right: Option<f32>,
+    pub pdf_margin_top: Option<f32>,
+    pub pdf_margin_bottom: Option<f32>,
     pub pdf_font_size: Option<f32>,
+    pub pdf_page_numbers: bool,
+    pub pdf_header_template: Option<String>,
+    pub pdf_footer_template: Option<String>,
+    pub remove_at_page_rules: bool,
+    pub remove_widows_and_orphans: bool,
+    pub kepub_prefer_justification: bool,
     pub title: Option<String>,
     pub author: Option<String>,
     pub cover_image: Option<(Vec<u8>, String)>,
+}
+
+/// Return the exact native page count for PDF (page tree length) and CBZ (comic image count).
+/// Returns `None` for other formats or when the file cannot be read.
+pub fn pdf_or_cbz_page_count(path: &Path) -> Option<usize> {
+    let ext = format(path).ok()?;
+    match ext.as_str() {
+        "pdf" => {
+            let doc = lopdf::Document::load(path).ok()?;
+            let count = doc.get_pages().len();
+            (count > 0).then_some(count)
+        }
+        "cbz" => {
+            let file = fs::File::open(path).ok()?;
+            let mut archive = zip::ZipArchive::new(file).ok()?;
+            let mut count = 0usize;
+            for i in 0..archive.len() {
+                let Ok(entry) = archive.by_index(i) else {
+                    continue;
+                };
+                if entry.is_dir() {
+                    continue;
+                }
+                let Ok(name) = entry.name() else {
+                    continue;
+                };
+                let lower = name.to_ascii_lowercase();
+                let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+                if lower.starts_with("__macosx/")
+                    || lower.starts_with("__macosx\\")
+                    || leaf.starts_with("._")
+                    || leaf.starts_with('.')
+                {
+                    continue;
+                }
+                if let Some((_, ext)) = leaf.rsplit_once('.')
+                    && matches!(
+                        ext,
+                        "jpg"
+                            | "jpeg"
+                            | "png"
+                            | "gif"
+                            | "webp"
+                            | "bmp"
+                            | "tif"
+                            | "tiff"
+                            | "avif"
+                            | "jxl"
+                    )
+                {
+                    count += 1;
+                }
+            }
+            (count > 0).then_some(count)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn be_u16(data: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(data.get(off..off + 2)?.try_into().ok()?))
+}
+
+pub(crate) fn be_u32(data: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(data.get(off..off + 4)?.try_into().ok()?))
 }
 
 pub(crate) fn format(path: &Path) -> Result<String, String> {
@@ -574,6 +653,536 @@ fn normalize_archive_oebps_case(book: &mut Book) {
     normalize_toc_oebps_case(book.toc_mut());
 }
 
+/// Mirror `OEBPS/images/*` entries under `images/*` so non-EPUB exporters (whose
+/// FB2/MOBI sections live at the archive root) resolve inline images cleanly.
+fn mirror_oebps_images(book: &mut Book) {
+    if book.archive().is_lazy() {
+        return;
+    }
+    let pairs: Vec<(String, String)> = book
+        .archive()
+        .list_files()
+        .into_iter()
+        .filter_map(|p| {
+            let rel = p.strip_prefix("OEBPS/")?.to_owned();
+            rel.starts_with("images/").then_some((p, rel))
+        })
+        .collect();
+    for (src, dst) in pairs {
+        if !book.archive().files().contains_key(&dst)
+            && let Ok(bytes) = book.archive().read_bytes(&src)
+        {
+            book.archive_mut().insert(&dst, bytes);
+        }
+    }
+}
+
+fn image_ext(fmt: image::ImageFormat) -> Option<&'static str> {
+    match fmt {
+        image::ImageFormat::Jpeg => Some("jpg"),
+        image::ImageFormat::Png => Some("png"),
+        image::ImageFormat::Gif => Some("gif"),
+        image::ImageFormat::WebP => Some("webp"),
+        _ => None,
+    }
+}
+
+/// Repair `ebook-rs`'s FB2/FBZ cover and inline-image paths.
+fn fix_fb2_book(book: &mut Book, decoded_xml: &str) {
+    if book.metadata().cover_href.is_none()
+        && let Ok(doc) = parse_xml_dtd(decoded_xml)
+        && let Some(cover_ref) = doc
+            .descendants()
+            .find(|n| n.is_element() && n.tag_name().name() == "coverpage")
+            .and_then(|cp| {
+                cp.descendants()
+                    .find(|n| n.is_element() && n.tag_name().name() == "image")
+            })
+            .and_then(|img| {
+                img.attributes()
+                    .find(|a| a.name() == "href")
+                    .map(|a| a.value().trim_start_matches('#').to_owned())
+            })
+            .filter(|id| !id.is_empty())
+    {
+        let candidates = [
+            format!("OEBPS/images/{cover_ref}"),
+            format!("images/{cover_ref}"),
+        ];
+        let matched = candidates
+            .iter()
+            .find(|p| book.archive().contains(p))
+            .cloned()
+            .or_else(|| {
+                let prefix = format!("OEBPS/images/{cover_ref}.");
+                book.archive()
+                    .list_files()
+                    .into_iter()
+                    .find(|p| p.starts_with(&prefix))
+            });
+        if let Some(path) = matched {
+            book.opf_mut().metadata.cover_href = Some(path);
+        }
+    }
+}
+
+/// Repair `ebook-rs`'s MOBI/AZW3 cover, inline-image, CP1252 EXTH, and co-author handling.
+fn fix_mobi_book(book: &mut Book, path: &Path) {
+    let Ok(meta) = kindle_metadata::read(path) else {
+        return;
+    };
+    let opf_meta = &mut book.opf_mut().metadata;
+    if !meta.title.trim().is_empty() {
+        opf_meta.title = meta.title;
+    }
+    if !meta.authors.is_empty() {
+        opf_meta.creators = meta.authors;
+    }
+    if let Some(publisher) = meta.publisher.filter(|s| !s.trim().is_empty()) {
+        opf_meta.publishers = vec![publisher];
+    }
+    if let Some(desc) = meta.comments.filter(|s| !s.trim().is_empty()) {
+        opf_meta.description = Some(desc);
+    }
+    if !meta.tags.is_empty() {
+        opf_meta.subjects = meta.tags;
+    }
+    if !meta.languages.is_empty() {
+        opf_meta.languages = meta.languages;
+    }
+    if let Some(pubdate) = meta.pubdate.filter(|s| !s.trim().is_empty()) {
+        opf_meta.pub_date = Some(pubdate);
+    }
+    if opf_meta.cover_href.is_none()
+        && let Some(cover_bytes) = meta.cover
+    {
+        let ext = image::guess_format(&cover_bytes)
+            .ok()
+            .and_then(image_ext)
+            .unwrap_or("jpg");
+        let cover_path = format!("OEBPS/images/bindery_mobi_cover.{ext}");
+        book.archive_mut().insert(&cover_path, cover_bytes);
+        book.opf_mut().metadata.cover_href = Some(cover_path);
+    }
+}
+
+fn normalize_xml_decl_utf8(xml: &str) -> String {
+    let trimmed = xml.trim_start();
+    let ws_len = xml.len() - trimmed.len();
+    if trimmed.starts_with("<?xml")
+        && let Some(end) = trimmed.find("?>")
+    {
+        static ENC_ATTR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r#"(?i)\bencoding\s*=\s*["'][^"']*["']"#).unwrap()
+        });
+        let decl = &trimmed[..end + 2];
+        let fixed_decl = ENC_ATTR.replace(decl, "encoding=\"UTF-8\"");
+        let mut out = String::with_capacity(xml.len() + 8);
+        out.push_str(&xml[..ws_len]);
+        out.push_str(&fixed_decl);
+        out.push_str(&trimmed[end + 2..]);
+        return out;
+    }
+    xml.to_owned()
+}
+
+/// Open a standalone `.opf` package safely without recursively slurping unrelated
+/// files from the parent directory or following symlinks.
+fn open_opf_safe(path: &Path) -> Result<Book, String> {
+    const MAX_OPF_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+    let opf_meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    if opf_meta.file_type().is_symlink() || !opf_meta.is_file() {
+        return Err("Refusing to open symlink or non-file OPF package".into());
+    }
+    if opf_meta.len() > 16 * 1024 * 1024 {
+        return Err("OPF package exceeds size limit".into());
+    }
+    let opf_bytes =
+        fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    let (opf_text, enc) = metadata::decode_xml(&opf_bytes, "package.opf")?;
+    let manifest_hrefs: Vec<String> = {
+        let doc = parse_xml_dtd(&opf_text).map_err(|e| format!("Invalid OPF package: {e}"))?;
+        doc.descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "item")
+            .filter_map(|item| {
+                item.attribute("href")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .collect()
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_root = parent
+        .canonicalize()
+        .map_err(|e| format!("Could not resolve OPF directory: {e}"))?;
+    let opf_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("Invalid OPF filename")?;
+
+    let utf8_opf = if enc.name() == "UTF-8" {
+        opf_text.into_bytes()
+    } else {
+        normalize_xml_decl_utf8(&opf_text).into_bytes()
+    };
+    let mut archive = ebook_rs::EpubArchive::empty();
+    let mut total_bytes = utf8_opf.len() as u64;
+    archive.insert(opf_name, utf8_opf);
+    for href in manifest_hrefs {
+        let clean = href.split(['?', '#']).next().unwrap_or(&href);
+        let decoded = percent_encoding::percent_decode_str(clean)
+            .decode_utf8()
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_else(|_| clean.to_owned());
+        let Some(rel_str) = metadata::resolve(opf_name, &decoded) else {
+            continue;
+        };
+        let mut candidate = canon_root.clone();
+        let mut safe = true;
+        for seg in rel_str.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
+                safe = false;
+                break;
+            }
+            candidate.push(seg);
+            match fs::symlink_metadata(&candidate) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    safe = false;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    safe = false;
+                    break;
+                }
+            }
+        }
+        if !safe {
+            continue;
+        }
+        let Ok(file_meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if !file_meta.is_file() {
+            continue;
+        }
+        total_bytes = total_bytes
+            .checked_add(file_meta.len())
+            .filter(|&n| n <= MAX_OPF_TOTAL_BYTES)
+            .ok_or("OPF package assets exceed size limit")?;
+        if let Ok(bytes) = fs::read(&candidate) {
+            archive.insert(&rel_str, bytes);
+        }
+    }
+
+    let container_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">\n  \
+         <rootfiles>\n    \
+         <rootfile full-path=\"{}\" media-type=\"application/oebps-package+xml\"/>\n  \
+         </rootfiles>\n\
+         </container>\n",
+        escape_xml_text(opf_name)
+    );
+    archive.insert("META-INF/container.xml", container_xml.into_bytes());
+    Book::from_archive_with_passphrase(archive, None)
+        .map_err(|e| format!("Could not open {}: {e}", path.display()))
+}
+
+/// Prevent `ebook-rs`'s `strip_title_elements` / `regex_find_svg_image_href` UTF-8
+/// byte-offset panics when HTML contains characters whose `.to_lowercase()` changes
+/// UTF-8 byte length (such as Turkish `'İ'` U+0130 or German `'ẞ'` U+1E9E).
+fn sanitize_ebook_rs_sections(book: &mut Book) {
+    let has_length_skew_char = |s: &str| -> bool {
+        s.chars().any(|c| {
+            !c.is_ascii() && c.to_lowercase().map(char::len_utf8).sum::<usize>() != c.len_utf8()
+        })
+    };
+    let encode_length_skew_chars = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len() + 16);
+        for c in s.chars() {
+            if !c.is_ascii() && c.to_lowercase().map(char::len_utf8).sum::<usize>() != c.len_utf8()
+            {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("&#x{:X};", c as u32));
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
+    for sec in book.sections_mut() {
+        if has_length_skew_char(&sec.raw_html) {
+            let safe = encode_length_skew_chars(&sec.raw_html);
+            sec.raw_html = safe;
+            if has_length_skew_char(&sec.processed_html) {
+                sec.processed_html = encode_length_skew_chars(&sec.processed_html);
+            }
+        }
+    }
+}
+
+fn find_doctype_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut in_subset = false;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'[' {
+            in_subset = true;
+        } else if b == b']' {
+            in_subset = false;
+        } else if b == b'>' && !in_subset {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Guard against `ebook-rs` `export_fb2_bytes` byte-4 char-boundary panic on non-ASCII `pub_date`,
+/// `UniversalEpub3Exporter::ensure_xhtml_preamble` byte-9 char-boundary panic, and non-EPUB
+/// inline-image path resolution.
+fn sanitize_for_export(book: &mut Book, output: &str) {
+    if !matches!(output, "epub" | "kepub" | "oeb" | "oebzip" | "pdf") {
+        mirror_oebps_images(book);
+    }
+    if output == "fb2"
+        && let Some(raw_date) = book.opf_mut().metadata.pub_date.clone()
+    {
+        let trimmed = raw_date.trim();
+        if trimmed.len() >= 4 && !trimmed.is_char_boundary(4) {
+            let year = trimmed
+                .as_bytes()
+                .windows(4)
+                .find(|w| w.iter().all(u8::is_ascii_digit))
+                .and_then(|w| std::str::from_utf8(w).ok())
+                .map(str::to_owned);
+            book.opf_mut().metadata.pub_date = year;
+        }
+    }
+    if matches!(output, "epub" | "kepub" | "oeb" | "oebzip") {
+        for sec in book.sections_mut() {
+            let trimmed = sec.raw_html.trim_start();
+            let after_xml = if trimmed.starts_with("<?xml") {
+                trimmed
+                    .find("?>")
+                    .map_or(trimmed, |end| trimmed[end + 2..].trim_start())
+            } else {
+                trimmed
+            };
+            if after_xml.len() >= 9 && !after_xml.is_char_boundary(9) {
+                let lower = after_xml.to_ascii_lowercase();
+                if let Some(dt_start) = lower.find("<!doctype") {
+                    if let Some(dt_rel_end) = find_doctype_end(&after_xml[dt_start..]) {
+                        let dt_end = dt_start + dt_rel_end;
+                        let doctype = &after_xml[dt_start..dt_end];
+                        let before = &after_xml[..dt_start];
+                        let rest = &after_xml[dt_end..];
+                        sec.raw_html = format!("{doctype}\n{before}{rest}");
+                        sec.processed_html = sec.raw_html.clone();
+                    }
+                } else {
+                    sec.raw_html = format!("<!DOCTYPE html>\n{after_xml}");
+                    sec.processed_html = sec.raw_html.clone();
+                }
+            }
+        }
+    }
+}
+
+/// Link `ebook-rs`'s orphan EPUB 3 `<meta property="group-position">` to its
+/// `<meta property="belongs-to-collection">` via `id` / `refines` so `series_index`
+/// survives EPUB/KEPUB/OEB/OEBZIP export.
+fn patch_epub3_series_refines(zip_bytes: Vec<u8>) -> Vec<u8> {
+    let try_patch = |bytes: &[u8]| -> Option<Vec<u8>> {
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).ok()?;
+        let mut opf_name: Option<String> = None;
+        for i in 0..archive.len() {
+            if let Ok(entry) = archive.by_index(i)
+                && let Ok(name) = entry.name()
+                && name.to_ascii_lowercase().ends_with(".opf")
+            {
+                opf_name = Some(name.into_owned());
+                break;
+            }
+        }
+        let opf_name = opf_name?;
+        let mut opf_src = String::new();
+        {
+            let mut opf_entry = archive.by_name(&opf_name).ok()?;
+            opf_entry.read_to_string(&mut opf_src).ok()?;
+        }
+        const TARGET_COLL: &str = "<meta property=\"belongs-to-collection\">";
+        const TARGET_POS: &str = "<meta property=\"group-position\">";
+        if !opf_src.contains(TARGET_COLL) {
+            return None;
+        }
+        let coll_id = (1usize..)
+            .map(|n| format!("collection-{n}"))
+            .find(|id| {
+                !opf_src.contains(&format!("id=\"{id}\""))
+                    && !opf_src.contains(&format!("id='{id}'"))
+            })
+            .unwrap();
+        let type_meta =
+            format!("<meta refines=\"#{coll_id}\" property=\"collection-type\">series</meta>");
+        let patched = if opf_src.contains(TARGET_POS) {
+            opf_src
+                .replacen(
+                    TARGET_COLL,
+                    &format!("<meta property=\"belongs-to-collection\" id=\"{coll_id}\">"),
+                    1,
+                )
+                .replacen(
+                    TARGET_POS,
+                    &format!(
+                        "{type_meta}<meta refines=\"#{coll_id}\" property=\"group-position\">"
+                    ),
+                    1,
+                )
+        } else {
+            let start = opf_src.find(TARGET_COLL)?;
+            let close_rel = opf_src[start..].find("</meta>")?;
+            let after_close = start + close_rel + "</meta>".len();
+            let mut out = String::with_capacity(opf_src.len() + type_meta.len() + 32);
+            out.push_str(&opf_src[..start]);
+            out.push_str(&format!(
+                "<meta property=\"belongs-to-collection\" id=\"{coll_id}\">"
+            ));
+            out.push_str(&opf_src[start + TARGET_COLL.len()..after_close]);
+            out.push_str(&type_meta);
+            out.push_str(&opf_src[after_close..]);
+            out
+        };
+        let mut out_buf = Vec::with_capacity(bytes.len() + 64);
+        let mut writer = zip::ZipWriter::new(io::Cursor::new(&mut out_buf));
+        for i in 0..archive.len() {
+            let entry = archive.by_index(i).ok()?;
+            let name = entry.name().ok()?.into_owned();
+            if name == opf_name {
+                writer.start_file(name, entry.options()).ok()?;
+                writer.write_all(patched.as_bytes()).ok()?;
+            } else {
+                writer.raw_copy_file(entry).ok()?;
+            }
+        }
+        writer.finish().ok()?;
+        Some(out_buf)
+    };
+    try_patch(&zip_bytes).unwrap_or(zip_bytes)
+}
+
+/// Rewrite references to `old_base` inside HTML/CSS asset attributes (`src=`, `href=`,
+/// `xlink:href=`, `url(...)`) only at path/attribute delimiter boundaries, leaving prose untouched.
+fn replace_html_asset_ref(html: &str, old_base: &str, new_base: &str) -> String {
+    let escaped = regex::escape(old_base);
+    let Ok(re) = regex::Regex::new(&format!(
+        r#"(?i)((?:[\s:](?:src|href)\s*=\s*"(?:[^"?#]*/)?)|(?:[\s:](?:src|href)\s*=\s*'(?:[^'?#]*/)?)|(?:\burl\(\s*["']?(?:[^"')?#]*/)?)){escaped}(["')?#])"#
+    )) else {
+        return html.to_owned();
+    };
+    re.replace_all(html, |caps: &regex::Captures<'_>| {
+        let prefix = &caps[1];
+        let suffix = &caps[2];
+        let trimmed = prefix.trim_start();
+        let valid_close = if trimmed.to_ascii_lowercase().starts_with("url(") {
+            true
+        } else if prefix.contains('"') {
+            matches!(suffix, "\"" | "?" | "#")
+        } else {
+            matches!(suffix, "'" | "?" | "#")
+        };
+        if valid_close {
+            format!("{prefix}{new_base}{suffix}")
+        } else {
+            caps[0].to_owned()
+        }
+    })
+    .into_owned()
+}
+
+/// When a book's cover entry has bytes whose format disagrees with its filename
+/// extension (e.g. JPEG bytes stored in `cover1.png` after an in-place OPF edit),
+/// align the in-memory archive path with the true extension so `ebook-rs`'s
+/// extension-based MIME detection labels the exported cover accurately.
+fn align_cover_extension_for_export(book: &mut Book) {
+    if book.archive().is_lazy() {
+        return;
+    }
+    let Some(old_path) = book.metadata().cover_href.clone() else {
+        return;
+    };
+    let Ok(bytes) = book.archive().read_bytes(&old_path) else {
+        return;
+    };
+    let Ok(fmt) = image::guess_format(&bytes) else {
+        return;
+    };
+    let Some(want_ext) = image_ext(fmt) else {
+        return;
+    };
+    let (dir, old_base) = match old_path.rsplit_once('/') {
+        Some((d, b)) => (Some(d), b),
+        None => (None, old_path.as_str()),
+    };
+    let cur_ext = old_base
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let matches =
+        (want_ext == "jpg" && matches!(cur_ext.as_str(), "jpg" | "jpeg")) || cur_ext == want_ext;
+    if matches {
+        return;
+    }
+    let stem = old_base.rsplit_once('.').map_or(old_base, |(s, _)| s);
+    let new_base = format!("{stem}.{want_ext}");
+    let new_path = match dir {
+        Some(d) => format!("{d}/{new_base}"),
+        None => new_base.clone(),
+    };
+    if book.archive().contains(&new_path) {
+        return;
+    }
+    let Some(removed) = book.archive_mut().remove(&old_path) else {
+        return;
+    };
+    book.archive_mut().insert(&new_path, removed);
+    let new_mime = fmt.to_mime_type().to_owned();
+    let old_base_owned = old_base.to_owned();
+    let opf = book.opf_mut();
+    opf.metadata.cover_href = Some(new_path.clone());
+    for item in opf.manifest.values_mut() {
+        if item.full_path == old_path {
+            item.full_path = new_path.clone();
+            if let Some((prefix, _)) = item.href.rsplit_once('/') {
+                item.href = format!("{prefix}/{new_base}");
+            } else {
+                item.href = new_base.clone();
+            }
+            item.media_type = new_mime.clone();
+        }
+    }
+    for sec in book.sections_mut() {
+        if sec.raw_html.contains(&old_base_owned) {
+            sec.raw_html = replace_html_asset_ref(&sec.raw_html, &old_base_owned, &new_base);
+            sec.processed_html =
+                replace_html_asset_ref(&sec.processed_html, &old_base_owned, &new_base);
+        }
+    }
+}
+
 pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
     let open_err = |e: EbookError| format!("Could not open {}: {e}", path.display());
     let read_bytes =
@@ -591,49 +1200,55 @@ pub(crate) fn open_ebook_rs(path: &Path, ext: &str) -> Result<Book, String> {
                 .ok_or_else(|| format!("No .fb2 entry found in {}", path.display()))?;
             let bytes = metadata::entry(&mut archive, &name, FBZ_LIMIT)?;
             let decoded = decode_xml_text(&bytes, "FictionBook")?;
-            Fb2Book::parse(decoded.as_bytes()).map_err(open_err)?
+            let mut parsed = Fb2Book::parse(decoded.as_bytes()).map_err(open_err)?;
+            fix_fb2_book(&mut parsed, &decoded);
+            parsed
         }
         "fb2" => {
             let bytes = read_bytes()?;
             let decoded = decode_xml_text(&bytes, "FictionBook")?;
-            Fb2Book::parse(decoded.as_bytes()).map_err(open_err)?
+            let mut parsed = Fb2Book::parse(decoded.as_bytes()).map_err(open_err)?;
+            fix_fb2_book(&mut parsed, &decoded);
+            parsed
         }
         "cbz" => CbzBook::parse(&read_bytes()?, title).map_err(open_err)?,
         "md" | "markdown" => {
-            let decoded = ebook_rs::decode_bytes_with_encoding(&read_bytes()?, None);
+            let decoded = ebook_rs::decode_bytes_with_encoding(&read_bytes()?, None)
+                .replace("\r\n", "\n")
+                .replace('\r', "\n");
             TxtBook::parse(decoded.as_bytes(), title, true).map_err(open_err)?
         }
         "txt" | "text" => {
-            let decoded = ebook_rs::decode_bytes_with_encoding(&read_bytes()?, None);
+            let decoded = ebook_rs::decode_bytes_with_encoding(&read_bytes()?, None)
+                .replace("\r\n", "\n")
+                .replace('\r', "\n");
             TxtBook::parse(decoded.as_bytes(), title, false).map_err(open_err)?
         }
         "htm" | "html" | "shtm" | "shtml" | "xhtm" | "xhtml" => {
             let decoded = decode_html_bytes(&read_bytes()?);
             ebook_rs::formats::parse_html(decoded.as_bytes(), title).map_err(open_err)?
         }
-        "opf" => {
-            let resolved = if path.parent().is_some_and(|p| p.as_os_str().is_empty()) {
-                std::borrow::Cow::Owned(Path::new(".").join(path))
-            } else {
-                std::borrow::Cow::Borrowed(path)
-            };
-            Book::from_file(resolved.as_ref()).map_err(open_err)?
-        }
+        "opf" => open_opf_safe(path)?,
         "kfx" => {
             kfx_metadata::check_kfx_content(path)?;
             Book::from_file(path).map_err(open_err)?
         }
         "azw4" => open_azw4(path)?,
+        "updb" => Book::from_bytes_with_title(&read_bytes()?, title).map_err(open_err)?,
         "mobi" | "azw" | "azw3" | "prc" | "pobi" => {
-            if let Some(book) = try_open_huff_mobi(path)? {
+            let mut parsed = if let Some(book) = try_open_huff_mobi(path)? {
                 book
             } else {
                 Book::from_file(path).map_err(open_err)?
-            }
+            };
+            fix_mobi_book(&mut parsed, path);
+            parsed
         }
         _ => Book::from_file(path).map_err(open_err)?,
     };
     normalize_archive_oebps_case(&mut book);
+    align_cover_extension_for_export(&mut book);
+    sanitize_ebook_rs_sections(&mut book);
     Ok(book)
 }
 
@@ -1047,13 +1662,536 @@ fn has_kobo_markup(book: &Book) -> bool {
     })
 }
 
+fn strip_at_page_rules(css: &str) -> String {
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut i = 0usize;
+    let mut last = 0usize;
+    while i < bytes.len() {
+        // Preserve CSS comments outside @page blocks.
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i = skip_css_comment(bytes, i);
+            continue;
+        }
+        // Skip string literals, backslash escapes, and url(...) tokens outside @page blocks.
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            i = skip_css_string(bytes, i);
+            continue;
+        }
+        if bytes[i] == b'\\' {
+            i = skip_css_escape(bytes, i);
+            continue;
+        }
+        if is_css_url_start(bytes, i) {
+            i = skip_css_url(bytes, i);
+            continue;
+        }
+        if bytes[i] == b'@'
+            && bytes
+                .get(i + 1..i + 5)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"page"))
+            && bytes
+                .get(i + 5)
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'-' && *b != b'_')
+        {
+            out.push_str(&css[last..i]);
+            let mut j = i + 5;
+            let mut depth = 0usize;
+            let mut started_block = false;
+            while j < bytes.len() {
+                if j + 1 < bytes.len() && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                    j = skip_css_comment(bytes, j);
+                    continue;
+                }
+                if bytes[j] == b'"' || bytes[j] == b'\'' {
+                    j = skip_css_string(bytes, j);
+                    continue;
+                }
+                if bytes[j] == b'\\' {
+                    j = skip_css_escape(bytes, j);
+                    continue;
+                }
+                if is_css_url_start(bytes, j) {
+                    j = skip_css_url(bytes, j);
+                    continue;
+                }
+                if bytes[j] == b'{' {
+                    started_block = true;
+                    depth += 1;
+                    j += 1;
+                } else if bytes[j] == b'}' {
+                    if started_block {
+                        depth -= 1;
+                        j += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        // Enclosing block ended before @page opened a block or hit `;`;
+                        // stop without consuming the enclosing `}`.
+                        break;
+                    }
+                } else if bytes[j] == b';' && !started_block {
+                    j += 1;
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
+            i = j;
+            last = j;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&css[last..]);
+    out
+}
+
+fn skip_css_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+        i += 1;
+    }
+    (i + 2).min(bytes.len())
+}
+
+fn skip_css_escape(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    if i >= bytes.len() {
+        return bytes.len();
+    }
+    if bytes[i].is_ascii_hexdigit() {
+        let end = (i + 6).min(bytes.len());
+        while i < end && bytes[i].is_ascii_hexdigit() {
+            i += 1;
+        }
+        if i < bytes.len() {
+            if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else if matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+                i += 1;
+            }
+        }
+        return i;
+    }
+    if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+        return i + 2;
+    }
+    i += 1;
+    while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+        i += 1;
+    }
+    i
+}
+
+fn is_css_url_start(bytes: &[u8], i: usize) -> bool {
+    bytes
+        .get(i..i + 4)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"url("))
+        && (i == 0
+            || (!bytes[i - 1].is_ascii_alphanumeric()
+                && bytes[i - 1] != b'-'
+                && bytes[i - 1] != b'_'
+                && bytes[i - 1] < 0x80))
+}
+
+fn skip_css_url(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 4;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+        i = skip_css_string(bytes, i);
+        while i < bytes.len() {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                i = skip_css_comment(bytes, i);
+            } else if bytes[i] == b'"' || bytes[i] == b'\'' {
+                i = skip_css_string(bytes, i);
+            } else if bytes[i] == b'\\' {
+                i = skip_css_escape(bytes, i);
+            } else if bytes[i] == b')' {
+                return i + 1;
+            } else {
+                i += 1;
+            }
+        }
+        return bytes.len();
+    }
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = skip_css_escape(bytes, i);
+        } else if bytes[i] == b')' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    bytes.len()
+}
+
+fn skip_css_string(bytes: &[u8], start: usize) -> usize {
+    let q = bytes[start];
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = skip_css_escape(bytes, i);
+        } else if bytes[i] == q {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    bytes.len()
+}
+
+fn strip_widows_and_orphans(css: &str) -> String {
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut i = 0usize;
+    let mut last = 0usize;
+    let mut at_boundary = true;
+
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i = skip_css_comment(bytes, i);
+            at_boundary = true;
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            i = skip_css_string(bytes, i);
+            at_boundary = false;
+            continue;
+        }
+        if bytes[i] == b'\\' {
+            i = skip_css_escape(bytes, i);
+            at_boundary = false;
+            continue;
+        }
+        if is_css_url_start(bytes, i) {
+            i = skip_css_url(bytes, i);
+            at_boundary = false;
+            continue;
+        }
+        if at_boundary {
+            let kw_len = if bytes
+                .get(i..i + 6)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"widows"))
+            {
+                Some(6)
+            } else if bytes
+                .get(i..i + 7)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"orphans"))
+            {
+                Some(7)
+            } else {
+                None
+            };
+            if let Some(len) = kw_len {
+                let mut j = i + len;
+                let valid_kw_end = bytes
+                    .get(j)
+                    .is_none_or(|b| b.is_ascii_whitespace() || *b == b':' || *b == b'/');
+                if valid_kw_end {
+                    while j < bytes.len() {
+                        if bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        } else if j + 1 < bytes.len() && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                            j = skip_css_comment(bytes, j);
+                        } else {
+                            break;
+                        }
+                    }
+                    if bytes.get(j) == Some(&b':') {
+                        j += 1;
+                        let mut is_selector = false;
+                        let mut has_value_or_term = false;
+                        while j < bytes.len() {
+                            if j + 1 < bytes.len() && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                                j = skip_css_comment(bytes, j);
+                                continue;
+                            }
+                            if bytes[j] == b'"' || bytes[j] == b'\'' {
+                                has_value_or_term = true;
+                                j = skip_css_string(bytes, j);
+                                continue;
+                            }
+                            if bytes[j] == b'\\' {
+                                has_value_or_term = true;
+                                j = skip_css_escape(bytes, j);
+                                continue;
+                            }
+                            if is_css_url_start(bytes, j) {
+                                has_value_or_term = true;
+                                j = skip_css_url(bytes, j);
+                                continue;
+                            }
+                            match bytes[j] {
+                                b';' => {
+                                    has_value_or_term = true;
+                                    j += 1;
+                                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                                        j += 1;
+                                    }
+                                    break;
+                                }
+                                b'}' => {
+                                    has_value_or_term = true;
+                                    break;
+                                }
+                                b'{' => {
+                                    is_selector = true;
+                                    break;
+                                }
+                                b => {
+                                    if !b.is_ascii_whitespace() {
+                                        has_value_or_term = true;
+                                    }
+                                    j += 1;
+                                }
+                            }
+                        }
+                        if !is_selector && has_value_or_term {
+                            out.push_str(&css[last..i]);
+                            i = j;
+                            last = j;
+                            at_boundary = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        at_boundary = matches!(bytes[i], b';' | b'{' | b'}') || bytes[i].is_ascii_whitespace();
+        i += 1;
+    }
+    out.push_str(&css[last..]);
+    out
+}
+
+fn decode_utf16_at_charset(raw: &[u8]) -> Option<String> {
+    const PREFIX: &[u8] = b"@charset";
+    if raw.len() < PREFIX.len() * 2 {
+        return None;
+    }
+    let is_le = PREFIX
+        .iter()
+        .enumerate()
+        .all(|(idx, &b)| raw[idx * 2].eq_ignore_ascii_case(&b) && raw[idx * 2 + 1] == 0);
+    if is_le {
+        let even = raw.len() & !1;
+        return Some(
+            encoding_rs::UTF_16LE
+                .decode_without_bom_handling(&raw[..even])
+                .0
+                .into_owned(),
+        );
+    }
+    let is_be = PREFIX
+        .iter()
+        .enumerate()
+        .all(|(idx, &b)| raw[idx * 2] == 0 && raw[idx * 2 + 1].eq_ignore_ascii_case(&b));
+    if is_be {
+        let even = raw.len() & !1;
+        return Some(
+            encoding_rs::UTF_16BE
+                .decode_without_bom_handling(&raw[..even])
+                .0
+                .into_owned(),
+        );
+    }
+    None
+}
+
+fn find_leading_css_charset(bytes: &[u8]) -> Option<(usize, usize, &[u8])> {
+    let mut i = 0usize;
+    if bytes.starts_with(b"\xEF\xBB\xBF") {
+        i = 3;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    if !bytes
+        .get(i..i + 8)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"@charset"))
+    {
+        return None;
+    }
+    i += 8;
+    let ws_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i == ws_start || i >= bytes.len() {
+        return None;
+    }
+    let q = bytes[i];
+    if q != b'"' && q != b'\'' {
+        return None;
+    }
+    i += 1;
+    let label_start = i;
+    while i < bytes.len() && bytes[i] != q && bytes[i] != b'\n' && bytes[i] != b'\r' {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&q) {
+        return None;
+    }
+    let label = &bytes[label_start..i];
+    i += 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b';') {
+        return None;
+    }
+    Some((start, i + 1, label))
+}
+
+fn decode_css_bytes(raw: &[u8]) -> String {
+    if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(raw) {
+        return enc
+            .decode_without_bom_handling(&raw[bom_len..])
+            .0
+            .into_owned();
+    }
+    if let Some(decoded) = decode_utf16_at_charset(raw) {
+        return decoded;
+    }
+    if let Some((_, _, label)) = find_leading_css_charset(raw)
+        && let Some(enc) = encoding_rs::Encoding::for_label(label)
+    {
+        // Per CSS Syntax Level 3 §3.2, an ASCII-readable @charset naming UTF-16 is UTF-8.
+        let effective = if enc == encoding_rs::UTF_16LE || enc == encoding_rs::UTF_16BE {
+            encoding_rs::UTF_8
+        } else {
+            enc
+        };
+        return effective.decode_without_bom_handling(raw).0.into_owned();
+    }
+    ebook_rs::decode_bytes_with_encoding(raw, None)
+}
+
+fn rewrite_css_charset_to_utf8(css: &str) -> String {
+    let stripped = css.strip_prefix('\u{FEFF}').unwrap_or(css);
+    if let Some((start, end, label)) = find_leading_css_charset(stripped.as_bytes())
+        && encoding_rs::Encoding::for_label(label) != Some(encoding_rs::UTF_8)
+    {
+        let mut out = String::with_capacity(stripped.len() + 16);
+        out.push_str(&stripped[..start]);
+        out.push_str(r#"@charset "UTF-8";"#);
+        out.push_str(&stripped[end..]);
+        return out;
+    }
+    stripped.to_owned()
+}
+
+fn clean_css(css: &str, remove_at_page: bool, remove_widows_and_orphans: bool) -> String {
+    let mut s = if remove_at_page {
+        strip_at_page_rules(css)
+    } else {
+        css.to_owned()
+    };
+    if remove_widows_and_orphans {
+        s = strip_widows_and_orphans(&s);
+    }
+    s
+}
+
+/// Strip `@page { ... }` rules and/or `widows:` / `orphans:` CSS declarations from
+/// archive stylesheets, `<style>` tags, and inline `style` attributes.
+struct CssCleanupTransform {
+    remove_at_page: bool,
+    remove_widows_and_orphans: bool,
+}
+
+impl BookTransform for CssCleanupTransform {
+    fn name(&self) -> &str {
+        "css_cleanup"
+    }
+
+    fn transform(&self, book: &mut Book) -> Result<(), EbookError> {
+        static STYLE_BLOCK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?is)(<style\b[^>]*>)(.*?)(</style\s*>)").unwrap()
+        });
+        static INLINE_STYLE_DQ: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(r#"(?i)(\bstyle\s*=\s*")([^"]*)(")"#).unwrap()
+            });
+        static INLINE_STYLE_SQ: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"(?i)(\bstyle\s*=\s*')([^']*)(')").unwrap()
+            });
+
+        if !book.archive().is_lazy() {
+            let css_paths: Vec<String> = book
+                .archive()
+                .list_files()
+                .into_iter()
+                .filter(|p| p.to_ascii_lowercase().ends_with(".css"))
+                .collect();
+            for path in css_paths {
+                if let Ok(bytes) = book.archive().read_bytes(&path) {
+                    let decoded = decode_css_bytes(&bytes);
+                    let cleaned = clean_css(
+                        &decoded,
+                        self.remove_at_page,
+                        self.remove_widows_and_orphans,
+                    );
+                    if cleaned != decoded {
+                        let out = rewrite_css_charset_to_utf8(&cleaned);
+                        book.archive_mut().insert(&path, out.into_bytes());
+                    }
+                }
+            }
+        }
+        for sec in book.sections_mut() {
+            let mut updated = STYLE_BLOCK
+                .replace_all(&sec.raw_html, |caps: &regex::Captures<'_>| {
+                    let cleaned = clean_css(
+                        &caps[2],
+                        self.remove_at_page,
+                        self.remove_widows_and_orphans,
+                    );
+                    format!("{}{cleaned}{}", &caps[1], &caps[3])
+                })
+                .into_owned();
+            if self.remove_widows_and_orphans {
+                updated = INLINE_STYLE_DQ
+                    .replace_all(&updated, |caps: &regex::Captures<'_>| {
+                        format!(
+                            "{}{}{}",
+                            &caps[1],
+                            strip_widows_and_orphans(&caps[2]),
+                            &caps[3]
+                        )
+                    })
+                    .into_owned();
+                updated = INLINE_STYLE_SQ
+                    .replace_all(&updated, |caps: &regex::Captures<'_>| {
+                        format!(
+                            "{}{}{}",
+                            &caps[1],
+                            strip_widows_and_orphans(&caps[2]),
+                            &caps[3]
+                        )
+                    })
+                    .into_owned();
+            }
+            if updated != sec.raw_html {
+                sec.raw_html = updated.clone();
+                sec.processed_html = updated;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Convert to a sibling temporary file and replace the destination only after
 /// the entire book has been encoded and flushed.
 pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
     let (input, output) = validate_conversion_formats(source, destination)?;
-    if input != output && matches!(input.as_str(), "epub" | "kepub") {
-        metadata::check_epub_content(source)?;
-    }
     if input == output && output != "oeb" {
         return write_file_atomic(destination, |out| {
             let mut src = fs::File::open(source).map_err(|e| e.to_string())?;
@@ -1061,20 +2199,7 @@ pub fn convert(source: &Path, destination: &Path) -> Result<(), String> {
             Ok(())
         });
     }
-    let book = open_ebook_rs(source, &input)?;
-    if output == "oeb" {
-        let bytes = book.export_oeb_bytes().map_err(|e| e.to_string())?;
-        return extract_oeb_zip_atomic(&bytes, destination);
-    }
-    let export_fmt = if output == "kepub" && has_kobo_markup(&book) {
-        "epub"
-    } else {
-        ebook_rs_export_format(output)
-    };
-    let bytes = book
-        .export_format_bytes(export_fmt)
-        .map_err(|e| e.to_string())?;
-    write_atomic(destination, &bytes)
+    convert_with_options(source, destination, &ConvertOptions::default())
 }
 
 /// Convert any supported input format through `ebook-rs`'s `TransformPipeline` and
@@ -1088,10 +2213,13 @@ pub fn convert_with_options(
     if matches!(input.as_str(), "epub" | "kepub") {
         metadata::check_epub_content(source)?;
     }
-    let book = open_ebook_rs(source, &input)?;
+    let mut book = open_ebook_rs(source, &input)?;
     let mut pipeline = TransformPipeline::new();
-    if opts.smarten_punctuation {
-        pipeline.add(SmartTypographyTransform);
+    if opts.remove_at_page_rules || opts.remove_widows_and_orphans {
+        pipeline.add(CssCleanupTransform {
+            remove_at_page: opts.remove_at_page_rules,
+            remove_widows_and_orphans: opts.remove_widows_and_orphans,
+        });
     }
     if opts.remove_paragraph_spacing {
         pipeline.add(StripEmptyParagraphsTransform);
@@ -1101,21 +2229,44 @@ pub fn convert_with_options(
             continue;
         }
         let rust_rep = python_replacement_to_rust(replacement);
+        // Match Calibre's default MULTILINE flag; an explicit `(?-m)` in `pattern` still overrides it.
+        let multiline_pat = format!("(?m){pattern}");
         let transform =
-            RegexReplaceTransform::new(format!("search_replace_{idx}"), pattern, rust_rep)
+            RegexReplaceTransform::new(format!("search_replace_{idx}"), &multiline_pat, rust_rep)
                 .map_err(|e| e.to_string())?;
         pipeline.add(transform);
     }
-    const PARAGRAPH_SPACING_CSS: &str =
-        "p { margin-top: 0; margin-bottom: 0; text-indent: 1.5em; }";
-    let combined_css = match (opts.remove_paragraph_spacing, opts.extra_css.as_deref()) {
-        (true, Some(user)) if !user.trim().is_empty() => {
-            Some(format!("{PARAGRAPH_SPACING_CSS}\n{user}"))
+    if opts.smarten_punctuation {
+        pipeline.add(SmartTypographyTransform);
+    }
+    const KEPUB_JUSTIFY_CSS: &str = "body { text-align: justify; }";
+    let paragraph_spacing_css = opts.remove_paragraph_spacing.then(|| {
+        let indent = opts
+            .remove_paragraph_spacing_indent_size
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.5);
+        if indent < 0.0 {
+            "p { margin-top: 0; margin-bottom: 0; }".to_owned()
+        } else {
+            format!("p {{ margin-top: 0; margin-bottom: 0; text-indent: {indent}em; }}")
         }
-        (true, _) => Some(PARAGRAPH_SPACING_CSS.to_owned()),
-        (false, Some(user)) if !user.trim().is_empty() => Some(user.to_owned()),
-        (false, _) => None,
-    };
+    });
+    let mut css_parts: Vec<&str> = Vec::new();
+    if let Some(css) = paragraph_spacing_css.as_deref() {
+        css_parts.push(css);
+    }
+    if output == "kepub" && opts.kepub_prefer_justification {
+        css_parts.push(KEPUB_JUSTIFY_CSS);
+    }
+    if let Some(user) = opts
+        .extra_css
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        css_parts.push(user);
+    }
+    let combined_css = (!css_parts.is_empty()).then(|| css_parts.join("\n"));
     let extra_css = if let Some(css) = combined_css.as_deref() {
         match output {
             "epub" | "kepub" | "oeb" | "oebzip" => {
@@ -1151,6 +2302,8 @@ pub fn convert_with_options(
     } else {
         None
     };
+    const DEFAULT_PDF_MARGIN_PT: f32 = 72.0;
+    const DEFAULT_PDF_FONT_SIZE_PT: f32 = 15.0;
     let defaults = ConversionOptions::default();
     let already_kepub = output == "kepub" && has_kobo_markup(&book);
     let conv_opts = ConversionOptions {
@@ -1160,21 +2313,40 @@ pub fn convert_with_options(
         extra_css,
         pdf_page_width: opts.pdf_page_width.unwrap_or(defaults.pdf_page_width),
         pdf_page_height: opts.pdf_page_height.unwrap_or(defaults.pdf_page_height),
-        pdf_margin: opts.pdf_margin.unwrap_or(defaults.pdf_margin),
-        pdf_font_size: opts.pdf_font_size.unwrap_or(defaults.pdf_font_size),
+        pdf_margin: opts.pdf_margin.unwrap_or(DEFAULT_PDF_MARGIN_PT),
+        pdf_font_size: opts.pdf_font_size.unwrap_or(DEFAULT_PDF_FONT_SIZE_PT),
         optimize_epub: false,
     };
+    if !pipeline.is_empty() {
+        pipeline.run(&mut book).map_err(|e| e.to_string())?;
+    }
+    sanitize_ebook_rs_sections(&mut book);
+    sanitize_for_export(&mut book, output);
+    if output == "pdf" {
+        let pdf_opts = pdf_export::PdfExportOptions {
+            conversion: &conv_opts,
+            margin_left: opts.pdf_margin_left,
+            margin_right: opts.pdf_margin_right,
+            margin_top: opts.pdf_margin_top,
+            margin_bottom: opts.pdf_margin_bottom,
+            page_numbers: opts.pdf_page_numbers,
+            header_template: opts.pdf_header_template.as_deref(),
+            footer_template: opts.pdf_footer_template.as_deref(),
+        };
+        let bytes = pdf_export::export_pdf_bytes(&book, &pdf_opts)?;
+        return write_atomic(destination, &bytes);
+    }
     let export_fmt = if already_kepub {
         "epub"
     } else {
         ebook_rs_export_format(output)
     };
-    let bytes = if pipeline.is_empty() {
-        book.export_format_bytes_with_options(export_fmt, &conv_opts)
-    } else {
-        book.export_format_bytes_with_pipeline(export_fmt, &conv_opts, &pipeline)
+    let mut bytes = book
+        .export_format_bytes_with_options(export_fmt, &conv_opts)
+        .map_err(|e| e.to_string())?;
+    if matches!(output, "epub" | "kepub" | "oeb" | "oebzip") {
+        bytes = patch_epub3_series_refines(bytes);
     }
-    .map_err(|e| e.to_string())?;
     if output == "oeb" {
         return extract_oeb_zip_atomic(&bytes, destination);
     }
@@ -1185,7 +2357,7 @@ pub fn convert_with_options(
 /// POBI) intentionally pass formats through when stock has no registered writer.
 pub const WRITABLE_METADATA: &[&str] = &[
     "azw", "azw3", "azw4", "docm", "docx", "epub", "fb2", "fbz", "htmlz", "kepub", "kfx", "mobi",
-    "odt", "oebzip", "pdb", "pdf", "pobi", "prc", "rtf", "txtz",
+    "odt", "oebzip", "pdb", "pdf", "pobi", "prc", "rtf", "txtz", "updb",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1207,6 +2379,15 @@ pub fn edit_library_metadata(
         ext.as_str(),
         "azw" | "azw3" | "azw4" | "mobi" | "prc" | "pobi"
     ) {
+        if kindle_authors::mobi_output_settings(ext.as_str()).prefer_author_sort
+            && let Some(sort) = fields
+                .get("author_sort")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        {
+            fields.insert("authors".into(), sort);
+        }
         fields.retain(|key, value| {
             if for_device && value.trim().is_empty() {
                 return false;
@@ -1255,8 +2436,9 @@ pub fn edit_library_metadata(
         fields.retain(|k, _| odt_metadata::FIELDS.contains(&k.as_str()));
     } else if ext == "rtf" {
         fields.retain(|k, _| rtf_metadata::FIELDS.contains(&k.as_str()));
-    } else if ext == "pdb" {
-        fields.retain(|k, _| pdb_metadata::FIELDS.contains(&k.as_str()));
+    } else if matches!(ext.as_str(), "pdb" | "updb") {
+        let supported = pdb_metadata::supported_fields(path);
+        fields.retain(|k, _| supported.contains(&k.as_str()));
     } else if ext == "kfx" {
         fields.retain(|k, v| {
             kfx_metadata::FIELDS.contains(&k.as_str())
@@ -1297,6 +2479,96 @@ pub fn edit_library_metadata(
     edit_metadata(path, &fields, cover)
 }
 
+/// Patch ONLY manifest `text/css` entries inside an EPUB ZIP in-place (stripping
+/// `@page` rules and/or `widows`/`orphans` declarations and appending `extra_css`),
+/// copying every other ZIP entry raw without re-encoding or modifying HTML/OPF/fonts/spine.
+pub fn patch_epub_css(
+    path: &Path,
+    extra_css: &str,
+    remove_at_page: bool,
+    remove_widows_orphans: bool,
+) -> Result<(), String> {
+    let extra = extra_css.trim();
+    if extra.is_empty() && !remove_at_page && !remove_widows_orphans {
+        return Ok(());
+    }
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let original = file.metadata().map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    if archive.index_for_name("META-INF/signatures.xml").is_some() {
+        return Err("Editing would invalidate this EPUB’s digital signatures.".into());
+    }
+    let package = metadata::package_path(&mut archive)?;
+    let opf = metadata::xml(&mut archive, &package)?;
+    let doc = metadata::parse_xml_dtd(&opf).map_err(|e| e.to_string())?;
+    let css_paths: std::collections::BTreeSet<String> = doc
+        .descendants()
+        .filter(|n| {
+            n.tag_name().name() == "item"
+                && n.attribute("media-type")
+                    .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/css"))
+        })
+        .filter_map(|n| n.attribute("href"))
+        .filter_map(|h| metadata::resolve(&package, h))
+        .collect();
+    if css_paths.is_empty() {
+        return Ok(());
+    }
+    let mut patched: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for css_path in css_paths {
+        let Ok(raw_bytes) = metadata::entry(&mut archive, &css_path, 64 * 1024 * 1024) else {
+            continue;
+        };
+        let decoded = decode_css_bytes(&raw_bytes);
+        let mut updated = clean_css(&decoded, remove_at_page, remove_widows_orphans);
+        if !extra.is_empty() {
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str(extra);
+            updated.push('\n');
+        }
+        if updated != decoded {
+            let updated_bytes = rewrite_css_charset_to_utf8(&updated).into_bytes();
+            if updated_bytes != raw_bytes {
+                patched.insert(css_path, updated_bytes);
+            }
+        }
+    }
+    if patched.is_empty() {
+        return Ok(());
+    }
+    metadata::save_edited_with_meta(
+        path,
+        &original,
+        Some((
+            false,
+            "This EPUB changed during CSS patching. Reopen it and try again.",
+        )),
+        move |out| {
+            let mut writer = zip::ZipWriter::new(out);
+            writer
+                .set_raw_comment(archive.comment().to_vec().into_boxed_slice())
+                .map_err(|e| e.to_string())?;
+            for i in 0..archive.len() {
+                let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+                let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+                if let Some(data) = patched.get(&name) {
+                    writer
+                        .start_file(name, entry.options())
+                        .map_err(|e| e.to_string())?;
+                    writer.write_all(data).map_err(|e| e.to_string())?;
+                } else {
+                    writer.raw_copy_file(entry).map_err(|e| e.to_string())?;
+                }
+            }
+            writer.finish().map_err(|e| e.to_string())?;
+            drop(archive);
+            Ok(())
+        },
+    )
+}
+
 /// Select a record-preserving embedded metadata editor for the original file.
 pub fn edit_metadata(
     path: &Path,
@@ -1304,13 +2576,13 @@ pub fn edit_metadata(
     cover: Option<Option<&[u8]>>,
 ) -> Result<(), String> {
     match format(path)?.as_str() {
-        "epub" | "kepub" | "htmlz" | "txtz" | "oebzip" => edit_epub(path, fields, cover),
+        "epub" | "kepub" | "htmlz" | "txtz" | "oebzip" => edit::edit_epub(path, fields, cover),
         "docx" | "docm" => docx_metadata::edit(path, fields, cover),
         "fb2" | "fbz" => fb2_metadata::edit(path, fields, cover),
         "pdf" => pdf_metadata::edit(path, fields),
         "odt" => odt_metadata::edit(path, fields),
         "rtf" => rtf_metadata::edit(path, fields),
-        "pdb" => pdb_metadata::edit(path, fields),
+        "pdb" | "updb" => pdb_metadata::edit(path, fields),
         "kfx" => kfx_metadata::edit(path, fields, cover),
         "mobi" | "prc" | "pobi" | "azw" | "azw3" | "azw4" => {
             kindle_metadata::edit(path, fields, cover, false)
@@ -1434,5 +2706,173 @@ mod tests {
         .unwrap();
         let cleared = read_metadata(&mobi).unwrap();
         assert!(cleared.identifiers.is_empty());
+    }
+
+    #[test]
+    fn patch_epub3_series_refines_avoids_existing_collection_1_id() {
+        let mut buf = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("OEBPS/content.opf", opts).unwrap();
+            w.write_all(
+                br#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata><meta id="collection-1" property="belongs-to-collection">Existing</meta><meta property="belongs-to-collection">Series B</meta><meta property="group-position">3</meta></metadata></package>"#,
+            )
+            .unwrap();
+            w.finish().unwrap();
+        }
+        let patched = patch_epub3_series_refines(buf);
+        let mut z = zip::ZipArchive::new(io::Cursor::new(patched)).unwrap();
+        let mut opf = String::new();
+        z.by_name("OEBPS/content.opf")
+            .unwrap()
+            .read_to_string(&mut opf)
+            .unwrap();
+        assert!(
+            opf.contains(r#"id="collection-2">Series B</meta>"#),
+            "{opf}"
+        );
+        assert!(
+            opf.contains(r##"refines="#collection-2" property="collection-type">series</meta>"##),
+            "{opf}"
+        );
+        assert!(
+            opf.contains(r##"refines="#collection-2" property="group-position">3</meta>"##),
+            "{opf}"
+        );
+        roxmltree::Document::parse(&opf).expect("patched OPF must be valid XML");
+    }
+
+    #[test]
+    fn replace_html_asset_ref_updates_attributes_without_corrupting_prose() {
+        let html = r#"<html><body style="background:url('images/cover')"><p>We discover the "cover" here.</p><img alt="discover cover" src="dir.v1/cover"/><image xlink:href="../cover?v=1"/></body></html>"#;
+        let out = replace_html_asset_ref(html, "cover", "cover.jpg");
+        assert!(
+            out.contains(r#"<p>We discover the "cover" here.</p>"#),
+            "{out}"
+        );
+        assert!(out.contains(r#"alt="discover cover""#), "{out}");
+        assert!(out.contains(r#"src="dir.v1/cover.jpg""#), "{out}");
+        assert!(out.contains(r#"xlink:href="../cover.jpg?v=1""#), "{out}");
+        assert!(out.contains(r#"url('images/cover.jpg')"#), "{out}");
+    }
+
+    #[test]
+    fn strip_widows_and_orphans_respects_css_comments_strings_and_selectors() {
+        // Comment containing `widows: 2` must stay intact and not eat `*/` or the following selector.
+        assert_eq!(
+            strip_widows_and_orphans(
+                "/* widows: 2 */ p { color: red; } body { orphans: 3; font-size: 1em; }"
+            ),
+            "/* widows: 2 */ p { color: red; } body { font-size: 1em; }"
+        );
+        // String literals must stay untouched while real declarations are stripped.
+        assert_eq!(
+            strip_widows_and_orphans(
+                r#"p::before { content: "widows: 2; orphans: 3;"; widows: 2; } q[data-x='orphans: 4'] { orphans: 2 !important; color: blue; }"#
+            ),
+            r#"p::before { content: "widows: 2; orphans: 3;"; } q[data-x='orphans: 4'] { color: blue; }"#
+        );
+        // Custom properties, hyphenated identifiers, selectors, and @supports must stay intact.
+        assert_eq!(
+            strip_widows_and_orphans(
+                "widows:hover { --widows: 2; my-orphans: 3; widows-count: 2; widows: 2; color: green; }"
+            ),
+            "widows:hover { --widows: 2; my-orphans: 3; widows-count: 2; color: green; }"
+        );
+        assert_eq!(
+            strip_widows_and_orphans("@supports ( widows: 2 ) { p { orphans: 3 } }"),
+            "@supports ( widows: 2 ) { p { } }"
+        );
+        // Inline comment inside declaration must not leave dangling `/*` or eat subsequent rules.
+        assert_eq!(
+            strip_widows_and_orphans("p { /* keep */ widows /* c */ : 2 /* c2 */ ; color: navy; }"),
+            "p { /* keep */ color: navy; }"
+        );
+        // Unquoted url(...) and backslash escapes must stay untouched.
+        assert_eq!(
+            strip_widows_and_orphans(
+                "body { background: url(data:text/plain;widows:2); orphans: 3; }"
+            ),
+            "body { background: url(data:text/plain;widows:2); }"
+        );
+        assert_eq!(
+            strip_widows_and_orphans(r"p { content: \widows: 2; }"),
+            r"p { content: \widows: 2; }"
+        );
+    }
+
+    #[test]
+    fn strip_at_page_and_patch_epub_css_handle_urls_escapes_braces_and_charsets() {
+        assert_eq!(
+            strip_at_page_rules("body { background: url(images/@page.png) } p { color: blue; }"),
+            "body { background: url(images/@page.png) } p { color: blue; }"
+        );
+        assert_eq!(
+            strip_at_page_rules(r".foo\@page { color: red; }"),
+            r".foo\@page { color: red; }"
+        );
+        assert_eq!(
+            strip_at_page_rules("@media print { @page } p { color: blue; }"),
+            "@media print { } p { color: blue; }"
+        );
+        assert_eq!(
+            strip_at_page_rules("@page { background: url(img/foo}bar.png); } p { color: blue; }"),
+            " p { color: blue; }"
+        );
+
+        // patch_epub_css decodes ISO-8859-1 and UTF-16LE @charset stylesheets and rewrites @charset to UTF-8.
+        let dir = tempfile::tempdir().unwrap();
+        let epub = dir.path().join("charsets.epub");
+        let mut iso_css = Vec::new();
+        iso_css.extend_from_slice(b"@charset \"ISO-8859-1\";\n@page { margin: 1cm; }\n/* caf");
+        iso_css.push(0xE9);
+        iso_css.extend_from_slice(b" */\nbody { color: black; }\n");
+
+        let utf16_src = "@charset \"UTF-16\";\n@page { margin: 2cm; }\np { content: \"café\"; }\n";
+        let mut utf16_css = vec![0xFF, 0xFE];
+        for u in utf16_src.encode_utf16() {
+            utf16_css.extend_from_slice(&u.to_le_bytes());
+        }
+
+        let utf8_src = "@charset \"UTF-8\";\nbody { widows: 2; color: green; }\n";
+        {
+            let file = fs::File::create(&epub).unwrap();
+            let mut z = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("META-INF/container.xml", opts).unwrap();
+            z.write_all(br#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("content.opf", opts).unwrap();
+            z.write_all(br#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>CSS</dc:title></metadata><manifest><item id="c1" href="iso.css" media-type="text/css"/><item id="c2" href="utf16.css" media-type="text/css"/><item id="c3" href="utf8.css" media-type="text/css"/></manifest><spine/></package>"#).unwrap();
+            z.start_file("iso.css", opts).unwrap();
+            z.write_all(&iso_css).unwrap();
+            z.start_file("utf16.css", opts).unwrap();
+            z.write_all(&utf16_css).unwrap();
+            z.start_file("utf8.css", opts).unwrap();
+            z.write_all(utf8_src.as_bytes()).unwrap();
+            z.finish().unwrap();
+        }
+
+        patch_epub_css(&epub, "p { line-height: 1.4; }", true, true).unwrap();
+        let mut z = zip::ZipArchive::new(fs::File::open(&epub).unwrap()).unwrap();
+        let mut read_entry = |name: &str| {
+            let mut s = String::new();
+            z.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+            s
+        };
+        let iso_out = read_entry("iso.css");
+        assert!(iso_out.starts_with(r#"@charset "UTF-8";"#), "{iso_out}");
+        assert!(iso_out.contains("/* café */"), "{iso_out}");
+        assert!(!iso_out.contains("@page"), "{iso_out}");
+        assert!(iso_out.contains("line-height: 1.4;"), "{iso_out}");
+
+        let utf16_out = read_entry("utf16.css");
+        assert!(utf16_out.starts_with(r#"@charset "UTF-8";"#), "{utf16_out}");
+        assert!(utf16_out.contains(r#"content: "café""#), "{utf16_out}");
+        assert!(!utf16_out.contains("@page"), "{utf16_out}");
+
+        let utf8_out = read_entry("utf8.css");
+        assert!(utf8_out.starts_with(r#"@charset "UTF-8";"#), "{utf8_out}");
+        assert!(!utf8_out.contains("widows"), "{utf8_out}");
     }
 }

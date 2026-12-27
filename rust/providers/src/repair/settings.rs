@@ -1,22 +1,15 @@
 //! The optional key is shared with calibre's Ebook Metadata Repair preferences.
-use serde_json::{Map, Value};
-use std::{fs, io::ErrorKind, path::Path};
+use crate::preferences::{edit_json_object, read_json_object};
+use serde_json::Value;
+use std::path::Path;
 
 pub(super) const FILE: &str = "plugins/ebook_metadata_repair.json";
 
-fn read(path: &Path) -> std::io::Result<Map<String, Value>> {
-    match fs::read(path) {
-        Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Ok(Map::new()),
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Map::new()),
-        Err(e) => Err(e),
-    }
-}
 pub fn google_key_configured() -> Result<bool, String> {
     let path = crate::config::config_dir()
         .ok_or("No configuration directory")?
         .join(FILE);
-    let prefs = read(&path).map_err(|e| e.to_string())?;
+    let prefs = read_json_object(&path)?;
     Ok(prefs
         .get("google_key")
         .and_then(Value::as_str)
@@ -29,19 +22,20 @@ pub fn set_google_key(key: &str) -> Result<(), String> {
     save(&path, key)
 }
 fn save(path: &Path, key: &str) -> Result<(), String> {
-    crate::preferences::edit_json_object(path, |prefs| {
+    edit_json_object(path, |prefs| {
         prefs.insert("google_key".into(), key.trim().into());
     })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn key_changes_preserve_other_preferences_and_reject_invalid_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("plugins/ebook_metadata_repair.json");
         save(&path, " fixture ").unwrap();
-        assert_eq!(read(&path).unwrap()["google_key"], "fixture");
+        assert_eq!(read_json_object(&path).unwrap()["google_key"], "fixture");
         assert!(
             !path.with_extension("json.lock").exists(),
             "repair settings lock must not pollute plugins dir"
@@ -52,7 +46,7 @@ mod tests {
         )
         .unwrap();
         save(&path, "").unwrap();
-        let prefs = read(&path).unwrap();
+        let prefs = read_json_object(&path).unwrap();
         assert_eq!(prefs["google_key"], "");
         assert_eq!(prefs["other"]["example"], true);
         fs::write(&path, b"broken").unwrap();
@@ -72,13 +66,13 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
 
         fs::write(&path, b"").unwrap();
-        assert!(read(&path).unwrap().is_empty());
+        assert!(read_json_object(&path).unwrap().is_empty());
         save(&path, "abc123").unwrap();
-        assert_eq!(read(&path).unwrap()["google_key"], "abc123");
+        assert_eq!(read_json_object(&path).unwrap()["google_key"], "abc123");
 
         fs::write(&path, b" \n\t\r\n ").unwrap();
-        assert!(read(&path).unwrap().is_empty());
+        assert!(read_json_object(&path).unwrap().is_empty());
         save(&path, "xyz789").unwrap();
-        assert_eq!(read(&path).unwrap()["google_key"], "xyz789");
+        assert_eq!(read_json_object(&path).unwrap()["google_key"], "xyz789");
     }
 }

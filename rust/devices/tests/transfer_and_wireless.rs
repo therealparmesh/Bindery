@@ -1,3 +1,5 @@
+mod common;
+
 use bindery_devices::{
     DRIVERS, TransferBook, folder, folder_books, send_to_folder,
     wireless::{self, Event, LibraryIdentity, Options, Wireless},
@@ -10,30 +12,16 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
     time::Duration,
 };
 
 fn run_isolated(test_name: &str) -> Option<PathBuf> {
-    const GUARD: &str = "BINDERY_TRANSFER_ISOLATED_TEST";
-    if std::env::var(GUARD).ok().as_deref() != Some(test_name) {
-        let cfg = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test_name, "--nocapture"])
-            .env(GUARD, test_name)
-            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-            .env("CALIBRE_CACHE_DIRECTORY", cache.path())
-            .status()
-            .unwrap();
-        assert!(status.success(), "child test {test_name} failed");
-        return None;
-    }
-    Some(PathBuf::from(
-        std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap(),
-    ))
+    common::isolated_config_dir(test_name, "BINDERY_TRANSFER_ISOLATED_TEST")
 }
 
 fn add_txt_book(
@@ -120,6 +108,87 @@ impl MockXteinkServer {
     fn url(&self) -> String {
         format!("http://{}", self.addr)
     }
+
+    fn spawn_store(
+        id: &'static str,
+        files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        case_insensitive: Option<Arc<AtomicBool>>,
+        fail_post: Option<Arc<AtomicBool>>,
+        delete_count: Option<Arc<AtomicUsize>>,
+        extra_list: Vec<Value>,
+    ) -> Self {
+        Self::spawn(move |method, target, body| {
+            let ci = case_insensitive
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire));
+            if method == "GET" && target == "/status" {
+                (
+                    "200 OK",
+                    serde_json::to_vec(&json!({"type":"x4","isOk":true,"id":id})).unwrap(),
+                )
+            } else if method == "GET" && target.starts_with("/list") {
+                let mut list = extra_list.clone();
+                for (name, data) in files.lock().unwrap().iter() {
+                    list.push(json!({"name": name.trim_start_matches('/'), "type": "file", "size": data.len()}));
+                }
+                ("200 OK", serde_json::to_vec(&list).unwrap())
+            } else if method == "POST" && target == "/edit" {
+                if fail_post
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    return ("500 Internal Server Error", b"fail".to_vec());
+                }
+                let (remote_path, payload) = parse_multipart_upload(body);
+                let mut map = files.lock().unwrap();
+                if ci
+                    && let Some(existing) = map
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case(&remote_path))
+                        .cloned()
+                {
+                    map.insert(existing, payload);
+                } else {
+                    map.insert(remote_path, payload);
+                }
+                ("200 OK", b"OK".to_vec())
+            } else if method == "DELETE" && target.starts_with("/edit?path=") {
+                if let Some(counter) = &delete_count {
+                    counter.fetch_add(1, Ordering::AcqRel);
+                }
+                let decoded = decode_xteink_path(target.strip_prefix("/edit?path=").unwrap());
+                let mut map = files.lock().unwrap();
+                if ci {
+                    if let Some(k) = map
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case(&decoded))
+                        .cloned()
+                    {
+                        map.remove(&k);
+                    }
+                } else {
+                    map.remove(&decoded);
+                }
+                ("200 OK", b"OK".to_vec())
+            } else if method == "GET" {
+                let decoded = decode_xteink_path(target);
+                let map = files.lock().unwrap();
+                let found = if ci {
+                    map.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(&decoded))
+                        .map(|(_, v)| v.clone())
+                } else {
+                    map.get(&decoded).cloned()
+                };
+                match found {
+                    Some(data) => ("200 OK", data),
+                    None => ("404 Not Found", Vec::new()),
+                }
+            } else {
+                ("404 Not Found", Vec::new())
+            }
+        })
+    }
 }
 
 impl Drop for MockXteinkServer {
@@ -177,7 +246,7 @@ fn driveinfo_and_metadata_calibre_schema_and_device_book_ids() {
         driveinfo["last_library_uuid"],
         folder::library_uuid(&lib).unwrap()
     );
-    assert_eq!(driveinfo["calibre_version"], "9.20.0");
+    assert_eq!(driveinfo["calibre_version"], "9.21.0");
     assert!(driveinfo["date_last_connected"].as_str().is_some());
     let full = dev
         .canonicalize()
@@ -211,11 +280,20 @@ fn driveinfo_and_metadata_calibre_schema_and_device_book_ids() {
     assert_eq!(driveinfo2["device_name"], "Ada's Reader");
     assert_eq!(driveinfo2["prefix"], driveinfo["prefix"]);
 
-    folder::open_mounted(&dev, &folder::Profile::folder(), folder::Storage::Main).unwrap();
+    folder::open_mounted_for_library(
+        &dev,
+        &folder::Profile::folder(),
+        folder::Storage::Main,
+        None,
+    )
+    .unwrap();
     let detached: Value =
         serde_json::from_slice(&fs::read(dev.join(".driveinfo.calibre")).unwrap()).unwrap();
     assert_eq!(detached["device_store_uuid"], store_uuid);
-    assert_eq!(detached.get("last_library_uuid"), Some(&Value::Null));
+    assert_eq!(
+        detached["last_library_uuid"],
+        driveinfo2["last_library_uuid"]
+    );
 
     // Check metadata.calibre schema
     let cache: Vec<Value> =
@@ -266,7 +344,9 @@ fn title_sort_and_authors_ampersand_and_send_prefs_and_update_metadata() {
     let book = TransferBook::from_library(&lib, id, &["txt".into()]).unwrap();
 
     // Default tweak is library_order => title_sort ("Odyssey, The") and escaped "Smith && Co"
-    let rendered = profile.book_name(&book, &Value::Null).unwrap();
+    let rendered = profile
+        .book_name_in(&book, &Value::Null, Path::new(""))
+        .unwrap();
     assert_eq!(rendered, "Smith && Co/Odyssey, The - 2024-05.txt");
 
     // Switching tweak to strictly_alphabetic uses raw title ("The Odyssey")
@@ -275,7 +355,9 @@ fn title_sort_and_authors_ampersand_and_send_prefs_and_update_metadata() {
         "save_template_title_series_sorting = 'strictly_alphabetic'\n",
     )
     .unwrap();
-    let rendered_alpha = profile.book_name(&book, &Value::Null).unwrap();
+    let rendered_alpha = profile
+        .book_name_in(&book, &Value::Null, Path::new(""))
+        .unwrap();
     assert_eq!(rendered_alpha, "Smith && Co/The Odyssey - 2024-05.txt");
 
     // Send book, then edit metadata in library, then run update_mounted_metadata
@@ -356,25 +438,62 @@ fn write_wireless_frame(stream: &mut TcpStream, code: u8, body: Value) {
     stream.flush().unwrap();
 }
 
-#[test]
-fn wireless_stops_accepting_handshakes_after_five_failures() {
-    let server = Wireless::start(
+fn start_wireless(name: &str, password: &str, lib: Option<&Path>) -> Wireless {
+    let library = match lib {
+        Some(path) => LibraryIdentity {
+            name: name.into(),
+            uuid: folder::library_uuid(path).unwrap(),
+            root: Some(path.to_path_buf()),
+            custom_fields: Default::default(),
+        },
+        None => LibraryIdentity::default(),
+    };
+    Wireless::start(
         Options {
             bind: Ipv4Addr::LOCALHOST,
             port: 0,
-            password: "test password".into(),
-            library: LibraryIdentity::default(),
+            password: password.into(),
+            library,
         },
         Arc::new(|| {}),
     )
-    .unwrap();
-    let connect = || {
-        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        BufReader::new(stream)
-    };
+    .unwrap()
+}
+
+fn connect_wireless(port: u16) -> BufReader<TcpStream> {
+    let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    BufReader::new(stream)
+}
+
+fn wireless_init_reply(device_name: &str, extensions: &[&str], overrides: Value) -> Value {
+    let mut reply = json!({
+        "versionOK": true,
+        "canStreamBooks": true,
+        "canStreamMetadata": true,
+        "canReceiveBookBinary": true,
+        "canDeleteMultipleBooks": true,
+        "maxBookContentPacketLen": 65536,
+        "deviceName": device_name,
+        "acceptedExtensions": extensions,
+        "canUseCachedMetadata": false,
+        "canSendOkToSendbook": true,
+        "canAcceptLibraryInfo": false
+    });
+    if let (Some(dst), Some(src)) = (reply.as_object_mut(), overrides.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    reply
+}
+
+#[test]
+fn wireless_stops_accepting_handshakes_after_five_failures() {
+    let server = start_wireless("", "test password", None);
+    let connect = || connect_wireless(server.port);
     for attempt in 0..5 {
         let mut client = connect();
         assert_eq!(read_wireless_frame(&mut client).0, 9);
@@ -457,32 +576,14 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
     f2.insert("tags".into(), "SciFi, Classics".into());
     let id2 = add_txt_book(&lib, dir.path(), "b2.txt", "content two", f2);
 
-    let server = Wireless::start(
-        Options {
-            bind: Ipv4Addr::LOCALHOST,
-            port: 0,
-            password: "réader".into(),
-            library: LibraryIdentity {
-                name: "TestLib".into(),
-                uuid: folder::library_uuid(&lib).unwrap(),
-                root: Some(lib.clone()),
-                custom_fields: Default::default(),
-            },
-        },
-        Arc::new(|| {}),
-    )
-    .unwrap();
+    let server = start_wireless("TestLib", "réader", Some(&lib));
     let port = server.port;
 
     let observed_opcodes: Arc<Mutex<Vec<(u8, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let observed_client = observed_opcodes.clone();
 
     let client_thread = thread::spawn(move || {
-        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut reader = BufReader::new(stream);
+        let mut reader = connect_wireless(port);
         loop {
             let (code, body) = read_wireless_frame(&mut reader);
             observed_client.lock().unwrap().push((code, body.clone()));
@@ -493,7 +594,7 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
                     let challenge = body["passwordChallenge"].as_str().unwrap();
                     chrono::DateTime::parse_from_rfc3339(challenge).unwrap();
                     let hash = format!("{:x}", Sha1::digest(format!("réader{challenge}")));
-                    assert_eq!(body["calibre_version"], json!([9, 20, 0]));
+                    assert_eq!(body["calibre_version"], json!([9, 21, 0]));
                     assert_eq!(body["pubdateFormat"], "yyyy");
                     assert_eq!(body["timestampFormat"], "yyyy-MM-dd");
                     assert_eq!(body["lastModifiedFormat"], "dd MMM yyyy");
@@ -503,20 +604,11 @@ fn wireless_protocol_parity_prefs_new_book_batch_collections_and_eject() {
                     write_wireless_frame(
                         reader.get_mut(),
                         0,
-                        json!({
-                            "versionOK": true,
-                            "passwordHash": hash,
-                            "canStreamBooks": true,
-                            "canStreamMetadata": true,
-                            "canReceiveBookBinary": true,
-                            "canDeleteMultipleBooks": true,
-                            "maxBookContentPacketLen": 65536,
-                            "deviceName": "Mock X4 Pro",
-                            "acceptedExtensions": ["txt", "epub"],
-                            "canUseCachedMetadata": true,
-                            "canSendOkToSendbook": true,
-                            "canAcceptLibraryInfo": false
-                        }),
+                        wireless_init_reply(
+                            "Mock X4 Pro",
+                            &["txt", "epub"],
+                            json!({"passwordHash": hash, "canUseCachedMetadata": true}),
+                        ),
                     );
                 }
                 3 => {
@@ -890,41 +982,8 @@ fn xteink_supports_txt_and_replaces_modified_file_cleanly() {
 
     // Mock XTEINK X4 HTTP server
     let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
-    let server_files = files.clone();
-    let server = MockXteinkServer::spawn(move |method, target, body| {
-        if method == "GET" && target == "/status" {
-            (
-                "200 OK",
-                br#"{"type":"x4","isOk":true,"id":"MOCK-X4-01"}"#.to_vec(),
-            )
-        } else if method == "GET" && target.starts_with("/list") {
-            let list: Vec<Value> = server_files
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(name, data)| {
-                    json!({"name": name.trim_start_matches('/'), "type": "file", "size": data.len()})
-                })
-                .collect();
-            ("200 OK", serde_json::to_vec(&list).unwrap())
-        } else if method == "POST" && target == "/edit" {
-            let (remote_path, payload) = parse_multipart_upload(body);
-            server_files.lock().unwrap().insert(remote_path, payload);
-            ("200 OK", b"OK".to_vec())
-        } else if method == "DELETE" && target.starts_with("/edit?path=") {
-            let decoded = decode_xteink_path(target.strip_prefix("/edit?path=").unwrap());
-            server_files.lock().unwrap().remove(&decoded);
-            ("200 OK", b"OK".to_vec())
-        } else if method == "GET" {
-            let decoded = decode_xteink_path(target);
-            match server_files.lock().unwrap().get(&decoded).cloned() {
-                Some(data) => ("200 OK", data),
-                None => ("404 Not Found", Vec::new()),
-            }
-        } else {
-            ("404 Not Found", Vec::new())
-        }
-    });
+    let server =
+        MockXteinkServer::spawn_store("MOCK-X4-01", files.clone(), None, None, None, vec![]);
 
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("Library");
@@ -1040,31 +1099,13 @@ fn wireless_upload_batch_mid_batch_refusal_finalizes_earlier_books() {
     f2.insert("authors".into(), "Bob".into());
     let id2 = add_txt_book(&lib, dir.path(), "b.txt", "refused body", f2);
 
-    let server = Wireless::start(
-        Options {
-            bind: Ipv4Addr::LOCALHOST,
-            port: 0,
-            password: String::new(),
-            library: LibraryIdentity {
-                name: "TestLib".into(),
-                uuid: folder::library_uuid(&lib).unwrap(),
-                root: Some(lib.clone()),
-                custom_fields: Default::default(),
-            },
-        },
-        Arc::new(|| {}),
-    )
-    .unwrap();
+    let server = start_wireless("TestLib", "", Some(&lib));
     let port = server.port;
     let observed_opcodes: Arc<Mutex<Vec<(u8, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let observed_client = observed_opcodes.clone();
 
     let client = thread::spawn(move || {
-        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut reader = BufReader::new(stream);
+        let mut reader = connect_wireless(port);
         let mut send_count = 0usize;
         let mut first_path = Value::Null;
         loop {
@@ -1074,19 +1115,7 @@ fn wireless_upload_batch_mid_batch_refusal_finalizes_earlier_books() {
                 9 => write_wireless_frame(
                     reader.get_mut(),
                     0,
-                    json!({
-                        "versionOK": true,
-                        "canStreamBooks": true,
-                        "canStreamMetadata": true,
-                        "canReceiveBookBinary": true,
-                        "canDeleteMultipleBooks": true,
-                        "maxBookContentPacketLen": 65536,
-                        "deviceName": "Refusing Reader",
-                        "acceptedExtensions": ["txt"],
-                        "canUseCachedMetadata": false,
-                        "canSendOkToSendbook": true,
-                        "canAcceptLibraryInfo": false
-                    }),
+                    wireless_init_reply("Refusing Reader", &["txt"], json!({})),
                 ),
                 3 => write_wireless_frame(reader.get_mut(), 0, json!({"device_info": {}})),
                 1 => write_wireless_frame(reader.get_mut(), 0, json!({})),
@@ -1174,46 +1203,19 @@ fn xteink_preserves_existing_file_on_upload_failure_skips_malformed_list_and_nul
         "/Untitled Note.txt".to_owned(),
         b"ORIGINAL SAFE CONTENT".to_vec(),
     )])));
-    let fail_post = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let server_files = files.clone();
-    let server_fail = fail_post.clone();
-    let server = MockXteinkServer::spawn(move |method, target, body| {
-        if method == "GET" && target == "/status" {
-            (
-                "200 OK",
-                br#"{"type":"x4","isOk":true,"id":"MOCK-X4-SAFE"}"#.to_vec(),
-            )
-        } else if method == "GET" && target.starts_with("/list") {
-            let mut list: Vec<Value> = vec![
-                json!({"name": "../escape", "type": "file", "size": 10}),
-                json!({"name": "weird", "type": "symlink", "size": 0}),
-                json!({"type": "file"}),
-            ];
-            for (name, data) in server_files.lock().unwrap().iter() {
-                list.push(json!({"name": name.trim_start_matches('/'), "type": "file", "size": data.len()}));
-            }
-            ("200 OK", serde_json::to_vec(&list).unwrap())
-        } else if method == "POST" && target == "/edit" {
-            if server_fail.load(std::sync::atomic::Ordering::Acquire) {
-                return ("500 Internal Server Error", b"fail".to_vec());
-            }
-            let (remote_path, payload) = parse_multipart_upload(body);
-            server_files.lock().unwrap().insert(remote_path, payload);
-            ("200 OK", b"OK".to_vec())
-        } else if method == "DELETE" && target.starts_with("/edit?path=") {
-            let decoded = decode_xteink_path(target.strip_prefix("/edit?path=").unwrap());
-            server_files.lock().unwrap().remove(&decoded);
-            ("200 OK", b"OK".to_vec())
-        } else if method == "GET" {
-            let decoded = decode_xteink_path(target);
-            match server_files.lock().unwrap().get(&decoded).cloned() {
-                Some(data) => ("200 OK", data),
-                None => ("404 Not Found", Vec::new()),
-            }
-        } else {
-            ("404 Not Found", Vec::new())
-        }
-    });
+    let fail_post = Arc::new(AtomicBool::new(true));
+    let server = MockXteinkServer::spawn_store(
+        "MOCK-X4-SAFE",
+        files.clone(),
+        None,
+        Some(fail_post.clone()),
+        None,
+        vec![
+            json!({"name": "../escape", "type": "file", "size": 10}),
+            json!({"name": "weird", "type": "symlink", "size": 0}),
+            json!({"type": "file"}),
+        ],
+    );
 
     let session = xteink::Session::open(&server.url()).unwrap();
     let listed = session.books().unwrap();
@@ -1275,73 +1277,14 @@ fn xteink_case_differing_fat32_overwrite_preserves_uploaded_file() {
     let delete_count = Arc::new(AtomicUsize::new(0));
     let case_insensitive = Arc::new(AtomicBool::new(true));
 
-    let server_files = files.clone();
-    let server_deletes = delete_count.clone();
-    let server_ci = case_insensitive.clone();
-    let server = MockXteinkServer::spawn(move |method, target, body| {
-        if method == "GET" && target == "/status" {
-            (
-                "200 OK",
-                br#"{"type":"x4","isOk":true,"id":"MOCK-X4-FAT32"}"#.to_vec(),
-            )
-        } else if method == "GET" && target.starts_with("/list") {
-            let list: Vec<Value> = server_files
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(name, data)| {
-                    json!({"name": name.trim_start_matches('/'), "type": "file", "size": data.len()})
-                })
-                .collect();
-            ("200 OK", serde_json::to_vec(&list).unwrap())
-        } else if method == "POST" && target == "/edit" {
-            let (remote_path, payload) = parse_multipart_upload(body);
-            let mut map = server_files.lock().unwrap();
-            if server_ci.load(Ordering::Acquire)
-                && let Some(existing_key) = map
-                    .keys()
-                    .find(|k| k.eq_ignore_ascii_case(&remote_path))
-                    .cloned()
-            {
-                map.insert(existing_key, payload);
-            } else {
-                map.insert(remote_path, payload);
-            }
-            ("200 OK", b"OK".to_vec())
-        } else if method == "DELETE" && target.starts_with("/edit?path=") {
-            server_deletes.fetch_add(1, Ordering::AcqRel);
-            let decoded = decode_xteink_path(target.strip_prefix("/edit?path=").unwrap());
-            let mut map = server_files.lock().unwrap();
-            if server_ci.load(Ordering::Acquire) {
-                if let Some(k) = map
-                    .keys()
-                    .find(|k| k.eq_ignore_ascii_case(&decoded))
-                    .cloned()
-                {
-                    map.remove(&k);
-                }
-            } else {
-                map.remove(&decoded);
-            }
-            ("200 OK", b"OK".to_vec())
-        } else if method == "GET" {
-            let decoded = decode_xteink_path(target);
-            let map = server_files.lock().unwrap();
-            let found = if server_ci.load(Ordering::Acquire) {
-                map.iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(&decoded))
-                    .map(|(_, v)| v.clone())
-            } else {
-                map.get(&decoded).cloned()
-            };
-            match found {
-                Some(data) => ("200 OK", data),
-                None => ("404 Not Found", Vec::new()),
-            }
-        } else {
-            ("404 Not Found", Vec::new())
-        }
-    });
+    let server = MockXteinkServer::spawn_store(
+        "MOCK-X4-FAT32",
+        files.clone(),
+        Some(case_insensitive.clone()),
+        None,
+        Some(delete_count.clone()),
+        vec![],
+    );
 
     let reader = xteink::Reader::find(&server.url()).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -1349,19 +1292,23 @@ fn xteink_case_differing_fat32_overwrite_preserves_uploaded_file() {
     fs::write(&src, b"NEW FAT32 CONTENT 123").unwrap();
 
     assert_eq!(
-        reader.upload("/", "dune.epub", &src).unwrap_err().kind(),
+        reader
+            .upload_checked("/", "dune.epub", &src, None, None)
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::AlreadyExists
     );
     let upload = |old: &[u8]| {
-        reader
-            .upload_book(
+        let (_, actual_name, size, _) = reader
+            .upload_checked(
                 "/",
                 "dune.epub",
                 &src,
                 Some("dune"),
                 Some(&json!({"uuid":"dune", "size":old.len()})),
             )
-            .unwrap()
+            .unwrap();
+        (actual_name, size)
     };
     let (actual_name, size) = upload(b"OLD FAT32 BYTES");
     assert_eq!(actual_name, "Dune.epub");
@@ -1498,18 +1445,16 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
     //    Incomplete read error; it must return Ok(false) so delete-and-reupload runs.
     let append_src = dir.path().join("Append.txt");
     fs::write(&append_src, b"NEW!").unwrap();
-    assert_eq!(
-        reader
-            .upload_book(
-                "/",
-                "Append.txt",
-                &append_src,
-                Some("append"),
-                Some(&json!({"uuid":"append", "size":3}))
-            )
-            .unwrap(),
-        ("Append.txt".to_owned(), 4)
-    );
+    let (_, append_name, append_size, _) = reader
+        .upload_checked(
+            "/",
+            "Append.txt",
+            &append_src,
+            Some("append"),
+            Some(&json!({"uuid":"append", "size":3})),
+        )
+        .unwrap();
+    assert_eq!((append_name, append_size), ("Append.txt".to_owned(), 4));
     assert_eq!(append_delete_count.load(Ordering::Acquire), 1);
     assert_eq!(
         files.lock().unwrap().get("/Append.txt").map(Vec::as_slice),
@@ -1519,7 +1464,7 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
     // Firmware appended first, then refused the replacement after deletion.
     let retry = |name| {
         reader
-            .upload_book(
+            .upload_checked(
                 "/",
                 name,
                 &append_src,
@@ -1546,18 +1491,16 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
     //    300ms and succeed without deleting/re-uploading.
     let flush_src = dir.path().join("Flush.txt");
     fs::write(&flush_src, b"BBBB").unwrap();
-    assert_eq!(
-        reader
-            .upload_book(
-                "/",
-                "Flush.txt",
-                &flush_src,
-                Some("flush"),
-                Some(&json!({"uuid":"flush", "size":4}))
-            )
-            .unwrap(),
-        ("Flush.txt".to_owned(), 4)
-    );
+    let (_, flush_name, flush_size, _) = reader
+        .upload_checked(
+            "/",
+            "Flush.txt",
+            &flush_src,
+            Some("flush"),
+            Some(&json!({"uuid":"flush", "size":4})),
+        )
+        .unwrap();
+    assert_eq!((flush_name, flush_size), ("Flush.txt".to_owned(), 4));
     assert_eq!(
         flush_delete_count.load(Ordering::Acquire),
         0,
@@ -1570,7 +1513,7 @@ fn xteink_verify_upload_retries_unflushed_same_size_and_falls_back_on_append_wit
 
     assert!(
         reader
-            .upload_book(
+            .upload_checked(
                 "/",
                 "Stale.txt",
                 &append_src,
@@ -1590,51 +1533,14 @@ fn xteink_session_preserves_catalog_uuid_across_fat32_case_only_rename() {
     }
 
     let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
-    let server_files = files.clone();
-    let server = MockXteinkServer::spawn(move |method, target, body| {
-        if method == "GET" && target == "/status" {
-            (
-                "200 OK",
-                br#"{"type":"x4","isOk":true,"id":"MOCK-X4-FAT32-RENAME"}"#.to_vec(),
-            )
-        } else if method == "GET" && target.starts_with("/list") {
-            let list: Vec<Value> = server_files
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(name, data)| {
-                    json!({"name": name.trim_start_matches('/'), "type": "file", "size": data.len()})
-                })
-                .collect();
-            ("200 OK", serde_json::to_vec(&list).unwrap())
-        } else if method == "POST" && target == "/edit" {
-            let (remote_path, payload) = parse_multipart_upload(body);
-            let mut map = server_files.lock().unwrap();
-            if let Some(existing_key) = map
-                .keys()
-                .find(|k| k.eq_ignore_ascii_case(&remote_path))
-                .cloned()
-            {
-                map.insert(existing_key, payload);
-            } else {
-                map.insert(remote_path, payload);
-            }
-            ("200 OK", b"OK".to_vec())
-        } else if method == "GET" {
-            let decoded = decode_xteink_path(target);
-            let map = server_files.lock().unwrap();
-            let found = map
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&decoded))
-                .map(|(_, v)| v.clone());
-            match found {
-                Some(data) => ("200 OK", data),
-                None => ("404 Not Found", Vec::new()),
-            }
-        } else {
-            ("404 Not Found", Vec::new())
-        }
-    });
+    let server = MockXteinkServer::spawn_store(
+        "MOCK-X4-FAT32-RENAME",
+        files.clone(),
+        Some(Arc::new(AtomicBool::new(true))),
+        None,
+        None,
+        vec![],
+    );
 
     let session = xteink::Session::open(&server.url()).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -1730,8 +1636,13 @@ fn send_mounted_rebases_parent_directory_casing_and_allows_resends() {
         );
     }
 
-    let opened =
-        folder::open_mounted(&dev, &folder::Profile::folder(), folder::Storage::Main).unwrap();
+    let opened = folder::open_mounted_for_library(
+        &dev,
+        &folder::Profile::folder(),
+        folder::Storage::Main,
+        None,
+    )
+    .unwrap();
     assert_eq!(opened.len(), 1);
     assert_eq!(opened[0].path, sent.path);
     assert_eq!(opened[0].uuid, sent.uuid);
@@ -1790,21 +1701,7 @@ fn wireless_format_refresh_preserves_read_state_and_date_in_metadata() {
     let uuid1 = meta1["uuid"].as_str().unwrap().to_owned();
     let uuid2 = meta2["uuid"].as_str().unwrap().to_owned();
 
-    let server = Wireless::start(
-        Options {
-            bind: Ipv4Addr::LOCALHOST,
-            port: 0,
-            password: String::new(),
-            library: LibraryIdentity {
-                name: "SyncLib".into(),
-                uuid: folder::library_uuid(&lib).unwrap(),
-                root: Some(lib.clone()),
-                custom_fields: Default::default(),
-            },
-        },
-        Arc::new(|| {}),
-    )
-    .unwrap();
+    let server = start_wireless("SyncLib", "", Some(&lib));
     let port = server.port;
     let observed_opcodes: Arc<Mutex<Vec<(u8, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let observed_client = observed_opcodes.clone();
@@ -1812,11 +1709,7 @@ fn wireless_format_refresh_preserves_read_state_and_date_in_metadata() {
     let u2 = uuid2.clone();
 
     let client = thread::spawn(move || {
-        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut reader = BufReader::new(stream);
+        let mut reader = connect_wireless(port);
         loop {
             let (code, body) = read_wireless_frame(&mut reader);
             observed_client.lock().unwrap().push((code, body.clone()));
@@ -1824,22 +1717,15 @@ fn wireless_format_refresh_preserves_read_state_and_date_in_metadata() {
                 9 => write_wireless_frame(
                     reader.get_mut(),
                     0,
-                    json!({
-                        "versionOK": true,
-                        "canStreamBooks": true,
-                        "canStreamMetadata": true,
-                        "canReceiveBookBinary": true,
-                        "canDeleteMultipleBooks": true,
-                        "maxBookContentPacketLen": 65536,
-                        "deviceName": "Sync Reader",
-                        "acceptedExtensions": ["txt"],
-                        "canUseCachedMetadata": false,
-                        "canSendOkToSendbook": true,
-                        "canAcceptLibraryInfo": false,
-                        "isReadSyncCol": "#read",
-                        "isReadDateSyncCol": "#readdate",
-                        "willAskForUpdateBooks": true
-                    }),
+                    wireless_init_reply(
+                        "Sync Reader",
+                        &["txt"],
+                        json!({
+                            "isReadSyncCol": "#read",
+                            "isReadDateSyncCol": "#readdate",
+                            "willAskForUpdateBooks": true
+                        }),
+                    ),
                 ),
                 3 => write_wireless_frame(reader.get_mut(), 0, json!({"device_info": {}})),
                 1 => write_wireless_frame(reader.get_mut(), 0, json!({})),
@@ -1956,34 +1842,15 @@ fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved()
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("Library");
     bindery_catalogue::create(&lib).unwrap();
-    let lib_uuid = folder::library_uuid(&lib).unwrap();
 
-    let server = Wireless::start(
-        Options {
-            bind: Ipv4Addr::LOCALHOST,
-            port: 0,
-            password: String::new(),
-            library: LibraryIdentity {
-                name: "CacheLib".into(),
-                uuid: lib_uuid,
-                root: Some(lib),
-                custom_fields: Default::default(),
-            },
-        },
-        Arc::new(|| {}),
-    )
-    .unwrap();
+    let server = start_wireless("CacheLib", "", Some(&lib));
     let port = server.port;
 
     let run_session = |send_wrapped_z_dates: bool, defer: bool| -> usize {
         let prikey_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let prikey_client = prikey_requests.clone();
         let client = thread::spawn(move || {
-            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            let mut reader = BufReader::new(stream);
+            let mut reader = connect_wireless(port);
             let mut pending_prikeys: usize = 0;
             let mut replies = Vec::new();
             loop {
@@ -2042,7 +1909,7 @@ fn wireless_flexible_handshake_datetime_cache_match_and_large_miss_interleaved()
                         assert_eq!(body["count"], 0);
                         assert_eq!(body["willStreamMetadata"], true);
                     }
-                    4 => write_wireless_frame(
+                    4 | 5 => write_wireless_frame(
                         reader.get_mut(),
                         20,
                         json!({"message":"Capacity unavailable"}),
@@ -2194,51 +2061,24 @@ fn wireless_on_send_updates_device_collections_across_sync_refresh_and_update_me
     let uuid_c = meta_c["uuid"].as_str().unwrap().to_owned();
     let lm_c = meta_c["last_modified"].as_str().unwrap().replace(' ', "T");
 
-    let server = Wireless::start(
-        Options {
-            bind: Ipv4Addr::LOCALHOST,
-            port: 0,
-            password: String::new(),
-            library: LibraryIdentity {
-                name: "CollectionsLib".into(),
-                uuid: folder::library_uuid(&lib).unwrap(),
-                root: Some(lib.clone()),
-                custom_fields: Default::default(),
-            },
-        },
-        Arc::new(|| {}),
-    )
-    .unwrap();
+    let server = start_wireless("CollectionsLib", "", Some(&lib));
     let port = server.port;
     let booklists: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let booklists_client = booklists.clone();
 
     let client = thread::spawn(move || {
-        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut reader = BufReader::new(stream);
+        let mut reader = connect_wireless(port);
         loop {
             let (code, body) = read_wireless_frame(&mut reader);
             match code {
                 9 => write_wireless_frame(
                     reader.get_mut(),
                     0,
-                    json!({
-                        "versionOK": true,
-                        "canStreamBooks": true,
-                        "canStreamMetadata": true,
-                        "canReceiveBookBinary": true,
-                        "canDeleteMultipleBooks": true,
-                        "maxBookContentPacketLen": 65536,
-                        "deviceName": "Collections Reader",
-                        "acceptedExtensions": ["txt"],
-                        "canUseCachedMetadata": false,
-                        "canSendOkToSendbook": true,
-                        "canAcceptLibraryInfo": false,
-                        "willAskForUpdateBooks": true
-                    }),
+                    wireless_init_reply(
+                        "Collections Reader",
+                        &["txt"],
+                        json!({"willAskForUpdateBooks": true}),
+                    ),
                 ),
                 3 => write_wireless_frame(reader.get_mut(), 0, json!({"device_info": {}})),
                 1 => write_wireless_frame(reader.get_mut(), 0, json!({})),
@@ -2391,32 +2231,14 @@ fn wireless_update_metadata_failure_does_not_mutate_cached_inventory() {
     let uuid = meta["uuid"].as_str().unwrap().to_owned();
     let last_modified = meta["last_modified"].as_str().unwrap().replace(' ', "T");
 
-    let server = Wireless::start(
-        Options {
-            bind: Ipv4Addr::LOCALHOST,
-            port: 0,
-            password: String::new(),
-            library: LibraryIdentity {
-                name: "StageLib".into(),
-                uuid: folder::library_uuid(&lib).unwrap(),
-                root: Some(lib.clone()),
-                custom_fields: Default::default(),
-            },
-        },
-        Arc::new(|| {}),
-    )
-    .unwrap();
+    let server = start_wireless("StageLib", "", Some(&lib));
     let port = server.port;
 
     let run_client = |fail_update_keepalive: bool, expect_cache_hit: bool| {
         let uuid = uuid.clone();
         let last_modified = last_modified.clone();
         thread::spawn(move || {
-            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            let mut reader = BufReader::new(stream);
+            let mut reader = connect_wireless(port);
             let mut saw_update_booklist = false;
             let mut pending_prikeys = 0usize;
             loop {
@@ -2425,19 +2247,11 @@ fn wireless_update_metadata_failure_does_not_mutate_cached_inventory() {
                     9 => write_wireless_frame(
                         reader.get_mut(),
                         0,
-                        json!({
-                            "versionOK": true,
-                            "canStreamBooks": true,
-                            "canStreamMetadata": true,
-                            "canReceiveBookBinary": true,
-                            "canDeleteMultipleBooks": true,
-                            "maxBookContentPacketLen": 65536,
-                            "deviceName": "Cache Reader",
-                            "acceptedExtensions": ["txt"],
-                            "canUseCachedMetadata": true,
-                            "canSendOkToSendbook": true,
-                            "canAcceptLibraryInfo": false
-                        }),
+                        wireless_init_reply(
+                            "Cache Reader",
+                            &["txt"],
+                            json!({"canUseCachedMetadata": true}),
+                        ),
                     ),
                     3 => write_wireless_frame(
                         reader.get_mut(),
@@ -2585,21 +2399,7 @@ fn wireless_cover_changed_skips_unchanged_small_and_unreadable_covers() {
     }
     fs::write(corrupt_dir.join("cover.jpg"), b"not a valid jpeg").unwrap();
 
-    let server = Wireless::start(
-        Options {
-            bind: Ipv4Addr::LOCALHOST,
-            port: 0,
-            password: String::new(),
-            library: LibraryIdentity {
-                name: "CoverLib".into(),
-                uuid: folder::library_uuid(&lib).unwrap(),
-                root: Some(lib.clone()),
-                custom_fields: Default::default(),
-            },
-        },
-        Arc::new(|| {}),
-    )
-    .unwrap();
+    let server = start_wireless("CoverLib", "", Some(&lib));
     let port = server.port;
 
     // Shared reader inventory updated from opcode 16 frames between sessions
@@ -2632,31 +2432,14 @@ fn wireless_cover_changed_skips_unchanged_small_and_unreadable_covers() {
         let booklist_count_c = booklist_count.clone();
 
         let client = thread::spawn(move || {
-            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            let mut reader = BufReader::new(stream);
+            let mut reader = connect_wireless(port);
             loop {
                 let (code, body) = read_wireless_frame(&mut reader);
                 match code {
                     9 => write_wireless_frame(
                         reader.get_mut(),
                         0,
-                        json!({
-                            "versionOK": true,
-                            "canStreamBooks": true,
-                            "canStreamMetadata": true,
-                            "canReceiveBookBinary": true,
-                            "canDeleteMultipleBooks": true,
-                            "maxBookContentPacketLen": 65536,
-                            "deviceName": "Cover Reader",
-                            "acceptedExtensions": ["txt"],
-                            "canUseCachedMetadata": false,
-                            "canSendOkToSendbook": true,
-                            "canAcceptLibraryInfo": false,
-                            "coverHeight": 160
-                        }),
+                        wireless_init_reply("Cover Reader", &["txt"], json!({"coverHeight": 160})),
                     ),
                     3 => write_wireless_frame(reader.get_mut(), 0, json!({"device_info": {}})),
                     1 => write_wireless_frame(reader.get_mut(), 0, json!({})),
@@ -2765,21 +2548,7 @@ fn wireless_on_connect_zero_count_and_resolve_new_books_update_device_collection
     let lm_a = meta_a["last_modified"].as_str().unwrap().replace(' ', "T");
     let sideload_bytes: &'static [u8] = include_bytes!("../../formats/tests/fixtures/harbour.epub");
 
-    let server = Wireless::start(
-        Options {
-            bind: Ipv4Addr::LOCALHOST,
-            port: 0,
-            password: String::new(),
-            library: LibraryIdentity {
-                name: "OnConnectLib".into(),
-                uuid: folder::library_uuid(&lib).unwrap(),
-                root: Some(lib.clone()),
-                custom_fields: Default::default(),
-            },
-        },
-        Arc::new(|| {}),
-    )
-    .unwrap();
+    let server = start_wireless("OnConnectLib", "", Some(&lib));
     let port = server.port;
 
     let run_session = |include_sideload: bool| -> (BTreeMap<String, Vec<String>>, Vec<Value>) {
@@ -2789,30 +2558,14 @@ fn wireless_on_connect_zero_count_and_resolve_new_books_update_device_collection
         let booklists_client = booklists.clone();
 
         let client = thread::spawn(move || {
-            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            let mut reader = BufReader::new(stream);
+            let mut reader = connect_wireless(port);
             loop {
                 let (code, body) = read_wireless_frame(&mut reader);
                 match code {
                     9 => write_wireless_frame(
                         reader.get_mut(),
                         0,
-                        json!({
-                            "versionOK": true,
-                            "canStreamBooks": true,
-                            "canStreamMetadata": true,
-                            "canReceiveBookBinary": true,
-                            "canDeleteMultipleBooks": true,
-                            "maxBookContentPacketLen": 65536,
-                            "deviceName": "OnConnect Reader",
-                            "acceptedExtensions": ["txt", "epub"],
-                            "canUseCachedMetadata": false,
-                            "canSendOkToSendbook": true,
-                            "canAcceptLibraryInfo": false
-                        }),
+                        wireless_init_reply("OnConnect Reader", &["txt", "epub"], json!({})),
                     ),
                     3 => write_wireless_frame(reader.get_mut(), 0, json!({"device_info": {}})),
                     1 => write_wireless_frame(reader.get_mut(), 0, json!({})),
@@ -2949,8 +2702,8 @@ fn wireless_metadata_only_bind_pref_and_xteink_nested_dir_casing() {
     );
     assert!(meta_only.format.is_empty());
 
-    // 1b. Wireless reconnect synchronize applies format-specific SMART_DEVICE_APP plugboards
-    // even when the book's local format was removed from the library.
+    // 1b. Wireless reconnect synchronize keeps unmodified library metadata on the wire
+    // even when SMART_DEVICE_APP plugboards exist and the local format was removed.
     let lib_db = rusqlite::Connection::open(lib.join("metadata.db")).unwrap();
     lib_db
         .execute(
@@ -2962,50 +2715,20 @@ fn wireless_metadata_only_bind_pref_and_xteink_nested_dir_casing() {
         )
         .unwrap();
     drop(lib_db);
-    let server = Wireless::start(
-        Options {
-            bind: Ipv4Addr::LOCALHOST,
-            port: 0,
-            password: String::new(),
-            library: LibraryIdentity {
-                name: "SyncLib".into(),
-                uuid: folder::library_uuid(&lib).unwrap(),
-                root: Some(lib.clone()),
-                custom_fields: serde_json::Map::new(),
-            },
-        },
-        Arc::new(|| {}),
-    )
-    .unwrap();
+    let server = start_wireless("SyncLib", "", Some(&lib));
     let sync_port = server.port;
     let book_uuid = meta["uuid"].as_str().unwrap().to_owned();
     let pushed_titles = Arc::new(Mutex::new(Vec::<String>::new()));
     let pushed_client = pushed_titles.clone();
     let sync_client = thread::spawn(move || {
-        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, sync_port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut reader = BufReader::new(stream);
+        let mut reader = connect_wireless(sync_port);
         loop {
             let (op, body) = read_wireless_frame(&mut reader);
             match op {
                 9 => write_wireless_frame(
                     reader.get_mut(),
                     0,
-                    json!({
-                        "versionOK": true,
-                        "canStreamBooks": true,
-                        "canStreamMetadata": true,
-                        "canReceiveBookBinary": true,
-                        "canDeleteMultipleBooks": true,
-                        "maxBookContentPacketLen": 65536,
-                        "deviceName": "Sync Reader",
-                        "acceptedExtensions": ["epub"],
-                        "canUseCachedMetadata": false,
-                        "canSendOkToSendbook": true,
-                        "canAcceptLibraryInfo": false
-                    }),
+                    wireless_init_reply("Sync Reader", &["epub"], json!({})),
                 ),
                 3 => write_wireless_frame(reader.get_mut(), 0, json!({"device_info": {}})),
                 1 => write_wireless_frame(reader.get_mut(), 0, json!({})),
@@ -3043,13 +2766,13 @@ fn wireless_metadata_only_bind_pref_and_xteink_nested_dir_casing() {
     match server.events.recv_timeout(Duration::from_secs(20)).unwrap() {
         Event::Connected { books, .. } => {
             assert_eq!(books.len(), 1);
-            assert_eq!(books[0].title, "SYNC: Metadata Only");
+            assert_eq!(books[0].title, "Metadata Only");
         }
         other => panic!("expected Connected, got {other:?}"),
     }
     server.connection.eject().unwrap();
     sync_client.join().unwrap();
-    assert_eq!(*pushed_titles.lock().unwrap(), vec!["SYNC: Metadata Only"]);
+    assert_eq!(*pushed_titles.lock().unwrap(), vec!["Metadata Only"]);
 
     // 2. wireless::preferences::save_connection normalizes "0.0.0.0" to "" on disk.
     wireless::preferences::save_connection("secret", "9090", "0.0.0.0", false).unwrap();

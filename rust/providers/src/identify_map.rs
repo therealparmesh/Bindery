@@ -59,6 +59,135 @@ fn capitalize(s: &str) -> String {
         .map(|first| first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase())
         .unwrap_or_default()
 }
+fn is_minor_word(lower: &str) -> bool {
+    matches!(
+        lower,
+        "a" | "an"
+            | "and"
+            | "as"
+            | "at"
+            | "but"
+            | "by"
+            | "en"
+            | "for"
+            | "if"
+            | "in"
+            | "of"
+            | "on"
+            | "or"
+            | "the"
+            | "to"
+            | "v"
+            | "v."
+            | "via"
+            | "vs"
+            | "vs."
+    )
+}
+fn is_titlecase_opener(c: char) -> bool {
+    matches!(c, '(' | '[' | '"' | '\u{201c}')
+}
+fn is_titlecase_delimiter(c: char) -> bool {
+    matches!(c, ':' | '-' | '(' | '[' | '"' | '\u{201c}')
+}
+fn titlecase_segment(seg: &str, force_cap: bool) -> String {
+    if seg.is_empty() {
+        return String::new();
+    }
+    let lead_end = seg
+        .char_indices()
+        .find(|&(_, c)| !matches!(c, '(' | '[' | '{' | '"' | '\'' | '\u{201c}' | '\u{2018}'))
+        .map_or(seg.len(), |(i, _)| i);
+    let leading = &seg[..lead_end];
+    let rest = &seg[lead_end..];
+    if rest.is_empty() {
+        return seg.to_owned();
+    }
+    let mut trail_start = rest.len();
+    for (i, c) in rest.char_indices().rev() {
+        if matches!(
+            c,
+            ',' | ';' | '?' | '!' | ')' | ']' | '}' | '"' | '\'' | '\u{201d}' | '\u{2019}'
+        ) {
+            trail_start = i;
+        } else if c == '.' {
+            let candidate = &rest[..trail_start];
+            let lower = candidate.to_lowercase();
+            if matches!(lower.as_str(), "v." | "vs.") {
+                break;
+            }
+            trail_start = i;
+        } else {
+            break;
+        }
+    }
+    let core = &rest[..trail_start];
+    let trailing = &rest[trail_start..];
+    if core.is_empty() {
+        return seg.to_owned();
+    }
+    let cap = force_cap || leading.chars().any(is_titlecase_opener);
+    let has_internal_upper = core.chars().skip(1).any(char::is_uppercase);
+    let has_inline_period = core
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0].is_ascii_alphabetic() && w[1] == b'.' && w[2].is_ascii_alphabetic());
+    let core_out = if has_internal_upper || has_inline_period {
+        core.to_owned()
+    } else {
+        let lower = core.to_lowercase();
+        if !cap && is_minor_word(&lower) {
+            lower
+        } else {
+            capitalize(core)
+        }
+    };
+    format!("{leading}{core_out}{trailing}")
+}
+fn titlecase(s: &str) -> String {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    if words.is_empty() {
+        return String::new();
+    }
+    let mut out = Vec::with_capacity(words.len());
+    let mut after_delim = false;
+    for (word_idx, word) in words.iter().enumerate() {
+        let is_first_word = word_idx == 0;
+        let is_last_word = word_idx + 1 == words.len();
+        let mut pieces: Vec<&str> = Vec::new();
+        let mut start = 0;
+        for (i, c) in word.char_indices() {
+            if matches!(c, ':' | '-') {
+                if i > start {
+                    pieces.push(&word[start..i]);
+                }
+                pieces.push(&word[i..i + c.len_utf8()]);
+                start = i + c.len_utf8();
+            }
+        }
+        if start < word.len() {
+            pieces.push(&word[start..]);
+        }
+        let mut built = String::with_capacity(word.len());
+        let mut seg_after_delim = after_delim;
+        let last_non_delim = pieces.iter().rposition(|p| !matches!(*p, ":" | "-"));
+        for (piece_idx, piece) in pieces.iter().enumerate() {
+            if matches!(*piece, ":" | "-") {
+                built.push_str(piece);
+                seg_after_delim = true;
+                continue;
+            }
+            let force_cap = seg_after_delim
+                || (is_first_word && piece_idx == 0)
+                || (is_last_word && Some(piece_idx) == last_non_delim);
+            built.push_str(&titlecase_segment(piece, force_cap));
+            seg_after_delim = false;
+        }
+        after_delim = word.chars().last().is_some_and(is_titlecase_delimiter);
+        out.push(built);
+    }
+    out.join(" ")
+}
 fn author_cap(s: &str) -> String {
     s.split_whitespace()
         .map(|word| {
@@ -123,13 +252,20 @@ fn map(input: Vec<String>, rules: &Value, separator: Option<char>, authors: bool
     let Some(rules) = rules.as_array().filter(|r| !r.is_empty()) else {
         return input;
     };
+    const MAX_DEPTH: usize = 20;
+    const MAX_ITER: usize = 1000;
     let mut output = Vec::new();
     for initial in input {
-        let mut queue = VecDeque::from([initial]);
-        for _ in 0..20 {
-            let Some(value) = queue.pop_front() else {
-                break;
-            };
+        let mut queue = VecDeque::from([(initial, 0usize)]);
+        let mut remaining = MAX_ITER;
+        while remaining > 0
+            && let Some((value, depth)) = queue.pop_front()
+        {
+            if depth >= MAX_DEPTH {
+                output.push(value);
+                continue;
+            }
+            remaining -= 1;
             let lower = value.to_lowercase();
             let mut matched = false;
             for rule in rules {
@@ -200,18 +336,12 @@ fn map(input: Vec<String>, rules: &Value, separator: Option<char>, authors: bool
                             }
                         }
                         for v in others.into_iter().rev() {
-                            queue.push_front(v)
+                            queue.push_front((v, depth + 1))
                         }
                     }
                     "capitalize" if authors => output.push(author_cap(&value)),
                     "capitalize" => output.push(capitalize(&value)),
-                    "titlecase" => output.push(
-                        value
-                            .split_whitespace()
-                            .map(capitalize)
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    ),
+                    "titlecase" => output.push(titlecase(&value)),
                     "lower" => output.push(lower),
                     "upper" => output.push(value.to_uppercase()),
                     "keep" => output.push(value.clone()),
@@ -226,11 +356,11 @@ fn map(input: Vec<String>, rules: &Value, separator: Option<char>, authors: bool
                             output.push(value.clone())
                         } else {
                             for v in pieces.into_iter().rev() {
-                                queue.push_front(v.to_string())
+                                queue.push_front((v.to_string(), depth + 1))
                             }
                         }
                     }
-                    _ => {}
+                    _ => matched = false,
                 }
                 break;
             }
@@ -238,7 +368,7 @@ fn map(input: Vec<String>, rules: &Value, separator: Option<char>, authors: bool
                 output.push(value);
             }
         }
-        output.extend(queue);
+        output.extend(queue.into_iter().map(|(v, _)| v));
     }
     let mut seen = HashSet::new();
     output.retain(|s| !s.is_empty() && seen.insert(s.to_lowercase()));
@@ -337,6 +467,207 @@ mod tests {
         assert_eq!(
             map(vec!["book-42".into()], &rules, None, false),
             vec!["$100 book $tag #42 $$ \\2"]
+        );
+    }
+
+    #[test]
+    fn titlecase_matches_calibre_minor_words_delimiters_and_acronyms() {
+        assert_eq!(titlecase("the lord of the rings"), "The Lord of the Rings");
+        assert_eq!(titlecase("Lord Of The Rings"), "Lord of the Rings");
+        assert_eq!(titlecase("a tale of two cities"), "A Tale of Two Cities");
+        assert_eq!(titlecase("what it is for"), "What It Is For");
+        assert_eq!(titlecase("roe v. wade"), "Roe v. Wade");
+        assert_eq!(titlecase("roe v. the state"), "Roe v. the State");
+        assert_eq!(titlecase("alien vs. predator"), "Alien vs. Predator");
+        assert_eq!(titlecase("travel via train"), "Travel via Train");
+        assert_eq!(titlecase("passant en route"), "Passant en Route");
+        assert_eq!(
+            titlecase("guide to the galaxy: a primer"),
+            "Guide to the Galaxy: A Primer"
+        );
+        assert_eq!(
+            titlecase("part one - the beginning"),
+            "Part One - The Beginning"
+        );
+        assert_eq!(titlecase("sci-fi"), "Sci-Fi");
+        assert_eq!(titlecase("non-fiction"), "Non-Fiction");
+        assert_eq!(
+            titlecase("notes (the [a] \"of\" guide)"),
+            "Notes (The [A] \"Of\" Guide)"
+        );
+        assert_eq!(
+            titlecase("building an iPhone app at NASA for a PhD on eBay in the USA"),
+            "Building an iPhone App at NASA for a PhD on eBay in the USA"
+        );
+        assert_eq!(titlecase("iPhone-based"), "iPhone-Based");
+        assert_eq!(titlecase("don't stop"), "Don't Stop");
+        assert_eq!(titlecase("2nd edition"), "2nd Edition");
+        assert_eq!(
+            titlecase("visit example.com today"),
+            "Visit example.com Today"
+        );
+
+        let rules = json!([
+            {
+                "match_type": "matches",
+                "query": ".*",
+                "action": "titlecase"
+            }
+        ]);
+        assert_eq!(
+            map(
+                vec!["history of the USA: a NASA primer".into()],
+                &rules,
+                Some(','),
+                false
+            ),
+            vec!["History of the USA: A NASA Primer"]
+        );
+    }
+
+    #[test]
+    fn split_and_chained_rules_process_all_items_with_per_item_depth_and_outer_cap() {
+        // 1. Splitting 25 tags + chained `upper` processes all 25 items cleanly (Calibre 9.21).
+        let split_and_upper = json!([
+            {
+                "match_type": "has",
+                "query": "/",
+                "action": "split",
+                "replace": "/"
+            },
+            {
+                "match_type": "matches",
+                "query": ".*",
+                "action": "upper",
+                "replace": ""
+            }
+        ]);
+        let joined_25 = (0..25)
+            .map(|i| format!("t{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let expected_25: Vec<String> = (0..25).map(|i| format!("T{i}")).collect();
+        assert_eq!(
+            map(vec![joined_25], &split_and_upper, Some(','), false),
+            expected_25
+        );
+
+        // 2. Replacement chain stops at per-item max_depth = 20.
+        let chain_rules = Value::Array(
+            (0..25)
+                .map(|i| {
+                    json!({
+                        "match_type": "one_of",
+                        "query": format!("a{i}"),
+                        "action": "replace",
+                        "replace": format!("a{}", i + 1)
+                    })
+                })
+                .collect(),
+        );
+        assert_eq!(
+            map(vec!["a0".into()], &chain_rules, Some(','), false),
+            vec!["a20"]
+        );
+
+        // 3. Replacement cycle a <-> b terminates at depth 20 -> "a".
+        let cycle_rules = json!([
+            {
+                "match_type": "one_of",
+                "query": "a",
+                "action": "replace",
+                "replace": "b"
+            },
+            {
+                "match_type": "one_of",
+                "query": "b",
+                "action": "replace",
+                "replace": "a"
+            }
+        ]);
+        assert_eq!(
+            map(vec!["a".into()], &cycle_rules, Some(','), false),
+            vec!["a"]
+        );
+
+        // 4. Outer maxiter = 1000 cap bounds total work and preserves remaining tail items.
+        let joined_1005 = (0..1005)
+            .map(|i| format!("x{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let out = map(vec![joined_1005], &split_and_upper, Some(','), false);
+        assert_eq!(out.len(), 1005);
+        assert_eq!(out[0], "X0");
+        assert_eq!(out[998], "X998");
+        assert_eq!(out[999], "x999");
+        assert_eq!(out[1004], "x1004");
+    }
+
+    #[test]
+    fn split_without_delimiter_and_unknown_action_keep_value() {
+        let split_empty = json!([
+            {
+                "match_type": "matches",
+                "query": ".*",
+                "action": "split",
+                "replace": ""
+            }
+        ]);
+        assert_eq!(
+            map(vec!["SciFi".into()], &split_empty, Some(','), false),
+            vec!["SciFi"]
+        );
+
+        let split_omitted = json!([
+            {
+                "match_type": "matches",
+                "query": ".*",
+                "action": "split"
+            }
+        ]);
+        assert_eq!(
+            map(vec!["SciFi".into()], &split_omitted, Some(','), false),
+            vec!["SciFi"]
+        );
+
+        let unknown_action = json!([
+            {
+                "match_type": "matches",
+                "query": ".*",
+                "action": "unknown_action"
+            }
+        ]);
+        assert_eq!(
+            map(vec!["SciFi".into()], &unknown_action, Some(','), false),
+            vec!["SciFi"]
+        );
+
+        let followed_by_remove = json!([
+            {
+                "match_type": "one_of",
+                "query": "SciFi",
+                "action": "split",
+                "replace": ""
+            },
+            {
+                "match_type": "one_of",
+                "query": "Fantasy",
+                "action": "unknown_action"
+            },
+            {
+                "match_type": "matches",
+                "query": ".*",
+                "action": "remove"
+            }
+        ]);
+        assert_eq!(
+            map(
+                vec!["SciFi".into(), "Fantasy".into(), "Other".into()],
+                &followed_by_remove,
+                Some(','),
+                false
+            ),
+            vec!["SciFi", "Fantasy"]
         );
     }
 }

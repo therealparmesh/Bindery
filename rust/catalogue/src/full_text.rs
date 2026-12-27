@@ -137,6 +137,59 @@ pub fn search(root: &Path, query: &str, stem: bool) -> Result<Results> {
     Ok(Results { hits, unreadable })
 }
 
+/// Keep stock Calibre's `<library>/full-text-search.db` (if present) in sync when
+/// books or formats are added, replaced, or removed.
+///
+/// Stock Calibre's `books_text` table has `AFTER DELETE` triggers (`books_fts_delete_trg`)
+/// referencing Calibre's custom `calibre` FTS5 tokenizer, so direct `DELETE FROM books_text`
+/// fails under plain SQLite without that tokenizer. Enqueuing affected `(book, format)` pairs
+/// into `dirtied_formats` (a plain table with no FTS5 trigger) lets Calibre re-index or purge
+/// them cleanly on next open.
+pub(crate) fn notify_calibre_fts(root: &Path, book_id: i64, format: Option<&str>) {
+    let Ok(path) = crate::journal::path_inside(root, Path::new("full-text-search.db")) else {
+        return;
+    };
+    if !path.is_file() {
+        return;
+    }
+    let Ok(db) = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+    else {
+        return;
+    };
+    let _ = db.busy_timeout(Duration::from_secs(2));
+    if !db.table_exists(None, "dirtied_formats").unwrap_or(false) {
+        return;
+    }
+    let mut formats = Vec::new();
+    match format {
+        Some(fmt) => {
+            let trimmed = fmt.trim();
+            if !trimmed.is_empty() {
+                formats.push(trimmed.to_ascii_uppercase());
+            }
+        }
+        None => {
+            if db.table_exists(None, "books_text").unwrap_or(false)
+                && let Ok(mut stmt) = db.prepare("SELECT format FROM books_text WHERE book = ?1")
+                && let Ok(rows) = stmt.query_map([book_id], |r| r.get::<_, String>(0))
+            {
+                for fmt in rows.flatten() {
+                    let trimmed = fmt.trim();
+                    if !trimmed.is_empty() {
+                        formats.push(trimmed.to_ascii_uppercase());
+                    }
+                }
+            }
+        }
+    }
+    for fmt in formats {
+        let _ = db.execute(
+            "INSERT OR IGNORE INTO dirtied_formats (book, format) VALUES (?1, ?2)",
+            params![book_id, fmt],
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +257,50 @@ mod tests {
         ).unwrap();
         let error = search(&lib, "Vega", false).unwrap_err();
         assert!(error.to_string().contains("index write failed"));
+    }
+
+    #[test]
+    fn notify_calibre_fts_enqueues_dirtied_formats_without_deleting_books_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("fts_notify_lib");
+        fs::create_dir_all(&lib).unwrap();
+        let fts_path = lib.join("full-text-search.db");
+        {
+            let fts = Connection::open(&fts_path).unwrap();
+            fts.execute_batch(
+                "CREATE TABLE books_text(id INTEGER PRIMARY KEY, book INTEGER NOT NULL, format TEXT NOT NULL COLLATE NOCASE, format_hash TEXT, searchable_text TEXT);
+                 CREATE TRIGGER books_fts_delete_trg BEFORE DELETE ON books_text BEGIN
+                     SELECT RAISE(ABORT, 'no such tokenizer: calibre');
+                 END;
+                 CREATE TABLE dirtied_formats(book INTEGER NOT NULL, format TEXT NOT NULL, UNIQUE(book, format));
+                 INSERT INTO books_text(book, format, format_hash, searchable_text) VALUES
+                     (1, 'epub', 'h1', 'one'),
+                     (2, 'txt', 'h2', 'two'),
+                     (2, 'pdf', 'h3', 'three');",
+            )
+            .unwrap();
+        }
+
+        notify_calibre_fts(&lib, 1, Some("epub"));
+        notify_calibre_fts(&lib, 2, None);
+        notify_calibre_fts(&lib, 99, None);
+
+        let fts = Connection::open(&fts_path).unwrap();
+        let books_text_count: i64 = fts
+            .query_row("SELECT COUNT(*) FROM books_text", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(books_text_count, 3);
+        let mut stmt = fts
+            .prepare("SELECT book, format FROM dirtied_formats ORDER BY book, format")
+            .unwrap();
+        let rows: Vec<(i64, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![(1, "EPUB".into()), (2, "PDF".into()), (2, "TXT".into()),]
+        );
     }
 }

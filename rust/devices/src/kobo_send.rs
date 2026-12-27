@@ -2,12 +2,45 @@
 use crate::folder::{
     self, Profile, Storage, TransferBook, nullable_bool_false, nullable_bool_true, nullable_text,
 };
-use crate::kobo_covers::{self, KoboVersion, image_id, screen};
+use crate::kobo_covers::{self, image_id, screen};
 use serde_json::Value;
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
+
+fn flex_u32<'de, D: serde::Deserializer<'de>>(d: D, default: u32) -> Result<u32, D::Error> {
+    let val = <Option<Value> as serde::Deserialize>::deserialize(d)?;
+    let parse_f64 = |f: f64| -> Option<u32> {
+        (f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX)).then_some(f.round() as u32)
+    };
+    let parsed = match val {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|u| u32::try_from(u).ok())
+            .or_else(|| n.as_f64().and_then(parse_f64)),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            trimmed
+                .parse::<u32>()
+                .ok()
+                .or_else(|| trimmed.parse::<f64>().ok().and_then(parse_f64))
+        }
+        _ => None,
+    };
+    Ok(parsed.unwrap_or(default))
+}
+
+fn hyphenation_min_chars_de<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    flex_u32(d, 6)
+}
+fn hyphenation_min_chars_edge_de<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    flex_u32(d, 3)
+}
+fn hyphenation_limit_lines_de<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    flex_u32(d, 2)
+}
 
 #[derive(Clone, serde::Deserialize)]
 #[serde(default)]
@@ -22,9 +55,13 @@ pub struct Settings {
     pub affect_hyphenation: bool,
     #[serde(deserialize_with = "nullable_bool_false")]
     pub disable_hyphenation: bool,
+    #[serde(deserialize_with = "hyphenation_min_chars_de")]
     pub hyphenation_min_chars: u32,
+    #[serde(deserialize_with = "hyphenation_min_chars_edge_de")]
     pub hyphenation_min_chars_before: u32,
+    #[serde(deserialize_with = "hyphenation_min_chars_edge_de")]
     pub hyphenation_min_chars_after: u32,
+    #[serde(deserialize_with = "hyphenation_limit_lines_de")]
     pub hyphenation_limit_lines: u32,
     #[serde(deserialize_with = "nullable_per_device_css")]
     pub per_device_css: String,
@@ -34,10 +71,11 @@ fn nullable_per_device_css<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Str
     match val {
         None | Some(Value::Null) => Ok("{}".into()),
         Some(Value::String(s)) => {
-            if s.trim().is_empty() {
+            let trimmed = s.trim_start_matches('\u{FEFF}');
+            if trimmed.trim().is_empty() {
                 Ok("{}".into())
             } else {
-                Ok(s)
+                Ok(trimmed.to_owned())
             }
         }
         Some(Value::Object(map)) => Ok(Value::Object(map).to_string()),
@@ -69,9 +107,7 @@ impl Settings {
             Ok(Self::default())
         } else {
             let mut values = v.clone();
-            if let Some(map) = values.as_object_mut() {
-                map.retain(|key, value| !key.starts_with("hyphenation_") || !value.is_null());
-            }
+            crate::kobo_catalogue::migrate_kte_options(&mut values);
             serde_json::from_value(values).map_err(io::Error::other)
         }
     }
@@ -130,7 +166,7 @@ fn css_product(product: u16, main: Option<&Path>) -> (u16, Option<u16>) {
     let Some(main) = main.filter(|_| product == 0x4237) else {
         return (product, None);
     };
-    let version = KoboVersion::read(main);
+    let version = kobo_covers::KoboVersion::read(main);
     let model = version.model.as_str();
     if model.ends_with("690") {
         // Earlier Rust builds used the dedicated Vision Color ID on shared USB hardware.
@@ -160,22 +196,27 @@ fn css_for(main: Option<&Path>, product: u16, prefs: &Settings) -> io::Result<St
             .is_ok_and(|m| m.file_type().is_file())
         {
             let raw = fs::read(extra)?;
-            all.push(String::from_utf8_lossy(&raw).into_owned());
+            let extra_css = String::from_utf8_lossy(folder::strip_utf8_bom(&raw));
+            if !extra_css.is_empty() {
+                all.push(extra_css.into_owned());
+            }
         }
     }
+    let per_device = prefs.per_device_css.trim_start_matches('\u{FEFF}');
     let css: std::collections::BTreeMap<String, String> =
-        serde_json::from_str(if prefs.per_device_css.trim().is_empty() {
+        serde_json::from_str(if per_device.trim().is_empty() {
             "{}"
         } else {
-            &prefs.per_device_css
+            per_device
         })
         .map_err(io::Error::other)?;
     let specific = css
         .get(&format!("pid={pid}"))
         .or_else(|| fallback.and_then(|old| css.get(&format!("pid={old}"))));
     for style in [css.get("pid=-1"), specific].into_iter().flatten() {
+        let style = style.trim_start_matches('\u{FEFF}');
         if !style.is_empty() {
-            all.push(style.clone());
+            all.push(style.to_owned());
         }
     }
     Ok(all.join("\n\n"))
@@ -215,14 +256,63 @@ fn condition_matches(template: &str, book: &TransferBook) -> bool {
     let id = data["application_id"].as_i64().unwrap_or_default();
     data["kte_calibre_name"] = Value::String(format!("{prefix}_{id}.{}", book.format));
     // SafeFormat returns a nonempty error string, so stock proceeds with conversion.
-    let Ok(result) = crate::kobo_metadata::render_template(template, &data, Some(&book.stored))
-    else {
+    let Ok(result) = crate::kobo_metadata::render_template_with_globals(
+        template,
+        &data,
+        Some(&book.stored),
+        None,
+    ) else {
         return true;
     };
     !matches!(
         result.trim().to_lowercase().as_str(),
         "" | "false" | "0" | "no"
     )
+}
+
+fn strip_css_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 2..].find("*/") {
+            rest = &rest[start + 2 + end + 2..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn css_cleanup_flags(extra_css: &str) -> (bool, bool) {
+    static AT_PAGE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)@page(?:[^a-z0-9_-]|$)").unwrap());
+    static WIDOWS_ORPHANS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:^|[;{\s])(?:widows|orphans)\s*:").unwrap()
+    });
+    if extra_css.trim().is_empty() {
+        return (false, false);
+    }
+    let clean = strip_css_comments(extra_css);
+    (AT_PAGE.is_match(&clean), WIDOWS_ORPHANS.is_match(&clean))
+}
+
+fn kepub_prefer_justification() -> bool {
+    let Some(dir) = bindery_catalogue::preferences::config_dir() else {
+        return false;
+    };
+    let Ok(bytes) = fs::read(dir.join("conversion").join("kepub_output.py")) else {
+        return false;
+    };
+    bindery_catalogue::conversion_preferences::decode_recommendations(&bytes)
+        .ok()
+        .and_then(|map| {
+            map.get("kepub_prefer_justification")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false)
 }
 
 pub(super) fn prepare(
@@ -241,7 +331,9 @@ pub(super) fn prepare(
         && !kobo_covers::is_tolino(product, main)
         && (prefs.template_for_kepubify.is_empty()
             || condition_matches(&prefs.template_for_kepubify, book));
-    let mut css = css_for(main, product, &prefs)?;
+    let extra_css = css_for(main, product, &prefs)?;
+    let (remove_at_page_rules, remove_widows_and_orphans) = css_cleanup_flags(&extra_css);
+    let mut css = extra_css;
     if convert {
         let hyphens = prefs.hyphenation();
         if !hyphens.is_empty() {
@@ -271,11 +363,27 @@ pub(super) fn prepare(
         kepub: convert,
         output_kepub: convert || book.format == "kepub",
     };
-    let opts = bindery_formats::ConvertOptions {
-        extra_css: (!css.trim().is_empty()).then_some(css),
-        ..Default::default()
-    };
-    bindery_formats::convert_with_options(source, &new.file(), &opts).map_err(io::Error::other)?;
+    if convert {
+        let opts = bindery_formats::ConvertOptions {
+            extra_css: (!css.trim().is_empty()).then_some(css),
+            remove_at_page_rules,
+            remove_widows_and_orphans,
+            kepub_prefer_justification: kepub_prefer_justification(),
+            ..Default::default()
+        };
+        bindery_formats::convert_with_options(source, &new.file(), &opts)
+            .map_err(io::Error::other)?;
+    } else {
+        let dest = new.file();
+        fs::copy(source, &dest)?;
+        bindery_formats::patch_epub_css(
+            &dest,
+            &css,
+            remove_at_page_rules,
+            remove_widows_and_orphans,
+        )
+        .map_err(io::Error::other)?;
+    }
     Ok(Some(new))
 }
 
@@ -298,14 +406,8 @@ pub(super) fn after_send(
         return Ok(());
     }
     let mut db = crate::kobo_db::write(&main)?;
-    let tx = db
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(io::Error::other)?;
-    let ver: i64 = tx
-        .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
-        .map_err(io::Error::other)?;
-    let fw = crate::kobo_catalogue::firmware(&main);
-    if ver < 53 || crate::kobo_catalogue::check_database(ver, &fw, config, false).is_err() {
+    let (tx, ctx) = crate::kobo_db::begin_write(&mut db, &main)?;
+    if !ctx.supports_touch_writes(config, false) {
         return Ok(());
     }
     let id = format!(
@@ -318,72 +420,38 @@ pub(super) fn after_send(
         rel.to_string_lossy().replace('\\', "/")
     );
     let size = i64::try_from(size).map_err(io::Error::other)?;
-    tx.execute(
-        "DELETE FROM content WHERE ContentID=? AND Accessibility=1 AND lower(CAST(IsDownloaded AS TEXT)) IN ('false','0')",
-        [&id],
-    )
-    .map_err(io::Error::other)?;
-    if config["override_kobo_replace_existing"]
-        .as_bool()
-        .unwrap_or(true)
+    if crate::device_db::has(&tx, "content", "ContentID").map_err(crate::kobo_db::map_error)?
+        && crate::device_db::has(&tx, "content", "Accessibility")
+            .map_err(crate::kobo_db::map_error)?
+        && crate::device_db::has(&tx, "content", "IsDownloaded")
+            .map_err(crate::kobo_db::map_error)?
+    {
+        tx.execute(
+            "DELETE FROM content WHERE ContentID=? AND Accessibility=1 AND lower(CAST(IsDownloaded AS TEXT)) IN ('false','0')",
+            [&id],
+        )
+        .map_err(crate::kobo_db::map_error)?;
+    }
+    if crate::kobo_catalogue::json_bool(&config["override_kobo_replace_existing"]).unwrap_or(true)
+        && crate::device_db::has(&tx, "content", "ContentID").map_err(crate::kobo_db::map_error)?
+        && crate::device_db::has(&tx, "content", "ContentType")
+            .map_err(crate::kobo_db::map_error)?
+        && crate::device_db::has(&tx, "content", "___FileSize")
+            .map_err(crate::kobo_db::map_error)?
     {
         tx.execute(
             "UPDATE content SET ___FileSize=?1 WHERE ContentID=?2 AND ContentType=6 AND CAST(___FileSize AS INTEGER) IS NOT ?1",
             rusqlite::params![size, id],
         )
-        .map_err(io::Error::other)?;
+        .map_err(crate::kobo_db::map_error)?;
     }
-    tx.commit().map_err(io::Error::other)?;
-    if config["upload_covers"] != true {
-        let version = KoboVersion::read(&main);
-        let (full, tolino) = screen(profile.usb_product, &version.model);
-        let fw = version.firmware.as_slice();
-        let tree = !tolino && fw >= &[2, 9, 0][..];
-        let card = slot != Storage::Main && ver >= 77 && fw >= &[2, 4, 1][..];
-        let name = image_id(&id, tolino, ver);
-        let mut names = vec![name];
-        if tolino && ver >= 191 {
-            names.push(image_id(&id, true, 191));
-            names.push(image_id(&id, false, ver));
-            names.sort();
-            names.dedup();
-        }
-        for name in names {
-            let (base, dir) = kobo_covers::cover_cache_dir(
-                main.as_path(),
-                card.then_some(root),
-                false,
-                tolino,
-                tree,
-                &name,
-            );
-            let Some(dir) = crate::kindle::subdir(base, &dir, false)? else {
-                continue;
-            };
-            let suffixes = kobo_covers::touch_images(full, tolino, 0)
-                .into_iter()
-                .map(|(s, _)| s)
-                .chain(if tolino {
-                    Some(".parsed")
-                } else {
-                    Some(" - AndroidBookLoadTablet_Aspect.parsed")
-                });
-            for suffix in suffixes {
-                let file = dir.join(format!("{name}{suffix}"));
-                if file
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_file())
-                {
-                    fs::remove_file(file)?;
-                }
-            }
-            if tree {
-                let _ = fs::remove_dir(&dir);
-                if let Some(p) = dir.parent() {
-                    let _ = fs::remove_dir(p);
-                }
-            }
-        }
+    tx.commit().map_err(crate::kobo_db::map_error)?;
+    if !crate::kobo_catalogue::json_bool(&config["upload_covers"]).unwrap_or(false) {
+        let (_, tolino) = screen(profile.usb_product, &ctx.version.model);
+        let fw = ctx.version.firmware.as_slice();
+        let card = slot != Storage::Main && ctx.db_version >= 77 && fw >= &[2, 4, 1][..];
+        let name = image_id(&id, tolino, ctx.db_version);
+        kobo_covers::remove_cached_covers(&main, card.then_some(root), &name, tolino)?;
     }
     Ok(())
 }
@@ -723,5 +791,420 @@ mod tests {
             .query_row("SELECT count(*) FROM content", [], |r| r.get(0))
             .unwrap();
         assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn css_cleanup_flags_detects_at_page_widows_and_orphans_ignoring_comments() {
+        assert_eq!(css_cleanup_flags(""), (false, false));
+        assert_eq!(css_cleanup_flags("body { color: black; }"), (false, false));
+        assert_eq!(
+            css_cleanup_flags("/* @page { margin: 0; } widows: 1; */ .widows-fix { color: red; }"),
+            (false, false)
+        );
+        assert_eq!(css_cleanup_flags("@PAGE { margin: 5pt; }"), (true, false));
+        assert_eq!(css_cleanup_flags("p { orphans : 2; }"), (false, true));
+        assert_eq!(
+            css_cleanup_flags("@page :first { margin: 0; } body { WIDOWS: 1; }"),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn prepare_strips_at_page_widows_orphans_and_applies_kepub_prefer_justification() {
+        folder::run_in_isolated_config(
+            "kobo_send::tests::prepare_strips_at_page_widows_orphans_and_applies_kepub_prefer_justification",
+            "BINDERY_KOBO_CSS_JUSTIFY_CHILD",
+            |cfg| {
+                fs::create_dir_all(cfg.join("conversion")).unwrap();
+                fs::write(
+                    cfg.join("conversion/kepub_output.py"),
+                    br#"json:{"kepub_prefer_justification": true}"#,
+                )
+                .unwrap();
+
+                let dir = tempfile::tempdir().unwrap();
+                let source = dir.path().join("styled.epub");
+                // Create an EPUB containing existing @page and widows/orphans declarations.
+                let txt = dir.path().join("src.txt");
+                fs::write(&txt, "Paragraph one.\n\nParagraph two.").unwrap();
+                bindery_formats::convert_with_options(
+                    &txt,
+                    &source,
+                    &bindery_formats::ConvertOptions {
+                        extra_css: Some(
+                            "@page { margin: 99pt; } p { widows: 9; orphans: 8; color: navy; }"
+                                .into(),
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+
+                let main = dir.path().join("Kobo");
+                fs::create_dir_all(&main).unwrap();
+                fs::write(main.join("kobo_extra.css"), "@PAGE { margin: 3pt; }").unwrap();
+
+                let book = TransferBook {
+                    file: source.clone(),
+                    format: "epub".into(),
+                    metadata: serde_json::json!({"title": "Styled", "authors": ["Ada"]}),
+                    plugboards: Value::Null,
+                    stored: Default::default(),
+                    template_fields: Default::default(),
+                };
+                let settings = serde_json::json!({
+                    "kepubify": true,
+                    "modify_css": true,
+                    "per_device_css": r#"{"pid=-1":"body { widows: 1; orphans: 1; }"}"#
+                });
+                let prepared = prepare(Some(&main), 0x4234, &settings, &book, &source)
+                    .unwrap()
+                    .expect("expected converted kepub");
+                assert!(prepared.kepub);
+
+                let mut archive = ZipArchive::new(File::open(prepared.file()).unwrap()).unwrap();
+                let mut combined = String::new();
+                for i in 0..archive.len() {
+                    let mut entry = archive.by_index(i).unwrap();
+                    let mut text = String::new();
+                    if entry.read_to_string(&mut text).is_ok() {
+                        combined.push_str(&text);
+                        combined.push('\n');
+                    }
+                }
+                assert!(
+                    !combined.contains("margin: 99pt"),
+                    "old @page rule must be stripped when extra CSS defines @page"
+                );
+                assert!(
+                    !combined.contains("widows: 9") && !combined.contains("orphans: 8"),
+                    "old widows/orphans must be stripped when extra CSS defines them"
+                );
+                assert!(
+                    combined.contains("margin: 3pt"),
+                    "user extra CSS @page rule must be appended"
+                );
+                assert!(
+                    combined.contains("widows: 1") && combined.contains("orphans: 1"),
+                    "user extra CSS widows/orphans must be appended"
+                );
+                assert!(
+                    combined.contains("text-align: justify"),
+                    "kepub_prefer_justification from conversion/kepub_output.py must be applied"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn prepare_plain_epub_patches_css_in_place_preserving_non_css_entries_byte_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("Kobo");
+        fs::create_dir_all(&main).unwrap();
+        fs::write(main.join("kobo_extra.css"), "@page { margin: 2pt; }").unwrap();
+
+        let source = dir.path().join("harbour.epub");
+        let original_bytes = include_bytes!("../../formats/tests/fixtures/harbour.epub");
+        fs::write(&source, original_bytes).unwrap();
+
+        let book = TransferBook {
+            file: source.clone(),
+            format: "epub".into(),
+            metadata: serde_json::json!({"title": "Harbour Ledger", "authors": ["Ada"]}),
+            plugboards: Value::Null,
+            stored: Default::default(),
+            template_fields: Default::default(),
+        };
+        let settings = serde_json::json!({
+            "kepubify": false,
+            "modify_css": true,
+            "per_device_css": r#"{"pid=-1":"body { widows: 1; orphans: 1; }"}"#
+        });
+        let prepared = prepare(Some(&main), 0x4234, &settings, &book, &source)
+            .unwrap()
+            .expect("plain EPUB should be patched in-place");
+        assert!(!prepared.kepub);
+        assert_eq!(fs::read(&source).unwrap(), original_bytes);
+
+        let mut src_zip = ZipArchive::new(File::open(&source).unwrap()).unwrap();
+        let mut dst_zip = ZipArchive::new(File::open(prepared.file()).unwrap()).unwrap();
+        assert_eq!(src_zip.len(), dst_zip.len());
+
+        let mut patched_css = std::collections::BTreeMap::new();
+        for i in 0..src_zip.len() {
+            let mut s_entry = src_zip.by_index(i).unwrap();
+            let name = s_entry.name().unwrap().into_owned();
+            let mut s_bytes = Vec::new();
+            s_entry.read_to_end(&mut s_bytes).unwrap();
+            let mut d_entry = dst_zip.by_name(&name).unwrap();
+            let mut d_bytes = Vec::new();
+            d_entry.read_to_end(&mut d_bytes).unwrap();
+            if name.ends_with(".css") {
+                patched_css.insert(name, String::from_utf8(d_bytes).unwrap());
+            } else {
+                assert_eq!(
+                    d_bytes, s_bytes,
+                    "non-CSS entry {name} must stay byte-identical"
+                );
+            }
+        }
+        let page_css = patched_css
+            .get("page_styles.css")
+            .expect("page_styles.css present");
+        assert!(
+            !page_css.contains("margin-bottom: 5pt"),
+            "old @page rule must be stripped: {page_css}"
+        );
+        assert!(
+            page_css.contains("@page { margin: 2pt; }"),
+            "kobo_extra.css must be appended: {page_css}"
+        );
+        assert!(
+            page_css.contains("widows: 1; orphans: 1;"),
+            "per_device_css must be appended: {page_css}"
+        );
+        let style_css = patched_css
+            .get("stylesheet.css")
+            .expect("stylesheet.css present");
+        assert!(style_css.contains("@page { margin: 2pt; }"));
+        assert!(style_css.contains("widows: 1; orphans: 1;"));
+    }
+
+    #[test]
+    fn after_send_handles_pre_filesize_schema_and_empty_dbversion() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = dir.path().join("Kobo");
+        fs::create_dir_all(dev.join(".kobo")).unwrap();
+        fs::write(
+            dev.join(".kobo/version"),
+            "N418,4.1.15,4.38.21908,4.1.15,4.1.15,00000000-0000-0000-0000-000000000387",
+        )
+        .unwrap();
+        let db_path = dev.join(".kobo/KoboReader.sqlite");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dbversion (version INTEGER);
+             CREATE TABLE content (ContentID TEXT, ContentType INTEGER, Accessibility INTEGER, IsDownloaded TEXT);
+             INSERT INTO content VALUES ('file:///mnt/onboard/Old.epub', 6, 1, 'false');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let profile = crate::DRIVERS
+            .iter()
+            .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
+            .unwrap()
+            .clone();
+
+        // 0-row dbversion skips cleanly without error.
+        after_send(
+            &dev,
+            Path::new("Old.epub"),
+            &profile,
+            Storage::Main,
+            1234,
+            &serde_json::json!({}),
+        )
+        .unwrap();
+
+        // Pre-___FileSize schema (dbversion=75): deletes tombstone and cleans cached covers.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("INSERT INTO dbversion VALUES (75)", [])
+            .unwrap();
+        drop(conn);
+
+        let content_id = "file:///mnt/onboard/Old.epub";
+        let img = image_id(content_id, false, 75);
+        let cover_dir = dev.join(".kobo-images");
+        fs::create_dir_all(&cover_dir).unwrap();
+        let stale_cover = cover_dir.join(format!("{img} - N3_FULL.parsed"));
+        fs::write(&stale_cover, b"stale").unwrap();
+
+        // Integer upload_covers: 1 preserves covers instead of deleting them.
+        after_send(
+            &dev,
+            Path::new("Old.epub"),
+            &profile,
+            Storage::Main,
+            1234,
+            &serde_json::json!({"upload_covers": 1}),
+        )
+        .unwrap();
+        assert!(
+            stale_cover.exists(),
+            "upload_covers: 1 must not delete cached cover"
+        );
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT count(*) FROM content", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            remaining, 0,
+            "tombstone must be deleted even without ___FileSize column"
+        );
+        drop(conn);
+
+        // upload_covers: 0 cleans up cached cover files cleanly.
+        after_send(
+            &dev,
+            Path::new("Old.epub"),
+            &profile,
+            Storage::Main,
+            1234,
+            &serde_json::json!({"upload_covers": 0}),
+        )
+        .unwrap();
+        assert!(
+            !stale_cover.exists(),
+            "upload_covers: 0 must remove stale cached cover"
+        );
+    }
+
+    #[test]
+    fn settings_maps_legacy_kte_keys_and_flexible_numbers_and_int_bools() {
+        // Legacy KOBOTOUCHEXTENDED extra_features -> kepubify when kepubify absent.
+        let s = Settings::from_config(&serde_json::json!({"extra_features": false})).unwrap();
+        assert!(!s.kepubify);
+        let s = Settings::from_config(&serde_json::json!({"extra_features": 0})).unwrap();
+        assert!(!s.kepubify);
+        let s =
+            Settings::from_config(&serde_json::json!({"extra_features": false, "kepubify": true}))
+                .unwrap();
+        assert!(s.kepubify);
+
+        // Legacy KOBOTOUCHEXTENDED hyphenate -> affect_hyphenation.
+        let s = Settings::from_config(&serde_json::json!({"hyphenate": true})).unwrap();
+        assert!(s.affect_hyphenation);
+        assert!(s.hyphenation().contains("-webkit-hyphens: auto;"));
+
+        // Standalone disable_hyphenation: true works without affect_hyphenation: true.
+        for cfg in [
+            serde_json::json!({"disable_hyphenation": true}),
+            serde_json::json!({"disable_hyphenation": 1}),
+            serde_json::json!({"hyphenate": false, "disable_hyphenation": true}),
+        ] {
+            let s = Settings::from_config(&cfg).unwrap();
+            assert!(s.affect_hyphenation && s.disable_hyphenation, "{cfg}");
+            assert!(
+                s.hyphenation()
+                    .contains("-webkit-hyphens: none !important;"),
+                "{cfg}"
+            );
+        }
+
+        // Explicit modern affect_hyphenation: false still disables hyphenation CSS.
+        let s = Settings::from_config(
+            &serde_json::json!({"affect_hyphenation": false, "disable_hyphenation": true}),
+        )
+        .unwrap();
+        assert!(!s.affect_hyphenation);
+        assert!(s.hyphenation().is_empty());
+
+        // Int/float/string/null hyphenation_* numeric fields and 0/1 booleans never fail.
+        let s = Settings::from_config(&serde_json::json!({
+            "kepubify": 0,
+            "modify_css": 1,
+            "affect_hyphenation": 1,
+            "hyphenation_min_chars": "8",
+            "hyphenation_min_chars_before": 4.0,
+            "hyphenation_min_chars_after": "2.0",
+            "hyphenation_limit_lines": null
+        }))
+        .unwrap();
+        assert!(!s.kepubify);
+        assert!(s.modify_css);
+        assert!(s.affect_hyphenation);
+        assert_eq!(s.hyphenation_min_chars, 8);
+        assert_eq!(s.hyphenation_min_chars_before, 4);
+        assert_eq!(s.hyphenation_min_chars_after, 2);
+        assert_eq!(s.hyphenation_limit_lines, 2);
+    }
+
+    #[test]
+    fn settings_load_falls_back_to_kobotouchextended_legacy_keys() {
+        folder::run_in_isolated_config(
+            "kobo_send::tests::settings_load_falls_back_to_kobotouchextended_legacy_keys",
+            "BINDERY_KOBO_KTE_FALLBACK_CHILD",
+            |cfg| {
+                fs::write(
+                    cfg.join("device_drivers_KOBOTOUCHEXTENDED.py.json"),
+                    serde_json::to_vec(&serde_json::json!({
+                        "extra_features": false,
+                        "hyphenate": true,
+                        "hyphenation_min_chars": "7",
+                        "modify_css": 1
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                let loaded = Settings::load().unwrap();
+                assert!(!loaded.kepubify);
+                assert!(loaded.affect_hyphenation);
+                assert!(loaded.modify_css);
+                assert_eq!(loaded.hyphenation_min_chars, 7);
+            },
+        );
+    }
+
+    #[test]
+    fn bom_in_kobo_extra_css_and_per_device_css_is_stripped() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("Kobo");
+        fs::create_dir_all(&main).unwrap();
+
+        // 1. BOM-only kobo_extra.css produces empty CSS and skips plain-EPUB patching.
+        fs::write(main.join("kobo_extra.css"), b"\xEF\xBB\xBF").unwrap();
+        let prefs = Settings {
+            modify_css: true,
+            kepubify: false,
+            ..Default::default()
+        };
+        assert_eq!(css_for(Some(&main), 0x4234, &prefs).unwrap(), "");
+
+        let source = dir.path().join("harbour.epub");
+        fs::write(
+            &source,
+            include_bytes!("../../formats/tests/fixtures/harbour.epub"),
+        )
+        .unwrap();
+        let book = TransferBook {
+            file: source.clone(),
+            format: "epub".into(),
+            metadata: serde_json::json!({"title": "Harbour Ledger", "authors": ["Ada"]}),
+            plugboards: Value::Null,
+            stored: Default::default(),
+            template_fields: Default::default(),
+        };
+        assert!(
+            prepare(
+                Some(&main),
+                0x4234,
+                &serde_json::json!({"kepubify": false, "modify_css": true}),
+                &book,
+                &source,
+            )
+            .unwrap()
+            .is_none(),
+            "BOM-only kobo_extra.css must not trigger EPUB modification"
+        );
+
+        // 2. BOM-prefixed kobo_extra.css and per_device_css strip U+FEFF so cleanup flags work.
+        fs::write(
+            main.join("kobo_extra.css"),
+            b"\xEF\xBB\xBFwidows: 1; orphans: 1;",
+        )
+        .unwrap();
+        let prefs_bom = Settings {
+            modify_css: true,
+            per_device_css: "\u{FEFF}{\"pid=-1\":\"\u{FEFF}@page { margin: 2pt; }\"}".into(),
+            ..Default::default()
+        };
+        let combined = css_for(Some(&main), 0x4234, &prefs_bom).unwrap();
+        assert!(
+            !combined.contains('\u{FEFF}'),
+            "BOM leaked into CSS: {combined:?}"
+        );
+        assert_eq!(combined, "widows: 1; orphans: 1;\n\n@page { margin: 2pt; }");
+        assert_eq!(css_cleanup_flags(&combined), (true, true));
     }
 }

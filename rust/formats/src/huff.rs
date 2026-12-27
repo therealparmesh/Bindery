@@ -1,9 +1,7 @@
 //! MOBI HUFF/CDIC text record decompressor.
 //! Based on calibre's `ebooks/mobi/huffcdic.py` (Kovid Goyal, GPL-3.0).
 
-fn word(data: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
-}
+use crate::be_u32 as word;
 
 /// Strip MOBI trailing extra-data entries indicated by the 32-bit `extra_flags` field.
 pub fn strip_mobi_trailers(mut data: &[u8], flags: u32) -> Option<&[u8]> {

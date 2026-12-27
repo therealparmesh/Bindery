@@ -223,7 +223,7 @@ const SONY_DATE: &str = "%a, %d %b %Y %H:%M:%S GMT";
 // Firmware labels local wall time as GMT on some models. Follow the existing
 // records, preferring local time on a tie or when the reader writes a tz field.
 #[derive(Default)]
-struct XmlClock {
+pub(crate) struct XmlClock {
     utc_votes: i64,
     tz_field: bool,
 }
@@ -240,11 +240,10 @@ impl XmlClock {
     }
 }
 
-pub(crate) fn xml_books(root: &Path, storage: Storage) -> io::Result<Vec<DeviceBook>> {
-    Ok(xml_inventory(root, storage)?.0)
-}
-
-fn xml_inventory(root: &Path, storage: Storage) -> io::Result<(Vec<DeviceBook>, XmlClock)> {
+pub(crate) fn xml_inventory(
+    root: &Path,
+    storage: Storage,
+) -> io::Result<(Vec<DeviceBook>, XmlClock)> {
     let mut clock = XmlClock::default();
     let (_, raw) = source(root, storage)?;
     let doc = Document::parse(&raw).map_err(io::Error::other)?;
@@ -972,7 +971,7 @@ mod tests {
             )
             .unwrap();
         }
-        let records = xml_books(&root, Storage::Main).unwrap();
+        let records = xml_inventory(&root, Storage::Main).unwrap().0;
         assert_eq!(records[0].authors, ["A & Co", "Ada"]);
         let raw = fs::read_to_string(root.join("database/cache/cacheExt.xml")).unwrap();
         let doc = Document::parse(&raw).unwrap();

@@ -1,12 +1,13 @@
-//! Editions and ranking used by the built-in identify sources (calibre 9.20).
+//! Editions and ranking used by the built-in identify sources (calibre 9.21).
 use crate::{BookMetadata, Lookup, Providers};
 use serde_json::Value;
 use std::{
     cmp::{Ordering, Reverse},
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
 };
 use unicode_normalization::UnicodeNormalization;
+use url::Url;
 
 #[derive(Default)]
 pub(crate) struct IdentifyPreferences {
@@ -101,13 +102,13 @@ fn complete(name: &str, b: &BookMetadata) -> bool {
         "comments",
         "publisher",
     ];
-    if name != "Edelweiss" {
+    if name == "Edelweiss" {
+        needed.push("rating");
+    } else {
         needed.push("languages");
     }
-    if name != "Google" {
-        needed.push("rating");
-    }
     if name == "Amazon.com" {
+        needed.push("rating");
         needed.push("series");
     }
     let own = match name {
@@ -122,9 +123,17 @@ fn complete(name: &str, b: &BookMetadata) -> bool {
         && needed.into_iter().all(|k| !field(b, k).is_empty())
 }
 
+fn comments_band(comment_len: usize) -> i64 {
+    if comment_len == 0 {
+        -1
+    } else {
+        (comment_len as f64).log(1.1).floor() as i64
+    }
+}
+
 struct Scored {
     base: [bool; 5],
-    comment_len: usize,
+    comments_band: i64,
     ordinal: usize,
     data: BookMetadata,
 }
@@ -146,13 +155,13 @@ impl Scored {
         ];
         Self {
             base,
-            comment_len: field(&data, "comments").trim().chars().count(),
+            comments_band: comments_band(field(&data, "comments").trim().chars().count()),
             ordinal,
             data,
         }
     }
-    fn sort_key(&self) -> ([bool; 5], Reverse<usize>, usize) {
-        (self.base, Reverse(self.comment_len), self.ordinal)
+    fn sort_key(&self) -> ([bool; 5], Reverse<i64>, usize) {
+        (self.base, Reverse(self.comments_band), self.ordinal)
     }
     fn compare(&self, o: &Self) -> Ordering {
         self.sort_key().cmp(&o.sort_key())
@@ -254,21 +263,8 @@ fn date_sort(s: &str) -> (i64, String) {
                 .iter()
                 .find_map(|fmt| NaiveDate::parse_from_str(trimmed, fmt).ok())
                 .or_else(|| {
-                    if trimmed.len() == 7
-                        && trimmed.is_ascii()
-                        && trimmed.as_bytes()[4] == b'-'
-                        && trimmed[..4].bytes().all(|b| b.is_ascii_digit())
-                        && trimmed[5..7].bytes().all(|b| b.is_ascii_digit())
-                    {
-                        let y: i32 = trimmed[..4].parse().ok()?;
-                        let m: u32 = trimmed[5..7].parse().ok()?;
-                        NaiveDate::from_ymd_opt(y, m, 1)
-                    } else if trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
-                        let y: i32 = trimmed.parse().ok()?;
-                        NaiveDate::from_ymd_opt(y, 1, 1)
-                    } else {
-                        None
-                    }
+                    let (y, m) = crate::parse_year_or_month(trimmed)?;
+                    NaiveDate::from_ymd_opt(y, m.unwrap_or(1), 1)
                 })
                 .and_then(|d| d.and_hms_opt(0, 0, 0))
                 .map(|d| d.and_utc().timestamp())
@@ -301,10 +297,25 @@ pub(crate) fn identify_editions(
         ui_lang = "eng".to_string();
     }
     for (source, books) in results {
+        let ignored_for_source = prefs
+            .sources
+            .get(&source)
+            .and_then(|v| v["ignore_fields"].as_array());
+        let ignore_cover = ignored_for_source.is_some_and(|fields| {
+            fields
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|f| f.trim().eq_ignore_ascii_case("cover"))
+        });
         let mut scored: Vec<_> = books
             .into_iter()
             .enumerate()
-            .map(|(i, b)| Scored::new(q, &source, b, i, &ui_lang))
+            .map(|(i, mut b)| {
+                if ignore_cover {
+                    b.cached_cover = false;
+                }
+                Scored::new(q, &source, b, i, &ui_lang)
+            })
             .collect();
         scored.sort_by(Scored::compare);
         let mut seen = HashSet::new();
@@ -314,19 +325,30 @@ pub(crate) fn identify_editions(
             .filter(|b| seen.insert(key(b, false)))
             .enumerate()
         {
-            if let Some(fields) = prefs
-                .sources
-                .get(&source)
-                .and_then(|v| v["ignore_fields"].as_array())
-            {
-                for f in fields.iter().filter_map(Value::as_str) {
-                    if f == "series" {
+            if let Some(fields) = ignored_for_source {
+                for raw in fields.iter().filter_map(Value::as_str) {
+                    let f = raw.trim();
+                    if f.eq_ignore_ascii_case("series") {
+                        data.values.remove("series");
                         data.values.remove("series_index");
-                    }
-                    if f == "isbn" {
+                    } else if f.eq_ignore_ascii_case("cover") {
+                        data.cover = None;
+                    } else if f.eq_ignore_ascii_case("identifiers") {
+                        data.identifiers.clear();
+                    } else if let Some((prefix, rest)) = f.split_once(':') {
+                        if prefix.eq_ignore_ascii_case("identifier") {
+                            let scheme = rest.trim();
+                            if scheme == "*" {
+                                data.identifiers.clear();
+                            } else if !scheme.is_empty() {
+                                data.identifiers
+                                    .retain(|k, _| !k.eq_ignore_ascii_case(scheme));
+                            }
+                        }
+                    } else if f.eq_ignore_ascii_case("isbn") {
                         data.identifiers.remove("isbn");
                     } else {
-                        data.values.remove(f);
+                        data.values.remove(&f.to_ascii_lowercase());
                     }
                 }
             }
@@ -418,12 +440,307 @@ impl Providers {
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
-                .filter(|s| !s.contains(':'))
-                .map(str::to_owned)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| {
+                    if let Some((prefix, rest)) = s.split_once(':') {
+                        if prefix.eq_ignore_ascii_case("identifier") {
+                            let scheme = rest.trim();
+                            return (!scheme.is_empty())
+                                .then(|| format!("identifier:{}", scheme.to_ascii_lowercase()));
+                        }
+                        None
+                    } else {
+                        Some(s.to_ascii_lowercase())
+                    }
+                })
                 .collect(),
             append_comments: prefs["append_comments"] == true,
         }
     }
+}
+
+fn percent_encode_id(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn is_uri_or_url_key(key: &str) -> bool {
+    key.strip_prefix("uri")
+        .or_else(|| key.strip_prefix("url"))
+        .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn decode_identifier_url(val: &str) -> Option<String> {
+    for (prefix, scheme) in [
+        ("https://", "https://"),
+        ("https|//", "https://"),
+        ("http://", "http://"),
+        ("http|//", "http://"),
+    ] {
+        if let Some((head, body)) = val.split_at_checked(prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+        {
+            return Some(format!("{scheme}{}", body.replace('|', ",")));
+        }
+    }
+    None
+}
+
+fn check_issn(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter_map(|c| match c {
+            '0'..='9' => Some(c),
+            'x' | 'X' => Some('X'),
+            _ => None,
+        })
+        .collect();
+    let bytes = cleaned.as_bytes();
+    if bytes.len() != 8 || bytes.iter().all(|&b| b == b'0') {
+        return None;
+    }
+    let mut sum: u32 = 0;
+    for (i, &b) in bytes[..7].iter().enumerate() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        sum += (8 - i as u32) * u32::from(b - b'0');
+    }
+    let check = (11 - (sum % 11)) % 11;
+    let expected = if check == 10 {
+        b'X'
+    } else {
+        b'0' + check as u8
+    };
+    (bytes[7] == expected).then_some(cleaned)
+}
+
+fn url_display_name(parsed: &Url) -> String {
+    if !parsed.authority().is_empty() {
+        parsed.authority().to_owned()
+    } else {
+        parsed.path().to_owned()
+    }
+}
+
+fn push_id_url(
+    out: &mut Vec<(String, String, String)>,
+    name: Option<String>,
+    id_type: &str,
+    raw_url: String,
+) -> bool {
+    if let Ok(parsed) = Url::parse(&raw_url)
+        && matches!(parsed.scheme(), "http" | "https")
+    {
+        let label = name.unwrap_or_else(|| url_display_name(&parsed));
+        out.push((label, id_type.to_owned(), parsed.to_string()));
+        return true;
+    }
+    false
+}
+
+fn apply_link_rules(
+    out: &mut Vec<(String, String, String)>,
+    rules: Option<&Value>,
+    id_type: &str,
+    val: &str,
+    encoded: &str,
+) -> bool {
+    let Some(entries) = rules.and_then(Value::as_array) else {
+        return false;
+    };
+    let mut added = false;
+    for entry in entries {
+        let Some(pair) = entry.as_array() else {
+            continue;
+        };
+        let (Some(name), Some(template)) = (
+            pair.first().and_then(Value::as_str).map(str::trim),
+            pair.get(1).and_then(Value::as_str).map(str::trim),
+        ) else {
+            continue;
+        };
+        if name.is_empty() || template.is_empty() {
+            continue;
+        }
+        let expanded = template
+            .replace("{id}", encoded)
+            .replace("{id_unquoted}", val);
+        if push_id_url(out, Some(name.to_owned()), id_type, expanded) {
+            added = true;
+        }
+    }
+    added
+}
+
+fn amazon_book_url(
+    normalized: &BTreeMap<String, &str>,
+    amazon_prefs: &Value,
+) -> Option<(String, String, String, String)> {
+    let mut found: Option<(&str, &str, &str)> = None;
+    for (key, &val) in normalized {
+        if matches!(key.as_str(), "amazon" | "asin") {
+            found = Some((key.as_str(), "com", val));
+            break;
+        }
+        if let Some(region) = key.strip_prefix("amazon_")
+            && crate::listings::amazon_suffix(region).is_some()
+        {
+            found = Some((key.as_str(), region, val));
+            break;
+        }
+    }
+    if found.is_none()
+        && amazon_prefs["use_mobi_asin"].as_bool().unwrap_or(false)
+        && let Some(&val) = normalized.get("mobi-asin")
+        && crate::listings::asin(val).is_some()
+    {
+        let region = amazon_prefs["domain"]
+            .as_str()
+            .filter(|r| crate::listings::amazon_suffix(r).is_some())
+            .unwrap_or("com");
+        found = Some(("mobi-asin", region, val));
+    }
+    let (matched_key, region, val) = found?;
+    let suffix = crate::listings::amazon_suffix(region)?;
+    let encoded = percent_encode_id(val);
+    let (name, id_type) = if region == "com" {
+        ("Amazon.com".to_owned(), "amazon".to_owned())
+    } else {
+        (format!("Amazon.{region}"), format!("amazon_{region}"))
+    };
+    Some((
+        matched_key.to_owned(),
+        name,
+        id_type,
+        format!("https://www.amazon.{suffix}/dp/{encoded}"),
+    ))
+}
+
+fn urls_from_identifiers_with_prefs(
+    ids: &BTreeMap<String, String>,
+    id_link_rules: &Value,
+    amazon_prefs: &Value,
+) -> Vec<(String, String, String)> {
+    let mut normalized: BTreeMap<String, &str> = BTreeMap::new();
+    for (raw_key, raw_val) in ids {
+        let key = raw_key.trim().to_ascii_lowercase();
+        let val = raw_val.trim();
+        if !key.is_empty() && !val.is_empty() {
+            normalized.insert(key, val);
+        }
+    }
+    let mut amazon_match = amazon_book_url(&normalized, amazon_prefs);
+    let mut out = Vec::new();
+    for (key, &val) in &normalized {
+        let decoded_val = val.replace('|', ",");
+        let decoded_encoded = percent_encode_id(&decoded_val);
+        let encoded = percent_encode_id(val);
+        let custom_added = apply_link_rules(
+            &mut out,
+            id_link_rules.get(key.as_str()),
+            key,
+            &decoded_val,
+            &decoded_encoded,
+        );
+        let builtin_added = if let Some((_, name, id_type, raw_url)) =
+            amazon_match.take_if(|(matched_key, ..)| matched_key == key)
+        {
+            push_id_url(&mut out, Some(name), &id_type, raw_url)
+        } else {
+            let builtin = match key.as_str() {
+                "isbn" => Some((
+                    Some(val.to_owned()),
+                    format!("https://www.worldcat.org/isbn/{encoded}"),
+                )),
+                "google" => Some((
+                    Some("Google".to_owned()),
+                    format!("https://books.google.com/books?id={encoded}"),
+                )),
+                "doi" => Some((
+                    Some("DOI".to_owned()),
+                    format!("https://dx.doi.org/{decoded_val}"),
+                )),
+                "arxiv" => Some((
+                    Some("arXiv".to_owned()),
+                    format!("https://arxiv.org/abs/{encoded}"),
+                )),
+                "oclc" => Some((
+                    Some("OCLC".to_owned()),
+                    format!("https://www.worldcat.org/oclc/{encoded}"),
+                )),
+                "issn" => check_issn(val).map(|issn| {
+                    let url = format!("https://www.worldcat.org/issn/{issn}");
+                    (Some(issn), url)
+                }),
+                "edelweiss" => Some((
+                    Some("Edelweiss".to_owned()),
+                    format!("https://www.edelweiss.plus/#sku={encoded}&page=1"),
+                )),
+                "goodreads" => Some((
+                    Some("Goodreads".to_owned()),
+                    format!("https://www.goodreads.com/book/show/{encoded}"),
+                )),
+                other if is_uri_or_url_key(other) => {
+                    decode_identifier_url(val).map(|candidate| (None, candidate))
+                }
+                "http" | "https" if val.starts_with("//") => {
+                    Some((None, format!("{key}:{}", val.replace('|', ","))))
+                }
+                _ => None,
+            };
+            builtin.is_some_and(|(name, raw_url)| push_id_url(&mut out, name, key, raw_url))
+        };
+        if !custom_added
+            && !builtin_added
+            && let Some(raw_url) = decode_identifier_url(val)
+        {
+            push_id_url(&mut out, None, key, raw_url);
+        }
+        apply_link_rules(
+            &mut out,
+            id_link_rules.get("*"),
+            key,
+            &decoded_val,
+            &decoded_encoded,
+        );
+    }
+    out
+}
+
+fn urls_from_identifiers_in_dir(
+    ids: &BTreeMap<String, String>,
+    config_dir: Option<&Path>,
+) -> Vec<(String, String, String)> {
+    let rules = config_dir
+        .and_then(|dir| {
+            crate::preferences::read_json_object(&dir.join("metadata_sources/global.json")).ok()
+        })
+        .and_then(|mut map| map.remove("id_link_rules"))
+        .unwrap_or(Value::Null);
+    let amazon_prefs = config_dir
+        .and_then(|dir| {
+            crate::preferences::read_json_object(&dir.join("metadata_sources/Amazon.com.json")).ok()
+        })
+        .map(Value::Object)
+        .unwrap_or(Value::Null);
+    urls_from_identifiers_with_prefs(ids, &rules, &amazon_prefs)
+}
+
+/// Convert book identifiers into clickable `(display_name, id_type, url)` tuples,
+/// reading Calibre's `metadata_sources/global.json` `id_link_rules` and
+/// `metadata_sources/Amazon.com.json` preferences alongside built-in templates.
+pub fn urls_from_identifiers(ids: &BTreeMap<String, String>) -> Vec<(String, String, String)> {
+    urls_from_identifiers_in_dir(ids, crate::config::config_dir().as_deref())
 }
 
 #[cfg(test)]
@@ -527,15 +844,74 @@ mod tests {
         );
         assert_eq!(editions.len(), lengths.len());
         assert_eq!(editions[0].values["comments"].len(), 300);
-        // Comment lengths must be non-increasing across all returned editions.
+        // Comment bands must be non-increasing across all returned editions.
         let returned_lens: Vec<usize> = editions
             .iter()
             .map(|b| b.values.get("comments").map_or(0, String::len))
             .collect();
-        assert!(returned_lens.windows(2).all(|w| w[0] >= w[1]));
+        let returned_bands: Vec<i64> = returned_lens.iter().map(|&n| comments_band(n)).collect();
+        assert!(returned_bands.windows(2).all(|w| w[0] >= w[1]));
         // Empty-comment editions sort after all commented editions.
         let first_empty = returned_lens.iter().position(|&n| n == 0).unwrap();
         assert!(returned_lens[first_empty..].iter().all(|&n| n == 0));
+    }
+
+    #[test]
+    fn scored_comments_band_preserves_source_relevance_within_band() {
+        assert_eq!(comments_band(0), -1);
+        assert_eq!(comments_band(1), 0);
+        assert_eq!(comments_band(100), 48);
+        assert_eq!(comments_band(105), 48);
+        assert_eq!(comments_band(110), 49);
+
+        let query = Lookup {
+            title: "Night Harbor".into(),
+            authors: "A. Reader".into(),
+            ..Default::default()
+        };
+        // 100 chars at ordinal 0 and 105 chars at ordinal 1 share band 48 -> ordinal 0 wins.
+        let rel0_100 = Scored::new(
+            &query,
+            "Google",
+            candidate_with_comment("Night Harbor", 100),
+            0,
+            "eng",
+        );
+        let rel1_105 = Scored::new(
+            &query,
+            "Google",
+            candidate_with_comment("Night Harbor", 105),
+            1,
+            "eng",
+        );
+        assert_eq!(rel0_100.compare(&rel1_105), Ordering::Less);
+
+        // 110 chars at ordinal 1 is band 49 > band 48 -> beats 100 chars at ordinal 0.
+        let rel1_110 = Scored::new(
+            &query,
+            "Google",
+            candidate_with_comment("Night Harbor", 110),
+            1,
+            "eng",
+        );
+        assert_eq!(rel1_110.compare(&rel0_100), Ordering::Less);
+
+        // Non-empty 1-char comment (band 0) beats empty comment (band -1) even at worse ordinal.
+        let rel0_empty = Scored::new(
+            &query,
+            "Google",
+            candidate_with_comment("Night Harbor", 0),
+            0,
+            "eng",
+        );
+        let rel1_one = Scored::new(
+            &query,
+            "Google",
+            candidate_with_comment("Night Harbor", 1),
+            1,
+            "eng",
+        );
+        assert_eq!(rel1_one.compare(&rel0_empty), Ordering::Less);
     }
 
     #[test]
@@ -545,5 +921,548 @@ mod tests {
         assert_eq!(lang(" en "), "eng");
         assert_eq!(lang(" en-US "), "eng");
         assert_eq!(lang("FRENCH"), "fra");
+    }
+
+    #[test]
+    fn complete_matches_fields_populated_by_each_source() {
+        // Edelweiss populates title, authors, tags, pubdate, comments, publisher, rating, isbn, edelweiss (no languages).
+        let mut edelweiss = BookMetadata::default();
+        for (k, v) in [
+            ("title", "Night Harbor"),
+            ("authors", "A. Reader"),
+            ("tags", "Fiction"),
+            ("pubdate", "2024-05-14"),
+            ("comments", "A story."),
+            ("publisher", "Sail Press"),
+        ] {
+            edelweiss.insert(k, v.into());
+        }
+        edelweiss
+            .identifiers
+            .insert("edelweiss".into(), "SKU1".into());
+        edelweiss
+            .identifiers
+            .insert("isbn".into(), "9780743273565".into());
+        assert!(!complete("Edelweiss", &edelweiss));
+        edelweiss.insert("rating", "0.8".into());
+        assert!(complete("Edelweiss", &edelweiss));
+
+        // Amazon.com populates languages, rating, and series too (ISBN optional).
+        let mut amazon = BookMetadata::default();
+        for (k, v) in [
+            ("title", "Night Harbor"),
+            ("authors", "A. Reader"),
+            ("tags", "Fiction"),
+            ("pubdate", "2024-05-14"),
+            ("comments", "A story."),
+            ("publisher", "Sail Press"),
+            ("languages", "eng"),
+            ("rating", "4.5"),
+            ("series", "Harbor"),
+        ] {
+            amazon.insert(k, v.into());
+        }
+        amazon
+            .identifiers
+            .insert("amazon".into(), "B012345678".into());
+        assert!(complete("Amazon.com", &amazon));
+
+        // Google populates languages + google + isbn (no rating/series).
+        let mut google = BookMetadata::default();
+        for (k, v) in [
+            ("title", "Night Harbor"),
+            ("authors", "A. Reader"),
+            ("tags", "Fiction"),
+            ("pubdate", "2024-05-14"),
+            ("comments", "A story."),
+            ("publisher", "Sail Press"),
+            ("languages", "eng"),
+        ] {
+            google.insert(k, v.into());
+        }
+        google.identifiers.insert("google".into(), "vol1".into());
+        google
+            .identifiers
+            .insert("isbn".into(), "9780743273565".into());
+        assert!(complete("Google", &google));
+    }
+
+    #[test]
+    fn identify_editions_honors_ignore_fields_for_identifiers_and_cover() {
+        let mut book = BookMetadata::default();
+        book.insert("title", "Night Harbor".into());
+        book.insert("authors", "A. Reader".into());
+        book.identifiers.insert("google".into(), "vol1".into());
+        book.identifiers
+            .insert("isbn".into(), "9780743273565".into());
+        book.identifiers.insert("oclc".into(), "12345".into());
+        book.cover = Some(vec![1, 2, 3]);
+
+        // 1. identifier:<scheme> removes only that scheme; "cover" clears cover.
+        let mut prefs = IdentifyPreferences::default();
+        prefs.sources.insert(
+            "Google".into(),
+            serde_json::json!({"ignore_fields": ["identifier:isbn", "cover"]}),
+        );
+        let editions = identify_editions(
+            &Lookup::default(),
+            vec![(
+                "Google".into(),
+                vec![Candidate {
+                    book: book.clone(),
+                    cached_cover: true,
+                }],
+            )],
+            &prefs,
+        );
+        assert_eq!(editions.len(), 1);
+        assert!(!editions[0].identifiers.contains_key("isbn"));
+        assert_eq!(
+            editions[0].identifiers.get("google").map(String::as_str),
+            Some("vol1")
+        );
+        assert_eq!(
+            editions[0].identifiers.get("oclc").map(String::as_str),
+            Some("12345")
+        );
+        assert!(editions[0].cover.is_none());
+
+        // 2. "identifiers" clears all identifiers.
+        let mut prefs_all = IdentifyPreferences::default();
+        prefs_all.sources.insert(
+            "Google".into(),
+            serde_json::json!({"ignore_fields": ["identifiers"]}),
+        );
+        let editions = identify_editions(
+            &Lookup::default(),
+            vec![(
+                "Google".into(),
+                vec![Candidate {
+                    book,
+                    cached_cover: false,
+                }],
+            )],
+            &prefs_all,
+        );
+        assert!(editions[0].identifiers.is_empty());
+    }
+
+    #[test]
+    fn desktop_apply_preferences_preserves_cover_and_identifier_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let providers = Providers {
+            wire: std::sync::Arc::new(crate::http::DummyWire),
+            cache: dir.path().join("cache"),
+            config: dir.path().join("config"),
+            now: std::sync::Arc::new(std::time::SystemTime::now),
+            sleep: std::sync::Arc::new(|_| {}),
+        };
+        std::fs::create_dir_all(providers.config.join("metadata_sources")).unwrap();
+        std::fs::write(
+            providers.config.join("metadata_sources/global.json"),
+            serde_json::json!({
+                "ignore_fields": [
+                    "cover",
+                    "identifiers",
+                    "identifier:isbn",
+                    "identifier:Amazon",
+                    "identifier:*",
+                    "identifier:",
+                    "other:junk",
+                    "tags"
+                ],
+                "append_comments": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let prefs = providers.desktop_apply_preferences();
+        assert!(prefs.append_comments);
+        assert!(prefs.ignored.contains("cover"));
+        assert!(prefs.ignored.contains("identifiers"));
+        assert!(prefs.ignored.contains("tags"));
+        assert!(prefs.ignored.contains("identifier:isbn"));
+        assert!(prefs.ignored.contains("identifier:amazon"));
+        assert!(prefs.ignored.contains("identifier:*"));
+        assert!(!prefs.ignored.contains("other:junk"));
+        assert!(!prefs.ignored.contains("identifier:"));
+    }
+
+    #[test]
+    fn urls_from_identifiers_supports_builtins_and_custom_id_link_rules() {
+        let ids = BTreeMap::from([
+            ("isbn".into(), "9780743273565".into()),
+            ("amazon".into(), "B012345678".into()),
+            ("google".into(), "harbor123".into()),
+            ("doi".into(), "10.1000/182".into()),
+            ("arxiv".into(), "2401.12345".into()),
+            ("oclc".into(), "123456".into()),
+            ("issn".into(), "0378-5955".into()),
+            ("edelweiss".into(), "SKU123".into()),
+            ("goodreads".into(), "12345".into()),
+            ("uri".into(), "https|//example.com/book".into()),
+            ("url".into(), "javascript:alert(1)".into()),
+        ]);
+        let urls = urls_from_identifiers_with_prefs(&ids, &Value::Null, &Value::Null);
+        let by_type: HashMap<&str, (&str, &str)> = urls
+            .iter()
+            .map(|(name, kind, url)| (kind.as_str(), (name.as_str(), url.as_str())))
+            .collect();
+        assert_eq!(
+            by_type["isbn"],
+            (
+                "9780743273565",
+                "https://www.worldcat.org/isbn/9780743273565"
+            )
+        );
+        assert_eq!(
+            by_type["amazon"],
+            ("Amazon.com", "https://www.amazon.com/dp/B012345678")
+        );
+        assert_eq!(
+            by_type["google"],
+            ("Google", "https://books.google.com/books?id=harbor123")
+        );
+        assert_eq!(by_type["doi"], ("DOI", "https://dx.doi.org/10.1000/182"));
+        assert_eq!(
+            by_type["arxiv"],
+            ("arXiv", "https://arxiv.org/abs/2401.12345")
+        );
+        assert_eq!(
+            by_type["oclc"],
+            ("OCLC", "https://www.worldcat.org/oclc/123456")
+        );
+        assert_eq!(
+            by_type["issn"],
+            ("03785955", "https://www.worldcat.org/issn/03785955")
+        );
+        assert_eq!(
+            by_type["edelweiss"],
+            ("Edelweiss", "https://www.edelweiss.plus/#sku=SKU123&page=1")
+        );
+        assert_eq!(
+            by_type["goodreads"],
+            ("Goodreads", "https://www.goodreads.com/book/show/12345")
+        );
+        assert_eq!(by_type["uri"], ("example.com", "https://example.com/book"));
+        assert!(!by_type.contains_key("url"));
+
+        // Regional Amazon identifiers emit Calibre-compatible (name, id_type, url) tuples.
+        assert_eq!(
+            urls_from_identifiers_with_prefs(
+                &BTreeMap::from([("amazon_com".into(), "B000000001".into())]),
+                &Value::Null,
+                &Value::Null,
+            ),
+            vec![(
+                "Amazon.com".into(),
+                "amazon".into(),
+                "https://www.amazon.com/dp/B000000001".into()
+            )]
+        );
+        assert_eq!(
+            urls_from_identifiers_with_prefs(
+                &BTreeMap::from([("amazon_uk".into(), "B000000002".into())]),
+                &Value::Null,
+                &Value::Null,
+            ),
+            vec![(
+                "Amazon.uk".into(),
+                "amazon_uk".into(),
+                "https://www.amazon.co.uk/dp/B000000002".into()
+            )]
+        );
+        assert_eq!(
+            urls_from_identifiers_with_prefs(
+                &BTreeMap::from([("amazon_jp".into(), "B000000003".into())]),
+                &Value::Null,
+                &Value::Null,
+            ),
+            vec![(
+                "Amazon.jp".into(),
+                "amazon_jp".into(),
+                "https://www.amazon.co.jp/dp/B000000003".into()
+            )]
+        );
+
+        // ISSN validation rejects invalid checksums/zeros and accepts X and 0 check digits.
+        for (raw, expected) in [
+            ("1234-5678", None),
+            ("0000-0000", None),
+            ("0378-59559", None),
+            ("2434-561x", Some("2434561X")),
+            ("2049-3630", Some("20493630")),
+        ] {
+            assert_eq!(check_issn(raw).as_deref(), expected, "issn {raw}");
+        }
+        assert!(
+            urls_from_identifiers_with_prefs(
+                &BTreeMap::from([("issn".into(), "1234-5678".into())]),
+                &Value::Null,
+                &Value::Null,
+            )
+            .is_empty()
+        );
+
+        // Custom id_link_rules run additively alongside built-ins and support wildcards.
+        let rules = serde_json::json!({
+            "isbn": [["Open Library", "https://openlibrary.org/isbn/{id}"]],
+            "custom": [["Custom", "https://example.org/item?q={id}&raw={id_unquoted}"]],
+            "*": [["Search", "https://search.example/{id}"]]
+        });
+        let small = BTreeMap::from([
+            ("isbn".into(), "9780743273565".into()),
+            ("custom".into(), "a b".into()),
+        ]);
+        let custom_urls = urls_from_identifiers_with_prefs(&small, &rules, &Value::Null);
+        assert!(custom_urls.contains(&(
+            "Open Library".into(),
+            "isbn".into(),
+            "https://openlibrary.org/isbn/9780743273565".into(),
+        )));
+        assert!(custom_urls.contains(&(
+            "9780743273565".into(),
+            "isbn".into(),
+            "https://www.worldcat.org/isbn/9780743273565".into(),
+        )));
+        assert!(custom_urls.contains(&(
+            "Custom".into(),
+            "custom".into(),
+            "https://example.org/item?q=a%20b&raw=a%20b".into(),
+        )));
+        assert!(custom_urls.contains(&(
+            "Search".into(),
+            "isbn".into(),
+            "https://search.example/9780743273565".into(),
+        )));
+    }
+
+    #[test]
+    fn urls_from_identifiers_aligns_mobi_asin_multi_amazon_asin_key_and_doi_with_calibre() {
+        let uuid_mobi = BTreeMap::from([(
+            "mobi-asin".into(),
+            "41e5f701-92f4-4c6e-8782-7320714a5f25".into(),
+        )]);
+        let valid_mobi = BTreeMap::from([("mobi-asin".into(), "B012345678".into())]);
+        let use_mobi_com = serde_json::json!({"use_mobi_asin": true});
+        let use_mobi_uk = serde_json::json!({"use_mobi_asin": true, "domain": "uk"});
+
+        // 36-char UUID mobi-asin never emits a broken Amazon link, even with use_mobi_asin=true.
+        assert!(
+            urls_from_identifiers_with_prefs(&uuid_mobi, &Value::Null, &Value::Null).is_empty()
+        );
+        assert!(
+            urls_from_identifiers_with_prefs(&uuid_mobi, &Value::Null, &use_mobi_com).is_empty()
+        );
+
+        // Valid 10-char ASIN mobi-asin is disabled by default (Calibre 9.21.0 default),
+        // and honors Amazon.com.json use_mobi_asin + domain when enabled.
+        assert!(
+            urls_from_identifiers_with_prefs(&valid_mobi, &Value::Null, &Value::Null).is_empty()
+        );
+        assert_eq!(
+            urls_from_identifiers_with_prefs(&valid_mobi, &Value::Null, &use_mobi_com),
+            vec![(
+                "Amazon.com".into(),
+                "amazon".into(),
+                "https://www.amazon.com/dp/B012345678".into()
+            )]
+        );
+        assert_eq!(
+            urls_from_identifiers_with_prefs(&valid_mobi, &Value::Null, &use_mobi_uk),
+            vec![(
+                "Amazon.uk".into(),
+                "amazon_uk".into(),
+                "https://www.amazon.co.uk/dp/B012345678".into()
+            )]
+        );
+
+        // asin uses id_type = "amazon" matching Calibre 9.21.0.
+        assert_eq!(
+            urls_from_identifiers_with_prefs(
+                &BTreeMap::from([("asin".into(), "B00ASIN123".into())]),
+                &Value::Null,
+                &Value::Null,
+            ),
+            vec![(
+                "Amazon.com".into(),
+                "amazon".into(),
+                "https://www.amazon.com/dp/B00ASIN123".into()
+            )]
+        );
+
+        // Multiple Amazon identifiers emit at most one Amazon URL per book.
+        assert_eq!(
+            urls_from_identifiers_with_prefs(
+                &BTreeMap::from([
+                    ("amazon".into(), "B000000001".into()),
+                    ("amazon_uk".into(), "B000000002".into()),
+                    ("mobi-asin".into(), "B000000003".into()),
+                ]),
+                &Value::Null,
+                &use_mobi_uk,
+            ),
+            vec![(
+                "Amazon.com".into(),
+                "amazon".into(),
+                "https://www.amazon.com/dp/B000000001".into()
+            )]
+        );
+        assert_eq!(
+            urls_from_identifiers_with_prefs(
+                &BTreeMap::from([
+                    ("amazon_uk".into(), "B000000002".into()),
+                    ("amazon_jp".into(), "B000000003".into()),
+                ]),
+                &Value::Null,
+                &Value::Null,
+            )
+            .len(),
+            1
+        );
+
+        // DOI keeps `(`, `)`, `:`, `;`, and decoded `,` unencoded, matching Calibre 9.21.0.
+        assert_eq!(
+            urls_from_identifiers_with_prefs(
+                &BTreeMap::from([("doi".into(), "10.1002/(SICI)1097:foo|bar;part=2".into())]),
+                &Value::Null,
+                &Value::Null,
+            ),
+            vec![(
+                "DOI".into(),
+                "doi".into(),
+                "https://dx.doi.org/10.1002/(SICI)1097:foo,bar;part=2".into()
+            )]
+        );
+
+        // Disk-backed config dir loads metadata_sources/Amazon.com.json for use_mobi_asin + domain.
+        let dir = tempfile::tempdir().unwrap();
+        let ms_dir = dir.path().join("metadata_sources");
+        std::fs::create_dir_all(&ms_dir).unwrap();
+        std::fs::write(
+            ms_dir.join("Amazon.com.json"),
+            r#"{"use_mobi_asin": true, "domain": "uk"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            urls_from_identifiers_in_dir(&valid_mobi, Some(dir.path())),
+            vec![(
+                "Amazon.uk".into(),
+                "amazon_uk".into(),
+                "https://www.amazon.co.uk/dp/B012345678".into()
+            )]
+        );
+        assert!(urls_from_identifiers_in_dir(&uuid_mobi, Some(dir.path())).is_empty());
+    }
+
+    #[test]
+    fn urls_from_identifiers_decodes_pipes_handles_numbered_uris_and_url_fallbacks() {
+        let rules = serde_json::json!({
+            "isbn": [["Open Library", "https://openlibrary.org/isbn/{id}"]],
+            "custom": [["Custom", "https://example.org/item?q={id}&raw={id_unquoted}"]],
+            "wrapped": [["Wrapped", "https://wrap.example/?u={id}"]]
+        });
+        let ids = BTreeMap::from([
+            ("isbn".into(), "9780743273565".into()),
+            ("doi".into(), "10.1000/a|b".into()),
+            ("custom".into(), "a b|c".into()),
+            ("wrapped".into(), "https://example.com/x|y".into()),
+            ("uri".into(), "https|//example.com/p|q".into()),
+            ("URI1".into(), "https|//example.com:8080/1|2".into()),
+            ("url2".into(), "http://example.com/3|4".into()),
+            ("URL10".into(), "HTTP|//example.com/5|6".into()),
+            ("https".into(), "//example.com/scheme|body".into()),
+            ("homepage".into(), "https://example.com/home|page".into()),
+            ("altlink".into(), "http|//example.com/alt|link".into()),
+            ("bad_js".into(), "javascript:alert(1)".into()),
+            ("bad_file".into(), "file:///etc/passwd".into()),
+            ("non_ascii".into(), "café|item".into()),
+            ("plain".into(), "12345".into()),
+        ]);
+        let urls = urls_from_identifiers_with_prefs(&ids, &rules, &Value::Null);
+
+        // Additive custom + built-in for isbn.
+        assert!(urls.contains(&(
+            "Open Library".into(),
+            "isbn".into(),
+            "https://openlibrary.org/isbn/9780743273565".into(),
+        )));
+        assert!(urls.contains(&(
+            "9780743273565".into(),
+            "isbn".into(),
+            "https://www.worldcat.org/isbn/9780743273565".into(),
+        )));
+
+        // DOI decodes `|` -> `,` without `%7C` and uses dx.doi.org matching Calibre 9.21.
+        assert!(urls.contains(&(
+            "DOI".into(),
+            "doi".into(),
+            "https://dx.doi.org/10.1000/a,b".into(),
+        )));
+
+        // id_link_rules decodes `|` -> `,` for both `{id}` (percent-encoded `%2C`) and `{id_unquoted}`.
+        assert!(urls.contains(&(
+            "Custom".into(),
+            "custom".into(),
+            "https://example.org/item?q=a%20b%2Cc&raw=a%20b,c".into(),
+        )));
+
+        // Key handled by id_link_rules does not duplicate via URL-valued fallback.
+        assert!(urls.contains(&(
+            "Wrapped".into(),
+            "wrapped".into(),
+            "https://wrap.example/?u=https%3A//example.com/x%2Cy".into(),
+        )));
+        assert_eq!(
+            urls.iter().filter(|(_, kind, _)| kind == "wrapped").count(),
+            1
+        );
+
+        // ^ur[il]\d*$ (case-insensitive) decodes scheme `|` -> `:` and body `|` -> `,` and labels by host.
+        assert!(urls.contains(&(
+            "example.com".into(),
+            "uri".into(),
+            "https://example.com/p,q".into(),
+        )));
+        assert!(urls.contains(&(
+            "example.com:8080".into(),
+            "uri1".into(),
+            "https://example.com:8080/1,2".into(),
+        )));
+        assert!(urls.contains(&(
+            "example.com".into(),
+            "url2".into(),
+            "http://example.com/3,4".into(),
+        )));
+        assert!(urls.contains(&(
+            "example.com".into(),
+            "url10".into(),
+            "http://example.com/5,6".into(),
+        )));
+        assert!(urls.contains(&(
+            "example.com".into(),
+            "https".into(),
+            "https://example.com/scheme,body".into(),
+        )));
+
+        // Remaining URL-valued identifiers become links with decoded pipes.
+        assert!(urls.contains(&(
+            "example.com".into(),
+            "homepage".into(),
+            "https://example.com/home,page".into(),
+        )));
+        assert!(urls.contains(&(
+            "example.com".into(),
+            "altlink".into(),
+            "http://example.com/alt,link".into(),
+        )));
+
+        // Unsafe or non-URL identifiers are excluded.
+        for rejected in ["bad_js", "bad_file", "non_ascii", "plain"] {
+            assert!(
+                !urls.iter().any(|(_, kind, _)| kind == rejected),
+                "unexpected link for {rejected}: {urls:?}"
+            );
+        }
     }
 }

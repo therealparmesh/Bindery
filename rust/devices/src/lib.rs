@@ -28,12 +28,42 @@ pub mod xteink;
 pub use folder::{TransferBook, folder_books, send_to_folder};
 pub use mounts::eject_mounted;
 
-pub(crate) const CALIBRE_COMPAT_VERSION: &str = "9.20.0";
+pub(crate) const CALIBRE_COMPAT_VERSION: &str = "9.21.0";
+
+const fn parse_compat_version() -> [u32; 3] {
+    let bytes = CALIBRE_COMPAT_VERSION.as_bytes();
+    let mut parts = [0u32; 3];
+    let mut part = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'.' {
+            part += 1;
+        } else {
+            assert!(b.is_ascii_digit(), "invalid CALIBRE_COMPAT_VERSION digit");
+            parts[part] = parts[part] * 10 + (b - b'0') as u32;
+        }
+        i += 1;
+    }
+    assert!(part == 2, "CALIBRE_COMPAT_VERSION must have 3 components");
+    parts
+}
+
+pub(crate) const CALIBRE_COMPAT_VERSION_TUPLE: [u32; 3] = parse_compat_version();
 
 use nusb::MaybeFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{io, sync::LazyLock};
+
+/// Normalize Windows backslash separators in a device-relative `lpath` to `/`.
+pub(crate) fn normalize_lpath(path: &str) -> String {
+    if path.contains('\\') {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    }
+}
 
 /// A filename, title or library-local numeric ID cannot authorize a replacement.
 fn require_same_book(path: &str, incoming: Option<&str>, existing: Option<&str>) -> io::Result<()> {
@@ -77,12 +107,17 @@ pub struct DeviceBook {
 
 impl DeviceBook {
     pub(crate) fn from_metadata(v: &Value) -> io::Result<Self> {
+        let uuid = v["uuid"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        // Only trust a cached library-local integer `application_id` when the
+        // record also carries a UUID that binds it to a specific library book.
+        let application_id = uuid.as_ref().and_then(|_| v["application_id"].as_i64());
         Ok(Self {
-            uuid: v["uuid"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(String::from),
-            application_id: v["application_id"].as_i64(),
+            uuid,
+            application_id,
             kobo: None,
             collections: serde_json::from_value(v["device_collections"].clone())
                 .unwrap_or_default(),
@@ -94,10 +129,11 @@ impl DeviceBook {
                 .filter_map(Value::as_str)
                 .map(String::from)
                 .collect(),
-            path: v["lpath"]
-                .as_str()
-                .ok_or_else(|| io::Error::other("Reader metadata omitted lpath"))?
-                .into(),
+            path: normalize_lpath(
+                v["lpath"]
+                    .as_str()
+                    .ok_or_else(|| io::Error::other("Reader metadata omitted lpath"))?,
+            ),
         })
     }
 }
@@ -526,4 +562,15 @@ pub fn preferred_format<'a>(preferred: &'a [String], available: &[String]) -> Op
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calibre_compat_version_matches_tuple() {
+        assert_eq!(CALIBRE_COMPAT_VERSION, "9.21.0");
+        assert_eq!(CALIBRE_COMPAT_VERSION_TUPLE, [9, 21, 0]);
+    }
 }

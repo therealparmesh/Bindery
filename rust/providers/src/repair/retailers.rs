@@ -1,7 +1,6 @@
 use super::{Batch, Edition, Failure, language, normalize_isbn, trusted};
 use crate::http::FetchError;
-use crate::listings::{asin, first, parse_page, sel, text};
-use chrono::Datelike;
+use crate::listings::{asin, first, parse_page, sel, strip_amazon_series_suffix, text};
 use regex::Regex;
 use scraper::Html;
 use serde_json::Value;
@@ -135,19 +134,6 @@ pub(super) fn barnes(bytes: &[u8], key: &str) -> Result<Vec<Edition>, FetchError
     }
     Ok(found.into_iter().collect())
 }
-fn parse_amazon_date(raw: &str) -> String {
-    let cleaned = crate::clean_date_tokens(raw);
-    ["%B %e, %Y", "%b %e, %Y", "%e %B %Y", "%e %b %Y"]
-        .iter()
-        .find_map(|fmt| {
-            chrono::NaiveDate::parse_from_str(&cleaned, fmt)
-                .ok()
-                .filter(|d| (1000..=9999).contains(&d.year()))
-        })
-        .map(|d| d.to_string())
-        .unwrap_or_else(|| raw.to_owned())
-}
-
 pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Option<Edition> {
     let ids: BTreeSet<_> = doc
         .select(&sel("input#ASIN, input[name='ASIN']"))
@@ -217,17 +203,7 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
         }
     }
     if let Some(num) = number {
-        let suffixes = [
-            format!(" ({series} Book {num})").to_lowercase(),
-            format!(" ({series} series Book {num})").to_lowercase(),
-        ];
-        if let Some((pos, _)) = title
-            .char_indices()
-            .rev()
-            .find(|&(i, _)| suffixes.contains(&title[i..].to_lowercase()))
-        {
-            title.truncate(pos)
-        }
+        strip_amazon_series_suffix(&mut title, &series, &num.to_string());
     }
     let mut covers = vec![crate::kindle_covers::image_url(id)];
     for (selector, key) in [
@@ -246,7 +222,7 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
         title,
         authors,
         publisher: fields.remove("publisher").unwrap_or_default(),
-        pubdate: parse_amazon_date(&date),
+        pubdate: crate::parse_iso_date(&date).unwrap_or(date),
         language: language(fields.get("language").map(String::as_str).unwrap_or("")),
         series,
         number,

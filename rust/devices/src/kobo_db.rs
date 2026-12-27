@@ -1,7 +1,10 @@
 //! Some shared filesystems support ordinary files but not SQLite's WAL index.
 //! Read a private snapshot there. Never replace the firmware database or its WAL.
 use crate::folder;
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+    types::ValueRef,
+};
 use std::{fs, io, path::Path, time::SystemTime};
 use tempfile::TempDir;
 
@@ -55,6 +58,47 @@ fn open(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
+fn is_invalid_utf8(err: &rusqlite::Error) -> bool {
+    match err {
+        rusqlite::Error::Utf8Error(_, _) => true,
+        rusqlite::Error::FromSqlConversionFailure(_, _, inner) => {
+            inner.is::<std::str::Utf8Error>() || inner.is::<std::string::FromUtf8Error>()
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn is_corruption_error(err: &rusqlite::Error) -> bool {
+    is_invalid_utf8(err)
+        || matches!(
+            err.sqlite_error_code(),
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+        )
+}
+
+pub(crate) fn map_error(err: rusqlite::Error) -> io::Error {
+    if is_invalid_utf8(&err) {
+        return io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "The Kobo database is corrupted. The database on your Kobo has text that is not valid, which means it is corrupted. Sign out of your Kobo account on the device and sign back in to make it rebuild its database.\n\n{err}"
+            ),
+        );
+    }
+    if matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    ) {
+        return io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "The Kobo database is corrupted. Sign out of your Kobo account on the device and sign back in to make it rebuild its database.\n\n{err}"
+            ),
+        );
+    }
+    io::Error::other(err)
+}
+
 pub(crate) fn read(root: &Path) -> io::Result<Reader> {
     let path = checked_path(root)?;
     match open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
@@ -63,7 +107,7 @@ pub(crate) fn read(root: &Path) -> io::Result<Reader> {
             _snapshot: None,
         }),
         Err(e) if e.sqlite_error_code() == Some(ErrorCode::SystemIoFailure) => snapshot(&path),
-        Err(e) => Err(io::Error::other(e)),
+        Err(e) => Err(map_error(e)),
     }
 }
 
@@ -91,7 +135,7 @@ fn snapshot(path: &Path) -> io::Result<Reader> {
         ));
     }
     // SQLite rebuilds the transient shared-memory index from committed WAL frames.
-    let db = open(&copy, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(io::Error::other)?;
+    let db = open(&copy, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(map_error)?;
     Ok(Reader {
         db,
         _snapshot: Some(dir),
@@ -103,9 +147,9 @@ pub(crate) fn write(root: &Path) -> io::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
     match open(&path, flags) {
         Err(e) if e.sqlite_error_code() == Some(ErrorCode::SystemIoFailure) => {
-            exclusive(&path).map_err(io::Error::other)
+            exclusive(&path).map_err(map_error)
         }
-        result => result.map_err(io::Error::other),
+        result => result.map_err(map_error),
     }
 }
 
@@ -115,6 +159,91 @@ fn exclusive(path: &Path) -> rusqlite::Result<Connection> {
     let db = folder::open_sqlite(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.execute_batch("PRAGMA locking_mode=EXCLUSIVE")?;
     Ok(db)
+}
+
+/// Read `dbversion.version`, defaulting to `0` when the table/column is missing
+/// or has zero rows, while propagating SQLite corruption errors.
+pub(crate) fn db_version(db: &Connection) -> rusqlite::Result<i64> {
+    if !crate::device_db::has(db, "dbversion", "version")? {
+        return Ok(0);
+    }
+    db.query_row("SELECT version FROM dbversion LIMIT 1", [], |r| {
+        match r.get_ref(0)? {
+            ValueRef::Integer(n) => Ok(n),
+            ValueRef::Real(n) => Ok(n as i64),
+            ValueRef::Text(b) => {
+                let text = std::str::from_utf8(b).map_err(|e| rusqlite::Error::Utf8Error(0, e))?;
+                Ok(text.trim().parse::<i64>().unwrap_or(0))
+            }
+            ValueRef::Null | ValueRef::Blob(_) => Ok(0),
+        }
+    })
+    .optional()
+    .map(Option::unwrap_or_default)
+}
+
+pub(crate) struct Context {
+    pub db_version: i64,
+    pub version: crate::kobo_covers::KoboVersion,
+}
+
+impl Context {
+    pub(crate) fn read(main: &Path, db: &Connection) -> io::Result<Self> {
+        Ok(Self {
+            db_version: db_version(db).map_err(map_error)?,
+            version: crate::kobo_covers::KoboVersion::read(main),
+        })
+    }
+
+    pub(crate) fn without_db(main: &Path) -> Self {
+        Self {
+            db_version: 0,
+            version: crate::kobo_covers::KoboVersion::read(main),
+        }
+    }
+
+    pub(crate) fn check(&self, prefs: &serde_json::Value, legacy: bool) -> Result<(), String> {
+        crate::kobo_catalogue::check_database(
+            self.db_version,
+            &self.version.firmware,
+            prefs,
+            legacy,
+        )
+    }
+
+    pub(crate) fn supports_touch_writes(&self, prefs: &serde_json::Value, legacy: bool) -> bool {
+        self.db_version >= 53 && self.check(prefs, legacy).is_ok()
+    }
+}
+
+pub(crate) fn open_read(main: &Path) -> io::Result<(Reader, Context)> {
+    let reader = read(main)?;
+    let ctx = Context::read(main, &reader.db)?;
+    Ok((reader, ctx))
+}
+
+pub(crate) fn open_write(main: &Path) -> io::Result<(Connection, Context)> {
+    let db = write(main)?;
+    let ctx = Context::read(main, &db)?;
+    Ok((db, ctx))
+}
+
+pub(crate) fn open_write_immediate(main: &Path) -> io::Result<(Connection, Context)> {
+    let db = write(main)?;
+    db.execute_batch("BEGIN IMMEDIATE").map_err(map_error)?;
+    let ctx = Context::read(main, &db)?;
+    Ok((db, ctx))
+}
+
+pub(crate) fn begin_write<'a>(
+    db: &'a mut Connection,
+    main: &Path,
+) -> io::Result<(Transaction<'a>, Context)> {
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_error)?;
+    let ctx = Context::read(main, &tx)?;
+    Ok((tx, ctx))
 }
 
 #[cfg(test)]
@@ -197,5 +326,77 @@ mod tests {
             assert!(snapshot(&path).is_err());
             assert!(write(dir.path()).is_err());
         }
+    }
+
+    #[test]
+    fn corrupted_database_errors_surface_kobo_rebuild_guidance() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(".kobo")).unwrap();
+        let path = dir.path().join(DATABASE);
+        fs::write(&path, b"not a valid sqlite database file").unwrap();
+
+        for err in [
+            read(dir.path()).err().unwrap(),
+            write(dir.path()).unwrap_err(),
+        ] {
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            let msg = err.to_string();
+            assert!(msg.contains("The Kobo database is corrupted"), "{msg}");
+            assert!(msg.contains("sign back in"), "{msg}");
+        }
+
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE t (s TEXT); INSERT INTO t VALUES (CAST(X'41e3' AS TEXT));")
+            .unwrap();
+        let utf8_err = db
+            .query_row("SELECT s FROM t", [], |r| r.get::<_, String>(0))
+            .unwrap_err();
+        assert!(is_corruption_error(&utf8_err));
+        let mapped = map_error(utf8_err);
+        assert_eq!(mapped.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            mapped
+                .to_string()
+                .contains("The Kobo database is corrupted"),
+            "{mapped}"
+        );
+        assert!(
+            mapped.to_string().contains("text that is not valid"),
+            "{mapped}"
+        );
+        assert!(mapped.to_string().contains("sign back in"), "{mapped}");
+    }
+
+    #[test]
+    fn db_version_defaults_missing_and_empty_to_zero_and_propagates_corruption() {
+        let db = Connection::open_in_memory().unwrap();
+        assert_eq!(db_version(&db).unwrap(), 0);
+
+        db.execute_batch("CREATE TABLE dbversion (version INTEGER);")
+            .unwrap();
+        assert_eq!(db_version(&db).unwrap(), 0);
+
+        db.execute("INSERT INTO dbversion VALUES (NULL)", [])
+            .unwrap();
+        assert_eq!(db_version(&db).unwrap(), 0);
+
+        db.execute("DELETE FROM dbversion", []).unwrap();
+        db.execute("INSERT INTO dbversion VALUES (175)", [])
+            .unwrap();
+        assert_eq!(db_version(&db).unwrap(), 175);
+
+        db.execute("DELETE FROM dbversion", []).unwrap();
+        db.execute("INSERT INTO dbversion VALUES (CAST(X'41e3' AS TEXT))", [])
+            .unwrap();
+        let err = db_version(&db).unwrap_err();
+        assert!(is_corruption_error(&err));
+        let mapped = map_error(err);
+        assert_eq!(mapped.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            mapped
+                .to_string()
+                .contains("The Kobo database is corrupted"),
+            "{mapped}"
+        );
     }
 }

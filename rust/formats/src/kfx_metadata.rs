@@ -1,7 +1,7 @@
 //! Read and edit public metadata entities in a Kindle CONT (KFX) file without expanding the book.
 use crate::BookMetadata;
+use crate::kfx_ion::{ION_BVM, IonValue, decode_stream, encode_stream};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
-use ebook_rs::kfx::ion::{ION_BVM, IonValue, decode_stream, encode_stream};
 use regex::Regex;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -172,25 +172,53 @@ fn is_valid_image(data: &[u8]) -> bool {
         .is_some()
 }
 
-fn record(path: &Path, want_image: bool) -> Result<Record, String> {
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
-    let mut h = [0; 18];
+struct ContainerHeader {
+    version: u16,
+    header_len: u64,
+    field_a: u32,
+    field_b: u32,
+    info_values: Vec<IonValue>,
+    index_table: Option<(u64, u64)>,
+    doc_symbols_span: Option<(u64, u64)>,
+    doc_symbols_raw: Option<Vec<u8>>,
+    doc_symbols_val: Option<Vec<IonValue>>,
+    doc_symbols: Vec<String>,
+    local_sym_base: usize,
+}
+
+fn read_container_header(
+    file: &mut (impl Read + Seek),
+    len: u64,
+    load_symbols: bool,
+) -> Result<ContainerHeader, String> {
     let at = |e: std::io::Error| e.to_string();
+    file.seek(SeekFrom::Start(0)).map_err(at)?;
+    let mut h = [0u8; 18];
+    if len < 18 {
+        return Err("Expected readable Kindle CONT container".into());
+    }
     file.read_exact(&mut h).map_err(at)?;
     if &h[..4] != b"CONT" {
-        return Err("Expected readable Kindle CONT metadata".into());
+        return Err("Expected readable Kindle CONT container".into());
     }
-    let header = u32::from_le_bytes(h[6..10].try_into().unwrap()) as u64;
-    if !(18..=len).contains(&header) {
+    let version = u16::from_le_bytes([h[4], h[5]]);
+    let header_len = u32::from_le_bytes(h[6..10].try_into().unwrap()) as u64;
+    if !(18..=len).contains(&header_len) {
         return Err("Invalid Kindle container header".into());
     }
-    let info_off = u32::from_le_bytes(h[10..14].try_into().unwrap()) as u64;
-    let info_len = u32::from_le_bytes(h[14..18].try_into().unwrap()) as u64;
+    let field_a = u32::from_le_bytes(h[10..14].try_into().unwrap());
+    let field_b = u32::from_le_bytes(h[14..18].try_into().unwrap());
+    let info_off = u64::from(field_a);
+    let info_len = u64::from(field_b);
 
-    let mut index_table: Option<(u64, u64)> = None;
-    let mut doc_symbols: Vec<String> = Vec::new();
+    let mut info_values = Vec::new();
+    let mut index_table = None;
+    let mut doc_symbols_span = None;
+    let mut doc_symbols_raw = None;
+    let mut doc_symbols_val = None;
+    let mut doc_symbols = Vec::new();
     let mut local_sym_base = YJ_MAX_SYMBOL_ID;
+
     if (4..=METADATA_LIMIT).contains(&info_len)
         && info_off.checked_add(info_len).is_some_and(|e| e <= len)
     {
@@ -199,33 +227,61 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
         file.read_exact(&mut info_bytes).map_err(at)?;
         if info_bytes.starts_with(&ION_BVM)
             && let Ok(values) = decode_stream(&info_bytes)
-            && let Some(info) = values.first()
         {
-            if let (Some(idx_off), Some(idx_len)) = (
-                info.get_field(413).and_then(|v| v.as_u64()),
-                info.get_field(414).and_then(|v| v.as_u64()),
-            ) {
-                index_table = Some((idx_off, idx_len));
-            }
-            if let (Some(sym_off), Some(sym_len)) = (
-                info.get_field(415).and_then(|v| v.as_u64()),
-                info.get_field(416).and_then(|v| v.as_u64()),
-            ) && (4..=METADATA_LIMIT).contains(&sym_len)
-                && sym_off.checked_add(sym_len).is_some_and(|e| e <= len)
-            {
-                file.seek(SeekFrom::Start(sym_off)).map_err(at)?;
-                let mut sym_bytes = vec![0u8; sym_len as usize];
-                file.read_exact(&mut sym_bytes).map_err(at)?;
-                if sym_bytes.starts_with(&ION_BVM)
-                    && let Ok(sym_vals) = decode_stream(&sym_bytes)
+            if let Some(info) = values.first() {
+                if let (Some(idx_off), Some(idx_len)) = (
+                    info.get_field(413).and_then(|v| v.as_u64()),
+                    info.get_field(414).and_then(|v| v.as_u64()),
+                ) {
+                    index_table = Some((idx_off, idx_len));
+                }
+                if load_symbols
+                    && let (Some(sym_off), Some(sym_len)) = (
+                        info.get_field(415).and_then(|v| v.as_u64()),
+                        info.get_field(416).and_then(|v| v.as_u64()),
+                    )
+                    && (4..=METADATA_LIMIT).contains(&sym_len)
+                    && sym_off.checked_add(sym_len).is_some_and(|e| e <= len)
                 {
-                    (doc_symbols, local_sym_base) = parse_doc_symbols_meta(&sym_vals);
+                    file.seek(SeekFrom::Start(sym_off)).map_err(at)?;
+                    let mut sym_bytes = vec![0u8; sym_len as usize];
+                    file.read_exact(&mut sym_bytes).map_err(at)?;
+                    doc_symbols_span = Some((sym_off, sym_len));
+                    if sym_bytes.starts_with(&ION_BVM)
+                        && let Ok(sym_vals) = decode_stream(&sym_bytes)
+                    {
+                        (doc_symbols, local_sym_base) = parse_doc_symbols_meta(&sym_vals);
+                        doc_symbols_val = Some(sym_vals);
+                    }
+                    doc_symbols_raw = Some(sym_bytes);
                 }
             }
+            info_values = values;
         }
     }
 
-    let entries = read_directory(&mut file, header, len, index_table)?;
+    Ok(ContainerHeader {
+        version,
+        header_len,
+        field_a,
+        field_b,
+        info_values,
+        index_table,
+        doc_symbols_span,
+        doc_symbols_raw,
+        doc_symbols_val,
+        doc_symbols,
+        local_sym_base,
+    })
+}
+
+fn record(path: &Path, want_image: bool) -> Result<Record, String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let hdr = read_container_header(&mut file, len, true)?;
+    let doc_symbols = hdr.doc_symbols;
+    let local_sym_base = hdr.local_sym_base;
+    let entries = read_directory(&mut file, hdr.header_len, len, hdr.index_table)?;
 
     let mut result = Record::default();
     let mut fallback = BTreeMap::new();
@@ -292,11 +348,27 @@ fn record(path: &Path, want_image: bool) -> Result<Record, String> {
                     (10, "languages"),
                     (153, "title"),
                     (154, "description"),
-                    (222, "author"),
+                    (224, "ASIN"),
                     (232, "publisher"),
                 ] {
                     if let Some(val) = v.get_field(key).and_then(|v| v.as_str()) {
                         fallback.insert(name.to_owned(), vec![clean(val)]);
+                    }
+                }
+                if let Some(author_field) = v.get_field(222) {
+                    let authors: Vec<String> = if let Some(val) = author_field.as_str() {
+                        crate::edit::split_authors_with_tweak(&clean(val))
+                    } else if let Some(list) = author_field.as_list() {
+                        list.iter()
+                            .filter_map(|item| item.as_str())
+                            .map(clean)
+                            .filter(|s| !s.trim().is_empty())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if !authors.is_empty() {
+                        fallback.insert("author".to_owned(), authors);
                     }
                 }
                 if let Some(cov) = v.get_field(SYM_COVER_IMAGE) {
@@ -654,7 +726,12 @@ fn apply_filename(path: &Path, result: Option<BookMetadata>) -> BookMetadata {
     let mut m = result.unwrap_or_else(|| {
         let (title, authors) = filename.rsplit_once(" - ").map_or_else(
             || (filename.replace('_', " "), vec!["Unknown".to_owned()]),
-            |(title, a)| (title.replace('_', " "), crate::split_authors(a)),
+            |(title, a)| {
+                (
+                    title.replace('_', " "),
+                    crate::edit::split_authors_with_tweak(a),
+                )
+            },
         );
         BookMetadata {
             title,
@@ -675,46 +752,18 @@ pub(crate) fn check_kfx_content(path: &Path) -> Result<(), String> {
     let mut file =
         File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
-    let mut h = [0u8; 18];
-    let n = file.read(&mut h).map_err(|e| e.to_string())?;
-    if n >= 8 && h[..8] == DRMION {
+    let mut magic = [0u8; 8];
+    let n = file.read(&mut magic).map_err(|e| e.to_string())?;
+    if n >= 8 && magic == DRMION {
         return Err(ERR.into());
     }
-    if n < 18 || &h[..4] != b"CONT" {
+    let Ok(hdr) = read_container_header(&mut file, len, false) else {
         return Ok(());
+    };
+    if hdr.info_values.iter().any(ion_has_drm_scheme) {
+        return Err(ERR.into());
     }
-    let header = u32::from_le_bytes(h[6..10].try_into().unwrap()) as u64;
-    if !(18..=len).contains(&header) {
-        return Ok(());
-    }
-    let info_off = u32::from_le_bytes(h[10..14].try_into().unwrap()) as u64;
-    let info_len = u32::from_le_bytes(h[14..18].try_into().unwrap()) as u64;
-    let mut index_table = None;
-    if (4..=METADATA_LIMIT).contains(&info_len)
-        && info_off.checked_add(info_len).is_some_and(|e| e <= len)
-    {
-        file.seek(SeekFrom::Start(info_off))
-            .map_err(|e| e.to_string())?;
-        let mut info_bytes = vec![0u8; info_len as usize];
-        file.read_exact(&mut info_bytes)
-            .map_err(|e| e.to_string())?;
-        if info_bytes.starts_with(&ION_BVM)
-            && let Ok(values) = decode_stream(&info_bytes)
-        {
-            if values.iter().any(ion_has_drm_scheme) {
-                return Err(ERR.into());
-            }
-            if let Some(info) = values.first()
-                && let (Some(idx_off), Some(idx_len)) = (
-                    info.get_field(413).and_then(|v| v.as_u64()),
-                    info.get_field(414).and_then(|v| v.as_u64()),
-                )
-            {
-                index_table = Some((idx_off, idx_len));
-            }
-        }
-    }
-    let Ok(entries) = read_directory(&mut file, header, len, index_table) else {
+    let Ok(entries) = read_directory(&mut file, hdr.header_len, len, hdr.index_table) else {
         return Ok(());
     };
     for (_, _, begin, size) in entries {
@@ -911,6 +960,7 @@ struct EditableEntity {
 enum ContainerLayout {
     Ion {
         info_val: IonValue,
+        has_index_fields: bool,
         doc_symbols_raw: Option<Vec<u8>>,
         doc_symbols_val: Option<Vec<IonValue>>,
         fcap_raw: Option<Vec<u8>>,
@@ -936,71 +986,21 @@ struct EditableContainer {
 impl EditableContainer {
     fn parse(bytes: &[u8]) -> Result<Self, String> {
         check_no_drm_header(bytes)?;
-        if bytes.len() < 18 || &bytes[..4] != b"CONT" {
-            return Err("Expected readable Kindle CONT container".into());
-        }
-        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        let header_len = u32::from_le_bytes(bytes[6..10].try_into().unwrap()) as usize;
-        if !(18..=bytes.len()).contains(&header_len) {
-            return Err("Invalid Kindle container header".into());
-        }
-        let field_a_u32 = u32::from_le_bytes(bytes[10..14].try_into().unwrap());
-        let field_b_u32 = u32::from_le_bytes(bytes[14..18].try_into().unwrap());
-        let field_a = field_a_u32 as usize;
-        let field_b = field_b_u32 as usize;
-
-        let mut doc_symbols = Vec::new();
-        let mut local_sym_base = YJ_MAX_SYMBOL_ID;
-
-        let ion_info = if (4..=METADATA_LIMIT as usize).contains(&field_b)
-            && field_a
-                .checked_add(field_b)
-                .is_some_and(|e| e <= bytes.len())
-            && bytes[field_a..field_a + 4] == ION_BVM
-        {
-            decode_stream(&bytes[field_a..field_a + field_b])
-                .ok()
-                .and_then(|mut vals| {
-                    let first = vals.drain(..).next()?;
-                    first.as_struct().is_some().then_some(first)
-                })
-        } else {
-            None
-        };
+        let mut cursor = Cursor::new(bytes);
+        let mut hdr = read_container_header(&mut cursor, bytes.len() as u64, true)?;
+        let header_len = hdr.header_len as usize;
+        let ion_info = hdr
+            .info_values
+            .drain(..)
+            .next()
+            .filter(|v| v.as_struct().is_some());
 
         let (layout, raw_entries) = if let Some(info_val) = ion_info {
-            let mut max_end = field_a + field_b;
-            let mut doc_symbols_raw = None;
-            let mut doc_symbols_val = None;
-            let mut fcap_raw = None;
-
-            if let (Some(sym_off), Some(sym_len)) = (
-                info_val
-                    .get_field(415)
-                    .and_then(|v| v.as_u64())
-                    .and_then(|v| usize::try_from(v).ok()),
-                info_val
-                    .get_field(416)
-                    .and_then(|v| v.as_u64())
-                    .and_then(|v| usize::try_from(v).ok()),
-            ) && (4..=METADATA_LIMIT as usize).contains(&sym_len)
-                && sym_off
-                    .checked_add(sym_len)
-                    .is_some_and(|e| e <= bytes.len())
-            {
-                let slice = &bytes[sym_off..sym_off + sym_len];
-                max_end = max_end.max(sym_off + sym_len);
-                doc_symbols_raw = Some(slice.to_vec());
-                if slice.starts_with(&ION_BVM)
-                    && let Ok(sym_vals) = decode_stream(slice)
-                {
-                    let (syms, base) = parse_doc_symbols_meta(&sym_vals);
-                    doc_symbols = syms;
-                    local_sym_base = base;
-                    doc_symbols_val = Some(sym_vals);
-                }
+            let mut max_end = (hdr.field_a as usize).saturating_add(hdr.field_b as usize);
+            if let Some((sym_off, sym_len)) = hdr.doc_symbols_span {
+                max_end = max_end.max((sym_off + sym_len) as usize);
             }
-
+            let mut fcap_raw = None;
             if let (Some(fcap_off), Some(fcap_len)) = (
                 info_val
                     .get_field(594)
@@ -1019,18 +1019,18 @@ impl EditableContainer {
                 fcap_raw = Some(bytes[fcap_off..fcap_off + fcap_len].to_vec());
             }
 
-            let idx_off = info_val.get_field(413).and_then(|v| v.as_u64());
-            let idx_len = info_val.get_field(414).and_then(|v| v.as_u64());
-            let index = idx_off
-                .zip(idx_len)
-                .ok_or("Missing Kindle entity directory")?;
+            let has_index_fields = hdr.index_table.is_some();
             let entries = read_directory(
-                &mut Cursor::new(bytes),
-                header_len as u64,
+                &mut cursor,
+                hdr.header_len,
                 bytes.len() as u64,
-                Some(index),
+                hdr.index_table,
             )?;
-            max_end = max_end.max((index.0 + index.1) as usize);
+            if let Some((idx_off, idx_len)) = hdr.index_table {
+                max_end = max_end.max((idx_off + idx_len) as usize);
+            } else {
+                max_end = max_end.max(18 + entries.len() * 24);
+            }
 
             let trailer = if max_end < header_len {
                 bytes[max_end..header_len].to_vec()
@@ -1041,27 +1041,23 @@ impl EditableContainer {
             (
                 ContainerLayout::Ion {
                     info_val,
-                    doc_symbols_raw,
-                    doc_symbols_val,
+                    has_index_fields,
+                    doc_symbols_raw: hdr.doc_symbols_raw,
+                    doc_symbols_val: hdr.doc_symbols_val,
                     fcap_raw,
                     trailer,
                 },
                 entries,
             )
         } else {
-            let entries = read_directory(
-                &mut Cursor::new(bytes),
-                header_len as u64,
-                bytes.len() as u64,
-                None,
-            )?;
+            let entries = read_directory(&mut cursor, hdr.header_len, bytes.len() as u64, None)?;
             let off = 18 + entries.len() * 24;
             let extra_header = bytes[off..header_len].to_vec();
             let old_entry_count = entries.len();
             (
                 ContainerLayout::Legacy {
-                    field_a: field_a_u32,
-                    field_b: field_b_u32,
+                    field_a: hdr.field_a,
+                    field_b: hdr.field_b,
                     old_entry_count,
                     extra_header,
                 },
@@ -1087,9 +1083,9 @@ impl EditableContainer {
         check_container_no_drm(info_ref, &entities)?;
 
         Ok(Self {
-            version,
-            doc_symbols,
-            local_sym_base,
+            version: hdr.version,
+            doc_symbols: hdr.doc_symbols,
+            local_sym_base: hdr.local_sym_base,
             doc_symbols_modified: false,
             layout,
             entities,
@@ -1191,6 +1187,7 @@ impl EditableContainer {
         match self.layout {
             ContainerLayout::Ion {
                 mut info_val,
+                has_index_fields,
                 doc_symbols_raw,
                 doc_symbols_val,
                 fcap_raw,
@@ -1244,34 +1241,95 @@ impl EditableContainer {
                 };
 
                 let index_table_offset = 18usize;
-                let mut cursor = index_table_offset
+                let dir_end = index_table_offset
                     .checked_add(index_table_length)
                     .ok_or("KFX header overflow")?;
-                let sym_region = doc_sym_bytes.as_ref().map(|b| {
-                    let off = cursor;
-                    cursor = cursor.saturating_add(b.len());
-                    (off, b.len())
-                });
-                let fcap_region = fcap_raw.as_ref().map(|b| {
-                    let off = cursor;
-                    cursor = cursor.saturating_add(b.len());
-                    (off, b.len())
-                });
-                let info_offset = cursor;
-
-                let info_fields = as_struct_mut(&mut info_val)
-                    .ok_or("Invalid KFX container_info Ion structure")?;
-                set_struct_field(info_fields, 413, IonValue::Int(index_table_offset as i64));
-                set_struct_field(info_fields, 414, IonValue::Int(index_table_length as i64));
-                if let Some((sym_off, sym_len)) = sym_region {
-                    set_struct_field(info_fields, 415, IonValue::Int(sym_off as i64));
-                    set_struct_field(info_fields, 416, IonValue::Int(sym_len as i64));
-                }
-                if let Some((fcap_off, fcap_len)) = fcap_region {
-                    set_struct_field(info_fields, 594, IonValue::Int(fcap_off as i64));
-                    set_struct_field(info_fields, 595, IonValue::Int(fcap_len as i64));
-                }
-                let info_bytes = encode_stream(&[info_val]);
+                let (info_offset, info_bytes, header_after_dir) = if has_index_fields {
+                    let mut cursor = dir_end;
+                    let sym_region = doc_sym_bytes.as_ref().map(|b| {
+                        let off = cursor;
+                        cursor = cursor.saturating_add(b.len());
+                        (off, b.len())
+                    });
+                    let fcap_region = fcap_raw.as_ref().map(|b| {
+                        let off = cursor;
+                        cursor = cursor.saturating_add(b.len());
+                        (off, b.len())
+                    });
+                    let info_offset = cursor;
+                    let info_fields = as_struct_mut(&mut info_val)
+                        .ok_or("Invalid KFX container_info Ion structure")?;
+                    set_struct_field(info_fields, 413, IonValue::Int(index_table_offset as i64));
+                    set_struct_field(info_fields, 414, IonValue::Int(index_table_length as i64));
+                    if let Some((sym_off, sym_len)) = sym_region {
+                        set_struct_field(info_fields, 415, IonValue::Int(sym_off as i64));
+                        set_struct_field(info_fields, 416, IonValue::Int(sym_len as i64));
+                    }
+                    if let Some((fcap_off, fcap_len)) = fcap_region {
+                        set_struct_field(info_fields, 594, IonValue::Int(fcap_off as i64));
+                        set_struct_field(info_fields, 595, IonValue::Int(fcap_len as i64));
+                    }
+                    let info_bytes = encode_stream(&[info_val]);
+                    let mut section = Vec::new();
+                    if let Some(sym_bytes) = doc_sym_bytes {
+                        section.extend_from_slice(&sym_bytes);
+                    }
+                    if let Some(fcap_bytes) = fcap_raw {
+                        section.extend_from_slice(&fcap_bytes);
+                    }
+                    section.extend_from_slice(&info_bytes);
+                    (info_offset, info_bytes, section)
+                } else {
+                    // KFX v1 lacks 413/414: place Ion container_info right after the directory so
+                    // its leading ION_BVM acts as the directory terminator, then doc_symbols/fcap.
+                    let info_offset = dir_end;
+                    let mut info_len_guess = encode_stream(std::slice::from_ref(&info_val)).len();
+                    let info_bytes = loop {
+                        let mut cursor = info_offset
+                            .checked_add(info_len_guess)
+                            .ok_or("KFX header overflow")?;
+                        let sym_region = doc_sym_bytes.as_ref().map(|b| {
+                            let off = cursor;
+                            cursor = cursor.saturating_add(b.len());
+                            (off, b.len())
+                        });
+                        let fcap_region = fcap_raw.as_ref().map(|b| {
+                            let off = cursor;
+                            cursor = cursor.saturating_add(b.len());
+                            (off, b.len())
+                        });
+                        let info_fields = as_struct_mut(&mut info_val)
+                            .ok_or("Invalid KFX container_info Ion structure")?;
+                        remove_struct_field(info_fields, 413);
+                        remove_struct_field(info_fields, 414);
+                        if let Some((sym_off, sym_len)) = sym_region {
+                            set_struct_field(info_fields, 415, IonValue::Int(sym_off as i64));
+                            set_struct_field(info_fields, 416, IonValue::Int(sym_len as i64));
+                        }
+                        if let Some((fcap_off, fcap_len)) = fcap_region {
+                            set_struct_field(info_fields, 594, IonValue::Int(fcap_off as i64));
+                            set_struct_field(info_fields, 595, IonValue::Int(fcap_len as i64));
+                        }
+                        let encoded = encode_stream(std::slice::from_ref(&info_val));
+                        if encoded.len() == info_len_guess {
+                            break encoded;
+                        }
+                        info_len_guess = encoded.len();
+                    };
+                    let mut section = Vec::with_capacity(
+                        info_bytes.len()
+                            + doc_sym_bytes.as_ref().map_or(0, Vec::len)
+                            + fcap_raw.as_ref().map_or(0, Vec::len),
+                    );
+                    section.extend_from_slice(&info_bytes);
+                    if let Some(sym_bytes) = doc_sym_bytes {
+                        section.extend_from_slice(&sym_bytes);
+                    }
+                    if let Some(fcap_bytes) = fcap_raw {
+                        section.extend_from_slice(&fcap_bytes);
+                    }
+                    (info_offset, info_bytes, section)
+                };
 
                 if !trailer.is_empty()
                     && let Ok(trailer_str) = std::str::from_utf8(&trailer)
@@ -1283,8 +1341,8 @@ impl EditableContainer {
                     trailer = updated.into_owned().into_bytes();
                 }
 
-                let header_len = info_offset
-                    .checked_add(info_bytes.len())
+                let header_len = dir_end
+                    .checked_add(header_after_dir.len())
                     .and_then(|v| v.checked_add(trailer.len()))
                     .ok_or("KFX header length overflow")?;
                 let header_len_u32 =
@@ -1306,13 +1364,7 @@ impl EditableContainer {
                     out.extend_from_slice(&off.to_le_bytes());
                     out.extend_from_slice(&len.to_le_bytes());
                 }
-                if let Some(sym_bytes) = doc_sym_bytes {
-                    out.extend_from_slice(&sym_bytes);
-                }
-                if let Some(fcap_bytes) = fcap_raw {
-                    out.extend_from_slice(&fcap_bytes);
-                }
-                out.extend_from_slice(&info_bytes);
+                out.extend_from_slice(&header_after_dir);
                 out.extend_from_slice(&trailer);
                 debug_assert_eq!(out.len(), header_len);
                 out.extend_from_slice(&payload);
@@ -1418,25 +1470,18 @@ fn normalize_issue_date(raw: &str) -> Option<String> {
 }
 
 fn normalize_cover_image(bytes: &[u8]) -> Result<(Vec<u8>, &'static str, u32, u32, u32), String> {
-    let reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| format!("Invalid KFX cover image: {e}"))?;
-    let fmt = reader
-        .format()
-        .ok_or_else(|| "Unrecognized KFX cover image format".to_owned())?;
-    let img = reader
-        .decode()
+    let fmt = image::guess_format(bytes)
+        .map_err(|e| format!("Unrecognized KFX cover image format: {e}"))?;
+    let img = crate::cover::decode_oriented(bytes)
         .map_err(|e| format!("Invalid KFX cover image: {e}"))?;
     let (w, h) = (img.width(), img.height());
     match fmt {
         image::ImageFormat::Jpeg => Ok((bytes.to_vec(), "image/jpeg", 285, w, h)),
         image::ImageFormat::Png => Ok((bytes.to_vec(), "image/png", 284, w, h)),
         _ => {
-            let mut out = Cursor::new(Vec::new());
-            image::DynamicImage::ImageRgb8(img.to_rgb8())
-                .write_to(&mut out, image::ImageFormat::Jpeg)
+            let jpeg = crate::cover::encode_jpeg(&img, 90)
                 .map_err(|e| format!("Failed to encode KFX cover JPEG: {e}"))?;
-            Ok((out.into_inner(), "image/jpeg", 285, w, h))
+            Ok((jpeg, "image/jpeg", 285, w, h))
         }
     }
 }
@@ -1827,11 +1872,8 @@ fn apply_fields_to_490(
         );
     }
     if let Some(languages) = fields.get("languages") {
-        let first_lang = languages
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .find_map(crate::languages::bcp47);
+        let first_lang =
+            crate::metadata::split_comma_tags(languages).find_map(crate::languages::bcp47);
         set_single_kv(pairs, key_sym, val_sym, "languages", None);
         set_single_kv(
             pairs,
@@ -1876,6 +1918,7 @@ fn apply_fields_to_490(
 fn sync_legacy_258(
     ent: &mut EditableEntity,
     fields: &BTreeMap<String, String>,
+    asin_update: Option<Option<&str>>,
     cover_action: &CoverAction,
 ) -> Result<(), String> {
     let (hdr, body) = split_enty(&ent.raw)?;
@@ -1891,7 +1934,7 @@ fn sync_legacy_258(
     };
     // Only sync legacy bibliographic 258 entities (modern KFX v2 entity 258 only holds
     // field 169 `reading_orders`; adding 222/232 there would duplicate authors/publishers).
-    const LEGACY_KEYS: &[u64] = &[10, 153, 154, 222, 232, SYM_COVER_IMAGE];
+    const LEGACY_KEYS: &[u64] = &[10, 153, 154, 222, 224, 232, SYM_COVER_IMAGE];
     if !sf.iter().any(|(k, _)| LEGACY_KEYS.contains(k)) {
         return Ok(());
     }
@@ -1936,15 +1979,19 @@ fn sync_legacy_258(
         }
     }
     if let Some(languages) = fields.get("languages") {
-        let first_lang = languages
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .find_map(crate::languages::bcp47);
+        let first_lang =
+            crate::metadata::split_comma_tags(languages).find_map(crate::languages::bcp47);
         if let Some(code) = first_lang {
             set_struct_field(sf, 10, IonValue::String(code));
         } else {
             remove_struct_field(sf, 10);
+        }
+    }
+    if let Some(asin_opt) = asin_update {
+        if let Some(asin) = asin_opt {
+            set_struct_field(sf, 224, IonValue::String(asin.to_owned()));
+        } else {
+            remove_struct_field(sf, 224);
         }
     }
     match cover_action {
@@ -2119,7 +2166,12 @@ pub(crate) fn edit(
 
     for ent in &mut container.entities {
         if ent.type_id == 258 {
-            sync_legacy_258(ent, fields, &cover_action)?;
+            sync_legacy_258(
+                ent,
+                fields,
+                asin_update.as_ref().map(|o| o.as_deref()),
+                &cover_action,
+            )?;
         }
     }
 
@@ -2291,6 +2343,7 @@ mod tests {
             doc_symbols_modified: true,
             layout: ContainerLayout::Ion {
                 info_val: container_info,
+                has_index_fields: true,
                 doc_symbols_raw: None,
                 doc_symbols_val: None,
                 fcap_raw: None,
@@ -2411,6 +2464,7 @@ mod tests {
                         (412, IonValue::Int(4096)),
                         (411, IonValue::Int(0)),
                     ]),
+                    has_index_fields: true,
                     doc_symbols_raw: None,
                     doc_symbols_val: None,
                     fcap_raw: None,
@@ -2625,6 +2679,7 @@ mod tests {
                     (412, IonValue::Int(4096)),
                     (411, IonValue::Int(0)),
                 ]),
+                has_index_fields: true,
                 doc_symbols_raw: None,
                 doc_symbols_val: None,
                 fcap_raw: None,
@@ -2690,5 +2745,287 @@ mod tests {
             kv.get_field(492),
             Some(IonValue::String(k)) if k == "ASIN" || k == "content_id"
         )));
+    }
+
+    #[test]
+    fn ion_preserves_float_timestamp_clob_sexp_i64_min_and_skips_nop_pads() {
+        use crate::kfx_ion::{ION_BVM, IonValue, decode_stream, encode_stream};
+        // Construct a valid Ion 1.0 stream containing:
+        // - 1-byte NOP pad 0x00 (must be skipped, NOT emitted as 0x0F null)
+        // - Struct with Float (0x48), Timestamp (0x63), Clob (0x92), SExp (0xC2),
+        //   typed null (0x4F = null.float), and i64::MIN (0x38 0x8000000000000000)
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&ION_BVM);
+        raw.push(0x00); // 1-byte NOP pad
+        let mut body = Vec::new();
+        // Field 10: Float64 1.0 (0x48 + IEEE-754 1.0)
+        body.push(0x8A);
+        body.push(0x48);
+        body.extend_from_slice(&1.0f64.to_be_bytes());
+        // Field 11: Timestamp 2024T (0x63 + offset 0x80 + year 2024 = 0x0F 0xE8)
+        body.push(0x8B);
+        body.extend_from_slice(&[0x63, 0x80, 0x0F, 0xE8]);
+        // Field 12: Clob "hi" (0x92 + "hi")
+        body.push(0x8C);
+        body.extend_from_slice(&[0x92, b'h', b'i']);
+        // Field 13: SExp (1) (0xC2 + 0x21 0x01)
+        body.push(0x8D);
+        body.extend_from_slice(&[0xC2, 0x21, 0x01]);
+        // Field 14: null.float (0x4F)
+        body.push(0x8E);
+        body.push(0x4F);
+        // Field 15: i64::MIN (0x38 + 0x8000000000000000)
+        body.push(0x8F);
+        body.push(0x38);
+        body.extend_from_slice(&(i64::MIN.unsigned_abs()).to_be_bytes());
+
+        raw.push(0xDE);
+        raw.push((body.len() as u8) | 0x80);
+        raw.extend_from_slice(&body);
+
+        let vals = decode_stream(&raw).unwrap();
+        assert_eq!(vals.len(), 1, "1-byte NOP pad must be skipped");
+        let reencoded = encode_stream(&vals);
+        let roundtripped = decode_stream(&reencoded).unwrap();
+        assert_eq!(vals, roundtripped);
+        let fields = vals[0].as_struct().unwrap();
+        assert!(matches!(&fields[0].1, IonValue::Raw(b) if b[0] == 0x48));
+        assert!(matches!(&fields[1].1, IonValue::Raw(b) if b[0] == 0x63));
+        assert!(matches!(&fields[2].1, IonValue::Raw(b) if b[0] == 0x92));
+        assert!(matches!(&fields[3].1, IonValue::Raw(b) if b == &[0xC2, 0x21, 0x01]));
+        assert!(matches!(&fields[4].1, IonValue::Raw(b) if b == &[0x4F]));
+        assert_eq!(fields[5].1, IonValue::Int(i64::MIN));
+    }
+
+    #[test]
+    fn normalize_cover_image_applies_exif_orientation_to_jpeg_and_webp() {
+        let mut raw_img = image::RgbImage::new(12, 6);
+        for y in 0..6 {
+            for x in 0..12 {
+                raw_img.put_pixel(
+                    x,
+                    y,
+                    if x < 6 {
+                        image::Rgb([220, 20, 20])
+                    } else {
+                        image::Rgb([20, 20, 220])
+                    },
+                );
+            }
+        }
+        // Minimal little-endian TIFF EXIF chunk with Orientation = 6 (90° CW).
+        let tiff_exif: Vec<u8> = vec![
+            b'I', b'I', 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x12, 0x01, 0x03, 0x00,
+            0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+
+        // 1. Rotated 12x6 JPEG keeps original bytes and reports oriented (6, 12) dims.
+        let plain_jpg =
+            crate::cover::encode_jpeg(&image::DynamicImage::ImageRgb8(raw_img.clone()), 95)
+                .unwrap();
+        let mut app1_payload = b"Exif\0\0".to_vec();
+        app1_payload.extend_from_slice(&tiff_exif);
+        let seg_len = (app1_payload.len() + 2) as u16;
+        let mut rotated_jpg = Vec::new();
+        rotated_jpg.extend_from_slice(&plain_jpg[..2]);
+        rotated_jpg.extend_from_slice(&[0xFF, 0xE1]);
+        rotated_jpg.extend_from_slice(&seg_len.to_be_bytes());
+        rotated_jpg.extend_from_slice(&app1_payload);
+        rotated_jpg.extend_from_slice(&plain_jpg[2..]);
+
+        let (jpg_out, jpg_mime, jpg_sym, jpg_w, jpg_h) =
+            super::normalize_cover_image(&rotated_jpg).unwrap();
+        assert_eq!(jpg_out, rotated_jpg);
+        assert_eq!(jpg_mime, "image/jpeg");
+        assert_eq!(jpg_sym, 285);
+        assert_eq!((jpg_w, jpg_h), (6, 12));
+
+        // 2. Rotated 12x6 WebP with EXIF Orientation=6 transcodes to upright (6, 12) JPEG.
+        let mut plain_webp = Vec::new();
+        image::DynamicImage::ImageRgb8(raw_img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut plain_webp),
+                image::ImageFormat::WebP,
+            )
+            .unwrap();
+        // Wrap the VP8L/VP8 chunk from `plain_webp[12..]` in an extended WebP (`VP8X` + `EXIF`).
+        let mut body = Vec::new();
+        body.extend_from_slice(b"VP8X");
+        body.extend_from_slice(&10u32.to_le_bytes());
+        body.extend_from_slice(&[0x08, 0x00, 0x00, 0x00]); // EXIF flag (bit 3)
+        // Canvas width - 1 = 11 (24-bit LE), height - 1 = 5 (24-bit LE)
+        body.extend_from_slice(&[11, 0, 0, 5, 0, 0]);
+        body.extend_from_slice(&plain_webp[12..]);
+        if !body.len().is_multiple_of(2) {
+            body.push(0);
+        }
+        body.extend_from_slice(b"EXIF");
+        body.extend_from_slice(&(tiff_exif.len() as u32).to_le_bytes());
+        body.extend_from_slice(&tiff_exif);
+        let mut rotated_webp = Vec::new();
+        rotated_webp.extend_from_slice(b"RIFF");
+        rotated_webp.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+        rotated_webp.extend_from_slice(b"WEBP");
+        rotated_webp.extend_from_slice(&body);
+
+        let (webp_jpg, webp_mime, webp_sym, webp_w, webp_h) =
+            super::normalize_cover_image(&rotated_webp).unwrap();
+        assert_eq!(webp_mime, "image/jpeg");
+        assert_eq!(webp_sym, 285);
+        assert_eq!((webp_w, webp_h), (6, 12));
+        let decoded = image::load_from_memory(&webp_jpg).unwrap().to_rgb8();
+        assert_eq!(decoded.dimensions(), (6, 12));
+        // Left half (red) rotated 90° CW becomes the top half; right half (blue) becomes bottom.
+        let top = decoded.get_pixel(3, 1).0;
+        let bottom = decoded.get_pixel(3, 10).0;
+        assert!(top[0] > 180 && top[2] < 60, "expected red top, got {top:?}");
+        assert!(
+            bottom[2] > 180 && bottom[0] < 60,
+            "expected blue bottom, got {bottom:?}"
+        );
+    }
+
+    #[test]
+    fn kfx_v1_container_without_413_414_and_legacy_258_asin_and_authors_roundtrip() {
+        use super::{
+            ContainerLayout, DRMION, ENTY_PREAMBLE, EditableContainer, EditableEntity, IonValue,
+            SYM_NULL_EID, YJ_MAX_SYMBOL_ID, edit, encode_stream, on_reader, read, wrap_enty,
+        };
+        use std::collections::BTreeMap;
+
+        // Build a raw KFX v1 container: version=1, 24-byte directory at 18 terminated by
+        // Ion container_info {409, 411, 412} WITHOUT fields 413/414.
+        let ent_258_body = encode_stream(&[IonValue::Struct(vec![
+            (153, IonValue::String("KFX V1 Book".into())),
+            (222, IonValue::String("Alice & Bob".into())),
+            (224, IonValue::String("B00LEGACY1".into())),
+        ])]);
+        let ent_258_raw = wrap_enty(&ENTY_PREAMBLE, &ent_258_body);
+        let info_bytes = encode_stream(&[IonValue::Struct(vec![
+            (409, IonValue::String("KFXV1TEST".into())),
+            (411, IonValue::Int(0)),
+            (412, IonValue::Int(4096)),
+        ])]);
+        let info_off = 18u32 + 24u32;
+        let header_len = info_off + info_bytes.len() as u32;
+        let mut raw_v1 = Vec::new();
+        raw_v1.extend_from_slice(b"CONT");
+        raw_v1.extend_from_slice(&1u16.to_le_bytes());
+        raw_v1.extend_from_slice(&header_len.to_le_bytes());
+        raw_v1.extend_from_slice(&info_off.to_le_bytes());
+        raw_v1.extend_from_slice(&(info_bytes.len() as u32).to_le_bytes());
+        raw_v1.extend_from_slice(&SYM_NULL_EID.to_le_bytes());
+        raw_v1.extend_from_slice(&258u32.to_le_bytes());
+        raw_v1.extend_from_slice(&0u64.to_le_bytes());
+        raw_v1.extend_from_slice(&(ent_258_raw.len() as u64).to_le_bytes());
+        raw_v1.extend_from_slice(&info_bytes);
+        raw_v1.extend_from_slice(&ent_258_raw);
+
+        let dir = tempfile::tempdir().unwrap();
+        let v1_path = dir.path().join("v1.kfx");
+        std::fs::write(&v1_path, &raw_v1).unwrap();
+
+        // 1. Read extracts legacy 258 split authors and ASIN (field 224).
+        let before = read(&v1_path).unwrap();
+        assert_eq!(before.title, "KFX V1 Book");
+        assert_eq!(before.authors, vec!["Alice", "Bob"]);
+        assert_eq!(
+            before.identifiers.get("mobi-asin").map(String::as_str),
+            Some("B00LEGACY1")
+        );
+
+        // 2. Edit metadata + add cover on KFX v1 preserves v1 layout (no 413/414) and roundtrips.
+        let cov = tiny_jpeg(180, 40, 40, 6, 8);
+        edit(
+            &v1_path,
+            &BTreeMap::from([
+                ("title".into(), "Edited V1".into()),
+                ("authors".into(), "Carol & Dave".into()),
+                ("identifiers".into(), "{}".into()),
+            ]),
+            Some(Some(&cov)),
+        )
+        .unwrap();
+        let after_bytes = std::fs::read(&v1_path).unwrap();
+        let parsed = EditableContainer::parse(&after_bytes).unwrap();
+        assert_eq!(parsed.version, 1);
+        match &parsed.layout {
+            ContainerLayout::Ion {
+                info_val,
+                has_index_fields,
+                ..
+            } => {
+                assert!(!has_index_fields);
+                assert!(info_val.get_field(413).is_none());
+                assert!(info_val.get_field(414).is_none());
+            }
+            ContainerLayout::Legacy { .. } => panic!("expected Ion v1 layout"),
+        }
+        let after = read(&v1_path).unwrap();
+        assert_eq!(after.title, "Edited V1");
+        assert_eq!(after.authors, vec!["Carol", "Dave"]);
+        assert!(
+            !after.identifiers.contains_key("mobi-asin"),
+            "clearing identifiers must also clear legacy 258 field 224"
+        );
+        assert_eq!(after.cover.as_deref(), Some(cov.as_slice()));
+
+        // Second edit on the already-edited v1 file also succeeds cleanly.
+        edit(
+            &v1_path,
+            &BTreeMap::from([("title".into(), "Edited V1 Again".into())]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(read(&v1_path).unwrap().title, "Edited V1 Again");
+
+        // 3. Legacy 258 accepts IonValue::List for field 222 and splits "and" strings.
+        let list_258 = encode_stream(&[IonValue::Struct(vec![
+            (153, IonValue::String("List Authors".into())),
+            (
+                222,
+                IonValue::List(vec![
+                    IonValue::String("Doe, Jane".into()),
+                    IonValue::String("Smith, John".into()),
+                ]),
+            ),
+        ])]);
+        let list_bytes = EditableContainer {
+            version: 1,
+            doc_symbols: Vec::new(),
+            local_sym_base: YJ_MAX_SYMBOL_ID,
+            doc_symbols_modified: false,
+            layout: ContainerLayout::Ion {
+                info_val: IonValue::Struct(vec![
+                    (409, IonValue::String("LIST258".into())),
+                    (411, IonValue::Int(0)),
+                ]),
+                has_index_fields: false,
+                doc_symbols_raw: None,
+                doc_symbols_val: None,
+                fcap_raw: None,
+                trailer: Vec::new(),
+            },
+            entities: vec![EditableEntity {
+                entity_id: SYM_NULL_EID,
+                type_id: 258,
+                raw: wrap_enty(&ENTY_PREAMBLE, &list_258),
+            }],
+        }
+        .serialize()
+        .unwrap();
+        let list_path = dir.path().join("list258.kfx");
+        std::fs::write(&list_path, list_bytes).unwrap();
+        let list_meta = read(&list_path).unwrap();
+        assert_eq!(list_meta.authors, vec!["Jane Doe", "John Smith"]);
+
+        // 4. Filename fallback splits "and" via split_authors_with_tweak.
+        let drm_named = dir
+            .path()
+            .join("Dune - Frank Herbert and Brian Herbert.kfx");
+        std::fs::write(&drm_named, DRMION).unwrap();
+        let fn_meta = on_reader(&drm_named, dir.path());
+        assert_eq!(fn_meta.title, "Dune");
+        assert_eq!(fn_meta.authors, vec!["Frank Herbert", "Brian Herbert"]);
     }
 }

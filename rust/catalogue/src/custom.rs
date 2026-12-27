@@ -276,7 +276,34 @@ impl Column {
                 .map(|v| v.as_str().ok_or("Invalid custom column text"))
                 .collect::<std::result::Result<Vec<_>, _>>()?
         } else {
-            text = self.text(value);
+            text = if matches!(self.kind.as_str(), "int" | "rating") {
+                if let Some(i) = value.as_i64() {
+                    i.to_string()
+                } else if let Some(u) = value.as_u64()
+                    && let Ok(i) = i64::try_from(u)
+                {
+                    i.to_string()
+                } else if let Some(f) = value.as_f64()
+                    && f.is_finite()
+                    && f.fract() == 0.0
+                    && f >= (i64::MIN as f64)
+                    && f < (i64::MAX as f64)
+                {
+                    (f as i64).to_string()
+                } else if let Some(s) = value.as_str()
+                    && let Ok(f) = s.trim().parse::<f64>()
+                    && f.is_finite()
+                    && f.fract() == 0.0
+                    && f >= (i64::MIN as f64)
+                    && f < (i64::MAX as f64)
+                {
+                    (f as i64).to_string()
+                } else {
+                    self.text(value)
+                }
+            } else {
+                self.text(value)
+            };
             vec![text.as_str()]
         };
         self.write_values(db, book, values)?;
@@ -295,6 +322,11 @@ impl Column {
         Ok(())
     }
     fn write_values(&self, db: &Connection, book: i64, values: Vec<&str>) -> Result<()> {
+        let parsed: Vec<Sql> = values
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| self.parse(s))
+            .collect::<Result<_>>()?;
         let table = format!("custom_column_{}", self.id);
         if self.normalized {
             let links = format!("books_{table}_link");
@@ -311,8 +343,7 @@ impl Column {
                 1.
             };
             db.execute(&format!("DELETE FROM {links} WHERE book=?"), [book])?;
-            for s in values.into_iter().filter(|s| !s.is_empty()) {
-                let v = self.parse(s)?;
+            for v in parsed {
                 if self.kind == "rating" && matches!(v, Sql::Integer(0)) {
                     continue;
                 }
@@ -354,12 +385,13 @@ impl Column {
                     )?;
                 }
             }
+            crate::metadata::prune_unreferenced(db, &table, &links, "value")?;
         } else {
             db.execute(&format!("DELETE FROM {table} WHERE book=?"), [book])?;
-            if let Some(input) = values.first().filter(|v| !v.is_empty()) {
+            if let Some(v) = parsed.into_iter().next() {
                 db.execute(
                     &format!("INSERT INTO {table}(book,value) VALUES(?,?)"),
-                    params![book, self.parse(input)?],
+                    params![book, v],
                 )?;
             }
         }
@@ -382,6 +414,9 @@ pub fn create(
     {
         return Err("Column label must start with a lowercase letter and use lowercase letters, digits or underscores".into());
     }
+    if label.ends_with("_index") {
+        return Err("Column label must not end with _index".into());
+    }
     if name.trim().is_empty() || !display.is_object() {
         return Err("Provide a column name and display options object".into());
     }
@@ -395,50 +430,47 @@ pub fn create(
         "bool" => ("BOOL", false),
         _ => return Err(format!("Unknown custom column type {kind}").into()),
     };
-    crate::journal::recover(root)?;
-    let _lock = crate::journal::LibraryLock::take(root)?;
-    let mut db = crate::connect(root)?;
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if let Some(old_id) = tx
-        .query_row(
-            "SELECT id FROM custom_columns WHERE label = ?1 COLLATE NOCASE AND mark_for_delete != 0",
-            [label],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
-    {
-        purge_column_objects(&tx, old_id)?;
-        tx.execute("DELETE FROM custom_columns WHERE id = ?1", [old_id])?;
-    }
-    tx.execute("INSERT INTO custom_columns(label,name,datatype,is_multiple,editable,display,normalized) VALUES(?,?,?,?,?,?,?)",params![label,name,kind,multiple && matches!(kind,"text"|"composite"),true,display.to_string(),linked])?;
-    let id = tx.last_insert_rowid();
-    let table = format!("custom_column_{id}");
-    let sql = if linked {
-        include_str!("custom_linked.sql")
-    } else {
-        include_str!("custom_plain.sql")
-    };
-    let sql = sql
-        .replace("{lt}", &format!("books_{table}_link"))
-        .replace("{table}", &table)
-        .replace("{dt}", datatype)
-        .replace(
-            "{collate}",
-            if datatype == "TEXT" {
-                "COLLATE NOCASE"
-            } else {
-                ""
-            },
-        )
-        .replace(
-            "{s_index}",
-            if kind == "series" { "extra REAL," } else { "" },
-        );
-    tx.execute_batch(&sql)?;
-    tx.execute("INSERT OR REPLACE INTO preferences(key,val) VALUES('update_all_last_mod_dates_on_start','true')",[])?;
-    tx.commit()?;
-    crate::recovery::backup_settings(&db, root)?;
-    Ok(id)
+    crate::annotations::with_write_tx(root, |tx| {
+        if let Some(old_id) = tx
+            .query_row(
+                "SELECT id FROM custom_columns WHERE label = ?1 COLLATE NOCASE AND mark_for_delete != 0",
+                [label],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            purge_column_objects(tx, old_id)?;
+            tx.execute("DELETE FROM custom_columns WHERE id = ?1", [old_id])?;
+        }
+        tx.execute("INSERT INTO custom_columns(label,name,datatype,is_multiple,editable,display,normalized) VALUES(?,?,?,?,?,?,?)",params![label,name,kind,multiple && matches!(kind,"text"|"composite"),true,display.to_string(),linked])?;
+        let id = tx.last_insert_rowid();
+        let table = format!("custom_column_{id}");
+        let sql = if linked {
+            include_str!("custom_linked.sql")
+        } else {
+            include_str!("custom_plain.sql")
+        };
+        let sql = sql
+            .replace("{lt}", &format!("books_{table}_link"))
+            .replace("{table}", &table)
+            .replace("{dt}", datatype)
+            .replace(
+                "{collate}",
+                if datatype == "TEXT" {
+                    "COLLATE NOCASE"
+                } else {
+                    ""
+                },
+            )
+            .replace(
+                "{s_index}",
+                if kind == "series" { "extra REAL," } else { "" },
+            );
+        tx.execute_batch(&sql)?;
+        tx.execute("INSERT OR REPLACE INTO preferences(key,val) VALUES('update_all_last_mod_dates_on_start','true')",[])?;
+        crate::recovery::backup_settings(tx, root)?;
+        Ok(id)
+    })
 }
 
 fn purge_column_objects(tx: &Connection, id: i64) -> Result<()> {
@@ -456,33 +488,30 @@ pub fn delete(root: &std::path::Path, label: &str) -> Result<()> {
     if clean.is_empty() {
         return Err("Provide a custom column lookup name.".into());
     }
-    crate::journal::recover(root)?;
-    let _lock = crate::journal::LibraryLock::take(root)?;
-    let mut db = crate::connect(root)?;
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let row: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM custom_columns WHERE label = ?1 COLLATE NOCASE",
-            [clean],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(id) = row else {
-        return Err(format!("Custom column #{clean} was not found.").into());
-    };
-    purge_column_objects(&tx, id)?;
-    tx.execute("DELETE FROM custom_columns WHERE id = ?1", [id])?;
-    tx.execute(
-        "INSERT OR REPLACE INTO preferences(key,val) VALUES('update_all_last_mod_dates_on_start','true')",
-        [],
-    )?;
-    tx.execute(
-        "INSERT OR IGNORE INTO metadata_dirtied(book) SELECT id FROM books",
-        [],
-    )?;
-    tx.commit()?;
-    crate::recovery::backup_settings(&db, root)?;
-    Ok(())
+    crate::annotations::with_write_tx(root, |tx| {
+        let row: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM custom_columns WHERE label = ?1 COLLATE NOCASE",
+                [clean],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(id) = row else {
+            return Err(format!("Custom column #{clean} was not found.").into());
+        };
+        purge_column_objects(tx, id)?;
+        tx.execute("DELETE FROM custom_columns WHERE id = ?1", [id])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO preferences(key,val) VALUES('update_all_last_mod_dates_on_start','true')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO metadata_dirtied(book) SELECT id FROM books",
+            [],
+        )?;
+        crate::recovery::backup_settings(tx, root)?;
+        Ok(())
+    })
 }
 
 pub(crate) fn series_index_metadata(key: &str) -> Value {
@@ -574,7 +603,16 @@ mod tests {
         let root = dir.path().join("Lib");
         crate::create(&root).unwrap();
 
-        for invalid in ["étagere", "shelf²", "shelf½", "shelf١", "1shelf", "Shelf"] {
+        for invalid in [
+            "étagere",
+            "shelf²",
+            "shelf½",
+            "shelf١",
+            "1shelf",
+            "Shelf",
+            "foo_index",
+            "series_index",
+        ] {
             assert!(
                 create(&root, invalid, "Label", "text", false, json!({})).is_err(),
                 "expected invalid label {invalid:?} to be rejected"
@@ -666,5 +704,71 @@ mod tests {
         assert_eq!(record["#comp"]["#value#"], "Book");
         assert!(record["#comp"].get("#extra#").is_none());
         assert_eq!(record["#tags2"]["is_multiple"], "|");
+    }
+
+    #[test]
+    fn restore_accepts_integer_valued_floats_and_preserves_existing_on_invalid_enum() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let int_id = create(&root, "pages_read", "Pages", "int", false, json!({})).unwrap();
+        let rate_id = create(&root, "my_rating", "My Rating", "rating", false, json!({})).unwrap();
+        let enum_id = create(
+            &root,
+            "state",
+            "State",
+            "enumeration",
+            false,
+            json!({"enum_values": ["Draft", "Final"]}),
+        )
+        .unwrap();
+        let book_id = crate::add_checked(
+            &root,
+            None,
+            &crate::Import {
+                title: "Book".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap()
+        .unwrap();
+
+        let db = crate::connect(&root).unwrap();
+        let cols = columns(&db).unwrap();
+        let int_col = cols.iter().find(|c| c.id == int_id).unwrap();
+        let rate_col = cols.iter().find(|c| c.id == rate_id).unwrap();
+        let enum_col = cols.iter().find(|c| c.id == enum_id).unwrap();
+
+        int_col
+            .restore(&db, book_id, &json!(42.0), &Value::Null)
+            .unwrap();
+        assert_eq!(int_col.read(&db, book_id).unwrap().0, json!(42));
+        assert!(
+            int_col
+                .restore(&db, book_id, &json!(42.5), &Value::Null)
+                .is_err()
+        );
+
+        rate_col
+            .restore(&db, book_id, &json!(8.0), &Value::Null)
+            .unwrap();
+        assert_eq!(rate_col.read(&db, book_id).unwrap().0, json!(8));
+        assert!(
+            rate_col
+                .restore(&db, book_id, &json!(8.5), &Value::Null)
+                .is_err()
+        );
+
+        enum_col
+            .restore(&db, book_id, &json!("Draft"), &Value::Null)
+            .unwrap();
+        assert!(
+            enum_col
+                .restore(&db, book_id, &json!("StaleEnum"), &Value::Null)
+                .is_err()
+        );
+        assert_eq!(enum_col.read(&db, book_id).unwrap().0, json!("Draft"));
     }
 }

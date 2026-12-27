@@ -22,6 +22,7 @@ pub(super) enum Expr {
     Block(Vec<Expr>),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
     For(String, Box<Expr>, Option<Box<Expr>>, Box<Expr>),
+    With { book_id: Box<Expr>, body: Box<Expr> },
     Binary(String, Box<Expr>, Box<Expr>),
     Unary(String, Box<Expr>),
 }
@@ -148,7 +149,7 @@ impl Parser {
         while self.at < self.input.len()
             && !matches!(
                 self.peek(),
-                ")" | "," | "else" | "elif" | "fi" | "rof" | "then" | "fed"
+                ")" | "," | "else" | "elif" | "fi" | "rof" | "then" | "fed" | "htiw"
             )
         {
             items.push(self.expr(0)?);
@@ -277,6 +278,24 @@ impl Parser {
             "return" => Ok(Expr::Return(Box::new(self.expr(0)?))),
             "break" => Ok(Expr::Break),
             "continue" => Ok(Expr::Continue),
+            "with" => {
+                let book_id = self.expr(0)?;
+                if !self.eat(":") {
+                    let found = self
+                        .input
+                        .get(self.at)
+                        .map_or("end of program", |t| t.text.as_str());
+                    return Err(format!("with statement: expected ':', found '{found}'").into());
+                }
+                let body = self.block()?;
+                if !self.eat("htiw") {
+                    return Err("'with' statement: missing the closing 'htiw'".into());
+                }
+                Ok(Expr::With {
+                    book_id: Box::new(book_id),
+                    body: Box::new(body),
+                })
+            }
             "for" => {
                 let var = self
                     .input

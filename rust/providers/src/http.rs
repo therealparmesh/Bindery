@@ -299,10 +299,7 @@ impl Providers {
     }
 
     pub(crate) fn prefs(&self, relative: &Path) -> serde_json::Value {
-        fs::read(self.config.join(relative))
-            .ok()
-            .and_then(|v| serde_json::from_slice(&v).ok())
-            .unwrap_or_default()
+        crate::preferences::read_prefs_value(&self.config.join(relative))
     }
 }
 
@@ -326,6 +323,19 @@ pub(crate) fn public_web_url(url: &Url) -> bool {
             let host = raw.trim_end_matches('.');
             host.contains('.') && !host.ends_with(".local") && !host.ends_with(".localhost")
         })
+}
+
+#[cfg(test)]
+pub(crate) struct DummyWire;
+
+#[cfg(test)]
+impl Wire for DummyWire {
+    fn get(&self, _url: &Url) -> Result<Reply, String> {
+        Err("offline".into())
+    }
+    fn form(&self, _url: &Url, _body: &str) -> Result<Reply, String> {
+        Err("offline".into())
+    }
 }
 
 #[cfg(test)]
@@ -420,16 +430,6 @@ mod tests {
             return;
         }
         assert_eq!(platform_config_base(), None);
-    }
-
-    struct DummyWire;
-    impl Wire for DummyWire {
-        fn get(&self, _url: &Url) -> Result<Reply, String> {
-            Err("offline".into())
-        }
-        fn form(&self, _url: &Url, _body: &str) -> Result<Reply, String> {
-            Err("offline".into())
-        }
     }
 
     #[test]

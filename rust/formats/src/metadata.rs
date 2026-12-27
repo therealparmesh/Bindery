@@ -184,7 +184,33 @@ pub(crate) fn metadata_root<'a>(doc: &'a Document<'a>) -> Option<Node<'a, 'a>> {
             root.children()
                 .find(|n| n.tag_name().name() == "dc-metadata")
         })
+        .or_else(|| {
+            root.children()
+                .find(|n| n.tag_name().name() == "x-metadata")
+        })
         .or_else(|| (root.tag_name().name() == "metadata").then_some(root))
+}
+
+pub(crate) fn metadata_items<'a>(metadata: Node<'a, 'a>) -> Vec<Node<'a, 'a>> {
+    let mut items = Vec::new();
+    for child in metadata.children().filter(Node::is_element) {
+        if matches!(child.tag_name().name(), "dc-metadata" | "x-metadata") {
+            items.extend(child.children().filter(Node::is_element));
+        } else {
+            items.push(child);
+        }
+    }
+    if metadata.tag_name().name() == "dc-metadata"
+        && let Some(parent) = metadata.parent()
+    {
+        for sibling in parent
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "x-metadata")
+        {
+            items.extend(sibling.children().filter(Node::is_element));
+        }
+    }
+    items
 }
 
 pub(crate) fn refined<'a>(
@@ -281,7 +307,7 @@ pub(crate) fn epub3_creator_has_role(metadata: Node<'_, '_>, creator: Node<'_, '
 
 pub(crate) fn is_series_collection(metadata: Node<'_, '_>, n: Node<'_, '_>) -> bool {
     n.attribute("property") == Some("belongs-to-collection")
-        && refined(metadata, n, "collection-type").is_none_or(|t| t.eq_ignore_ascii_case("series"))
+        && refined(metadata, n, "collection-type").is_some_and(|t| t.eq_ignore_ascii_case("series"))
 }
 
 /// Parse XML while allowing `<!DOCTYPE ...>` declarations.
@@ -453,23 +479,116 @@ pub(crate) fn parse_bare_identifier(val: &str) -> Option<(&str, &str)> {
     Some((scheme, rest))
 }
 
+/// Validate and normalize a bare 10- or 13-digit ISBN (stripping hyphens/spaces).
+/// Rejects degenerate all-equal-digit strings such as `"0000000000"`.
+pub fn normalize_isbn(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'x' | b'X' | b'-' | b' '))
+    {
+        return None;
+    }
+    let digits: String = trimmed
+        .bytes()
+        .filter(|b| !matches!(b, b'-' | b' '))
+        .map(|b| (b as char).to_ascii_uppercase())
+        .collect();
+    let bytes = digits.as_bytes();
+    if bytes.len() >= 2 && bytes.windows(2).all(|w| w[0] == w[1]) {
+        return None;
+    }
+    match digits.len() {
+        10 => {
+            if !bytes[..9].iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            let mut sum = 0u32;
+            for (i, &b) in bytes.iter().enumerate() {
+                let v = if b == b'X' { 10 } else { u32::from(b - b'0') };
+                sum += (10 - i as u32) * v;
+            }
+            sum.is_multiple_of(11).then_some(digits)
+        }
+        13 => {
+            if !(digits.starts_with("978") || digits.starts_with("979"))
+                || !digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let sum: u32 = digits
+                .bytes()
+                .enumerate()
+                .map(|(i, b)| {
+                    let weight = if i % 2 == 0 { 1 } else { 3 };
+                    weight * u32::from(b - b'0')
+                })
+                .sum();
+            sum.is_multiple_of(10).then_some(digits)
+        }
+        _ => None,
+    }
+}
+
+/// Split a comma-separated tag list into trimmed, non-empty slices.
+pub(crate) fn split_comma_tags(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split(',').map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Return `true` for empty or Calibre-sentinel (`year <= 101`) publication dates.
+pub(crate) fn is_undefined_pubdate(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let year_part = trimmed.split(['-', 'T', ' ']).next().unwrap_or("");
+    if !year_part.is_empty()
+        && year_part.len() <= 4
+        && year_part.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(year) = year_part.parse::<u32>()
+    {
+        return year <= 101;
+    }
+    false
+}
+
 pub(crate) fn identifier(result: &mut BTreeMap<String, String>, scheme: Option<&str>, val: &str) {
+    let val = val.trim();
+    if val.is_empty() {
+        return;
+    }
+    if let Some(sc) = scheme.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower_sc = sc.to_ascii_lowercase();
+        let urn_prefix = format!("urn:{lower_sc}:");
+        let v = val
+            .get(..urn_prefix.len())
+            .filter(|p| p.eq_ignore_ascii_case(&urn_prefix))
+            .map_or(val, |_| val[urn_prefix.len()..].trim());
+        if !v.is_empty() && !matches!(lower_sc.as_str(), "uuid" | "calibre") {
+            result.entry(lower_sc).or_insert_with(|| v.to_owned());
+        }
+        return;
+    }
     let urn = val
         .get(..4)
         .filter(|s| s.eq_ignore_ascii_case("urn:"))
         .and_then(|_| val[4..].split_once(':'));
-    let (key, v) = urn
-        .or_else(|| scheme.filter(|s| !s.is_empty()).map(|s| (s, val)))
-        .or_else(|| parse_bare_identifier(val))
-        .unwrap_or(("uri", val));
-    if !key.is_empty()
-        && !v.is_empty()
-        && !matches!(key.to_ascii_lowercase().as_str(), "uuid" | "calibre")
-    {
-        result
-            .entry(key.to_ascii_lowercase())
-            .or_insert_with(|| v.to_owned());
+    if let Some((key, v)) = urn.or_else(|| parse_bare_identifier(val)) {
+        let key = key.trim().to_ascii_lowercase();
+        let v = v.trim();
+        if !key.is_empty() && !v.is_empty() && !matches!(key.as_str(), "uuid" | "calibre") {
+            result.entry(key).or_insert_with(|| v.to_owned());
+        }
+        return;
     }
+    if let Some(isbn) = normalize_isbn(val) {
+        result.entry("isbn".to_owned()).or_insert(isbn);
+        return;
+    }
+    result
+        .entry("uri".to_owned())
+        .or_insert_with(|| val.to_owned());
 }
 
 pub(crate) fn canonical_language_opt(raw: &str) -> Option<String> {
@@ -500,14 +619,6 @@ pub(crate) fn language(code: &str) -> String {
     canonical_language_opt(trimmed).unwrap_or_else(|| trimmed.to_owned())
 }
 
-pub(crate) fn bcp47_or_short(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    crate::languages::bcp47(trimmed).unwrap_or_else(|| trimmed.to_owned())
-}
-
 /// Read an OPF metadata element without opening external cover resources.
 pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
     let epub3 = node
@@ -518,20 +629,35 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
         .is_some_and(|major| major >= 3);
     let mut m = BookMetadata::default();
     let mut best_title_rank: Option<u8> = None;
+    let mut main_title_range: Option<std::ops::Range<usize>> = None;
+    let mut first_subtitle: Option<(std::ops::Range<usize>, String)> = None;
     let mut explicit_title_sort = false;
+    let mut epub2_editors: Vec<(String, Option<String>)> = Vec::new();
     let mut has_pub_date = false;
-    for n in node.descendants().filter(|n| {
-        n.is_element()
-            && (n.parent() == Some(node)
-                || n.parent()
-                    .is_some_and(|p| matches!(p.tag_name().name(), "dc-metadata" | "x-metadata")))
-    }) {
+    let mut best_series_rank: u8 = 0;
+    let mut series_index_from_collection = false;
+    let mut legacy_series_index: Option<f64> = None;
+    for n in metadata_items(node) {
         let val = node_text(n);
         if n.tag_name().namespace() == Some(DC) && !val.is_empty() {
             match n.tag_name().name().to_ascii_lowercase().as_str() {
                 "title" => {
+                    let title_type = if epub3 {
+                        refined(node, n, "title-type")
+                    } else {
+                        None
+                    };
+                    if epub3
+                        && first_subtitle.is_none()
+                        && title_type.as_deref().is_some_and(|t| {
+                            t.eq_ignore_ascii_case("subtitle")
+                                || t.eq_ignore_ascii_case("sub-title")
+                        })
+                    {
+                        first_subtitle = Some((n.range(), val.clone()));
+                    }
                     let rank = if epub3 {
-                        match refined(node, n, "title-type") {
+                        match title_type.as_deref() {
                             Some(t) if t.eq_ignore_ascii_case("main") => 2,
                             None => 1,
                             Some(_) => 0,
@@ -541,6 +667,7 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                     };
                     if best_title_rank.is_none_or(|best| rank > best) {
                         best_title_rank = Some(rank);
+                        main_title_range = Some(n.range());
                         m.title = val;
                         if !explicit_title_sort {
                             m.title_sort = attr(n, "file-as")
@@ -549,35 +676,51 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                         }
                     }
                 }
-                "creator"
-                    if !epub3
-                        && attr(n, "role").is_none_or(|r| r.eq_ignore_ascii_case("aut"))
-                        && refined(node, n, "role")
-                            .is_none_or(|r| r.eq_ignore_ascii_case("aut")) =>
-                {
-                    if m.author_sort.is_none() {
-                        m.author_sort = attr(n, "file-as")
-                            .map(str::to_owned)
-                            .or_else(|| refined(node, n, "file-as"));
+                "creator" if !epub3 => {
+                    let role = attr(n, "role")
+                        .map(str::to_owned)
+                        .or_else(|| refined(node, n, "role"));
+                    let sort = attr(n, "file-as")
+                        .map(str::to_owned)
+                        .or_else(|| refined(node, n, "file-as"));
+                    if role
+                        .as_deref()
+                        .is_none_or(|r| r.eq_ignore_ascii_case("aut"))
+                    {
+                        if m.author_sort.is_none() {
+                            m.author_sort = sort;
+                        }
+                        m.authors.push(val);
+                    } else if role
+                        .as_deref()
+                        .is_some_and(|r| r.eq_ignore_ascii_case("edt"))
+                    {
+                        epub2_editors.push((val, sort));
                     }
-                    m.authors.push(val)
                 }
                 "subject" => m.tags.push(val),
                 "language" => {
                     let norm = language(&val);
-                    if !m.languages.iter().any(|l| l == &norm) {
+                    if !norm.is_empty()
+                        && !norm.eq_ignore_ascii_case("und")
+                        && !m.languages.iter().any(|l| l == &norm)
+                    {
                         m.languages.push(norm);
                     }
                 }
                 "publisher" if m.publisher.is_none() => m.publisher = Some(val),
                 "description" if m.comments.is_none() => m.comments = Some(val),
                 "date" => {
-                    let is_pub =
-                        attr(n, "event").is_none_or(|e| e.eq_ignore_ascii_case("publication"));
-                    if (is_pub && !has_pub_date) || m.pubdate.is_none() {
-                        m.pubdate = Some(val);
-                        if is_pub {
-                            has_pub_date = true;
+                    let event = attr(n, "event").map(str::trim);
+                    if !event.is_some_and(|e| {
+                        e.eq_ignore_ascii_case("modification") || e.eq_ignore_ascii_case("creation")
+                    }) {
+                        let is_pub = event.is_none_or(|e| e.eq_ignore_ascii_case("publication"));
+                        if (is_pub && !has_pub_date) || m.pubdate.is_none() {
+                            m.pubdate = Some(val);
+                            if is_pub {
+                                has_pub_date = true;
+                            }
                         }
                     }
                 }
@@ -610,30 +753,50 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                     }
                 }
                 Some("calibre:series") => {
-                    if let Some(series) = trimmed_content() {
+                    if let Some(series) = trimmed_content()
+                        && best_series_rank <= 1
+                    {
                         m.series = Some(series);
+                        best_series_rank = 1;
                     }
                 }
                 Some("calibre:series_index") => {
-                    m.series_index = n
+                    let parsed = n
                         .attribute("content")
                         .and_then(|i| i.trim().parse::<f64>().ok())
-                        .filter(|v| v.is_finite())
+                        .filter(|v| v.is_finite());
+                    legacy_series_index = parsed;
+                    if !series_index_from_collection {
+                        m.series_index = parsed;
+                    }
                 }
                 _ if n.attribute("property") == Some("calibre:rating") => {
                     m.rating = val
                         .parse::<f64>()
                         .ok()
-                        .filter(|v| v.is_finite() && (0.0..=10.0).contains(v))
+                        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 10.0)
                 }
                 _ if is_series_collection(node, n) && !val.is_empty() => {
-                    if m.series.is_none() {
+                    let rank = 2;
+                    let gp = refined(node, n, "group-position")
+                        .and_then(|i| i.parse::<f64>().ok())
+                        .filter(|v| v.is_finite());
+                    if rank > best_series_rank {
+                        best_series_rank = rank;
                         m.series = Some(val);
-                    }
-                    if m.series_index.is_none() {
-                        m.series_index = refined(node, n, "group-position")
-                            .and_then(|i| i.parse::<f64>().ok())
-                            .filter(|v| v.is_finite());
+                        if let Some(pos) = gp {
+                            m.series_index = Some(pos);
+                            series_index_from_collection = true;
+                        } else {
+                            m.series_index = legacy_series_index;
+                            series_index_from_collection = false;
+                        }
+                    } else if rank == best_series_rank
+                        && !series_index_from_collection
+                        && let Some(pos) = gp
+                    {
+                        m.series_index = Some(pos);
+                        series_index_from_collection = true;
                     }
                 }
                 _ => {}
@@ -641,7 +804,20 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
         }
     }
     if epub3 {
+        if let Some((sub_range, sub)) = first_subtitle
+            && Some(sub_range) != main_title_range
+            && !m.title.is_empty()
+        {
+            m.title = format!("{}: {sub}", m.title);
+        }
         epub3_authors(node, &mut m);
+    } else if m.authors.is_empty() && !epub2_editors.is_empty() {
+        for (name, sort) in epub2_editors {
+            if m.author_sort.is_none() {
+                m.author_sort = sort;
+            }
+            m.authors.push(name);
+        }
     }
     m
 }
@@ -654,58 +830,160 @@ pub(crate) fn cover_resource(
     find_cover_resource(doc, package, |path| entry(z, path, 64 * 1024 * 1024).ok())
 }
 
+pub(crate) fn extract_cover_from_markup(doc_path: &str, bytes: &[u8]) -> Option<String> {
+    let html = ebook_rs::decode_bytes_with_encoding(bytes, None);
+    if let Ok(document) = parse_xml_dtd(&html)
+        && let Some(node) = document
+            .descendants()
+            .find(|n| matches!(n.tag_name().name(), "image" | "img"))
+        && let Some(src) = node.attribute("src").or_else(|| {
+            node.attributes()
+                .find(|a| a.name() == "href")
+                .map(|a| a.value())
+        })
+    {
+        return resolve(doc_path, src);
+    }
+    html_cover_src(&html).and_then(|src| resolve(doc_path, &src))
+}
+
+pub(crate) fn markup_body_text_len(bytes: &[u8]) -> usize {
+    fn walk(nodes: &[ebook_rs::DomNode], total: &mut usize) {
+        for n in nodes {
+            match n {
+                ebook_rs::DomNode::Text(t) => {
+                    *total += t.split_whitespace().map(str::len).sum::<usize>();
+                }
+                ebook_rs::DomNode::Element {
+                    tag_name, children, ..
+                } => {
+                    let local = tag_name.rsplit(':').next().unwrap_or(tag_name.as_str());
+                    if !matches!(
+                        local.to_ascii_lowercase().as_str(),
+                        "head" | "title" | "style" | "script" | "desc"
+                    ) {
+                        walk(children, total);
+                    }
+                }
+                ebook_rs::DomNode::Comment(_) => {}
+            }
+        }
+    }
+    let html = ebook_rs::decode_bytes_with_encoding(bytes, None);
+    let dom = ebook_rs::EbookDomTree::parse(&html);
+    let mut total = 0;
+    walk(&dom.root_nodes, &mut total);
+    total
+}
+
+fn try_cover_item(
+    item: Node<'_, '_>,
+    package: &str,
+    load: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+) -> Option<String> {
+    let path = item.attribute("href").and_then(|h| resolve(package, h))?;
+    let bytes = load(&path)?;
+    if item
+        .attribute("media-type")
+        .is_some_and(|m| m.starts_with("image/") && m != "image/svg+xml")
+        || image::guess_format(&bytes).is_ok()
+    {
+        return Some(path);
+    }
+    if let Some(found) = extract_cover_from_markup(&path, &bytes)
+        && load(&found).is_some()
+    {
+        return Some(found);
+    }
+    None
+}
+
 fn find_cover_resource(
     doc: &Document<'_>,
     package: &str,
     mut load: impl FnMut(&str) -> Option<Vec<u8>>,
 ) -> Option<String> {
-    let mut items = doc.descendants().filter(|n| n.tag_name().name() == "item");
-    let cover_id = doc
+    let items: Vec<_> = doc
         .descendants()
-        .find(|n| n.attribute("name") == Some("cover"))
-        .and_then(|n| n.attribute("content"));
-    let item = items
-        .clone()
-        .find(|n| {
-            n.attribute("properties")
-                .unwrap_or("")
-                .split_whitespace()
-                .any(|p| p == "cover-image")
-        })
-        .or_else(|| items.find(|n| cover_id.is_some() && n.attribute("id") == cover_id))
-        .or_else(|| {
-            doc.descendants().find(|n| {
-                n.tag_name().name() == "reference" && n.attribute("type") == Some("cover")
-            })
-        })?;
-    let path = resolve(package, item.attribute("href")?)?;
-    if item
+        .filter(|n| n.tag_name().name() == "item")
+        .collect();
+
+    // 1. EPUB 3 properties="cover-image"
+    for &item in &items {
+        if item
+            .attribute("properties")
+            .unwrap_or("")
+            .split_whitespace()
+            .any(|p| p == "cover-image")
+            && let Some(found) = try_cover_item(item, package, &mut load)
+        {
+            return Some(found);
+        }
+    }
+
+    // 2. EPUB 2 <meta name="cover" content="..."/> (id or href, skipping empty/dangling entries)
+    for cover_val in doc
+        .descendants()
+        .filter(|n| n.tag_name().name() == "meta" && n.attribute("name") == Some("cover"))
+        .filter_map(|n| n.attribute("content"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(&item) = items
+            .iter()
+            .find(|n| n.attribute("id").map(str::trim) == Some(cover_val))
+            && let Some(found) = try_cover_item(item, package, &mut load)
+        {
+            return Some(found);
+        }
+        let resolved_val = resolve(package, cover_val);
+        if let Some(&item) = items.iter().find(|n| {
+            n.attribute("href")
+                .is_some_and(|h| h.trim() == cover_val || resolve(package, h) == resolved_val)
+        }) && let Some(found) = try_cover_item(item, package, &mut load)
+        {
+            return Some(found);
+        }
+        if let Some(path) = resolved_val
+            && let Some(bytes) = load(&path)
+            && image::guess_format(&bytes).is_ok()
+        {
+            return Some(path);
+        }
+    }
+
+    // 3. EPUB 2 <guide><reference type="cover" href="..."/>
+    for item in doc
+        .descendants()
+        .filter(|n| n.tag_name().name() == "reference" && n.attribute("type") == Some("cover"))
+    {
+        if let Some(found) = try_cover_item(item, package, &mut load) {
+            return Some(found);
+        }
+    }
+
+    // 4. Fallback: inspect the first spine page for an image-only cover <img> or <svg:image>.
+    let first_idref = doc
+        .descendants()
+        .find(|n| n.tag_name().name() == "itemref")
+        .and_then(|n| n.attribute("idref"))?;
+    let &first_item = items
+        .iter()
+        .find(|n| n.attribute("id") == Some(first_idref))?;
+    let first_path = resolve(package, first_item.attribute("href")?)?;
+    let bytes = load(&first_path)?;
+    if first_item
         .attribute("media-type")
         .is_some_and(|m| m.starts_with("image/") && m != "image/svg+xml")
+        || image::guess_format(&bytes).is_ok()
     {
-        return Some(path);
+        return Some(first_path);
     }
-    let bytes = load(&path)?;
-    if image::guess_format(&bytes).is_err() {
-        let html = ebook_rs::decode_bytes_with_encoding(&bytes, None);
-        if let Ok(document) = parse_xml_dtd(&html)
-            && let Some(node) = document
-                .descendants()
-                .find(|n| matches!(n.tag_name().name(), "image" | "img"))
-            && let Some(src) = node.attribute("src").or_else(|| {
-                node.attributes()
-                    .find(|a| a.name() == "href")
-                    .map(|a| a.value())
-            })
-        {
-            return resolve(&path, src);
-        }
-        if let Some(src) = html_cover_src(&html) {
-            return resolve(&path, &src);
-        }
-        return None;
+    if markup_body_text_len(&bytes) == 0 {
+        return extract_cover_from_markup(&first_path, &bytes)
+            .filter(|found| load(found).is_some());
     }
-    Some(path)
+    None
 }
 
 pub(crate) fn check_epub_content(path: &Path) -> Result<(), String> {
@@ -1012,22 +1290,327 @@ pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
         {
             return Ok(info);
         }
+        if ext == "prc"
+            && let Ok(info) = crate::pdb_metadata::read(path)
+        {
+            return Ok(info);
+        }
     }
     if matches!(ext.as_str(), "docx" | "docm") {
         return super::docx_metadata::read(path);
     }
-    let book = match crate::open_ebook_rs(path, &ext) {
-        Ok(b) => b,
-        Err(e) => {
-            if ext == "pdb"
-                && let Ok(m) = crate::pdb_metadata::read_header_title(path)
-            {
-                return Ok(m);
-            }
-            return Err(e);
-        }
+    if matches!(ext.as_str(), "pdb" | "updb") {
+        return crate::pdb_metadata::read(path);
+    }
+    let book = crate::open_ebook_rs(path, &ext)?;
+    let mut meta = from_ebook_rs(&book, &ext);
+    if ext == "cbz" {
+        apply_cbz_comic_book_info(path, &mut meta);
+    }
+    Ok(meta)
+}
+
+fn apply_cbz_comic_info_xml(xml_text: &str, meta: &mut BookMetadata) -> bool {
+    let Ok(doc) = parse_xml_dtd(xml_text) else {
+        return false;
     };
-    Ok(from_ebook_rs(&book, &ext))
+    let root = doc.root_element();
+    if !root.tag_name().name().eq_ignore_ascii_case("ComicInfo") {
+        return false;
+    }
+    // Clear synthetic CBZ defaults added by ebook-rs (e.g. "eng", "Comics", "Comic Book Archive").
+    meta.languages.clear();
+    meta.tags.clear();
+    meta.publisher = None;
+    meta.comments = None;
+    meta.series = None;
+    meta.series_index = None;
+    meta.pubdate = None;
+    meta.rating = None;
+    meta.authors.clear();
+
+    let field = |name: &str| {
+        root.children()
+            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case(name))
+            .map(node_text)
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(title) = field("Title") {
+        meta.title = title;
+    }
+    if let Some(series) = field("Series") {
+        meta.series = Some(series);
+    }
+    if let Some(num) = field("Number")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+    {
+        meta.series_index = Some(num);
+    }
+    if let Some(summary) = field("Summary") {
+        meta.comments = Some(summary);
+    }
+    if let Some(publisher) = field("Publisher") {
+        meta.publisher = Some(publisher);
+    }
+    if let Some(year) = field("Year")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|y| (1000..=9999).contains(y))
+    {
+        let month = field("Month")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|m| (1..=12).contains(m))
+            .unwrap_or(1);
+        let day = field("Day")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|d| (1..=31).contains(d))
+            .unwrap_or(1);
+        meta.pubdate = Some(format!("{year:04}-{month:02}-{day:02}"));
+    }
+    for tag_field in ["Genre", "Tags"] {
+        if let Some(raw) = field(tag_field) {
+            for t in split_comma_tags(&raw) {
+                if !meta.tags.iter().any(|existing| existing == t) {
+                    meta.tags.push(t.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(lang) = field("LanguageISO") {
+        let norm = language(&lang);
+        if !norm.is_empty() && !norm.eq_ignore_ascii_case("und") {
+            meta.languages.push(norm);
+        }
+    }
+    if let Some(rating) = field("CommunityRating")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|r| r.is_finite() && *r > 0.0 && *r <= 5.0)
+    {
+        meta.rating = Some(rating * 2.0);
+    }
+    let mut writers = Vec::new();
+    if let Some(raw) = field("Writer") {
+        for name in split_comma_tags(&raw) {
+            if !writers.iter().any(|p: &String| p == name) {
+                writers.push(name.to_owned());
+            }
+        }
+    }
+    if !writers.is_empty() {
+        meta.authors = writers;
+    } else {
+        let mut all_credits = Vec::new();
+        for role in [
+            "Penciller",
+            "Inker",
+            "Colorist",
+            "Letterer",
+            "CoverArtist",
+            "Editor",
+        ] {
+            if let Some(raw) = field(role) {
+                for name in split_comma_tags(&raw) {
+                    if !all_credits.iter().any(|p: &String| p == name) {
+                        all_credits.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        if !all_credits.is_empty() {
+            meta.authors = all_credits;
+        }
+    }
+    true
+}
+
+fn apply_cbz_comic_book_info(path: &Path, meta: &mut BookMetadata) {
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return;
+    };
+    let comic_info_entry = (0..archive.len())
+        .filter_map(|i| {
+            let e = archive.by_index(i).ok()?;
+            if e.is_dir() {
+                return None;
+            }
+            let name = e.name().ok()?.into_owned();
+            let norm = name.replace('\\', "/").to_ascii_lowercase();
+            (norm == "comicinfo.xml" || norm.ends_with("/comicinfo.xml")).then_some(name)
+        })
+        .min_by_key(|name| name.len());
+    let has_comic_info_xml = if let Some(ci_name) = comic_info_entry {
+        entry(&mut archive, &ci_name, XML_LIMIT)
+            .ok()
+            .and_then(|bytes| decode_xml(&bytes, &ci_name).ok())
+            .is_some_and(|(xml_text, _)| apply_cbz_comic_info_xml(&xml_text, meta))
+    } else {
+        false
+    };
+    let comment = archive.comment().to_vec();
+    if comment.is_empty() {
+        return;
+    }
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(&comment) else {
+        return;
+    };
+    let Some(cbi) = root
+        .get("ComicBookInfo/1.0")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return;
+    };
+    let str_field = |key: &str| {
+        cbi.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    if let Some(title) = str_field("title") {
+        meta.title = title;
+    }
+    if meta.series.is_none()
+        && let Some(series) = str_field("series")
+    {
+        meta.series = Some(series);
+    }
+    if meta.series_index.is_none()
+        && let Some(issue) = cbi.get("issue").and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        })
+        && issue.is_finite()
+    {
+        meta.series_index = Some(issue);
+    }
+    if (meta.publisher.is_none() || !has_comic_info_xml)
+        && let Some(publisher) = str_field("publisher")
+    {
+        meta.publisher = Some(publisher);
+    }
+    if (meta.comments.is_none() || !has_comic_info_xml)
+        && let Some(comments) = str_field("comments")
+    {
+        meta.comments = Some(comments);
+    }
+    if meta.pubdate.is_none()
+        && let Some(year) = cbi.get("publicationYear").and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+        && (1000..=9999).contains(&year)
+    {
+        let month = cbi
+            .get("publicationMonth")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+            .filter(|m| (1..=12).contains(m))
+            .unwrap_or(1);
+        let day = cbi
+            .get("publicationDay")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+            .filter(|d| (1..=31).contains(d))
+            .unwrap_or(1);
+        meta.pubdate = Some(format!("{year:04}-{month:02}-{day:02}"));
+    }
+    if (meta.languages.is_empty() || !has_comic_info_xml)
+        && let Some(lang) = str_field("language")
+    {
+        let norm = language(&lang);
+        if !norm.is_empty() {
+            meta.languages = vec![norm];
+        }
+    }
+    if let Some(rating) = cbi.get("rating").and_then(serde_json::Value::as_f64)
+        && rating.is_finite()
+        && rating > 0.0
+        && rating <= 5.0
+        && meta.rating.is_none()
+    {
+        meta.rating = Some(rating * 2.0);
+    }
+    let mut cbi_tags = Vec::new();
+    if let Some(tags) = cbi.get("tags").and_then(serde_json::Value::as_array) {
+        for item in tags {
+            if let Some(t) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                && !cbi_tags.iter().any(|existing: &String| existing == t)
+            {
+                cbi_tags.push(t.to_owned());
+            }
+        }
+    }
+    if let Some(genre) = str_field("genre")
+        && !cbi_tags.iter().any(|existing| existing == &genre)
+    {
+        cbi_tags.push(genre);
+    }
+    if !cbi_tags.is_empty() {
+        if !has_comic_info_xml {
+            meta.tags = cbi_tags;
+        } else {
+            for t in cbi_tags {
+                if !meta.tags.iter().any(|existing| existing == &t) {
+                    meta.tags.push(t);
+                }
+            }
+        }
+    }
+    let has_real_authors = !meta.authors.is_empty()
+        && meta
+            .authors
+            .iter()
+            .any(|a| !a.eq_ignore_ascii_case("unknown"));
+    if !has_real_authors
+        && let Some(credits) = cbi.get("credits").and_then(serde_json::Value::as_array)
+    {
+        let mut writers = Vec::new();
+        let mut all_people = Vec::new();
+        for credit in credits {
+            let Some(person) = credit
+                .get("person")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let is_primary = credit
+                .get("primary")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let role = credit
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if (is_primary
+                || role.eq_ignore_ascii_case("writer")
+                || role.eq_ignore_ascii_case("author")
+                || role.eq_ignore_ascii_case("script"))
+                && !writers.iter().any(|p: &String| p == person)
+            {
+                writers.push(person.to_owned());
+            }
+            if !all_people.iter().any(|p: &String| p == person) {
+                all_people.push(person.to_owned());
+            }
+        }
+        let chosen = if !writers.is_empty() {
+            writers
+        } else {
+            all_people
+        };
+        if !chosen.is_empty() {
+            meta.authors = chosen;
+        }
+    }
 }
 
 pub(crate) fn from_ebook_rs(book: &ebook_rs::Book, ext: &str) -> BookMetadata {
@@ -1045,7 +1628,7 @@ pub(crate) fn from_ebook_rs(book: &ebook_rs::Book, ext: &str) -> BookMetadata {
             let mut langs = Vec::new();
             for code in &source.languages {
                 let norm = language(code);
-                if !norm.is_empty() && !langs.contains(&norm) {
+                if !norm.is_empty() && !norm.eq_ignore_ascii_case("und") && !langs.contains(&norm) {
                     langs.push(norm);
                 }
             }
@@ -1186,7 +1769,7 @@ mod tests {
                 </metadata>
             </package>"##,
         );
-        assert_eq!(meta.title, "Unrefined Title");
+        assert_eq!(meta.title, "Unrefined Title: The Subtitle");
         assert_eq!(meta.title_sort, None);
 
         let meta_main_no_sort = parse_opf_meta(
@@ -1202,7 +1785,7 @@ mod tests {
                 </metadata>
             </package>"##,
         );
-        assert_eq!(meta_main_no_sort.title, "The Main Title");
+        assert_eq!(meta_main_no_sort.title, "The Main Title: Subtitle");
         assert_eq!(meta_main_no_sort.title_sort, None);
 
         let meta_main_sort = parse_opf_meta(
@@ -1217,7 +1800,7 @@ mod tests {
                 </metadata>
             </package>"##,
         );
-        assert_eq!(meta_main_sort.title, "The Main Title");
+        assert_eq!(meta_main_sort.title, "The Main Title: Subtitle");
         assert_eq!(
             meta_main_sort.title_sort.as_deref(),
             Some("Main Title, The")
@@ -1235,7 +1818,7 @@ mod tests {
                 </metadata>
             </package>"##,
         );
-        assert_eq!(meta_before.title, "Main Title");
+        assert_eq!(meta_before.title, "Main Title: Subtitle");
         assert_eq!(meta_before.title_sort.as_deref(), Some("Explicit Sort"));
 
         let meta_after = parse_opf_meta(
@@ -1344,5 +1927,29 @@ mod tests {
             b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>Ch 1</body></html>",
         );
         assert!(!epub_has_encrypted_content(&clear).unwrap());
+    }
+
+    #[test]
+    fn opf12_sibling_dc_metadata_and_x_metadata_read_fields() {
+        let meta = parse_opf_meta(
+            r#"<package xmlns="http://openebook.org/namespaces/oeb-package/1.0/" unique-identifier="uid">
+                <dc-metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:Title>Sibling OPF 1.2</dc:Title>
+                    <dc:Creator>Ada Lovelace</dc:Creator>
+                </dc-metadata>
+                <x-metadata>
+                    <meta name="calibre:series" content="Analytical"/>
+                    <meta name="calibre:series_index" content="3.5"/>
+                    <meta name="calibre:rating" content="8"/>
+                    <meta name="calibre:title_sort" content="OPF 1.2, Sibling"/>
+                </x-metadata>
+            </package>"#,
+        );
+        assert_eq!(meta.title, "Sibling OPF 1.2");
+        assert_eq!(meta.authors, vec!["Ada Lovelace"]);
+        assert_eq!(meta.series.as_deref(), Some("Analytical"));
+        assert_eq!(meta.series_index, Some(3.5));
+        assert_eq!(meta.rating, Some(8.0));
+        assert_eq!(meta.title_sort.as_deref(), Some("OPF 1.2, Sibling"));
     }
 }

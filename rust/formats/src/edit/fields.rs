@@ -1,10 +1,13 @@
 use super::{
-    DC, Edits, MetadataAdded, OPF, attribute, insert_before_close, meta_node, meta_prop,
-    metadata_items, opf_attr, opf_element_prefix, remove, replace_element_text, select_main_title,
-    split_identifier_pairs, unique_id, unique_id_avoiding, update_package_prefix, write_dc,
-    write_epub2_authors, write_epub3_authors, xml_escape,
+    DC, Edits, MetadataAdded, OPF, attribute, clear_file_as, insert_before_close, meta_node,
+    meta_prop, metadata_items, opf_attr, opf_element_prefix, remove, replace_element_text,
+    select_main_title, split_identifier_pairs, unique_id, unique_id_avoiding,
+    update_package_prefix, write_dc, write_epub2_authors, write_epub3_authors, xml_escape,
 };
-use crate::metadata::{is_series_collection, node_text, parse_bare_identifier};
+use crate::metadata::{
+    is_series_collection, node_text, normalize_isbn, parse_bare_identifier, refined,
+    split_comma_tags,
+};
 use roxmltree::Node;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,8 +41,7 @@ pub(super) fn modify_fields(
         edits: Vec::new(),
         added: MetadataAdded::default(),
         need_calibre_prefix: false,
-        main_title: if fields.contains_key("title") || (epub3 && fields.contains_key("title_sort"))
-        {
+        main_title: if fields.contains_key("title") || fields.contains_key("title_sort") {
             select_main_title(metadata, epub3)
         } else {
             None
@@ -85,15 +87,22 @@ pub(super) fn modify_fields(
                     && fields
                         .get("title_sort")
                         .is_some_and(|s| !s.trim().is_empty()),
+                !fields.contains_key("title_sort"),
             ),
-            "publisher" => editor.write_dc_field("publisher", value, false),
-            "comments" => editor.write_dc_field("description", value, false),
-            "pubdate" => editor.write_dc_field("date", value, false),
-            "tags" => editor.write_dc_field("subject", value, false),
-            "languages" => editor.write_dc_field("language", value, false),
+            "publisher" => editor.write_dc_field("publisher", value, false, false),
+            "comments" => editor.write_dc_field("description", value, false, false),
+            "pubdate" => editor.write_dc_field("date", value, false, false),
+            "tags" => editor.write_dc_field("subject", value, false, false),
+            "languages" => editor.write_dc_field("language", value, false, false),
             "title_sort" if epub3 => editor.write_title_sort(value),
+            "title_sort" => {
+                if let Some(title) = editor.main_title {
+                    clear_file_as(&mut editor.edits, doc.input_text(), editor.metadata, title);
+                }
+                editor.write_named("calibre:title_sort", value);
+            }
             "rating" if epub3 => editor.write_rating(value),
-            "series" | "series_index" | "rating" | "title_sort" => {
+            "series" | "series_index" | "rating" => {
                 editor.write_named(&format!("calibre:{key}"), value)
             }
             "user_metadata" => editor.write_user_metadata(value)?,
@@ -240,9 +249,28 @@ impl<'a> FieldEditor<'a> {
         }
     }
 
-    fn write_dc_field(&mut self, dc: &str, value: &str, assign_title_id: bool) {
+    fn write_dc_field(
+        &mut self,
+        dc: &str,
+        value: &str,
+        assign_title_id: bool,
+        clear_stale_title_file_as: bool,
+    ) {
         let metadata = self.metadata;
         let mut nodes: Vec<_> = if dc == "title" {
+            if self.epub3 {
+                for n in metadata_items(metadata).into_iter().filter(|n| {
+                    n.tag_name().namespace() == Some(DC)
+                        && n.tag_name().name().eq_ignore_ascii_case("title")
+                        && Some(*n) != self.main_title
+                        && refined(metadata, *n, "title-type").is_some_and(|t| {
+                            t.eq_ignore_ascii_case("subtitle")
+                                || t.eq_ignore_ascii_case("sub-title")
+                        })
+                }) {
+                    remove(&mut self.edits, n, metadata);
+                }
+            }
             self.main_title.into_iter().collect()
         } else {
             metadata_items(metadata)
@@ -260,30 +288,26 @@ impl<'a> FieldEditor<'a> {
         }
         let language_codes;
         let values: Vec<_> = match dc {
-            "subject" => value
-                .split(',')
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .collect(),
+            "subject" => split_comma_tags(value).collect(),
             "language" => {
-                // calibre preserves the language when no library value was supplied.
-                if value.is_empty() {
-                    return;
-                }
-                let orig_langs: Vec<String> = nodes.iter().map(|n| node_text(*n)).collect();
-                language_codes =
-                    crate::languages::for_opf(orig_langs.iter().map(String::as_str), value);
-                if language_codes.is_empty() {
-                    if !nodes.is_empty() {
-                        return;
-                    }
+                if value.split(',').all(|s| s.trim().is_empty()) {
                     vec!["und"]
                 } else {
-                    language_codes
-                        .iter()
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty())
-                        .collect()
+                    let orig_langs: Vec<String> = nodes.iter().map(|n| node_text(*n)).collect();
+                    language_codes =
+                        crate::languages::for_opf(orig_langs.iter().map(String::as_str), value);
+                    if language_codes.is_empty() {
+                        if !nodes.is_empty() {
+                            return;
+                        }
+                        vec!["und"]
+                    } else {
+                        language_codes
+                            .iter()
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    }
                 }
             }
             _ if value.is_empty() => Vec::new(),
@@ -301,12 +325,11 @@ impl<'a> FieldEditor<'a> {
                     && node.tag_name().name() == dc
                     && !stale_event
                 {
-                    replace_element_text(
-                        &mut self.edits,
-                        metadata.document().input_text(),
-                        node,
-                        v,
-                    );
+                    let src = metadata.document().input_text();
+                    if clear_stale_title_file_as && node_text(node) != *v {
+                        clear_file_as(&mut self.edits, src, metadata, node);
+                    }
+                    replace_element_text(&mut self.edits, src, node, v);
                     continue;
                 }
                 remove(&mut self.edits, node, metadata);
@@ -367,10 +390,14 @@ impl<'a> FieldEditor<'a> {
         if value.is_empty() {
             return Ok(());
         }
-        let parsed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(value)
+        let mut parsed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(value)
             .map_err(|e| format!("Invalid user_metadata JSON object: {e}"))?;
         if parsed.is_empty() {
             return Ok(());
+        }
+        // Both OPF 2 and OPF 3 store the legacy separator alongside the full is_multiple2 object.
+        for column in parsed.values_mut() {
+            super::normalize_user_metadata_is_multiple(column);
         }
         if self.epub3 {
             self.need_calibre_prefix = true;
@@ -381,16 +408,7 @@ impl<'a> FieldEditor<'a> {
                 &serialized,
             ));
         } else {
-            for (key, mut column) in parsed {
-                // OPF 2 stores the legacy separator alongside the full is_multiple2 object.
-                if let Some(obj) = column.as_object_mut()
-                    && !obj.contains_key("is_multiple2")
-                    && let Some(multiple) = obj.get_mut("is_multiple").filter(|v| v.is_object())
-                {
-                    let separator = multiple["cache_to_list"].clone();
-                    let original = std::mem::replace(multiple, separator);
-                    obj.insert("is_multiple2".into(), original);
-                }
+            for (key, column) in parsed {
                 let name = format!(
                     "calibre:user_metadata:#{}",
                     key.strip_prefix('#').unwrap_or(&key)
@@ -427,27 +445,33 @@ impl<'a> FieldEditor<'a> {
         }) {
             let text = node_text(node);
             let text = text.as_str();
+            let scheme = opf_attr(node, "scheme");
             let urn = text
                 .get(..4)
                 .filter(|s| s.eq_ignore_ascii_case("urn:"))
                 .and_then(|_| text[4..].split_once(':'));
-            let scheme = opf_attr(node, "scheme");
-            let bare = if urn.is_none() && scheme.is_none() {
+            let bare = if scheme.is_none() && urn.is_none() {
                 parse_bare_identifier(text)
             } else {
                 None
             };
-            let kind = urn
-                .map(|(s, _)| s)
-                .or(scheme)
+            let bare_isbn = scheme.is_none()
+                && urn.is_none()
+                && bare.is_none()
+                && normalize_isbn(text).is_some();
+            let kind = scheme
+                .or_else(|| urn.map(|(s, _)| s))
                 .or_else(|| bare.map(|(s, _)| s))
+                .or(bare_isbn.then_some("isbn"))
                 .unwrap_or("uri")
                 .to_lowercase();
             if !fields.contains_key("identifiers") && kind != "isbn" {
                 continue;
             }
             let Some(new) = values.remove(&kind) else {
-                if node.attribute("id").is_none() || node.attribute("id") != unique {
+                let preserve = (node.attribute("id").is_some() && node.attribute("id") == unique)
+                    || matches!(kind.as_str(), "calibre" | "uuid");
+                if !preserve {
                     remove(&mut self.edits, node, self.metadata);
                 }
                 continue;
@@ -519,7 +543,16 @@ impl<'a> FieldEditor<'a> {
                 .find(|n| n.is_element() && n.tag_name().name() == name)
         };
         let dc = container("dc-metadata");
-        let meta = container("x-metadata");
+        let meta = container("x-metadata").or_else(|| {
+            (metadata.tag_name().name() == "dc-metadata")
+                .then(|| {
+                    metadata.parent().and_then(|p| {
+                        p.children()
+                            .find(|n| n.is_element() && n.tag_name().name() == "x-metadata")
+                    })
+                })
+                .flatten()
+        });
         if dc.is_some() || meta.is_some() {
             if !added.dc.is_empty() {
                 insert_before_close(edits, src, dc.unwrap_or(metadata), added.dc)?;

@@ -200,7 +200,8 @@ from calibre.devices.usbms.books import Book
 from calibre.ebooks.metadata.book.json_codec import JsonCodec
 from calibre.devices.folder_device.driver import FOLDER_DEVICE
 cache = os.path.join(sys.argv[1], FOLDER_DEVICE.METADATA_CACHE)
-assert os.path.isfile(os.path.join(sys.argv[1], FOLDER_DEVICE.DRIVEINFO))
+if not os.path.isfile(os.path.join(sys.argv[1], FOLDER_DEVICE.DRIVEINFO)):
+    raise AssertionError("Missing drive info")
 codec, books = JsonCodec(), []
 with open(cache, 'rb') as f:
     codec.decode_from_file(f, books, Book, sys.argv[1] + os.sep)
@@ -235,6 +236,53 @@ with open(cache, 'wb') as f:
     assert_eq!(books[0].application_id, Some(1));
     assert_eq!(books[0].authors, ["Ada North", "李 明"]);
     assert_eq!(books[0].title, "El año de la luz");
+}
+
+// Restore from the note backup alone so a successful read of the live
+// database cannot hide a stale backup or a lost resource link.
+fn check_note_recovery(stock: &Calibre, library: &Path) {
+    let run = |action: &str| {
+        stock.run(
+            "calibre-debug",
+            &[
+                "-c",
+                r#"
+import sys
+from calibre.db.legacy import LibraryDatabase
+db = LibraryDatabase(sys.argv[1]).new_api
+author = db.get_item_id('authors', 'Ada North')
+if sys.argv[2] == 'seed':
+    resource = db.add_notes_resource(b'test data', 'note.txt')
+    db.set_notes_for('authors', author, '<p>Old text</p>', 'Old text', (resource,))
+elif sys.argv[2] == 'restore':
+    errors = db.backend.restore_notes(lambda *args: None)
+    if errors:
+        raise AssertionError(errors)
+else:
+    note = db.notes_data_for('authors', author)
+    if not note or len(note['resource_hashes']) != 1 or len(db.search_notes('revised')) != 1:
+        raise AssertionError(note)
+    resource = db.get_notes_resource(next(iter(note['resource_hashes'])))
+    if resource['data'] != b'test data':
+        raise AssertionError('Changed note attachment')
+    print(note['doc'])
+"#,
+                library.to_str().unwrap(),
+                action,
+            ],
+        )
+    };
+    run("seed");
+    let doc = "<p>Revised café</p>";
+    assert!(catalogue::notes::set(library, "authors", "Ada North", doc, None).unwrap());
+    assert_eq!(run("read").trim(), doc);
+    fs::rename(
+        library.join(".calnotes/notes.db"),
+        library.join("original-notes.db"),
+    )
+    .unwrap();
+    run("restore");
+    assert_eq!(run("read").trim(), doc);
 }
 
 fn round_trip(source_bin: &str, version: i64) {
@@ -293,22 +341,23 @@ fn round_trip(source_bin: &str, version: i64) {
         "Back in calibre"
     );
     assert_eq!(stock.record(&library), expected);
+    check_note_recovery(&stock, &library);
 }
 
 #[test]
-#[ignore = "requires stock calibre 8.16.2 and 9.20"]
+#[ignore = "requires stock calibre 8.16.2 and 9.21"]
 fn legacy_library() {
     round_trip("CALIBRE_LEGACY_BIN", 26);
 }
 
 #[test]
-#[ignore = "requires stock calibre 9.20"]
+#[ignore = "requires stock calibre 9.21"]
 fn current_library() {
     round_trip("CALIBRE_CURRENT_BIN", 28);
 }
 
 #[test]
-#[ignore = "requires stock calibre 9.20"]
+#[ignore = "requires stock calibre 9.21"]
 fn template_results_and_errors() {
     let dir = tempfile::tempdir().unwrap();
     let stock = Calibre::new("CALIBRE_CURRENT_BIN", dir.path().join("templates"));
@@ -327,7 +376,7 @@ print(json.dumps([fmt.safe_format(t, {}, 'ERROR', None) for t in sys.argv[1].spl
         ],
     );
     let expected: Vec<String> = serde_json::from_str(&results).unwrap();
-    assert_eq!(expected.len(), 54);
+    assert_eq!(expected.len(), templates.lines().count());
     let ctx = catalogue::template::Context {
         metadata: &Value::Null,
         field: &|_| Ok(String::new()),
@@ -350,7 +399,7 @@ print(json.dumps([fmt.safe_format(t, {}, 'ERROR', None) for t in sys.argv[1].spl
 /// cases use synthetic descriptors and strings. Sony's Linux node probe
 /// requires real hardware and is deliberately kept out of the string tests.
 #[test]
-#[ignore = "requires stock calibre 9.20"]
+#[ignore = "requires stock calibre 9.21"]
 fn built_in_device_drivers() {
     use bindery_devices::{DRIVERS, TransferBook, folder::Profile};
 
@@ -680,7 +729,7 @@ print(
 /// The two protocol drivers do not inherit USBMS. Exercise their own path
 /// functions without opening a socket or depending on attached hardware.
 #[test]
-#[ignore = "requires stock calibre 9.20"]
+#[ignore = "requires stock calibre 9.21"]
 fn protocol_upload_paths() {
     use bindery_devices::{TransferBook, mtp, wireless};
     let dir = tempfile::tempdir().unwrap();

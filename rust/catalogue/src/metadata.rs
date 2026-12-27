@@ -102,25 +102,51 @@ pub use bindery_formats::split_authors;
 fn csv(s: &str) -> impl Iterator<Item = &str> {
     s.split(',').map(str::trim).filter(|s| !s.is_empty())
 }
+pub(crate) fn prune_unreferenced(
+    db: &Connection,
+    table: &str,
+    link_table: &str,
+    fk: &str,
+) -> Result<()> {
+    db.execute(
+        &format!("DELETE FROM {table} WHERE id NOT IN (SELECT {fk} FROM {link_table})"),
+        [],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn refresh_author_sort(db: &Connection, id: i64) -> Result<()> {
+    db.execute(
+        "UPDATE books SET author_sort=(SELECT group_concat(author_sort, ' & ') FROM (
+            SELECT coalesce(a.sort,author_to_author_sort(a.name)) AS author_sort
+            FROM books_authors_link l JOIN authors a ON a.id=l.author WHERE l.book=?1 ORDER BY l.id
+         )) WHERE id=?1",
+        [id],
+    )?;
+    Ok(())
+}
+
+fn recompute_title_sort(db: &Connection, id: i64) -> Result<()> {
+    let title: String = db.query_row("SELECT title FROM books WHERE id=?", [id], |r| r.get(0))?;
+    let lang: Option<String> = db
+        .query_row(
+            "SELECT l.lang_code FROM languages l JOIN books_languages_link b ON l.id=b.lang_code WHERE b.book=? ORDER BY b.item_order LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let sort = crate::title_order::TitleOrder::for_language(lang.as_deref()).sort(&title);
+    db.execute("UPDATE books SET sort=? WHERE id=?", params![sort, id])?;
+    Ok(())
+}
+
 fn replace_links(db: &Connection, id: i64, kind: &str, values: &[String]) -> Result<()> {
-    let (table, col, fk) = match kind {
-        "authors" => ("authors", "name", "author"),
-        "tags" => ("tags", "name", "tag"),
-        "publisher" => ("publishers", "name", "publisher"),
-        "series" => ("series", "name", "series"),
-        "rating" => ("ratings", "rating", "rating"),
-        "languages" => ("languages", "lang_code", "lang_code"),
-        _ => return Err("Unknown metadata relation".into()),
-    };
-    let links = format!("books_{table}_link");
+    let cat = crate::links::CategoryTable::resolve(&[], kind).ok_or("Unknown metadata relation")?;
+    let (table, col, fk, links) = (&cat.table, cat.value_col, cat.fk_col, &cat.link_table);
     db.execute(&format!("DELETE FROM {links} WHERE book=?"), [id])?;
     for (idx, v) in values.iter().enumerate() {
-        let value = if kind == "authors" {
-            v.replace(',', "|")
-        } else {
-            v.clone()
-        };
-        if kind == "authors" {
+        let value = cat.to_db_value(v);
+        if cat.colname == "authors" {
             db.execute(
                 "INSERT OR IGNORE INTO authors(name,sort) VALUES (?1,author_to_author_sort(?1))",
                 [&value],
@@ -136,14 +162,14 @@ fn replace_links(db: &Connection, id: i64, kind: &str, values: &[String]) -> Res
             [&value],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        if !matches!(kind, "rating" | "languages") && existing != value {
+        if !matches!(cat.colname.as_str(), "rating" | "languages") && existing != value {
             let used_elsewhere: bool = db.query_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM {links} WHERE {fk}=?1 AND book<>?2)"),
                 params![target, id],
                 |r| r.get(0),
             )?;
             if !used_elsewhere {
-                if kind == "authors" {
+                if cat.colname == "authors" {
                     db.execute(
                         "UPDATE authors SET name=?1, sort=CASE WHEN sort IS NULL OR rune_lower(sort)=rune_lower(author_to_author_sort(name)) THEN author_to_author_sort(?1) ELSE sort END WHERE id=?2",
                         params![&value, target],
@@ -156,7 +182,7 @@ fn replace_links(db: &Connection, id: i64, kind: &str, values: &[String]) -> Res
                 }
             }
         }
-        if kind == "languages" {
+        if cat.colname == "languages" {
             db.execute("INSERT OR IGNORE INTO books_languages_link(book,lang_code,item_order) VALUES(?,?,?)",params![id,target,i64::try_from(idx)?])?;
         } else {
             db.execute(
@@ -165,14 +191,9 @@ fn replace_links(db: &Connection, id: i64, kind: &str, values: &[String]) -> Res
             )?;
         }
     }
-    if kind == "authors" {
-        db.execute(
-            "UPDATE books SET author_sort=(SELECT group_concat(author_sort, ' & ') FROM (
-                SELECT coalesce(a.sort,author_to_author_sort(a.name)) AS author_sort
-                FROM books_authors_link l JOIN authors a ON a.id=l.author WHERE l.book=?1 ORDER BY l.id
-             )) WHERE id=?1",
-            [id],
-        )?;
+    prune_unreferenced(db, table, links, fk)?;
+    if cat.colname == "authors" {
+        refresh_author_sort(db, id)?;
     }
     Ok(())
 }
@@ -301,20 +322,11 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
         }
     }
     // Explicit sort overrides must follow title/author triggers.
+    // Match stock Calibre 9.19: editing `languages` alone does not rewrite `books.sort`.
     if let Some(sort) = fields.get("title_sort") {
         db.execute("UPDATE books SET sort=? WHERE id=?", params![sort, id])?;
-    } else if fields.contains_key("title") || fields.contains_key("languages") {
-        let title: String =
-            db.query_row("SELECT title FROM books WHERE id=?", [id], |r| r.get(0))?;
-        let lang: Option<String> = db
-            .query_row(
-                "SELECT l.lang_code FROM languages l JOIN books_languages_link b ON l.id=b.lang_code WHERE b.book=? ORDER BY b.item_order LIMIT 1",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let sort = crate::title_order::TitleOrder::for_language(lang.as_deref()).sort(&title);
-        db.execute("UPDATE books SET sort=? WHERE id=?", params![sort, id])?;
+    } else if fields.contains_key("title") {
+        recompute_title_sort(db, id)?;
     }
     if let Some(sort) = fields.get("author_sort") {
         db.execute(
@@ -336,6 +348,31 @@ fn title_author(db: &Connection, id: i64) -> Result<(String, String)> {
     let (t,a):(String,String)=db.query_row("SELECT title,coalesce((SELECT name FROM authors a JOIN books_authors_link l ON a.id=l.author WHERE l.book=b.id ORDER BY l.id LIMIT 1),'Unknown') FROM books b WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
     Ok((t, a.replace('|', ",")))
 }
+fn maximum_cover_size() -> (u32, u32) {
+    const DEFAULT_MAX: (u32, u32) = (1650, 2200);
+    let tweaks = crate::preferences::read_tweaks();
+    let Some(arr) = tweaks
+        .get("maximum_cover_size")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return DEFAULT_MAX;
+    };
+    if arr.len() != 2 {
+        return DEFAULT_MAX;
+    }
+    let parse_dim = |v: &serde_json::Value| -> Option<u32> {
+        v.as_u64().and_then(|n| u32::try_from(n).ok()).or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f as u32)
+        })
+    };
+    match (parse_dim(&arr[0]), parse_dim(&arr[1])) {
+        (Some(w), Some(h)) => (w, h),
+        _ => DEFAULT_MAX,
+    }
+}
+
 fn write_cover(db: &Connection, id: i64, next: &Path, cover: Option<&[u8]>) -> Result<()> {
     let path = next.join("cover.jpg");
     // Staged books share hardlinks with their original; always install a fresh inode.
@@ -343,14 +380,13 @@ fn write_cover(db: &Connection, id: i64, next: &Path, cover: Option<&[u8]>) -> R
         fs::remove_file(&path)?;
     }
     if let Some(data) = cover {
-        let image = image::load_from_memory(data)?;
-        if data.starts_with(&[0xff, 0xd8, 0xff]) {
-            fs::write(&path, data)?;
-        } else {
-            image
-                .to_rgb8()
-                .save_with_format(path, image::ImageFormat::Jpeg)?;
+        let mut image = bindery_formats::cover::decode_oriented(data)?;
+        let (max_w, max_h) = maximum_cover_size();
+        if max_w > 0 && max_h > 0 && (image.width() > max_w || image.height() > max_h) {
+            image = image.resize(max_w, max_h, image::imageops::FilterType::Lanczos3);
         }
+        let encoded = bindery_formats::cover::encode_jpeg(&image, 90)?;
+        fs::write(&path, encoded)?;
     }
     db.execute(
         "UPDATE books SET has_cover=? WHERE id=?",
@@ -374,7 +410,34 @@ pub(super) fn extension(src: &Path) -> Result<String> {
 
 pub fn attach_format(root: &Path, id: i64, src: &Path, replace: bool) -> Result<()> {
     let ext = extension(src)?;
-    format_change(root, id, &ext, FormatChange::Attach(src, replace)).map(|_| ())
+    format_change(
+        root,
+        id,
+        &ext,
+        FormatChange::Attach {
+            src,
+            replace,
+            archive: false,
+        },
+    )
+    .map(|_| ())
+}
+
+/// Attach a format and, when `replace` is true and the format already exists,
+/// archive the replaced file into `.caltrash/f/<book_id>/` so it stays recoverable.
+pub fn attach_format_archived(root: &Path, id: i64, src: &Path, replace: bool) -> Result<()> {
+    let ext = extension(src)?;
+    format_change(
+        root,
+        id,
+        &ext,
+        FormatChange::Attach {
+            src,
+            replace,
+            archive: replace,
+        },
+    )
+    .map(|_| ())
 }
 
 /// Returns false when the existing format and cover were both kept.
@@ -410,7 +473,11 @@ pub fn restore_format(root: &Path, id: i64, format: &str) -> Result<()> {
 }
 
 pub(super) enum FormatChange<'a> {
-    Attach(&'a Path, bool),
+    Attach {
+        src: &'a Path,
+        replace: bool,
+        archive: bool,
+    },
     Update {
         src: &'a Path,
         uuid: &'a str,
@@ -493,12 +560,12 @@ pub(super) fn format_change(
             )
             .optional()?;
         let incoming = match change {
-            FormatChange::Attach(_, false) if existing.is_some() => {
+            FormatChange::Attach { replace: false, .. } if existing.is_some() => {
                 return Err(
                     format!("A {fmt} file already exists for book: {id}, not replacing").into(),
                 );
             }
-            FormatChange::Attach(src, _) => Some(src.to_owned()),
+            FormatChange::Attach { src, .. } => Some(src.to_owned()),
             FormatChange::Update { uuid: expected, .. } if expected != uuid => {
                 return Err("The selected book has changed".into());
             }
@@ -526,17 +593,41 @@ pub(super) fn format_change(
                 format!("Book #{id} already has an unregistered file named {stem}.{ext}").into(),
             );
         }
+        let is_restore = matches!(change, FormatChange::Restore);
         let archive = matches!(
             change,
             FormatChange::Remove
+                | FormatChange::Attach {
+                    replace: true,
+                    archive: true,
+                    ..
+                }
                 | FormatChange::Update {
                     replace: true,
                     archive: true,
                     ..
                 }
-        );
+        ) || (is_restore && existing.is_some());
+        // For Restore, stage the incoming file from trash BEFORE archiving any
+        // live file into the same trash slot so a live format is swapped safely
+        // into trash instead of being overwritten and lost.
+        let staged_incoming = if let Some(src) = incoming {
+            let mut fresh = tempfile::NamedTempFile::new_in(next)?;
+            let mut input = fs::File::open(src)?;
+            let size = std::io::copy(&mut input, fresh.as_file_mut())?;
+            if is_restore {
+                fresh
+                    .as_file()
+                    .set_modified(input.metadata()?.modified()?)?;
+            }
+            fresh.as_file().sync_all()?;
+            Some((fresh, size))
+        } else {
+            None
+        };
+        let mut swapped_to_trash = false;
         if existing.is_some()
-            && (archive || incoming.is_some())
+            && (archive || staged_incoming.is_some())
             && let Some(actual) = crate::library::existing_format(
                 next,
                 &title,
@@ -560,21 +651,13 @@ pub(super) fn format_change(
                     &serde_json::json!({"title":title,"authors":mi["authors"]}),
                 )?;
                 file.persist(trash.join("metadata.json"))?;
+                swapped_to_trash = true;
             } else if actual != target {
                 // The replacement is installed at the registered name below.
                 fs::remove_file(actual)?;
             }
         }
-        if let Some(src) = incoming {
-            let mut fresh = tempfile::NamedTempFile::new_in(next)?;
-            let mut input = fs::File::open(src)?;
-            let size = std::io::copy(&mut input, fresh.as_file_mut())?;
-            if matches!(change, FormatChange::Restore) {
-                fresh
-                    .as_file()
-                    .set_modified(input.metadata()?.modified()?)?;
-            }
-            fresh.as_file().sync_all()?;
+        if let Some((fresh, size)) = staged_incoming {
             fresh.persist(&target)?;
             db.execute("INSERT INTO data(book,format,name,uncompressed_size) VALUES(?,?,?,?) ON CONFLICT(book,format) DO UPDATE SET uncompressed_size=excluded.uncompressed_size",params![id,fmt,stem,i64::try_from(size)?])?;
             let _ = db.execute(
@@ -582,7 +665,7 @@ pub(super) fn format_change(
                 [id],
             );
         }
-        if matches!(change, FormatChange::Restore) {
+        if is_restore && !swapped_to_trash {
             let trash = journal::stage_format_trash(root, next, id)?;
             fs::remove_file(trash.join(&ext))?;
         }
@@ -614,13 +697,17 @@ pub(super) fn format_change(
         {
             write_cover(db, id, next, Some(bytes))?;
         }
-        if !matches!(change, FormatChange::Restore) {
+        if !is_restore || existing.is_some() {
             apply(db, id, &BTreeMap::new())?;
         }
         crate::opf::save(db, id, next)?;
         Ok((true, Some(old.clone()), old))
     });
     match result {
+        Ok(true) => {
+            crate::full_text::notify_calibre_fts(root, id, Some(&fmt));
+            Ok(true)
+        }
         Err(e) if e.is::<NoFormatChange>() => Ok(false),
         other => other,
     }
@@ -677,11 +764,78 @@ pub fn same_title_editions(root: &Path, title: &str) -> Result<Vec<(i64, String)
     journal::recover(root)?;
     let db = crate::connect(root)?;
     Ok(db
-        .prepare("SELECT id,uuid FROM books WHERE uuid IS NOT NULL AND rune_lower(title)=? ORDER BY author_sort,id")?
+        .prepare("SELECT id,coalesce(uuid,'') FROM books WHERE rune_lower(title)=? ORDER BY author_sort,id")?
         .query_map([title.trim().to_lowercase()], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Read Calibre's `series_index_auto_increment` tweak (defaulting to `"next"`).
+pub(crate) fn series_index_tweak() -> serde_json::Value {
+    crate::preferences::read_tweaks()
+        .get("series_index_auto_increment")
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::String("next".into()))
+}
+
+/// Compute the next series index from `existing` values according to Calibre's
+/// `series_index_auto_increment` tweak (`next`, `next_int`, `first_free`, `first_free_int`,
+/// `next_free`, `last_free`, `const`, `no_change`, or a numeric float).
+pub(crate) fn compute_next_series_index(existing: &[f64], tweak: &serde_json::Value) -> f64 {
+    if let Some(val) = tweak.as_f64().filter(|v| v.is_finite()) {
+        return val;
+    }
+    let mut sorted: Vec<f64> = existing.iter().copied().filter(|v| v.is_finite()).collect();
+    sorted.sort_by(f64::total_cmp);
+    if sorted.is_empty() {
+        return 1.0;
+    }
+    match tweak.as_str() {
+        Some("next" | "next_int") => sorted.last().map_or(1.0, |m| m.floor() + 1.0),
+        Some("first_free" | "first_free_int") => (1..10_000i64)
+            .map(|i| i as f64)
+            .find(|candidate| !sorted.iter().any(|x| (x - candidate).abs() < 1e-9))
+            .unwrap_or_else(|| sorted.last().map_or(1.0, |m| m.floor() + 1.0)),
+        Some("next_free") => {
+            let start = sorted.first().map_or(1i64, |m| m.ceil() as i64).max(1);
+            (start..start.saturating_add(10_000))
+                .map(|i| i as f64)
+                .find(|candidate| !sorted.iter().any(|x| (x - candidate).abs() < 1e-9))
+                .unwrap_or_else(|| sorted.last().map_or(1.0, |m| m.floor() + 1.0))
+        }
+        Some("last_free") => {
+            let top = sorted.last().map_or(1i64, |m| m.ceil() as i64 - 1);
+            (1..=top)
+                .rev()
+                .map(|i| i as f64)
+                .find(|candidate| !sorted.iter().any(|x| (x - candidate).abs() < 1e-9))
+                .unwrap_or_else(|| sorted.last().map_or(1.0, |m| m.floor() + 1.0))
+        }
+        Some("const" | "no_change") => 1.0,
+        _ => sorted.last().map_or(1.0, |m| m.floor() + 1.0),
+    }
+}
+
+pub(crate) fn existing_series_indices_on_db(db: &Connection, series: &str) -> Result<Vec<f64>> {
+    let needle = series.trim().to_lowercase();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare(
+        "SELECT b.series_index
+         FROM books b
+         JOIN books_series_link l ON l.book = b.id
+         JOIN series s ON s.id = l.series
+         WHERE rune_lower(s.name) = ?1",
+    )?;
+    let vals: Vec<f64> = stmt
+        .query_map([needle], |r| r.get::<_, f64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|v| v.is_finite())
+        .collect();
+    Ok(vals)
 }
 
 pub(crate) fn replace_identifiers(
@@ -754,8 +908,14 @@ fn add_with_policy(
         crate::opf::save(db, id, next)?;
         Ok((id, None, dest))
     });
+    let added_fmt = src.and_then(|p| extension(p).ok());
     match result {
-        Ok(id) => Ok(Some(id)),
+        Ok(id) => {
+            if let Some(fmt) = added_fmt {
+                crate::full_text::notify_calibre_fts(root, id, Some(&fmt.to_ascii_uppercase()));
+            }
+            Ok(Some(id))
+        }
         Err(e) if e.is::<Duplicate>() => Ok(None),
         Err(e) => Err(e),
     }
@@ -770,6 +930,31 @@ pub(crate) fn insert_book<'a>(
     mi: &Import,
     formats: impl IntoIterator<Item = &'a Path>,
 ) -> Result<(i64, PathBuf)> {
+    // Calibre `use_series_auto_increment_tweak_when_importing`: only applies when a series
+    // is set without an explicit `series_index` on import.
+    let mut auto_series_index: Option<f64> = None;
+    if let Some(series_name) = mi
+        .fields
+        .get("series")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !mi.fields.contains_key("series_index")
+    {
+        let tweaks = crate::preferences::read_tweaks();
+        if tweaks.get("use_series_auto_increment_tweak_when_importing")
+            == Some(&serde_json::Value::Bool(true))
+        {
+            let inc_tweak = tweaks
+                .get("series_index_auto_increment")
+                .cloned()
+                .unwrap_or_else(|| serde_json::Value::String("next".into()));
+            if inc_tweak.as_str() != Some("no_change") {
+                let existing = existing_series_indices_on_db(db, series_name)?;
+                auto_series_index = Some(compute_next_series_index(&existing, &inc_tweak));
+            }
+        }
+    }
     db.execute("INSERT INTO books(title) VALUES(?)", [title])?;
     let id = db.last_insert_rowid();
     let authors = if mi.authors.is_empty() {
@@ -779,6 +964,15 @@ pub(crate) fn insert_book<'a>(
     };
     replace_links(db, id, "authors", &authors)?;
     apply(db, id, &mi.fields)?;
+    if let Some(idx) = auto_series_index {
+        db.execute(
+            "UPDATE books SET series_index=? WHERE id=?",
+            params![idx, id],
+        )?;
+    }
+    if !mi.fields.contains_key("title_sort") && mi.fields.contains_key("languages") {
+        recompute_title_sort(db, id)?;
+    }
     let (title, author) = title_author(db, id)?;
     let dest = directory(id, &title, &author);
     fs::create_dir(next)?;
@@ -1032,12 +1226,32 @@ pub(crate) fn remove_locked(root: &Path, id: i64, lock: journal::LibraryLock) ->
             )?;
         }
         db.execute("DELETE FROM books WHERE id=?", [id])?;
+        let custom_cols = crate::custom::columns(db)?;
+        for field in [
+            "authors",
+            "tags",
+            "series",
+            "publisher",
+            "rating",
+            "languages",
+        ] {
+            if let Some(cat) = crate::links::CategoryTable::resolve(&custom_cols, field) {
+                prune_unreferenced(db, &cat.table, &cat.link_table, cat.fk_col)?;
+            }
+        }
+        for col in &custom_cols {
+            if let Some(cat) = crate::links::CategoryTable::resolve(&custom_cols, &col.key) {
+                prune_unreferenced(db, &cat.table, &cat.link_table, cat.fk_col)?;
+            }
+        }
         let trash_rel = PathBuf::from(format!(".caltrash/b/{id}"));
         Ok(((), Some(old), trash_rel))
-    })
+    })?;
+    crate::full_text::notify_calibre_fts(root, id, None);
+    Ok(())
 }
 pub fn restore_book(root: &Path, id: i64) -> Result<()> {
-    journal::write_book(root, |db, next| {
+    let restored_formats = journal::write_book(root, |db, next| {
         let old = PathBuf::from(format!(".caltrash/b/{id}"));
         journal::stage(root, &old, next)?;
         if db.query_row("SELECT EXISTS(SELECT 1 FROM books WHERE id=?)", [id], |r| {
@@ -1045,11 +1259,7 @@ pub fn restore_book(root: &Path, id: i64) -> Result<()> {
         })? {
             return Err(format!("Book {id} already exists in the library").into());
         }
-        let has_snapshots: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='rune_trash')",
-            [],
-            |r| r.get(0),
-        )?;
+        let has_snapshots = db.table_exists(None, "rune_trash")?;
         let saved: Option<(String, Vec<u8>)> = if has_snapshots {
             db.query_row(
                 "SELECT path,records FROM rune_trash WHERE id=?",
@@ -1075,6 +1285,13 @@ pub fn restore_book(root: &Path, id: i64) -> Result<()> {
         if has_snapshots {
             db.execute("DELETE FROM rune_trash WHERE id=?", [id])?;
         }
+        let read_formats = |db: &Connection| -> Result<Vec<String>> {
+            let mut stmt = db.prepare("SELECT format FROM data WHERE book=?1")?;
+            let formats = stmt
+                .query_map([id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(formats)
+        };
         let Some((dest, snapshot)) = saved else {
             let dest = crate::recovery::restore_trash_entry(root, db, &old, id)?;
             for entry in fs::read_dir(next)? {
@@ -1085,7 +1302,7 @@ pub fn restore_book(root: &Path, id: i64) -> Result<()> {
                     fs::remove_file(entry.path())?;
                 }
             }
-            return Ok(((), Some(old), dest));
+            return Ok((read_formats(db)?, Some(old), dest));
         };
         let valid = tables_for_book(db)?;
         let mut restored_custom = std::collections::HashSet::new();
@@ -1166,8 +1383,12 @@ pub fn restore_book(root: &Path, id: i64) -> Result<()> {
             }
         }
         crate::recovery::restore_trash_links(root, db, &old, id, &restored_custom)?;
-        Ok(((), Some(old), PathBuf::from(dest)))
-    })
+        Ok((read_formats(db)?, Some(old), PathBuf::from(dest)))
+    })?;
+    for fmt in &restored_formats {
+        crate::full_text::notify_calibre_fts(root, id, Some(fmt));
+    }
+    Ok(())
 }
 pub fn removed(root: &Path) -> Result<Vec<i64>> {
     journal::recover(root)?;
@@ -1192,31 +1413,171 @@ pub fn removed(root: &Path) -> Result<Vec<i64>> {
     Ok(ids)
 }
 
+const DEFAULT_FILENAME_PATTERN: &str = r"(?P<title>.+) - (?P<author>[^_]+)";
+
+fn swap_author_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if let Some((last, first)) = trimmed.split_once(',') {
+        let f = first.trim();
+        let l = last.trim();
+        if !f.is_empty() && !l.is_empty() {
+            return format!("{f} {l}");
+        }
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() >= 2 {
+        let (head, last) = parts.split_at(parts.len() - 1);
+        return format!("{}, {}", last[0], head.join(" "));
+    }
+    trimmed.to_owned()
+}
+
+fn parse_filename_into_import(source: &Path, mi: &mut Import, pattern: &str, swap_authors: bool) {
+    let stem = source
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .trim()
+        .to_owned();
+    if stem.is_empty() {
+        if mi.title.trim().is_empty() {
+            mi.title = "Unknown".into();
+        }
+        return;
+    }
+    let re = regex::Regex::new(pattern)
+        .or_else(|_| regex::Regex::new(DEFAULT_FILENAME_PATTERN))
+        .expect("default filename pattern");
+    if let Some(caps) = re.captures(&stem) {
+        if mi.title.trim().is_empty()
+            && let Some(t) = caps
+                .name("title")
+                .map(|m| m.as_str().trim())
+                .filter(|s| !s.is_empty())
+        {
+            mi.title = t.to_owned();
+        }
+        if mi.authors.is_empty()
+            && let Some(raw_auth) = caps
+                .name("author")
+                .map(|m| m.as_str().trim())
+                .filter(|s| !s.is_empty())
+        {
+            let mut authors = bindery_formats::split_authors_with_tweak(raw_auth);
+            if swap_authors {
+                for a in &mut authors {
+                    *a = swap_author_name(a);
+                }
+            }
+            mi.authors = authors;
+        }
+        for group in ["series", "series_index", "publisher", "comments"] {
+            if !mi.fields.contains_key(group)
+                && let Some(val) = caps
+                    .name(group)
+                    .map(|m| m.as_str().trim())
+                    .filter(|s| !s.is_empty())
+            {
+                if group == "series_index" && !val.parse::<f64>().is_ok_and(f64::is_finite) {
+                    continue;
+                }
+                mi.fields.insert(group.into(), val.to_owned());
+            }
+        }
+        if !mi.fields.contains_key("pubdate")
+            && let Some(val) = caps
+                .name("pubdate")
+                .map(|m| m.as_str().trim())
+                .filter(|s| !s.is_empty())
+            && let Ok(norm) = normalize_pubdate(val)
+        {
+            mi.fields.insert("pubdate".into(), norm);
+        }
+        if let Some(isbn) = caps
+            .name("isbn")
+            .map(|m| m.as_str().trim())
+            .filter(|s| !s.is_empty())
+        {
+            let mut ids: BTreeMap<String, String> = mi
+                .fields
+                .get("identifiers")
+                .and_then(|raw| bindery_formats::split_identifier_pairs(raw).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            ids.entry("isbn".into())
+                .or_insert_with(|| normalize_isbn(isbn));
+            if let Ok(json) = serde_json::to_string(&ids) {
+                mi.fields.insert("identifiers".into(), json);
+            }
+        }
+    }
+    if mi.title.trim().is_empty() {
+        mi.title = stem;
+    }
+}
+
 /// Attach the original file even when it has no embedded metadata.
 pub fn import_file(root: &Path, source: &Path) -> Result<(i64, Option<String>)> {
     let (mi, warning) = read_import(source);
     Ok((add(root, source, &mi)?, warning))
 }
 pub fn read_import(source: &Path) -> (Import, Option<String>) {
-    let (mut mi, warning) = match bindery_formats::read_metadata(source) {
-        Ok(m) => (Import::from(m), None),
-        Err(e) => (
-            Import::default(),
-            Some(format!("Used the filename for {} ({e})", source.display())),
-        ),
+    let global = crate::preferences::read_json("global.py.json");
+    let read_file_meta = global["read_file_metadata"].as_bool().unwrap_or(true);
+    let filename_pattern = global["filename_pattern"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_FILENAME_PATTERN);
+    let swap_authors = global["swap_author_names"].as_bool().unwrap_or(false);
+
+    let (mut mi, warning) = if read_file_meta {
+        match bindery_formats::read_metadata(source) {
+            Ok(m) => (Import::from(m), None),
+            Err(e) => (
+                Import::default(),
+                Some(format!("Used the filename for {} ({e})", source.display())),
+            ),
+        }
+    } else {
+        (Import::default(), None)
     };
-    if mi.title.trim().is_empty() {
-        let stem = source
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .trim()
-            .to_owned();
-        mi.title = if stem.is_empty() {
-            "Unknown".into()
-        } else {
-            stem
-        };
+    if !read_file_meta || mi.title.trim().is_empty() {
+        parse_filename_into_import(source, &mut mi, filename_pattern, swap_authors);
+    }
+
+    let extra_tags: Vec<String> = match &global["new_book_tags"] {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        serde_json::Value::String(s) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if !extra_tags.is_empty() {
+        let mut tags: Vec<String> = mi
+            .fields
+            .get("tags")
+            .map(|existing| csv(existing).map(str::to_owned).collect())
+            .unwrap_or_default();
+        for tag in extra_tags {
+            let lower = tag.to_lowercase();
+            if !tags.iter().any(|t| t.to_lowercase() == lower) {
+                tags.push(tag);
+            }
+        }
+        if !tags.is_empty() {
+            mi.fields.insert("tags".into(), tags.join(", "));
+        }
     }
     (mi, warning)
 }
@@ -1269,74 +1630,17 @@ pub const UNDEFINED_DATE: &str = "0101-01-01 00:00:00+00:00";
 
 /// Normalize valid ISBN-10/ISBN-13 identifiers by stripping hyphens and whitespace
 /// (and uppercasing trailing `X`), matching calibre's `check_isbn` normalization.
-/// Non-ISBN values are returned trimmed as-is.
+/// Non-ISBN values (including degenerate all-equal digits like `"0000000000"`) are
+/// returned trimmed as-is.
 pub fn normalize_isbn(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let cleaned: String = trimmed
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    let bytes = cleaned.as_bytes();
-    if bytes.len() == 10
-        && bytes[..9].iter().all(u8::is_ascii_digit)
-        && (bytes[9].is_ascii_digit() || bytes[9] == b'X')
-    {
-        let sum: u32 = bytes
-            .iter()
-            .enumerate()
-            .map(|(i, &b)| {
-                let d = if b == b'X' { 10 } else { u32::from(b - b'0') };
-                (10 - i as u32) * d
-            })
-            .sum();
-        if sum.is_multiple_of(11) {
-            return cleaned;
-        }
-    } else if bytes.len() == 13
-        && bytes.iter().all(u8::is_ascii_digit)
-        && (cleaned.starts_with("978") || cleaned.starts_with("979"))
-    {
-        let sum: u32 = bytes
-            .iter()
-            .enumerate()
-            .map(|(i, &b)| {
-                let w = if i.is_multiple_of(2) { 1 } else { 3 };
-                w * u32::from(b - b'0')
-            })
-            .sum();
-        if sum.is_multiple_of(10) {
-            return cleaned;
-        }
-    }
-    trimmed.to_owned()
+    bindery_formats::normalize_isbn(raw).unwrap_or_else(|| raw.trim().to_owned())
 }
 
 /// Canonicalize an ISBN for duplicate matching, converting valid ISBN-10 values
 /// into their equivalent ISBN-13 so both editions group together.
 pub(crate) fn isbn_duplicate_key(raw: &str) -> Option<String> {
-    let norm: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    if norm.len() < 10 {
-        return None;
-    }
-    let bytes = norm.as_bytes();
-    if bytes.len() == 10
-        && bytes[..9].iter().all(u8::is_ascii_digit)
-        && (bytes[9].is_ascii_digit() || bytes[9] == b'X')
-    {
-        let sum10: u32 = bytes
-            .iter()
-            .enumerate()
-            .map(|(i, &b)| {
-                let d = if b == b'X' { 10 } else { u32::from(b - b'0') };
-                (10 - i as u32) * d
-            })
-            .sum();
-        if sum10.is_multiple_of(11) {
+    if let Some(norm) = bindery_formats::normalize_isbn(raw) {
+        if norm.len() == 10 {
             let prefix = format!("978{}", &norm[..9]);
             let sum13: u32 = prefix
                 .bytes()
@@ -1349,8 +1653,14 @@ pub(crate) fn isbn_duplicate_key(raw: &str) -> Option<String> {
             let check = (10 - (sum13 % 10)) % 10;
             return Some(format!("{prefix}{check}"));
         }
+        return Some(norm);
     }
-    Some(norm)
+    let norm: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    (norm.len() >= 10).then_some(norm)
 }
 
 /// Current calendar date in the user's local timezone (`YYYY-MM-DD`).
@@ -1368,6 +1678,24 @@ pub fn normalize_pubdate(raw: &str) -> Result<String> {
         return Ok(UNDEFINED_DATE.to_owned());
     }
     normalize_datetime_inner(s, true)
+}
+
+pub(crate) fn local_naive_to_utc(naive: chrono::NaiveDateTime) -> chrono::DateTime<chrono::Utc> {
+    use chrono::{Local, TimeDelta, TimeZone};
+    match Local.from_local_datetime(&naive) {
+        chrono::LocalResult::Single(dt) => dt.to_utc(),
+        chrono::LocalResult::Ambiguous(earliest, _) => earliest.to_utc(),
+        chrono::LocalResult::None => {
+            for shift_mins in [60, -60, 120, -120] {
+                if let Some(shifted) = naive.checked_add_signed(TimeDelta::minutes(shift_mins))
+                    && let Some(dt) = Local.from_local_datetime(&shifted).earliest()
+                {
+                    return dt.to_utc();
+                }
+            }
+            naive.and_utc()
+        }
+    }
 }
 
 pub(crate) fn normalize_iso_string(s: &str) -> String {
@@ -1439,23 +1767,16 @@ fn normalize_datetime_inner(raw: &str, shift_utc_midnight: bool) -> Result<Strin
         }
         return Ok(utc.format("%Y-%m-%d %H:%M:%S+00:00").to_string());
     }
-    for fmt in [
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S%.f",
-    ] {
-        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
-            if shift_utc_midnight
-                && ndt.hour() == 0
-                && ndt.minute() == 0
-                && ndt.second() == 0
-                && !ndt.format("%Y-").to_string().starts_with("0101-")
-            {
-                return Ok(format!("{} 12:00:00+00:00", ndt.format("%Y-%m-%d")));
-            }
-            return Ok(ndt.format("%Y-%m-%d %H:%M:%S+00:00").to_string());
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f") {
+        if shift_utc_midnight
+            && ndt.hour() == 0
+            && ndt.minute() == 0
+            && ndt.second() == 0
+            && ndt.year() > 101
+        {
+            return Ok(format!("{} 12:00:00+00:00", ndt.format("%Y-%m-%d")));
         }
+        return Ok(ndt.format("%Y-%m-%d %H:%M:%S+00:00").to_string());
     }
     Err("Enter a valid date (YYYY-MM-DD, YYYY-MM, YYYY, or ISO timestamp)".into())
 }
@@ -1489,25 +1810,50 @@ pub fn is_undefined_datetime(raw: &str) -> bool {
     false
 }
 
+/// Parse a stored ISO-8601 / SQLite timestamp into `(utc_datetime, is_utc_midnight)`.
+/// `is_utc_midnight` is true for date-only values (`YYYY-MM-DD`) and explicit UTC/naive
+/// midnight values so callers can avoid shifting calendar dates in Western timezones.
+pub(crate) fn parse_utc_preserving_midnight(
+    raw: &str,
+) -> Option<(chrono::DateTime<chrono::Utc>, bool)> {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime, Timelike, Utc};
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let iso = normalize_iso_string(trimmed);
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&iso) {
+        let utc = dt.with_timezone(&Utc);
+        let utc_midnight = dt.offset().local_minus_utc() == 0
+            && utc.hour() == 0
+            && utc.minute() == 0
+            && utc.second() == 0;
+        return Some((utc, utc_midnight));
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f") {
+        let utc_midnight = dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0;
+        return Some((dt.and_utc(), utc_midnight));
+    }
+    NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+        .ok()?
+        .and_hms_opt(12, 0, 0)
+        .map(|dt| (dt.and_utc(), true))
+}
+
 /// Format a stored `pubdate` / `datetime` string for display as a calendar date (`YYYY-MM-DD`)
 /// without ever shifting a UTC-midnight date back by one day in Western timezones.
 pub fn display_date(raw: &str) -> String {
-    use chrono::{DateTime, Local, Timelike, Utc};
+    use chrono::Local;
     let s = raw.trim();
     if is_undefined_datetime(s) {
         return String::new();
     }
-    let iso = normalize_iso_string(s);
-    if let Ok(dt) = DateTime::parse_from_rfc3339(&iso) {
-        let utc = dt.with_timezone(&Utc);
-        if dt.offset().local_minus_utc() == 0
-            && utc.hour() == 0
-            && utc.minute() == 0
-            && utc.second() == 0
-        {
-            return utc.format("%Y-%m-%d").to_string();
-        }
-        return dt.with_timezone(&Local).format("%Y-%m-%d").to_string();
+    if let Some((utc, utc_midnight)) = parse_utc_preserving_midnight(s) {
+        return if utc_midnight {
+            utc.format("%Y-%m-%d").to_string()
+        } else {
+            utc.with_timezone(&Local).format("%Y-%m-%d").to_string()
+        };
     }
     s.chars().take(10).collect()
 }
@@ -1632,5 +1978,147 @@ mod tests {
         assert!(!has_meta_json);
         let report = crate::check::library(&root).unwrap();
         assert!(report.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn rgba_cover_composites_over_white_and_honors_maximum_cover_size_tweak() {
+        if !crate::run_with_isolated_config(
+            "metadata::tests::rgba_cover_composites_over_white_and_honors_maximum_cover_size_tweak",
+            "BINDERY_COVER_MAX_SIZE_CHILD",
+        ) {
+            return;
+        }
+        let cfg = crate::preferences::config_dir().unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            cfg.join("tweaks.json"),
+            r#"{"maximum_cover_size": [40, 60]}"#,
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+
+        // 100x200 fully transparent RGBA PNG: must downscale proportionally to 30x60
+        // and composite alpha over white (not solid black!).
+        let rgba = image::RgbaImage::from_pixel(100, 200, image::Rgba([0, 0, 0, 0]));
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+
+        let id = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "CoverTest".into(),
+                authors: vec!["Author".into()],
+                cover: Some(png_bytes),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let meta = crate::metadata(&root, id).unwrap();
+        let cover_path = root.join(meta["path"].as_str().unwrap()).join("cover.jpg");
+        let saved = image::open(&cover_path).unwrap().to_rgb8();
+        assert_eq!(saved.dimensions(), (30, 60));
+        let px = saved.get_pixel(15, 30);
+        assert!(
+            px[0] > 240 && px[1] > 240 && px[2] > 240,
+            "transparent RGBA must composite over white, got {:?}",
+            px
+        );
+    }
+
+    #[test]
+    fn filename_import_splits_authors_with_tweak_validates_series_index_and_auto_increments() {
+        if !crate::run_with_isolated_config(
+            "metadata::tests::filename_import_splits_authors_with_tweak_validates_series_index_and_auto_increments",
+            "BINDERY_FILENAME_IMPORT_TWEAKS_CHILD",
+        ) {
+            return;
+        }
+        let cfg = crate::preferences::config_dir().unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            cfg.join("global.py.json"),
+            r#"{"read_file_metadata": false, "filename_pattern": "(?P<title>[^-]+) - (?P<author>[^-]+) - (?P<series>[^-]+) - (?P<series_index>.+)"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cfg.join("tweaks.json"),
+            r#"{"use_series_auto_increment_tweak_when_importing": true, "series_index_auto_increment": "next"}"#,
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+
+        // First book establishes Saga #2.0
+        let f1 = dir.path().join("First - Alice and Bob - Saga - 2.txt");
+        std::fs::write(&f1, b"one").unwrap();
+        let (id1, _) = crate::import_file(&root, &f1).unwrap();
+        let m1 = crate::metadata(&root, id1).unwrap();
+        assert_eq!(m1["authors"], serde_json::json!(["Alice", "Bob"]));
+        assert_eq!(m1["series"], "Saga");
+        assert_eq!(m1["series_index"], 2.0);
+
+        // Second book has non-numeric series_index ("Special"): must NOT abort import,
+        // and because series_index is omitted + use_series_auto_increment_tweak_when_importing=true,
+        // it auto-increments to 3.0!
+        let f2 = dir
+            .path()
+            .join("Second - Carol with Dave - Saga - Special.txt");
+        std::fs::write(&f2, b"two").unwrap();
+        let (id2, _) = crate::import_file(&root, &f2).unwrap();
+        let m2 = crate::metadata(&root, id2).unwrap();
+        assert_eq!(m2["authors"], serde_json::json!(["Carol", "Dave"]));
+        assert_eq!(m2["series"], "Saga");
+        assert_eq!(m2["series_index"], 3.0);
+
+        // Degenerate all-zero ISBN-10 must NOT be normalized as valid ISBN.
+        assert_eq!(crate::normalize_isbn("000-0-00-0000"), "000-0-00-0000");
+        assert_eq!(crate::normalize_isbn("0-306-40615-2"), "0306406152");
+    }
+
+    #[test]
+    fn legacy_null_book_uuid_is_backfilled_and_matched_by_duplicate_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let f1 = dir.path().join("dune.txt");
+        let f2 = dir.path().join("dune.md");
+        std::fs::write(&f1, b"one").unwrap();
+        std::fs::write(&f2, b"two").unwrap();
+        let id = crate::add(
+            &root,
+            &f1,
+            &crate::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Simulate legacy book row with uuid IS NULL.
+        {
+            let db = crate::connect(&root).unwrap();
+            db.execute("UPDATE books SET uuid = NULL WHERE id = ?1", [id])
+                .unwrap();
+        }
+        let editions = crate::same_title_editions(&root, "Dune").unwrap();
+        assert_eq!(editions.len(), 1);
+        assert_eq!(editions[0].0, id);
+        assert!(
+            !editions[0].1.is_empty(),
+            "schema::upgrade should backfill uuid"
+        );
     }
 }

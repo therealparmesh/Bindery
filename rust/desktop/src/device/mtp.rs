@@ -1,5 +1,5 @@
 use crate::{
-    State, Update, dialog,
+    State, Update,
     theme::{Palette, StatusLevel},
     ui::{
         BadgeTone, badge, button, card, danger_button, filled_button, heading, muted,
@@ -7,7 +7,15 @@ use crate::{
     },
 };
 use bindery_devices::mtp::{self, CatalogueBook, Entry, Reader, ReaderInfo, Volume};
-use rune::{El, FileDialogOptions, TextEdit, Tx, col, row};
+use rune::{El, TextEdit, Tx, col, row};
+
+#[cfg(test)]
+struct TestSend {
+    volumes: Vec<Volume>,
+    current: Volume,
+    is_kindle: bool,
+    has_path: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -18,6 +26,8 @@ pub(super) struct Panel {
     rename: Option<TextEdit>,
     scanned: bool,
     generation: u64,
+    #[cfg(test)]
+    test_send: Option<TestSend>,
 }
 impl Panel {
     pub(super) fn is_connected(&self) -> bool {
@@ -154,9 +164,12 @@ impl Browser {
         self.path.last().map(|(id, _)| *id)
     }
     fn reload(self) -> Result<Update, String> {
-        self.reload_with_notice(None)
+        self.reload_with_status(None)
     }
-    fn reload_with_notice(mut self, notice: Option<String>) -> Result<Update, String> {
+    fn reload_with_status(
+        mut self,
+        status: Option<(String, StatusLevel)>,
+    ) -> Result<Update, String> {
         self.selected = None;
         self.pending_remove = None;
         self.entries = match &self.volume {
@@ -186,10 +199,7 @@ impl Browser {
                 vec![]
             }
         };
-        Ok(Update::Mtp(Response::Page(
-            self,
-            notice.map(|m| (m, StatusLevel::Success)),
-        )))
+        Ok(Update::Mtp(Response::Page(self, status)))
     }
 }
 
@@ -197,21 +207,13 @@ impl State {
     pub(crate) fn apply_mtp(&mut self, r: Response) {
         match r {
             Response::Scan(devices, ignored, usb, automatic) => {
-                let existing_live = self.devices.mtp.live.take();
-                let existing_rename = existing_live
-                    .is_some()
-                    .then(|| self.devices.mtp.rename.take())
-                    .flatten();
-                let generation = self.devices.mtp.generation;
-                self.devices.mtp = Panel {
-                    devices,
-                    ignored,
-                    usb,
-                    live: existing_live,
-                    rename: existing_rename,
-                    scanned: true,
-                    generation,
-                };
+                self.devices.mtp.devices = devices;
+                self.devices.mtp.ignored = ignored;
+                self.devices.mtp.usb = usb;
+                self.devices.mtp.scanned = true;
+                if self.devices.mtp.live.is_none() {
+                    self.devices.mtp.rename = None;
+                }
                 self.sync_on_device_filter();
                 if self.devices.mtp.devices.is_empty()
                     && self.devices.mtp.usb.is_empty()
@@ -257,14 +259,17 @@ impl State {
         }
     }
     pub(super) fn send_mtp_default(&mut self) {
-        self.send_mtp(false);
+        if let Some(id) = self.selected {
+            self.send_mtp_books(vec![id], false, true);
+        }
     }
-    fn send_mtp(&mut self, to_current_folder: bool) {
-        let (Some(mut browser), Some(root), Some(id)) =
-            (self.devices.mtp.live.clone(), self.root(), self.selected)
-        else {
+    fn send_mtp_books(&mut self, ids: Vec<i64>, to_current_folder: bool, single_selected: bool) {
+        let (Some(mut browser), Some(root)) = (self.devices.mtp.live.clone(), self.root()) else {
             return;
         };
+        if ids.is_empty() {
+            return;
+        }
         let target_volume = if to_current_folder {
             browser.volume.clone().filter(|v| v.writable)
         } else {
@@ -281,20 +286,29 @@ impl State {
         };
         let volume_id = target_volume.id;
         let formats_device = browser.device.clone();
-        let title = self.book().map(|b| b.title.clone()).unwrap_or_default();
-        let label = if to_current_folder {
-            "Sending book to selected folder…"
+        let send_targets = self.book_send_targets(&ids);
+        let is_kindle = browser.device.is_kindle();
+        let dest = if to_current_folder {
+            "selected folder"
+        } else if is_kindle {
+            "Kindle"
         } else {
-            "Sending book to reader…"
+            "reader"
         };
-        self.device_send(
-            move || formats_device.formats(),
-            super::convert::SendTarget::Mtp,
-            label,
-            move || {
+        let label = match (single_selected, to_current_folder, is_kindle) {
+            (true, true, _) => "Sending book to selected folder…",
+            (true, false, true) => "Sending book to Kindle…",
+            (true, false, false) => "Sending book to reader…",
+            (false, true, _) => "Sending selected books to selected folder…",
+            (false, false, true) => "Sending selected books to Kindle…",
+            (false, false, false) => "Sending selected books to reader…",
+        };
+        let task = move || {
+            let status = if single_selected {
+                let (id, title) = &send_targets[0];
                 let book = browser
                     .device
-                    .library_book(&root, id)
+                    .library_book(&root, *id)
                     .map_err(|e| e.to_string())?;
                 if to_current_folder {
                     browser
@@ -306,24 +320,45 @@ impl State {
                         .device
                         .send_default(volume_id, &book)
                         .map_err(|e| e.to_string())?;
-                    if browser.volume.as_ref().map(|v| v.id) != Some(volume_id) {
-                        browser.volume = Some(target_volume);
-                        browser.path.clear();
-                    }
                 }
-                let dest = if to_current_folder {
-                    "folder"
-                } else {
-                    "reader"
-                };
                 let notice = if title.trim().is_empty() {
                     format!("Sent book to {dest}.")
                 } else {
                     format!("Sent “{title}” to {dest}.")
                 };
-                browser.reload_with_notice(Some(notice))
-            },
-        );
+                (notice, StatusLevel::Success)
+            } else {
+                super::send_books(&send_targets, dest, |id| {
+                    let book = browser.device.library_book(&root, id)?;
+                    if to_current_folder {
+                        browser.device.send(volume_id, browser.parent(), &book)
+                    } else {
+                        browser.device.send_default(volume_id, &book)
+                    }
+                })
+            };
+            if !to_current_folder && browser.volume.as_ref().map(|v| v.id) != Some(volume_id) {
+                browser.volume = Some(target_volume);
+                browser.path.clear();
+            }
+            browser.reload_with_status(Some(status))
+        };
+        if single_selected {
+            self.device_send(
+                move || formats_device.formats(),
+                super::convert::SendTarget::Mtp,
+                label,
+                task,
+            );
+        } else {
+            self.device_send_batch(
+                &ids,
+                move || formats_device.formats(),
+                super::convert::SendTarget::Mtp,
+                label,
+                task,
+            );
+        }
     }
     fn ignore_mtp(&mut self, serial: String, ignore: bool) {
         self.run("Saving reader settings…", move || {
@@ -382,78 +417,122 @@ impl State {
         let name = super::safe_remote_filename(filename);
         let reader = browser.device.clone();
         let expected_gen = self.devices.mtp.generation();
-        if import {
-            let Some(root) = self.root() else { return };
-            self.run("Adding book to library…", move || {
-                let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
-                let local = temp.path().join(&name);
-                let local = reader
-                    .stage_import(volume, &entry, &local)
-                    .map_err(|e| e.to_string())?;
-                super::import_staged_device_book(&root, &local, format!("Added “{}”.", entry.name))
-            });
-            return;
-        }
-        tx.save_file(
-            FileDialogOptions {
-                file_name: Some(name),
-                ..dialog("Save book from reader")
+        self.receive_device_book(
+            tx,
+            import,
+            super::ReceiveBookSpec {
+                file_name: name,
+                dialog_title: "Save book from reader",
+                import_label: "Adding book to library…",
+                save_label: "Saving book from reader…",
+                import_success: format!("Added “{}”.", entry.name),
             },
-            move |s: &mut State, answer, _| {
-                if s.busy
-                    || !s.devices.mtp.is_connected()
-                    || s.devices.mtp.generation() != expected_gen
-                {
-                    return;
-                }
-                if let Some(to) = s.picked(answer) {
-                    let reader = reader.clone();
-                    let entry = entry.clone();
-                    let library = s.root();
-                    s.run("Saving book from reader…", move || {
-                        let to = crate::actions::export_destination(library.as_deref(), &to)?;
-                        reader
-                            .download(volume, &entry, &to)
-                            .map_err(|e| e.to_string())?;
-                        Ok(Update::Notice(
-                            format!("Saved {}.", to.display()),
-                            crate::theme::StatusLevel::Success,
-                        ))
-                    })
+            move |s| s.devices.mtp.is_connected() && s.devices.mtp.generation() == expected_gen,
+            move |dest| {
+                if import {
+                    reader
+                        .stage_import(volume, &entry, dest)
+                        .map_err(|e| e.to_string())
+                } else {
+                    reader
+                        .download(volume, &entry, dest)
+                        .map_err(|e| e.to_string())?;
+                    Ok(dest.to_path_buf())
                 }
             },
         );
     }
 }
-pub(super) fn view(s: &State, p: Palette) -> El {
-    let kit = crate::theme::kit_ref(p);
-    let panel = &s.devices.mtp;
-    let mut section_ui = card(p)
-        .key("device-card-mtp")
-        .child(heading("USB e-readers", 18., p))
-        .child(muted(
-            "Scan for connected Kindle, Kobo, Sony, NOOK, and Android e-readers.",
-            p,
-        ))
-        .child(row().child(tonal_button(
-            "physical",
-            "Scan for USB readers",
-            p,
-            !s.busy,
-            |s, _| {
-                s.run("Scanning for USB readers…", || {
-                    let readers = mtp::readers().map_err(|e| e.to_string())?;
-                    let usb = bindery_devices::connected_usb().map_err(|e| e.to_string())?;
-                    let automatic = detect_automatic_mount(&usb);
-                    let ignored = mtp::ignored_readers().map_err(|e| e.to_string())?;
-                    Ok(Update::Mtp(Response::Scan(
-                        readers, ignored, usb, automatic,
-                    )))
-                })
-            },
-        )));
+
+fn mtp_usb_mount_rows(
+    s: &State,
+    i: usize,
+    device: &bindery_devices::UsbReader,
+    p: Palette,
+) -> Vec<El> {
+    let mut rows = vec![muted(&device.label, p).key(format!("mtp-usb-label-{i}"))];
+    for (j, driver) in device.candidates.iter().enumerate() {
+        let Some(profile) = &driver.profile else {
+            continue;
+        };
+        for (slot, label, storage) in [
+            (0, "main storage", bindery_devices::folder::Storage::Main),
+            (1, "card A", bindery_devices::folder::Storage::CardA),
+            (2, "card B", bindery_devices::folder::Storage::CardB),
+        ] {
+            if (profile.kobo() || profile.config == "PRST1") && slot == 2 {
+                continue;
+            }
+            let model = super::Mounted {
+                name: profile.gui_name.clone(),
+                profile: Box::new(profile.clone()),
+                storage,
+            };
+            for (n, path) in device.mounts.iter().enumerate() {
+                if device
+                    .slots
+                    .get(n)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|slot| slot != storage)
+                {
+                    continue;
+                }
+                let full_path = path.display().to_string();
+                let volume_name = path
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .filter(|f| !f.is_empty())
+                    .unwrap_or_else(|| full_path.clone());
+                let path = path.clone();
+                let model = model.clone();
+                let mut drive_row = row()
+                    .key(format!("found-mount-row-{i}-{j}-{slot}-{n}"))
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(
+                        col()
+                            .key("info")
+                            .grow(1.)
+                            .min_w(0.)
+                            .gap(2.)
+                            .help(full_path.clone())
+                            .child(title_sm(&profile.gui_name, p).truncate())
+                            .child(muted(&volume_name, p).truncate()),
+                    );
+                if slot != 0 {
+                    drive_row =
+                        drive_row.child(badge(label, BadgeTone::Subtle, p).key("slot-badge"));
+                }
+                drive_row = drive_row.child(
+                    tonal_button(
+                        &format!("found-mount-{i}-{j}-{slot}-{n}"),
+                        "Open",
+                        p,
+                        !s.busy,
+                        move |s, tx| s.choose_storage(path.clone(), Some(model.clone()), tx),
+                    )
+                    .help(full_path),
+                );
+                rows.push(drive_row);
+            }
+            rows.push(row().key(format!("mount-row-{i}-{j}-{slot}")).child(button(
+                &format!("mount-{i}-{j}-{slot}"),
+                &format!("Choose {label} for {}", profile.gui_name),
+                p,
+                !s.busy,
+                move |_, tx| State::open_mounted(Some(model.clone()), tx),
+            )));
+        }
+    }
+    rows
+}
+
+fn mtp_discovery_items(s: &State, panel: &Panel, p: Palette) -> Vec<El> {
+    let mut items = Vec::new();
     if panel.scanned && panel.devices.is_empty() && panel.usb.is_empty() && panel.live.is_none() {
-        section_ui = section_ui.child(
+        items.push(
             muted(
                 "No USB e-readers found. Make sure your reader is plugged in and unlocked, then scan again.",
                 p,
@@ -463,7 +542,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
     }
     for (i, (serial, name)) in panel.ignored.iter().enumerate() {
         let serial = serial.clone();
-        section_ui = section_ui.child(row().key(format!("mtp-ignored-row-{i}")).child(button(
+        items.push(row().key(format!("mtp-ignored-row-{i}")).child(button(
             &format!("mtp-restore-{i}"),
             &format!("Stop ignoring {name}"),
             p,
@@ -472,106 +551,32 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         )));
     }
     for (i, device) in panel.usb.iter().enumerate() {
-        section_ui = section_ui.child(muted(&device.label, p).key(format!("mtp-usb-label-{i}")));
-        for (j, driver) in device.candidates.iter().enumerate() {
-            let Some(profile) = &driver.profile else {
-                continue;
-            };
-            for (slot, label, storage) in [
-                (0, "main storage", bindery_devices::folder::Storage::Main),
-                (1, "card A", bindery_devices::folder::Storage::CardA),
-                (2, "card B", bindery_devices::folder::Storage::CardB),
-            ] {
-                if (profile.kobo() || profile.config == "PRST1") && slot == 2 {
-                    continue;
-                }
-                let model = super::Mounted {
-                    name: profile.gui_name.clone(),
-                    profile: Box::new(profile.clone()),
-                    storage,
-                };
-                for (n, path) in device.mounts.iter().enumerate() {
-                    if device
-                        .slots
-                        .get(n)
-                        .copied()
-                        .flatten()
-                        .is_some_and(|slot| slot != storage)
-                    {
-                        continue;
-                    }
-                    let full_path = path.display().to_string();
-                    let volume_name = path
-                        .file_name()
-                        .map(|f| f.to_string_lossy().into_owned())
-                        .filter(|f| !f.is_empty())
-                        .unwrap_or_else(|| full_path.clone());
-                    let path = path.clone();
-                    let model = model.clone();
-                    let mut drive_row = row()
-                        .key(format!("found-mount-row-{i}-{j}-{slot}-{n}"))
-                        .w_full()
-                        .center_y()
-                        .gap(8.)
-                        .child(
-                            col()
-                                .key("info")
-                                .grow(1.)
-                                .min_w(0.)
-                                .gap(2.)
-                                .help(full_path.clone())
-                                .child(title_sm(&profile.gui_name, p).truncate())
-                                .child(muted(&volume_name, p).truncate()),
-                        );
-                    if slot != 0 {
-                        drive_row =
-                            drive_row.child(badge(label, BadgeTone::Subtle, p).key("slot-badge"));
-                    }
-                    drive_row = drive_row.child(
-                        tonal_button(
-                            &format!("found-mount-{i}-{j}-{slot}-{n}"),
-                            "Open",
-                            p,
-                            !s.busy,
-                            move |s, tx| s.choose_storage(path.clone(), Some(model.clone()), tx),
-                        )
-                        .help(full_path),
-                    );
-                    section_ui = section_ui.child(drive_row);
-                }
-                section_ui =
-                    section_ui.child(row().key(format!("mount-row-{i}-{j}-{slot}")).child(button(
-                        &format!("mount-{i}-{j}-{slot}"),
-                        &format!("Choose {label} for {}", profile.gui_name),
-                        p,
-                        !s.busy,
-                        move |_, tx| State::open_mounted(Some(model.clone()), tx),
-                    )));
-            }
-        }
+        items.extend(mtp_usb_mount_rows(s, i, device, p));
     }
     for device in &panel.devices {
         let id = device.location;
-        section_ui = section_ui.child(row().key(format!("mtp-reader-row-{id}")).child(
-            filled_button(
-                &format!("mtp-reader-{id}"),
-                &format!("Connect to {}", device.label),
-                p,
-                !s.busy,
-                move |s, _| s.open_mtp(id),
-            ),
-        ));
+        items.push(
+            row()
+                .key(format!("mtp-reader-row-{id}"))
+                .child(filled_button(
+                    &format!("mtp-reader-{id}"),
+                    &format!("Connect to {}", device.label),
+                    p,
+                    !s.busy,
+                    move |s, _| s.open_mtp(id),
+                )),
+        );
     }
-    let Some(browser) = &panel.live else {
-        return section_ui;
-    };
+    items
+}
+
+fn mtp_connection_header(s: &State, browser: &Browser, p: Palette) -> Vec<El> {
+    let mut items = Vec::new();
     if let Some(warning) = &browser.catalogue_warning {
-        section_ui =
-            section_ui.child(crate::theme::reader_warning(warning, p).key("mtp-catalogue-warning"));
+        items.push(crate::theme::reader_warning(warning, p).key("mtp-catalogue-warning"));
     }
     if let Some(warning) = &browser.device.cover_warning {
-        section_ui =
-            section_ui.child(crate::theme::reader_warning(warning, p).key("mtp-cover-warning"));
+        items.push(crate::theme::reader_warning(warning, p).key("mtp-cover-warning"));
     }
     let mut conn_actions = row()
         .key("mtp-conn-actions")
@@ -600,42 +605,48 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             move |s, _| s.ignore_mtp(serial.clone(), true),
         ));
     }
-    section_ui = section_ui.child(conn_actions);
-    let Some(volume) = &browser.volume else {
-        if browser.volumes.is_empty() {
-            section_ui = section_ui.child(
-                muted(
-                    "No storage volumes detected. Unlock your reader and allow file transfer (MTP).",
-                    p,
-                )
-                .key("mtp-no-volumes"),
-            );
-        } else {
-            let mut vol_row = row().key("mtp-volumes-row").w_full().gap(8.).flex_wrap();
-            for volume in &browser.volumes {
-                let volume = volume.clone();
-                let mut next = browser.clone();
-                next.volume = Some(volume.clone());
-                vol_row = vol_row.child(tonal_button(
-                    &format!("mtp-volume-{}", volume.id),
-                    &volume.label,
-                    p,
-                    !s.busy,
-                    move |s, _| {
-                        let next = next.clone();
-                        s.run("Reading storage…", move || next.reload());
-                    },
-                ));
-            }
-            section_ui = section_ui.child(vol_row);
-        }
-        return section_ui;
-    };
+    items.push(conn_actions);
+    items
+}
+
+fn mtp_volume_picker(s: &State, browser: &Browser, p: Palette) -> El {
+    if browser.volumes.is_empty() {
+        return muted(
+            "No storage volumes detected. Unlock your reader and allow file transfer (MTP).",
+            p,
+        )
+        .key("mtp-no-volumes");
+    }
+    let mut vol_row = row().key("mtp-volumes-row").w_full().gap(8.).flex_wrap();
+    for volume in &browser.volumes {
+        let mut next = browser.clone();
+        next.volume = Some(volume.clone());
+        vol_row = vol_row.child(tonal_button(
+            &format!("mtp-volume-{}", volume.id),
+            &volume.label,
+            p,
+            !s.busy,
+            move |s, _| {
+                let next = next.clone();
+                s.run("Reading storage…", move || next.reload());
+            },
+        ));
+    }
+    vol_row
+}
+
+fn mtp_storage_header(
+    s: &State,
+    panel: &Panel,
+    browser: &Browser,
+    volume: &Volume,
+    p: Palette,
+) -> Vec<El> {
     let path = std::iter::once(volume.label.as_str())
         .chain(browser.path.iter().map(|(_, s)| s.as_str()))
         .collect::<Vec<_>>()
         .join(" / ");
-    section_ui = section_ui.child(
+    let mut items = vec![
         row().key("mtp-path-row").w_full().min_w(0.).child(
             muted(path.clone(), p)
                 .grow(1.)
@@ -643,17 +654,18 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 .truncate()
                 .help(path),
         ),
-    );
+    ];
     if let Some(name) = browser.device.storage_name(volume.id) {
-        section_ui = section_ui
-            .child(muted(format!("Storage name: {name}"), p).key("mtp-storage-name-label"));
+        items.push(muted(format!("Storage name: {name}"), p).key("mtp-storage-name-label"));
         if let Some(edit) = &panel.rename {
-            section_ui = section_ui.child(super::storage_rename_row(
+            items.push(super::storage_rename_row(
                 super::StorageRenameSpec {
                     row_key: "mtp-storage-edit-row",
                     input_key: "mtp-storage-name",
                     cancel_key: "mtp-cancel-name",
                     save_key: "mtp-save-name",
+                    label: "Storage name",
+                    placeholder: "Storage name…",
                     edit,
                     busy: s.busy,
                     p,
@@ -677,12 +689,15 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                         next.device
                             .rename_storage(id, &name)
                             .map_err(|e| e.to_string())?;
-                        next.reload_with_notice(Some(format!("Renamed storage to “{name}”.")))
+                        next.reload_with_status(Some((
+                            format!("Renamed storage to “{name}”."),
+                            StatusLevel::Success,
+                        )))
                     })
                 },
             ));
         } else if volume.writable {
-            section_ui = section_ui.child(row().key("mtp-rename-row").child(button(
+            items.push(row().key("mtp-rename-row").child(button(
                 "mtp-rename",
                 "Rename storage",
                 p,
@@ -691,7 +706,10 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             )));
         }
     }
+    items
+}
 
+fn mtp_nav_bar(busy: bool, catalogue: bool, p: Palette) -> El {
     let mut nav_bar = row()
         .key("mtp-nav-bar")
         .gap(8.)
@@ -701,9 +719,9 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             "mtp-view",
             "Reader view",
             &["Book catalogue", "Folders"],
-            usize::from(!browser.catalogue),
+            usize::from(!catalogue),
             p,
-            !s.busy,
+            !busy,
             |s, idx, _| {
                 let want_catalogue = idx == 0;
                 let Some(mut next) = s.devices.mtp.live.clone() else {
@@ -717,7 +735,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                 s.run("Reading storage…", move || next.reload());
             },
         ))
-        .child(button("mtp-parent", "Up", p, !s.busy, |s, _| {
+        .child(button("mtp-parent", "Up", p, !busy, |s, _| {
             let Some(mut next) = s.devices.mtp.live.clone() else {
                 return;
             };
@@ -726,12 +744,12 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             }
             s.run("Reading storage…", move || next.reload());
         }));
-    if browser.catalogue {
+    if catalogue {
         nav_bar = nav_bar.child(button(
             "mtp-refresh",
             "Refresh book catalogue",
             p,
-            !s.busy,
+            !busy,
             |s, _| {
                 let Some(next) = s.devices.mtp.live.clone() else {
                     return;
@@ -743,101 +761,78 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     next.device
                         .refresh_catalogue(volume)
                         .map_err(|e| e.to_string())?;
-                    next.reload_with_notice(Some("Reader book catalogue refreshed.".into()))
+                    next.reload_with_status(Some((
+                        "Reader book catalogue refreshed.".into(),
+                        StatusLevel::Success,
+                    )))
                 })
             },
         ));
     }
-    section_ui = section_ui.child(nav_bar);
+    nav_bar
+}
 
-    if volume.writable
-        && let Some(book) = s.book()
-    {
-        let dest_label = if browser.device.is_kindle() {
-            "Send to Kindle"
-        } else {
-            "Send to reader"
-        };
-        let mut send_row = row()
-            .key("mtp-send-row")
-            .w_full()
-            .gap(8.)
-            .flex_wrap()
-            .child(filled_button(
-                "mtp-send",
-                dest_label,
-                p,
-                !s.busy && !book.formats.is_empty(),
-                |s, _| s.send_mtp_default(),
-            ));
-        if !browser.device.is_kindle() && !browser.path.is_empty() {
-            send_row = send_row.child(tonal_button(
-                "mtp-send-folder",
-                "Send to this folder",
-                p,
-                !s.busy && !book.formats.is_empty(),
-                |s, _| s.send_mtp(true),
-            ));
-        }
-        section_ui = section_ui
-            .child(super::selected_book_row(&book.title, p).key("mtp-selected-book"))
-            .child(send_row);
+fn mtp_selection_controls(s: &State, browser: &Browser, volume: &Volume, p: Palette) -> Vec<El> {
+    let Some(sel_idx) = browser.selected else {
+        return Vec::new();
+    };
+    let Some(entry) = browser.entries.get(sel_idx).filter(|e| !e.folder) else {
+        return Vec::new();
+    };
+    let id = entry.id;
+    let display_name = browser
+        .catalogue
+        .then(|| browser.books.get(sel_idx))
+        .flatten()
+        .map(|b| b.title.as_str())
+        .unwrap_or(&entry.name);
+    let mut actions = row()
+        .key("mtp-selection-actions")
+        .gap(8.)
+        .flex_wrap()
+        .child(button(
+            &format!("mtp-save-{id}"),
+            "Save copy…",
+            p,
+            !s.busy,
+            move |s, tx| s.download_mtp(sel_idx, tx, false),
+        ))
+        .child(tonal_button(
+            &format!("mtp-import-{id}"),
+            "Add to library",
+            p,
+            !s.busy && s.library.is_some(),
+            move |s, tx| s.download_mtp(sel_idx, tx, true),
+        ));
+    if volume.writable && browser.pending_remove != Some(id) {
+        actions = actions.child(danger_button(
+            &format!("mtp-remove-{id}"),
+            "Remove from reader…",
+            p,
+            !s.busy,
+            false,
+            move |s, _| {
+                if let Some(b) = s.devices.mtp.live.as_mut() {
+                    b.pending_remove = Some(id);
+                }
+            },
+        ));
     }
-
-    if let Some(sel_idx) = browser.selected
-        && let Some(entry) = browser.entries.get(sel_idx)
-        && !entry.folder
-    {
-        let id = entry.id;
-        let display_name = browser
-            .catalogue
-            .then(|| browser.books.get(sel_idx))
-            .flatten()
-            .map(|b| b.title.as_str())
-            .unwrap_or(&entry.name);
-        let mut actions = row()
-            .key("mtp-selection-actions")
-            .gap(8.)
-            .flex_wrap()
-            .child(button(
-                &format!("mtp-save-{id}"),
-                "Save copy…",
-                p,
-                !s.busy,
-                move |s, tx| s.download_mtp(sel_idx, tx, false),
-            ))
-            .child(tonal_button(
-                &format!("mtp-import-{id}"),
-                "Add to library",
-                p,
-                !s.busy && s.library.is_some(),
-                move |s, tx| s.download_mtp(sel_idx, tx, true),
-            ));
-        if volume.writable && browser.pending_remove != Some(id) {
-            actions = actions.child(danger_button(
-                &format!("mtp-remove-{id}"),
-                "Remove from reader…",
-                p,
-                !s.busy,
-                false,
-                move |s, _| {
-                    if let Some(b) = s.devices.mtp.live.as_mut() {
-                        b.pending_remove = Some(id);
-                    }
-                },
-            ));
-        }
-        section_ui = section_ui.child(actions);
-        if volume.writable && browser.pending_remove == Some(id) {
-            section_ui = section_ui.child(confirm_remove_box(id, display_name, s.busy, p));
-        }
+    let mut items = vec![actions];
+    if volume.writable && browser.pending_remove == Some(id) {
+        items.push(confirm_remove_box(id, display_name, s.busy, p));
     }
+    items
+}
 
+fn mtp_entries_list(browser: &Browser, p: Palette) -> Vec<El> {
+    let kit = crate::theme::kit_ref(p);
+    let mut items = Vec::new();
     for (index, entry) in browser.entries.iter().enumerate() {
         let id = entry.id;
         let name = entry.name.clone();
         if entry.folder {
-            section_ui = section_ui.child(
+            items.push(
                 rune_kit::SidebarRow::new(format!("{name} /"))
                     .on_select(move |s: &mut State, _| {
                         if !s.busy
@@ -865,7 +860,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             if !detail.is_empty() {
                 row_el = row_el.subtitle(detail);
             }
-            section_ui = section_ui.child(
+            items.push(
                 row_el
                     .on_select(move |s: &mut State, _| {
                         if !s.busy
@@ -881,8 +876,74 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         }
     }
     if browser.entries.is_empty() {
-        section_ui = section_ui
-            .child(muted("No books or files found in this location.", p).key("mtp-entries-empty"));
+        items.push(muted("No books or files found in this location.", p).key("mtp-entries-empty"));
+    }
+    items
+}
+
+pub(super) fn view(s: &State, p: Palette) -> El {
+    let panel = &s.devices.mtp;
+    let mut section_ui = card(p)
+        .key("device-card-mtp")
+        .child(heading("USB e-readers", 18., p))
+        .child(muted(
+            "Scan for connected Kindle, Kobo, Sony, NOOK, and Android e-readers.",
+            p,
+        ))
+        .child(row().child(tonal_button(
+            "physical",
+            "Scan for USB readers",
+            p,
+            !s.busy,
+            |s, _| {
+                s.run("Scanning for USB readers…", || {
+                    let readers = mtp::readers().map_err(|e| e.to_string())?;
+                    let usb = bindery_devices::connected_usb().map_err(|e| e.to_string())?;
+                    let automatic = detect_automatic_mount(&usb);
+                    let ignored = mtp::ignored_readers().map_err(|e| e.to_string())?;
+                    Ok(Update::Mtp(Response::Scan(
+                        readers, ignored, usb, automatic,
+                    )))
+                })
+            },
+        )));
+    for child in mtp_discovery_items(s, panel, p) {
+        section_ui = section_ui.child(child);
+    }
+    let Some(browser) = &panel.live else {
+        #[cfg(test)]
+        if let Some(t) = &panel.test_send {
+            for child in mtp_send_section(s, &t.volumes, &t.current, t.is_kindle, t.has_path, p) {
+                section_ui = section_ui.child(child);
+            }
+        }
+        return section_ui;
+    };
+    for child in mtp_connection_header(s, browser, p) {
+        section_ui = section_ui.child(child);
+    }
+    let Some(volume) = &browser.volume else {
+        return section_ui.child(mtp_volume_picker(s, browser, p));
+    };
+    for child in mtp_storage_header(s, panel, browser, volume, p) {
+        section_ui = section_ui.child(child);
+    }
+    section_ui = section_ui.child(mtp_nav_bar(s.busy, browser.catalogue, p));
+    for child in mtp_send_section(
+        s,
+        &browser.volumes,
+        volume,
+        browser.device.is_kindle(),
+        !browser.path.is_empty(),
+        p,
+    ) {
+        section_ui = section_ui.child(child);
+    }
+    for child in mtp_selection_controls(s, browser, volume, p) {
+        section_ui = section_ui.child(child);
+    }
+    for child in mtp_entries_list(browser, p) {
+        section_ui = section_ui.child(child);
     }
     section_ui
 }
@@ -929,12 +990,155 @@ fn confirm_remove_box(id: u64, display_name: &str, busy: bool, p: Palette) -> El
                         .device
                         .remove(volume, folders, &entry)
                         .map_err(|e| e.to_string())?;
-                    browser
-                        .reload_with_notice(Some(format!("Removed “{removed_label}” from reader.")))
+                    browser.reload_with_status(Some((
+                        format!("Removed “{removed_label}” from reader."),
+                        StatusLevel::Success,
+                    )))
                 });
             },
         ),
         p,
     )
     .key("mtp-confirm-remove-box")
+}
+
+fn mtp_send_section(
+    s: &State,
+    volumes: &[Volume],
+    volume: &Volume,
+    is_kindle: bool,
+    has_path: bool,
+    p: Palette,
+) -> Vec<El> {
+    let any_writable = volume.writable || volumes.iter().any(|v| v.writable);
+    let can_send_folder = volume.writable && !is_kindle && has_path;
+    if !any_writable || (s.book().is_none() && s.selected_books.len() < 2) {
+        return Vec::new();
+    }
+    let dest_label = if is_kindle {
+        "Send to Kindle"
+    } else {
+        "Send to reader"
+    };
+    let mut children = Vec::new();
+    let mut send_row = row().key("mtp-send-row").w_full().gap(8.).flex_wrap();
+    if let Some(book) = s.book() {
+        children.push(super::selected_book_row(&book.title, p).key("mtp-selected-book"));
+        send_row = send_row.child(filled_button(
+            "mtp-send",
+            dest_label,
+            p,
+            !s.busy && !book.formats.is_empty(),
+            |s, _| s.send_mtp_default(),
+        ));
+        if can_send_folder {
+            send_row = send_row.child(tonal_button(
+                "mtp-send-folder",
+                "Send to this folder",
+                p,
+                !s.busy && !book.formats.is_empty(),
+                |s, _| {
+                    if let Some(id) = s.selected {
+                        s.send_mtp_books(vec![id], true, true);
+                    }
+                },
+            ));
+        }
+    }
+    if s.selected_books.len() >= 2 {
+        send_row = send_row.child(tonal_button(
+            "mtp-send-selected",
+            &format!("Send {} selected books", s.selected_books.len()),
+            p,
+            !s.busy && s.any_selected_book_has_formats(),
+            |s, _| {
+                let ids = s.selected_book_ids();
+                s.send_mtp_books(ids, false, false);
+            },
+        ));
+        if can_send_folder {
+            send_row = send_row.child(tonal_button(
+                "mtp-send-selected-folder",
+                &format!("Send {} selected to folder", s.selected_books.len()),
+                p,
+                !s.busy && s.any_selected_book_has_formats(),
+                |s, _| {
+                    let ids = s.selected_book_ids();
+                    s.send_mtp_books(ids, true, false);
+                },
+            ));
+        }
+    }
+    children.push(send_row);
+    children
+}
+
+#[cfg(test)]
+#[test]
+fn read_only_volume_shows_default_send_when_sibling_volume_is_writable() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("Lib");
+    bindery_catalogue::create(&lib_path).unwrap();
+    let f1 = dir.path().join("a.txt");
+    let f2 = dir.path().join("b.txt");
+    std::fs::write(&f1, "a").unwrap();
+    std::fs::write(&f2, "b").unwrap();
+    let id1 = bindery_catalogue::import_file(&lib_path, &f1).unwrap().0;
+    let id2 = bindery_catalogue::import_file(&lib_path, &f2).unwrap().0;
+
+    let ro = Volume {
+        id: 1,
+        label: "System ROM".into(),
+        writable: false,
+    };
+    let rw = Volume {
+        id: 2,
+        label: "Internal Storage".into(),
+        writable: true,
+    };
+
+    let render = |volumes: Vec<Volume>, current: Volume, is_kindle: bool, has_path: bool| {
+        let mut state = State::default();
+        state.set_library(crate::Library::open(&lib_path).unwrap());
+        state.select(Some(id1));
+        state.selected_books.insert(id1);
+        state.selected_books.insert(id2);
+        state.devices.visible = true;
+        state.devices.mtp.test_send = Some(TestSend {
+            volumes,
+            current,
+            is_kindle,
+            has_path,
+        });
+        let mut rt = crate::tests::test_runtime_with(state, (1280., 1200.));
+        rt.frame(1. / 60.);
+        rt
+    };
+
+    // 1. Read-only current volume with writable sibling volume shows default send controls
+    //    but hides folder-targeted buttons even inside a subfolder.
+    let rt = render(vec![ro.clone(), rw.clone()], ro.clone(), false, true);
+    assert!(rt.find("mtp-send").is_some());
+    assert!(rt.find("mtp-send-selected").is_some());
+    assert!(rt.find("mtp-send-folder").is_none());
+    assert!(rt.find("mtp-send-selected-folder").is_none());
+
+    // 2. Writable current volume inside a subfolder (non-Kindle) shows all 4 buttons.
+    let rt = render(vec![ro.clone(), rw.clone()], rw.clone(), false, true);
+    assert!(rt.find("mtp-send").is_some());
+    assert!(rt.find("mtp-send-selected").is_some());
+    assert!(rt.find("mtp-send-folder").is_some());
+    assert!(rt.find("mtp-send-selected-folder").is_some());
+
+    // 3. Kindle suppresses folder-targeted buttons even on a writable volume.
+    let rt = render(vec![rw.clone()], rw, true, true);
+    assert!(rt.find("mtp-send").is_some());
+    assert!(rt.find("mtp-send-selected").is_some());
+    assert!(rt.find("mtp-send-folder").is_none());
+    assert!(rt.find("mtp-send-selected-folder").is_none());
+
+    // 4. All read-only volumes hide the entire send section.
+    let rt = render(vec![ro.clone()], ro, false, true);
+    assert!(rt.find("mtp-send").is_none());
+    assert!(rt.find("mtp-send-selected").is_none());
 }

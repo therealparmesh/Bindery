@@ -82,6 +82,9 @@ impl Stored {
             .as_ref()
             .map_err(|e| e.clone().into())
     }
+    pub(super) fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
     pub(super) fn get(&self, name: &str) -> Option<&std::result::Result<syntax::Expr, String>> {
         self.programs.get(name)
     }

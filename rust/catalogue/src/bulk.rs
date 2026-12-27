@@ -1,6 +1,6 @@
 //! Bulk metadata editing matching stock calibre's MetadataBulkDialog operations.
 use crate::{Result, edit, metadata, metadata_with_definitions};
-use regex::{Regex, RegexBuilder};
+use regex::{Captures, Regex, RegexBuilder};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -11,6 +11,7 @@ pub enum TitleCase {
     Sentence,
     Upper,
     Lower,
+    SwapCase,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +30,47 @@ pub enum ReplaceMode {
     Append,
 }
 
+/// Match condition for Calibre-compatible bulk category Transform rules (`tag_mapper` / `author_mapper`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransformMatch {
+    OneOf,
+    NotOneOf,
+    Matches,
+    NotMatches,
+    Has,
+    NotHas,
+}
+
+/// Action for Calibre-compatible bulk category Transform rules (`tag_mapper` / `author_mapper`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransformAction {
+    Remove,
+    Keep,
+    Replace,
+    Split,
+    Lower,
+    Upper,
+    Capitalize,
+    TitleCase,
+}
+
+/// Single category transformation rule matching Calibre 9.21 Bulk Edit Transform tabs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransformRule {
+    pub action: TransformAction,
+    pub match_type: TransformMatch,
+    pub query: String,
+    pub replace: String,
+}
+
+/// Merge Book Records mode matching all 3 Calibre 9.21 merge actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeMode {
+    DeleteOthers,
+    KeepOthers,
+    OnlyFormatsDeleteOthers,
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchReplace {
     pub field: String,
@@ -38,6 +80,52 @@ pub struct SearchReplace {
     pub replace: String,
     pub regex: bool,
     pub case_sensitive: bool,
+}
+
+/// Full Calibre 9.21 Search & Replace step specification supporting chained execution,
+/// `{template}` sources, case-change functions, identifier sub-keys, and split results.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchReplaceStep {
+    pub field: String,
+    pub destination: Option<String>,
+    pub mode: ReplaceMode,
+    pub search: String,
+    pub replace: String,
+    pub regex: bool,
+    pub case_sensitive: bool,
+    pub template: Option<String>,
+    pub replace_func: Option<TitleCase>,
+    pub src_ident: Option<String>,
+    pub dst_ident: Option<String>,
+    pub split_result: bool,
+}
+
+impl From<SearchReplace> for SearchReplaceStep {
+    fn from(sr: SearchReplace) -> Self {
+        Self {
+            field: sr.field,
+            destination: sr.destination,
+            mode: sr.mode,
+            search: sr.search,
+            replace: sr.replace,
+            regex: sr.regex,
+            case_sensitive: sr.case_sensitive,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&SearchReplace> for SearchReplaceStep {
+    fn from(sr: &SearchReplace) -> Self {
+        Self::from(sr.clone())
+    }
+}
+
+/// Named preset persisted in Calibre's `search_replace_queries.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedSearchReplace {
+    pub name: String,
+    pub step: SearchReplaceStep,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -58,6 +146,9 @@ pub struct BulkEdit {
     pub clear_languages: bool,
     pub pubdate: Option<String>,
     pub clear_pubdate: bool,
+    pub timestamp: Option<String>,
+    pub clear_timestamp: bool,
+    pub comments: Option<String>,
     pub clear_comments: bool,
     pub add_tags: Vec<String>,
     pub remove_tags: Vec<String>,
@@ -66,13 +157,141 @@ pub struct BulkEdit {
     pub title_case: Option<TitleCase>,
     pub cover: Option<CoverAction>,
     pub custom: BTreeMap<String, String>,
+    pub transform_tags: Vec<TransformRule>,
+    pub transform_authors: Vec<TransformRule>,
+    pub transform_publisher: Vec<TransformRule>,
+    pub transform_series: Vec<TransformRule>,
     pub search_replace: Option<SearchReplace>,
+    pub search_replace_steps: Vec<SearchReplaceStep>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct BulkReport {
     pub updated: usize,
     pub errors: Vec<String>,
+}
+
+fn is_minor_title_word(lower: &str) -> bool {
+    matches!(
+        lower,
+        "a" | "an"
+            | "and"
+            | "as"
+            | "at"
+            | "but"
+            | "by"
+            | "en"
+            | "for"
+            | "if"
+            | "in"
+            | "nor"
+            | "of"
+            | "on"
+            | "or"
+            | "per"
+            | "the"
+            | "to"
+            | "v"
+            | "v."
+            | "via"
+            | "vs"
+            | "vs."
+    )
+}
+
+fn capitalize_after_leading_punct(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut capitalized = false;
+    for ch in word.chars() {
+        if !capitalized && ch.is_alphanumeric() {
+            for up in ch.to_uppercase() {
+                out.push(up);
+            }
+            capitalized = true;
+        } else {
+            for lo in ch.to_lowercase() {
+                out.push(lo);
+            }
+        }
+    }
+    out
+}
+
+fn has_preserved_case(part: &str, input_is_all_caps: bool) -> bool {
+    if input_is_all_caps {
+        return false;
+    }
+    // Keep acronyms and internal caps, including titles such as 1Q84.
+    part.chars()
+        .filter(|c| c.is_alphanumeric())
+        .skip(1)
+        .any(char::is_uppercase)
+}
+
+fn titlecase_segment(part: &str, force_cap: bool, input_is_all_caps: bool) -> String {
+    if part.is_empty() {
+        return String::new();
+    }
+    if has_preserved_case(part, input_is_all_caps) {
+        return part.to_owned();
+    }
+    let has_leading_open = part.chars().next().is_some_and(|c| {
+        matches!(
+            c,
+            '(' | '[' | '{' | '"' | '\'' | '“' | '‘' | '«' | '¡' | '¿'
+        )
+    });
+    let core = part
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .trim_end_matches(|c: char| !c.is_alphanumeric() && c != '.');
+    let lower_core = core.to_lowercase();
+    let lower_no_dot = lower_core.trim_end_matches('.');
+    if !force_cap
+        && !has_leading_open
+        && (is_minor_title_word(&lower_core) || is_minor_title_word(lower_no_dot))
+    {
+        part.to_lowercase()
+    } else {
+        capitalize_after_leading_punct(part)
+    }
+}
+
+fn calibre_titlecase(input: &str) -> String {
+    let has_alpha = input.chars().any(char::is_alphabetic);
+    let input_is_all_caps = has_alpha && !input.chars().any(char::is_lowercase);
+    let words: Vec<&str> = input.split_whitespace().collect();
+    let last_idx = words.len().saturating_sub(1);
+    let mut after_major_punct = false;
+    words
+        .into_iter()
+        .enumerate()
+        .map(|(i, raw_word)| {
+            let force_word = i == 0 || i == last_idx || after_major_punct;
+            let trimmed_end = raw_word.trim_end_matches(['"', '\'', ')', ']', '}', '”', '’', '»']);
+            let next_major = trimmed_end
+                .chars()
+                .next_back()
+                .is_some_and(|c| matches!(c, ':' | ';' | '?' | '!' | '-' | '—' | '–' | '/'));
+            let result = if raw_word.contains('-') && raw_word.len() > 1 {
+                let parts: Vec<&str> = raw_word.split('-').collect();
+                let last_part = parts.len().saturating_sub(1);
+                parts
+                    .into_iter()
+                    .enumerate()
+                    .map(|(j, p)| {
+                        let force_part = j == 0 || j == last_part || force_word;
+                        titlecase_segment(p, force_part, input_is_all_caps)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("-")
+            } else {
+                titlecase_segment(raw_word, force_word, input_is_all_caps)
+            };
+            after_major_punct = next_major;
+            result
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub(crate) fn format_title_case(input: &str, mode: TitleCase) -> String {
@@ -87,47 +306,249 @@ pub(crate) fn format_title_case(input: &str, mode: TitleCase) -> String {
                 None => String::new(),
             }
         }
-        TitleCase::Title => {
-            let minor = [
-                "a", "an", "and", "as", "at", "but", "by", "for", "if", "in", "nor", "of", "on",
-                "or", "per", "the", "to", "vs", "via",
-            ];
-            let words: Vec<&str> = input.split_whitespace().collect();
-            let last = words.len().saturating_sub(1);
-            words
-                .into_iter()
-                .enumerate()
-                .map(|(i, w)| {
-                    let lower = w.to_lowercase();
-                    if i > 0 && i < last && minor.contains(&lower.as_str()) {
-                        lower
-                    } else {
-                        let mut chars = lower.chars();
-                        match chars.next() {
-                            Some(first) => {
-                                first.to_uppercase().collect::<String>() + chars.as_str()
-                            }
-                            None => String::new(),
-                        }
+        TitleCase::Title => calibre_titlecase(input),
+        TitleCase::SwapCase => {
+            let mut out = String::with_capacity(input.len());
+            for ch in input.chars() {
+                if ch.is_uppercase() {
+                    for lo in ch.to_lowercase() {
+                        out.push(lo);
                     }
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
+                } else if ch.is_lowercase() {
+                    for up in ch.to_uppercase() {
+                        out.push(up);
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
         }
     }
 }
 
-fn compile_sr(sr: &SearchReplace) -> Result<Regex> {
-    if sr.search.is_empty() {
+fn capitalize_author_name(input: &str) -> String {
+    input
+        .split_whitespace()
+        .map(capitalize_after_leading_punct)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Target category kind for [`apply_transform_rules`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransformTarget {
+    /// Comma-separated multi-value category (e.g. `tags`).
+    Tags,
+    /// Ampersand-separated author names (`authors`).
+    Authors,
+    /// Single-value category (e.g. `publisher`, `series`): never splits `Replace` values
+    /// or `OneOf`/`NotOneOf` match queries on `,`.
+    Single,
+}
+
+/// Apply Calibre-compatible category Transform rules (`tag_mapper` / `author_mapper`) to a list
+/// of category values, preserving case-insensitive deduplication order.
+pub fn apply_transform_rules(
+    items: &[String],
+    rules: &[TransformRule],
+    target: TransformTarget,
+) -> Result<Vec<String>> {
+    if rules.is_empty() {
+        return Ok(items.to_vec());
+    }
+    struct CompiledRule<'a> {
+        rule: &'a TransformRule,
+        regex: Option<Regex>,
+        terms: Vec<String>,
+    }
+    let mut compiled = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let regex = if matches!(
+            rule.match_type,
+            TransformMatch::Matches | TransformMatch::NotMatches
+        ) {
+            Some(
+                RegexBuilder::new(&rule.query)
+                    .case_insensitive(true)
+                    .build()
+                    .map_err(|e| format!("Invalid transform rule regex '{}': {e}", rule.query))?,
+            )
+        } else {
+            None
+        };
+        let terms: Vec<String> = if matches!(
+            rule.match_type,
+            TransformMatch::OneOf | TransformMatch::NotOneOf
+        ) {
+            match target {
+                TransformTarget::Tags => rule
+                    .query
+                    .split(',')
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                TransformTarget::Authors => rule
+                    .query
+                    .split('&')
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                TransformTarget::Single => {
+                    let t = rule.query.trim().to_lowercase();
+                    if t.is_empty() { Vec::new() } else { vec![t] }
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        compiled.push(CompiledRule { rule, regex, terms });
+    }
+
+    let matches_rule = |val: &str, cr: &CompiledRule<'_>| -> bool {
+        let low = val.trim().to_lowercase();
+        match cr.rule.match_type {
+            TransformMatch::OneOf => cr.terms.iter().any(|t| t == &low),
+            TransformMatch::NotOneOf => !cr.terms.iter().any(|t| t == &low),
+            TransformMatch::Matches => cr.regex.as_ref().is_some_and(|re| re.is_match(val)),
+            TransformMatch::NotMatches => cr.regex.as_ref().is_none_or(|re| !re.is_match(val)),
+            TransformMatch::Has => {
+                let needle = cr.rule.query.trim().to_lowercase();
+                !needle.is_empty() && low.contains(&needle)
+            }
+            TransformMatch::NotHas => {
+                let needle = cr.rule.query.trim().to_lowercase();
+                needle.is_empty() || !low.contains(&needle)
+            }
+        }
+    };
+
+    let mut current: Vec<(String, bool)> = items
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(|s| (s, false))
+        .collect();
+
+    for cr in &compiled {
+        let mut next = Vec::with_capacity(current.len());
+        for (val, kept) in current {
+            if kept || !matches_rule(&val, cr) {
+                next.push((val, kept));
+                continue;
+            }
+            match cr.rule.action {
+                TransformAction::Remove => {}
+                TransformAction::Keep => next.push((val, true)),
+                TransformAction::Lower => next.push((val.to_lowercase(), false)),
+                TransformAction::Upper => next.push((val.to_uppercase(), false)),
+                TransformAction::Capitalize => {
+                    let v = if target == TransformTarget::Authors {
+                        capitalize_author_name(&val)
+                    } else {
+                        format_title_case(&val, TitleCase::Sentence)
+                    };
+                    next.push((v, false));
+                }
+                TransformAction::TitleCase => {
+                    next.push((format_title_case(&val, TitleCase::Title), false));
+                }
+                TransformAction::Split => {
+                    if cr.rule.replace.is_empty() {
+                        next.push((val, false));
+                    } else {
+                        for part in val.split(&cr.rule.replace) {
+                            let trimmed = part.trim();
+                            if !trimmed.is_empty() {
+                                next.push((trimmed.to_owned(), false));
+                            }
+                        }
+                    }
+                }
+                TransformAction::Replace => {
+                    let replaced = if let Some(ref re) = cr.regex {
+                        let repl = translate_sr_replacement(&cr.rule.replace);
+                        re.replace_all(&val, repl.as_str()).into_owned()
+                    } else {
+                        cr.rule.replace.clone()
+                    };
+                    match target {
+                        TransformTarget::Authors => {
+                            for part in bindery_formats::split_authors(&replaced) {
+                                if !part.is_empty() {
+                                    next.push((part, false));
+                                }
+                            }
+                        }
+                        TransformTarget::Tags => {
+                            for part in replaced.split(',') {
+                                let trimmed = part.trim();
+                                if !trimmed.is_empty() {
+                                    next.push((trimmed.to_owned(), false));
+                                }
+                            }
+                        }
+                        TransformTarget::Single => {
+                            let trimmed = replaced.trim();
+                            if !trimmed.is_empty() {
+                                next.push((trimmed.to_owned(), false));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        current = next;
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(current.len());
+    for (val, _) in current {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+const TEMPLATE_SEARCH_FIELD: &str = "{template}";
+
+fn collect_sr_steps(spec: &BulkEdit) -> Vec<SearchReplaceStep> {
+    let mut steps = Vec::with_capacity(
+        usize::from(spec.search_replace.is_some()) + spec.search_replace_steps.len(),
+    );
+    if let Some(sr) = &spec.search_replace {
+        steps.push(SearchReplaceStep::from(sr));
+    }
+    steps.extend(spec.search_replace_steps.iter().cloned());
+    steps
+}
+
+fn compile_sr_step(step: &SearchReplaceStep) -> Result<Regex> {
+    if step.search.is_empty() {
         return Err("Enter a search pattern.".into());
     }
-    let pattern = if sr.regex {
-        sr.search.clone()
+    if step.field == TEMPLATE_SEARCH_FIELD {
+        let tmpl = step
+            .template
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Enter a template when searching {template}.")?;
+        crate::template::validate(tmpl)?;
+        let dest = sr_step_target_field(step);
+        if dest.is_empty() || dest == TEMPLATE_SEARCH_FIELD {
+            return Err("Choose a destination field when searching {template}.".into());
+        }
+    }
+    let pattern = if step.regex {
+        step.search.clone()
     } else {
-        regex::escape(&sr.search)
+        regex::escape(&step.search)
     };
     RegexBuilder::new(&pattern)
-        .case_insensitive(!sr.case_sensitive)
+        .case_insensitive(!step.case_sensitive)
         .build()
         .map_err(|e| format!("Invalid search pattern: {e}").into())
 }
@@ -231,77 +652,1020 @@ fn combine_sr_target(
     }
 }
 
-fn sr_target_field(sr: &SearchReplace) -> &str {
-    sr.destination
+fn sr_step_target_field(step: &SearchReplaceStep) -> &str {
+    step.destination
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&sr.field)
+        .unwrap_or(&step.field)
 }
 
-fn apply_sr_value(re: &Regex, current: &str, sr: &SearchReplace) -> String {
-    if sr.regex {
-        re.replace_all(current, sr.replace.as_str()).into_owned()
-    } else {
-        re.replace_all(current, regex::NoExpand(sr.replace.as_str()))
+/// Translate Python-style `\1` / `\g<name>` backreferences to Rust regex `$`
+/// syntax while leaving existing Rust `$1`/`${name}` substitutions intact.
+fn translate_sr_replacement(replacement: &str) -> String {
+    let chars: Vec<char> = replacement.chars().collect();
+    let mut out = String::with_capacity(replacement.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            match chars[i + 1] {
+                '\\' => {
+                    out.push('\\');
+                    i += 2;
+                }
+                'n' => {
+                    out.push('\n');
+                    i += 2;
+                }
+                'r' => {
+                    out.push('\r');
+                    i += 2;
+                }
+                't' => {
+                    out.push('\t');
+                    i += 2;
+                }
+                'g' if i + 2 < chars.len() && chars[i + 2] == '<' => {
+                    if let Some(close) = chars[i + 3..].iter().position(|&c| c == '>') {
+                        let name: String = chars[i + 3..i + 3 + close].iter().collect();
+                        if !name.is_empty()
+                            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        {
+                            out.push_str("${");
+                            out.push_str(&name);
+                            out.push('}');
+                            i += 4 + close;
+                            continue;
+                        }
+                    }
+                    out.push('\\');
+                    i += 1;
+                }
+                c if c.is_ascii_digit() => {
+                    let mut j = i + 1;
+                    while j < chars.len() && chars[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    let digits: String = chars[i + 1..j].iter().collect();
+                    out.push_str("${");
+                    out.push_str(&digits);
+                    out.push('}');
+                    i = j;
+                }
+                _ => {
+                    out.push('\\');
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn apply_sr_step_value(re: &Regex, current: &str, step: &SearchReplaceStep) -> String {
+    if step.regex {
+        let rep = translate_sr_replacement(&step.replace);
+        if let Some(func) = step.replace_func {
+            re.replace_all(current, |caps: &Captures<'_>| {
+                let mut expanded = String::new();
+                caps.expand(&rep, &mut expanded);
+                format_title_case(&expanded, func)
+            })
             .into_owned()
+        } else {
+            re.replace_all(current, rep.as_str()).into_owned()
+        }
+    } else {
+        let replaced = re
+            .replace_all(current, regex::NoExpand(step.replace.as_str()))
+            .into_owned();
+        if let Some(func) = step.replace_func {
+            format_title_case(&replaced, func)
+        } else {
+            replaced
+        }
     }
 }
 
-pub fn preview_search_replace(
-    root: &Path,
-    ids: &[i64],
-    sr: &SearchReplace,
-    limit: usize,
-) -> Result<Vec<(i64, String, String)>> {
-    let re = compile_sr(sr)?;
-    let dest = sr_target_field(sr);
-    crate::journal::recover(root)?;
-    let mut db = crate::connect_read(root)?;
-    let tx = db.transaction()?;
-    let mut rows = Vec::new();
-    for &id in ids.iter().take(limit) {
-        let meta = crate::read_metadata_fields(&tx, id, true)?;
-        let src_val = read_field_text(&meta, &sr.field);
-        let dest_before = read_field_text(&meta, dest);
-        let dest_sep = field_list_separator(&meta, dest);
-        let produced = apply_sr_value(&re, &src_val, sr);
-        let after = if dest == sr.field && sr.mode == ReplaceMode::Replace {
-            produced
-        } else if re.is_match(&src_val) {
-            combine_sr_target(&dest_before, &produced, sr.mode, dest_sep)
+fn parse_identifiers_map(
+    meta: &Value,
+    fields: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Some(raw) = fields.get("identifiers") {
+        for (k, v) in bindery_formats::split_identifier_pairs(raw)
+            .into_iter()
+            .flatten()
+        {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if !key.is_empty() && !val.is_empty() {
+                map.insert(key, val.to_owned());
+            }
+        }
+        return map;
+    }
+    if let Some(obj) = meta.get("identifiers").and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(val) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                map.insert(k.to_ascii_lowercase(), val.to_owned());
+            }
+        }
+    }
+    map
+}
+
+fn format_identifiers_map(map: &BTreeMap<String, String>) -> String {
+    map.iter()
+        .map(|(k, v)| format!("{k}:{v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn metadata_with_pending_fields(meta: &Value, fields: &BTreeMap<String, String>) -> Value {
+    if fields.is_empty() {
+        return meta.clone();
+    }
+    let mut updated = meta.clone();
+    for (k, v) in fields {
+        match k.as_str() {
+            "authors" => {
+                updated["authors"] = Value::Array(
+                    bindery_formats::split_authors(v)
+                        .into_iter()
+                        .map(Value::String)
+                        .collect(),
+                );
+            }
+            "tags" | "languages" => {
+                updated[k] = Value::Array(
+                    v.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| Value::String(s.to_owned()))
+                        .collect(),
+                );
+            }
+            "identifiers" => {
+                let obj: serde_json::Map<String, Value> = parse_identifiers_map(meta, fields)
+                    .into_iter()
+                    .map(|(ik, iv)| (ik, Value::String(iv)))
+                    .collect();
+                updated["identifiers"] = Value::Object(obj);
+            }
+            "series_index" => {
+                if let Ok(n) = v.trim().parse::<f64>()
+                    && n.is_finite()
+                {
+                    updated["series_index"] = serde_json::json!(n);
+                }
+            }
+            "rating" => {
+                if let Ok(n) = v.trim().parse::<f64>()
+                    && n.is_finite()
+                {
+                    updated["rating"] = serde_json::json!(n);
+                }
+            }
+            custom if custom.starts_with('#') => {
+                if let Some(sep) = field_list_separator(meta, custom) {
+                    let items: Vec<Value> = if is_names_field(meta, custom) {
+                        bindery_formats::split_authors(v)
+                            .into_iter()
+                            .map(Value::String)
+                            .collect()
+                    } else {
+                        v.split(sep.trim())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| Value::String(s.to_owned()))
+                            .collect()
+                    };
+                    updated[custom] = Value::Array(items.clone());
+                    if updated["user_metadata"].get(custom).is_some() {
+                        updated["user_metadata"][custom]["#value#"] = Value::Array(items);
+                    }
+                } else {
+                    updated[custom] = Value::String(v.clone());
+                    if updated["user_metadata"].get(custom).is_some() {
+                        updated["user_metadata"][custom]["#value#"] = Value::String(v.clone());
+                    }
+                }
+            }
+            other => {
+                updated[other] = Value::String(v.clone());
+            }
+        }
+    }
+    updated
+}
+
+fn split_produced_items(
+    meta: &Value,
+    dest: &str,
+    produced: &str,
+    split_result: bool,
+) -> Vec<String> {
+    let trimmed = produced.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if !split_result {
+        return vec![trimmed.to_owned()];
+    }
+    if is_names_field(meta, dest) {
+        return bindery_formats::split_authors(trimmed);
+    }
+    if let Some(sep) = field_list_separator(meta, dest) {
+        return trimmed
+            .split(sep.trim())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    vec![trimmed.to_owned()]
+}
+
+fn is_names_field(meta: &Value, field: &str) -> bool {
+    field == "authors"
+        || meta
+            .get("user_metadata")
+            .and_then(|u| u.get(field))
+            .is_some_and(|c| c["display"]["is_names"] == true)
+}
+
+fn read_field_items(
+    meta: &Value,
+    fields: &BTreeMap<String, String>,
+    field: &str,
+) -> Option<Vec<String>> {
+    let sep = field_list_separator(meta, field)?;
+    let is_names = is_names_field(meta, field);
+    if let Some(raw) = fields.get(field) {
+        if is_names {
+            return Some(bindery_formats::split_authors(raw));
+        }
+        return Some(
+            raw.split(sep.trim())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        );
+    }
+    let val = meta
+        .get(field)
+        .or_else(|| {
+            meta.get("user_metadata")
+                .and_then(|u| u.get(field))
+                .and_then(|c| c.get("#value#"))
+        })
+        .unwrap_or(&Value::Null);
+    match val {
+        Value::Array(items) => Some(
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        ),
+        Value::Object(map) if field == "identifiers" => Some(
+            map.iter()
+                .filter_map(|(k, v)| Some(format!("{k}:{}", v.as_str()?)))
+                .collect(),
+        ),
+        _ => Some(Vec::new()),
+    }
+}
+
+fn join_field_items(meta: &Value, field: &str, items: &[String]) -> String {
+    if is_names_field(meta, field) {
+        bindery_formats::join_authors(items)
+    } else {
+        let sep = field_list_separator(meta, field).unwrap_or(", ");
+        items.join(sep)
+    }
+}
+
+/// Evaluate a single Search & Replace step against one book's pending fields,
+/// returning `(dest_before, after)`.
+fn evaluate_sr_step(
+    meta: &Value,
+    fields: &BTreeMap<String, String>,
+    step: &SearchReplaceStep,
+    re: &Regex,
+    columns: &[crate::custom::Column],
+    stored: Option<&crate::template::Stored>,
+) -> Result<(String, String)> {
+    let dest = sr_step_target_field(step);
+    let dest_before = fields
+        .get(dest)
+        .cloned()
+        .unwrap_or_else(|| read_field_text(meta, dest));
+    let dest_sep = field_list_separator(meta, dest);
+    let src_ident = (step.field == "identifiers")
+        .then(|| {
+            step.src_ident
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "*")
+        })
+        .flatten();
+    let dst_ident = (dest == "identifiers")
+        .then(|| {
+            step.dst_ident
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .flatten();
+
+    // Helper to apply a single produced string to `dest`, honoring `dst_ident` and `split_result`.
+    let apply_to_dest = |produced: &str| -> String {
+        if let Some(dk) = dst_ident {
+            let mut ident_map = parse_identifiers_map(meta, fields);
+            let key = dk.to_ascii_lowercase();
+            let existing_val = ident_map.get(&key).cloned().unwrap_or_default();
+            let next_val = combine_sr_target(&existing_val, produced, step.mode, None);
+            let trimmed = next_val.trim();
+            if trimmed.is_empty() {
+                ident_map.remove(&key);
+            } else {
+                ident_map.insert(key, trimmed.to_owned());
+            }
+            return format_identifiers_map(&ident_map);
+        }
+        if dest_sep.is_some() && dest != "identifiers" {
+            let items = split_produced_items(meta, dest, produced, step.split_result);
+            let formatted = join_field_items(meta, dest, &items);
+            return if dest == step.field && step.mode == ReplaceMode::Replace {
+                formatted
+            } else {
+                combine_sr_target(&dest_before, &formatted, step.mode, dest_sep)
+            };
+        }
+        if dest == step.field && step.mode == ReplaceMode::Replace {
+            produced.to_owned()
+        } else {
+            combine_sr_target(&dest_before, produced, step.mode, dest_sep)
+        }
+    };
+
+    if step.field == TEMPLATE_SEARCH_FIELD {
+        let tmpl = step.template.as_deref().unwrap_or_default();
+        let overlay = metadata_with_pending_fields(meta, fields);
+        let src_val = crate::composite::render_book_template(&overlay, columns, stored, tmpl)?;
+        let after = if re.is_match(&src_val) {
+            let produced = apply_sr_step_value(re, &src_val, step);
+            apply_to_dest(&produced)
         } else {
             dest_before.clone()
         };
-        rows.push((id, dest_before, after));
+        return Ok((dest_before, after));
+    }
+
+    if let Some(sk) = src_ident {
+        let ident_map = parse_identifiers_map(meta, fields);
+        let src_val = ident_map
+            .get(&sk.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default();
+        let after = if re.is_match(&src_val) {
+            let produced = apply_sr_step_value(re, &src_val, step);
+            apply_to_dest(&produced)
+        } else {
+            dest_before.clone()
+        };
+        return Ok((dest_before, after));
+    }
+
+    if let Some(src_items) = read_field_items(meta, fields, &step.field) {
+        let mut any_matched = false;
+        if dest == step.field && step.mode == ReplaceMode::Replace && dst_ident.is_none() {
+            let mut next_items = Vec::with_capacity(src_items.len());
+            for item in &src_items {
+                if re.is_match(item) {
+                    any_matched = true;
+                    let replaced = apply_sr_step_value(re, item, step);
+                    next_items.extend(split_produced_items(
+                        meta,
+                        dest,
+                        &replaced,
+                        step.split_result,
+                    ));
+                } else {
+                    next_items.push(item.clone());
+                }
+            }
+            let after = if any_matched {
+                join_field_items(meta, dest, &next_items)
+            } else {
+                dest_before.clone()
+            };
+            return Ok((dest_before, after));
+        }
+        let mut produced_items = Vec::new();
+        for item in &src_items {
+            if re.is_match(item) {
+                any_matched = true;
+                let replaced = apply_sr_step_value(re, item, step);
+                produced_items.extend(split_produced_items(
+                    meta,
+                    dest,
+                    &replaced,
+                    step.split_result,
+                ));
+            }
+        }
+        let after = if any_matched {
+            if let Some(dk) = dst_ident {
+                let mut ident_map = parse_identifiers_map(meta, fields);
+                let key = dk.to_ascii_lowercase();
+                let existing_val = ident_map.get(&key).cloned().unwrap_or_default();
+                let produced = produced_items.join(", ");
+                let next_val = combine_sr_target(&existing_val, &produced, step.mode, None);
+                let trimmed = next_val.trim();
+                if trimmed.is_empty() {
+                    ident_map.remove(&key);
+                } else {
+                    ident_map.insert(key, trimmed.to_owned());
+                }
+                format_identifiers_map(&ident_map)
+            } else {
+                let produced = join_field_items(meta, dest, &produced_items);
+                combine_sr_target(&dest_before, &produced, step.mode, dest_sep)
+            }
+        } else {
+            dest_before.clone()
+        };
+        return Ok((dest_before, after));
+    }
+
+    let src_val = fields
+        .get(&step.field)
+        .cloned()
+        .unwrap_or_else(|| read_field_text(meta, &step.field));
+    let after = if re.is_match(&src_val) {
+        let produced = apply_sr_step_value(re, &src_val, step);
+        apply_to_dest(&produced)
+    } else {
+        dest_before.clone()
+    };
+    Ok((dest_before, after))
+}
+
+fn replace_func_to_calibre(func: Option<TitleCase>) -> &'static str {
+    match func {
+        None => "",
+        Some(TitleCase::Lower) => "Lower Case",
+        Some(TitleCase::Upper) => "Upper Case",
+        Some(TitleCase::Title) => "Title Case",
+        Some(TitleCase::Sentence) => "Capitalize",
+        Some(TitleCase::SwapCase) => "Swap Case",
+    }
+}
+
+fn replace_func_from_calibre(raw: &str) -> Option<TitleCase> {
+    match raw.trim() {
+        "Lower Case" => Some(TitleCase::Lower),
+        "Upper Case" => Some(TitleCase::Upper),
+        "Title Case" => Some(TitleCase::Title),
+        "Capitalize" => Some(TitleCase::Sentence),
+        "Swap Case" => Some(TitleCase::SwapCase),
+        _ => None,
+    }
+}
+
+/// Load saved Bulk Search & Replace presets from Calibre's `search_replace_queries.json`.
+pub fn load_search_replace_queries() -> Vec<SavedSearchReplace> {
+    let raw = crate::preferences::read_json("search_replace_queries.json");
+    let Some(map) = raw.as_object() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(map.len());
+    for (name, val) in map {
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let str_key = |k: &str| {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let opt_str = |k: &str| {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let field = str_key("search_field");
+        let dest = opt_str("destination_field");
+        let mode = match str_key("replace_mode").as_str() {
+            "Prepend to field" => ReplaceMode::Prepend,
+            "Append to field" => ReplaceMode::Append,
+            _ => ReplaceMode::Replace,
+        };
+        let regex = str_key("search_mode") == "Regular expression";
+        let step = SearchReplaceStep {
+            field,
+            destination: dest,
+            mode,
+            search: str_key("search_for"),
+            replace: str_key("replace_with"),
+            regex,
+            case_sensitive: obj
+                .get("case_sensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            template: opt_str("s_r_template"),
+            replace_func: replace_func_from_calibre(&str_key("replace_func")),
+            src_ident: opt_str("s_r_src_ident"),
+            dst_ident: opt_str("s_r_dst_ident"),
+            split_result: obj
+                .get("comma_separated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        };
+        out.push(SavedSearchReplace {
+            name: name.clone(),
+            step,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(a.name.cmp(&b.name))
+    });
+    out
+}
+
+/// Save named Bulk Search & Replace presets to Calibre's `search_replace_queries.json`,
+/// merging into any existing file to preserve Calibre-specific fields (`name`,
+/// `results_count`, `starting_from`, `multiple_separator`) and non-object entries.
+pub fn save_search_replace_queries(queries: &[SavedSearchReplace]) -> Result<()> {
+    let dir = crate::preferences::config_dir().ok_or("No Bindery settings directory")?;
+    std::fs::create_dir_all(&dir)?;
+    let _lock = crate::preferences::config_lock(&dir, ".bindery-search_replace_queries.json.lock")?;
+    let path = dir.join("search_replace_queries.json");
+    let existing_map: serde_json::Map<String, Value> = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let mut map = serde_json::Map::new();
+    // Preserve any non-object top-level entries from existing Calibre files.
+    for (k, v) in &existing_map {
+        if !v.is_object() {
+            map.insert(k.clone(), v.clone());
+        }
+    }
+    for q in queries {
+        let name = q.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let s = &q.step;
+        let search_mode = if s.regex {
+            "Regular expression"
+        } else {
+            "Character match"
+        };
+        let replace_mode = match s.mode {
+            ReplaceMode::Replace => "Replace field",
+            ReplaceMode::Prepend => "Prepend to field",
+            ReplaceMode::Append => "Append to field",
+        };
+        let dest = s
+            .destination
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .unwrap_or(if s.field == TEMPLATE_SEARCH_FIELD {
+                ""
+            } else {
+                &s.field
+            });
+        // Preserve untouched Calibre keys (`name`, `results_count`, `starting_from`,
+        // `multiple_separator`, etc.) when updating an existing preset.
+        let mut entry = existing_map
+            .get(name)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        entry.insert("search_field".into(), Value::String(s.field.clone()));
+        entry.insert("search_mode".into(), Value::String(search_mode.into()));
+        entry.insert("search_for".into(), Value::String(s.search.clone()));
+        entry.insert(
+            "s_r_template".into(),
+            Value::String(s.template.as_deref().unwrap_or("").into()),
+        );
+        entry.insert(
+            "s_r_src_ident".into(),
+            Value::String(s.src_ident.as_deref().unwrap_or("").into()),
+        );
+        entry.insert("case_sensitive".into(), Value::Bool(s.case_sensitive));
+        entry.insert("replace_with".into(), Value::String(s.replace.clone()));
+        entry.insert(
+            "replace_func".into(),
+            Value::String(replace_func_to_calibre(s.replace_func).into()),
+        );
+        entry.insert("destination_field".into(), Value::String(dest.into()));
+        entry.insert(
+            "s_r_dst_ident".into(),
+            Value::String(s.dst_ident.as_deref().unwrap_or("").into()),
+        );
+        entry.insert("replace_mode".into(), Value::String(replace_mode.into()));
+        entry.insert("comma_separated".into(), Value::Bool(s.split_result));
+        map.insert(name.to_owned(), Value::Object(entry));
+    }
+    crate::preferences::write_json_atomic(&dir, &path, b"", &map)?;
+    Ok(())
+}
+
+enum SeriesSequence {
+    Linear { next: f64, step: f64 },
+    Tweak { tweak: Value, existing: Vec<f64> },
+    NoChange,
+}
+
+impl SeriesSequence {
+    fn new(db: Option<&rusqlite::Connection>, spec: &BulkEdit) -> Self {
+        let explicit_step = spec.series_step.filter(|v| v.is_finite());
+        if let Some(start) = spec.series_start.filter(|v| v.is_finite()) {
+            return Self::Linear {
+                next: start,
+                step: explicit_step.unwrap_or(1.0),
+            };
+        }
+        if !spec.auto_number_series {
+            return Self::Linear {
+                next: 1.0,
+                step: explicit_step.unwrap_or(1.0),
+            };
+        }
+        let tweak = crate::metadata::series_index_tweak();
+        if tweak.as_str() == Some("no_change") {
+            return Self::NoChange;
+        }
+        let existing = db
+            .zip(
+                spec.series
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            )
+            .and_then(|(conn, series)| {
+                crate::metadata::existing_series_indices_on_db(conn, series).ok()
+            })
+            .unwrap_or_default();
+        if let Some(step) = explicit_step {
+            let start = crate::metadata::compute_next_series_index(&existing, &tweak);
+            Self::Linear { next: start, step }
+        } else {
+            Self::Tweak { tweak, existing }
+        }
+    }
+
+    fn next(&mut self) -> Option<f64> {
+        match self {
+            Self::NoChange => None,
+            Self::Linear { next, step } => {
+                let val = *next;
+                *next += *step;
+                Some(val)
+            }
+            Self::Tweak { tweak, existing } => {
+                let val = crate::metadata::compute_next_series_index(existing, tweak);
+                existing.push(val);
+                Some(val)
+            }
+        }
+    }
+}
+
+/// Compute pending Basic/Custom/Transform field mutations for a single book before Search & Replace.
+fn pending_fields_before_sr(
+    meta: &serde_json::Value,
+    spec: &BulkEdit,
+    series_seq: &mut SeriesSequence,
+) -> Result<BTreeMap<String, String>> {
+    let mut fields = BTreeMap::<String, String>::new();
+
+    if spec.swap_title_author {
+        let cur_title = read_field_text(meta, "title");
+        let cur_authors = meta["authors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" & ");
+        if !cur_authors.trim().is_empty() {
+            fields.insert("title".into(), cur_authors);
+            fields.insert(
+                "authors".into(),
+                bindery_formats::join_authors([cur_title.as_str()]),
+            );
+        }
+    }
+    if let Some(mode) = spec.title_case {
+        let base = fields
+            .get("title")
+            .cloned()
+            .unwrap_or_else(|| read_field_text(meta, "title"));
+        fields.insert("title".into(), format_title_case(&base, mode));
+    }
+    if let Some(authors) = &spec.authors {
+        fields.insert("authors".into(), authors.clone());
+    }
+    if let Some(author_sort) = &spec.author_sort {
+        fields.insert("author_sort".into(), author_sort.clone());
+    }
+    if spec.clear_publisher {
+        fields.insert("publisher".into(), String::new());
+    } else if let Some(publisher) = &spec.publisher {
+        fields.insert("publisher".into(), publisher.clone());
+    }
+    if spec.clear_series {
+        fields.insert("series".into(), String::new());
+    } else if let Some(series) = &spec.series {
+        fields.insert("series".into(), series.clone());
+        if spec.auto_number_series
+            && !series.trim().is_empty()
+            && let Some(idx) = series_seq.next()
+        {
+            fields.insert("series_index".into(), idx.to_string());
+        }
+    }
+    if let Some(rating) = &spec.rating {
+        fields.insert("rating".into(), rating.clone());
+    }
+    if spec.clear_languages {
+        fields.insert("languages".into(), String::new());
+    } else if let Some(languages) = &spec.languages {
+        fields.insert("languages".into(), languages.clone());
+    }
+    if spec.clear_pubdate {
+        fields.insert("pubdate".into(), String::new());
+    } else if let Some(pubdate) = &spec.pubdate {
+        fields.insert("pubdate".into(), pubdate.clone());
+    }
+    if spec.clear_timestamp {
+        fields.insert("timestamp".into(), String::new());
+    } else if let Some(ts) = &spec.timestamp {
+        fields.insert("timestamp".into(), ts.clone());
+    }
+    if spec.clear_comments {
+        fields.insert("comments".into(), String::new());
+    } else if let Some(comments) = &spec.comments {
+        fields.insert("comments".into(), comments.clone());
+    }
+    if spec.clear_tags || !spec.add_tags.is_empty() || !spec.remove_tags.is_empty() {
+        let mut tags: Vec<String> = if spec.clear_tags {
+            Vec::new()
+        } else {
+            meta["tags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        };
+        if !spec.remove_tags.is_empty() {
+            let remove_lower: Vec<String> = spec
+                .remove_tags
+                .iter()
+                .map(|r| r.trim().to_lowercase())
+                .collect();
+            tags.retain(|t| {
+                let t_lower = t.trim().to_lowercase();
+                !remove_lower.iter().any(|r| r == &t_lower)
+            });
+        }
+        for add in &spec.add_tags {
+            let trimmed = add.trim();
+            let trimmed_lower = trimmed.to_lowercase();
+            if !trimmed.is_empty() && !tags.iter().any(|t| t.to_lowercase() == trimmed_lower) {
+                tags.push(trimmed.to_owned());
+            }
+        }
+        fields.insert("tags".into(), tags.join(", "));
+    }
+    for (k, v) in &spec.custom {
+        fields.insert(k.clone(), v.clone());
+    }
+
+    // Apply Calibre Transform rules (tags, authors, publisher, series) after Basic edits.
+    if !spec.transform_tags.is_empty() {
+        let current: Vec<String> = if let Some(raw) = fields.get("tags") {
+            raw.split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            meta["tags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        };
+        let next = apply_transform_rules(&current, &spec.transform_tags, TransformTarget::Tags)?;
+        if next != current {
+            fields.insert("tags".into(), next.join(", "));
+        }
+    }
+    if !spec.transform_authors.is_empty() {
+        let current: Vec<String> = if let Some(raw) = fields.get("authors") {
+            bindery_formats::split_authors(raw)
+        } else {
+            meta["authors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        };
+        let mut next =
+            apply_transform_rules(&current, &spec.transform_authors, TransformTarget::Authors)?;
+        if next.is_empty() {
+            next.push("Unknown".into());
+        }
+        if next != current {
+            fields.insert("authors".into(), bindery_formats::join_authors(&next));
+        }
+    }
+    for (field_name, rules) in [
+        ("publisher", &spec.transform_publisher),
+        ("series", &spec.transform_series),
+    ] {
+        if rules.is_empty() {
+            continue;
+        }
+        let current_val = fields
+            .get(field_name)
+            .cloned()
+            .unwrap_or_else(|| read_field_text(meta, field_name));
+        let current_vec: Vec<String> = if current_val.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![current_val.trim().to_owned()]
+        };
+        let next_vec = apply_transform_rules(&current_vec, rules, TransformTarget::Single)?;
+        let next_val = next_vec.into_iter().next().unwrap_or_default();
+        if next_val != current_val.trim() {
+            fields.insert(field_name.into(), next_val);
+        }
+    }
+
+    Ok(fields)
+}
+
+fn evaluate_sr_preview(
+    root: &Path,
+    ids: &[i64],
+    spec: &BulkEdit,
+    limit: usize,
+    all_touched: bool,
+) -> Result<Vec<(i64, String, String, String)>> {
+    let steps = collect_sr_steps(spec);
+    if steps.is_empty() {
+        return Err("Enter search text to preview search & replace.".into());
+    }
+    let compiled: Vec<(SearchReplaceStep, Regex)> = steps
+        .into_iter()
+        .map(|s| {
+            let re = compile_sr_step(&s)?;
+            Ok((s, re))
+        })
+        .collect::<Result<_>>()?;
+    let mut touched_fields = Vec::new();
+    if all_touched {
+        for (s, _) in &compiled {
+            let dest = sr_step_target_field(s).to_owned();
+            if !touched_fields.contains(&dest) {
+                touched_fields.push(dest);
+            }
+        }
+    } else {
+        touched_fields
+            .push(sr_step_target_field(&compiled.last().expect("non-empty").0).to_owned());
+    }
+    crate::journal::recover(root)?;
+    let mut db = crate::connect_read(root)?;
+    let tx = db.transaction()?;
+    let columns = crate::custom::columns(&tx)?;
+    let stored = crate::template::Stored::read(&tx)?;
+    let mut series_seq = SeriesSequence::new(Some(&tx), spec);
+    let mut rows = Vec::new();
+    for &id in ids.iter().take(limit) {
+        let meta = crate::read_metadata_fields(&tx, id, true)?;
+        let mut fields = pending_fields_before_sr(&meta, spec, &mut series_seq)?;
+        for (sr_step, re) in &compiled {
+            let dest = sr_step_target_field(sr_step);
+            let (dest_before, after) =
+                evaluate_sr_step(&meta, &fields, sr_step, re, &columns, Some(&stored))?;
+            if after != dest_before {
+                fields.insert(dest.to_owned(), after);
+            }
+        }
+        for dest in &touched_fields {
+            let stored_before = read_field_text(&meta, dest);
+            let final_after = fields
+                .get(dest)
+                .cloned()
+                .unwrap_or_else(|| stored_before.clone());
+            if !all_touched || final_after != stored_before {
+                rows.push((id, dest.clone(), stored_before, final_after));
+            }
+        }
     }
     tx.commit()?;
     Ok(rows)
 }
 
+/// Preview Search & Replace using the exact pending Basic/Custom field mutations
+/// from `spec` (including chained `search_replace_steps`) so the preview matches
+/// what `apply()` will actually write.
+pub fn preview_search_replace_for_edit(
+    root: &Path,
+    ids: &[i64],
+    spec: &BulkEdit,
+    limit: usize,
+) -> Result<Vec<(i64, String, String)>> {
+    Ok(evaluate_sr_preview(root, ids, spec, limit, false)?
+        .into_iter()
+        .map(|(id, _, before, after)| (id, before, after))
+        .collect())
+}
+
+/// Preview every changed field across all chained Search & Replace steps, returning
+/// `(book_id, field, stored_before, final_after)` tuples.
+pub fn preview_search_replace_steps(
+    root: &Path,
+    ids: &[i64],
+    spec: &BulkEdit,
+    limit: usize,
+) -> Result<Vec<(i64, String, String, String)>> {
+    evaluate_sr_preview(root, ids, spec, limit, true)
+}
+
 fn trim_cover_bytes(raw: &[u8]) -> Result<Option<Vec<u8>>> {
-    use image::{DynamicImage, ImageDecoder, ImageReader};
-    let mut decoder = ImageReader::new(std::io::Cursor::new(raw))
-        .with_guessed_format()?
-        .into_decoder()?;
-    let orientation = decoder.orientation()?;
-    let mut image = DynamicImage::from_decoder(decoder)?;
-    image.apply_orientation(orientation);
+    let image = bindery_formats::cover::decode_oriented(raw)?;
     let Some(cropped) = bindery_formats::cover::trim(&image) else {
         return Ok(None);
     };
-    let mut buf = std::io::Cursor::new(Vec::new());
-    cropped
-        .into_rgb8()
-        .write_to(&mut buf, image::ImageFormat::Jpeg)?;
-    Ok(Some(buf.into_inner()))
+    Ok(Some(bindery_formats::cover::encode_jpeg(&cropped, 90)?))
 }
 
 pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
-    let compiled_sr = spec.search_replace.as_ref().map(compile_sr).transpose()?;
+    let steps = collect_sr_steps(spec);
+    let compiled_steps: Vec<(SearchReplaceStep, Regex)> = steps
+        .into_iter()
+        .map(|s| {
+            let re = compile_sr_step(&s)?;
+            Ok((s, re))
+        })
+        .collect::<Result<_>>()?;
+    let needs_template_ctx = compiled_steps
+        .iter()
+        .any(|(s, _)| s.field == TEMPLATE_SEARCH_FIELD);
+    let needs_series_db = spec.series_start.is_none()
+        && spec.auto_number_series
+        && spec.series.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let (columns, stored, mut series_seq) = if needs_template_ctx || needs_series_db {
+        crate::journal::recover(root)?;
+        let db = crate::connect_read(root)?;
+        let cols = if needs_template_ctx {
+            crate::custom::columns(&db)?
+        } else {
+            Vec::new()
+        };
+        let st = if needs_template_ctx {
+            Some(crate::template::Stored::read(&db)?)
+        } else {
+            None
+        };
+        let seq = SeriesSequence::new(Some(&db), spec);
+        (cols, st, seq)
+    } else {
+        (Vec::new(), None, SeriesSequence::new(None, spec))
+    };
     let mut report = BulkReport::default();
-    let mut next_series = spec.series_start.filter(|v| v.is_finite()).unwrap_or(1.0);
-    let step = spec.series_step.filter(|v| v.is_finite()).unwrap_or(1.0);
     let needs_library = matches!(spec.cover, Some(CoverAction::FromEbook | CoverAction::Trim));
     let lib = if needs_library {
         Some(crate::library::Library::open(root)?)
@@ -322,124 +1686,33 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
                 continue;
             }
         };
-        let mut fields = BTreeMap::<String, String>::new();
-
-        if spec.swap_title_author {
-            let cur_title = read_field_text(&meta, "title");
-            let cur_authors = meta["authors"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(serde_json::Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" & ");
-            if !cur_authors.trim().is_empty() {
-                fields.insert("title".into(), cur_authors);
-                fields.insert("authors".into(), cur_title);
+        let mut fields = match pending_fields_before_sr(&meta, spec, &mut series_seq) {
+            Ok(f) => f,
+            Err(e) => {
+                report.errors.push(format!("Book #{id}: {e}"));
+                continue;
             }
-        }
-        if let Some(mode) = spec.title_case {
-            let base = fields
-                .get("title")
-                .cloned()
-                .unwrap_or_else(|| read_field_text(&meta, "title"));
-            fields.insert("title".into(), format_title_case(&base, mode));
-        }
-        if let Some(authors) = &spec.authors {
-            fields.insert("authors".into(), authors.clone());
-        }
-        if let Some(author_sort) = &spec.author_sort {
-            fields.insert("author_sort".into(), author_sort.clone());
-        }
-        if spec.clear_publisher {
-            fields.insert("publisher".into(), String::new());
-        } else if let Some(publisher) = &spec.publisher {
-            fields.insert("publisher".into(), publisher.clone());
-        }
-        if spec.clear_series {
-            fields.insert("series".into(), String::new());
-        } else if let Some(series) = &spec.series {
-            fields.insert("series".into(), series.clone());
-            if spec.auto_number_series && !series.trim().is_empty() {
-                fields.insert("series_index".into(), next_series.to_string());
-                next_series += step;
-            }
-        }
-        if let Some(rating) = &spec.rating {
-            fields.insert("rating".into(), rating.clone());
-        }
-        if spec.clear_languages {
-            fields.insert("languages".into(), String::new());
-        } else if let Some(languages) = &spec.languages {
-            fields.insert("languages".into(), languages.clone());
-        }
-        if spec.clear_pubdate {
-            fields.insert("pubdate".into(), String::new());
-        } else if let Some(pubdate) = &spec.pubdate {
-            fields.insert("pubdate".into(), pubdate.clone());
-        }
-        if spec.clear_comments {
-            fields.insert("comments".into(), String::new());
-        }
-        if spec.clear_tags || !spec.add_tags.is_empty() || !spec.remove_tags.is_empty() {
-            let mut tags: Vec<String> = if spec.clear_tags {
-                Vec::new()
-            } else {
-                meta["tags"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            };
-            if !spec.remove_tags.is_empty() {
-                let remove_lower: Vec<String> = spec
-                    .remove_tags
-                    .iter()
-                    .map(|r| r.trim().to_lowercase())
-                    .collect();
-                tags.retain(|t| {
-                    let t_lower = t.trim().to_lowercase();
-                    !remove_lower.iter().any(|r| r == &t_lower)
-                });
-            }
-            for add in &spec.add_tags {
-                let trimmed = add.trim();
-                let trimmed_lower = trimmed.to_lowercase();
-                if !trimmed.is_empty() && !tags.iter().any(|t| t.to_lowercase() == trimmed_lower) {
-                    tags.push(trimmed.to_owned());
+        };
+        let mut sr_failed = false;
+        for (sr_step, re) in &compiled_steps {
+            let dest = sr_step_target_field(sr_step);
+            match evaluate_sr_step(&meta, &fields, sr_step, re, &columns, stored.as_ref()) {
+                Ok((dest_before, final_val)) => {
+                    if final_val != dest_before {
+                        fields.insert(dest.to_owned(), final_val);
+                    }
                 }
-            }
-            fields.insert("tags".into(), tags.join(", "));
-        }
-        for (k, v) in &spec.custom {
-            fields.insert(k.clone(), v.clone());
-        }
-        if let (Some(sr), Some(re)) = (&spec.search_replace, &compiled_sr) {
-            let dest = sr_target_field(sr);
-            let src_val = fields
-                .get(&sr.field)
-                .cloned()
-                .unwrap_or_else(|| read_field_text(&meta, &sr.field));
-            let dest_before = fields
-                .get(dest)
-                .cloned()
-                .unwrap_or_else(|| read_field_text(&meta, dest));
-            if re.is_match(&src_val) {
-                let produced = apply_sr_value(re, &src_val, sr);
-                let dest_sep = field_list_separator(&meta, dest);
-                let final_val = if dest == sr.field && sr.mode == ReplaceMode::Replace {
-                    produced
-                } else {
-                    combine_sr_target(&dest_before, &produced, sr.mode, dest_sep)
-                };
-                if final_val != dest_before {
-                    fields.insert(dest.to_owned(), final_val);
+                Err(e) => {
+                    report.errors.push(format!("Book #{id}: {e}"));
+                    sr_failed = true;
+                    break;
                 }
             }
         }
-        if spec.auto_title_sort {
+        if sr_failed {
+            continue;
+        }
+        if spec.auto_title_sort && !fields.contains_key("title_sort") {
             let title = fields
                 .get("title")
                 .cloned()
@@ -458,7 +1731,10 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
                 crate::title_order::TitleOrder::for_language(lang).sort(&title),
             );
         }
-        if spec.auto_author_sort && spec.author_sort.is_none() {
+        if spec.auto_author_sort
+            && spec.author_sort.is_none()
+            && !fields.contains_key("author_sort")
+        {
             let authors_vec: Vec<String> = if let Some(raw) = fields.get("authors") {
                 bindery_formats::split_authors(raw)
             } else {
@@ -727,19 +2003,22 @@ impl MergedMetadata {
     }
 }
 
-/// Merge `source_ids` into `target_id` matching stock calibre's Merge Book Records:
-/// - Keeps target's populated scalar fields and fills missing ones from sources
-/// - Unions tags and identifiers (target wins on duplicate identifier keys)
-/// - Appends distinct non-empty descriptions
-/// - Attaches missing formats from sources without overwriting target's formats
-/// - Copies cover from the first source that has one if target has none
-/// - Optionally moves merged source books to the library trash (`delete_others`)
-pub fn merge_books(
+/// Merge `source_ids` into `target_id` with full Calibre 9.21 `MergeMode` control:
+/// - `DeleteOthers`: merges metadata, cover, formats, extras, annotations, then trashes sources.
+/// - `KeepOthers`: same merge, keeping source books intact.
+/// - `OnlyFormatsDeleteOthers`: attaches only missing formats & extras into target without
+///   altering target metadata/cover, then trashes sources.
+pub fn merge_books_with_mode(
     root: &Path,
     target_id: i64,
     source_ids: &[i64],
-    delete_others: bool,
+    mode: MergeMode,
 ) -> Result<MergeReport> {
+    let delete_others = matches!(
+        mode,
+        MergeMode::DeleteOthers | MergeMode::OnlyFormatsDeleteOthers
+    );
+    let merge_metadata = !matches!(mode, MergeMode::OnlyFormatsDeleteOthers);
     let mut seen = std::collections::BTreeSet::new();
     let sources: Vec<i64> = source_ids
         .iter()
@@ -757,14 +2036,16 @@ pub fn merge_books(
         .find(|b| b.id == target_id)
         .ok_or("Target book not found in library")?;
     let target_meta = metadata(root, target_id)?;
-    let custom_cols: Vec<crate::custom::Column> = {
+    let custom_cols: Vec<crate::custom::Column> = if merge_metadata {
         let db = crate::connect_read(root)?;
         crate::custom::columns(&db)?
-    }
-    .into_iter()
-    .filter(|c| c.editable)
-    .collect();
-    let mut merged = MergedMetadata::new(&target_meta, &custom_cols);
+            .into_iter()
+            .filter(|c| c.editable)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut merged = merge_metadata.then(|| MergedMetadata::new(&target_meta, &custom_cols));
     let mut existing_formats: BTreeSet<String> = target_book
         .formats
         .iter()
@@ -774,6 +2055,7 @@ pub fn merge_books(
     let target_has_cover = target_book.cover(root).is_some();
 
     let mut formats_to_attach = Vec::new();
+    let mut attached_format_names = Vec::new();
     let mut extras = Vec::new();
     let mut report = MergeReport::default();
 
@@ -783,22 +2065,26 @@ pub fn merge_books(
             .iter()
             .find(|b| b.id == src_id)
             .ok_or("Source book not found in library")?;
-        let src_meta = metadata(root, src_id)?;
         report.merged_books += 1;
 
-        merged.add_source(&src_meta, &custom_cols);
-        if !target_has_cover
-            && cover_bytes.is_none()
-            && let Some(cpath) = src_book.cover(root)
-        {
-            cover_bytes = Some(std::fs::read(cpath)?);
+        if let Some(ref mut m) = merged {
+            let src_meta = metadata(root, src_id)?;
+            m.add_source(&src_meta, &custom_cols);
+            if !target_has_cover
+                && cover_bytes.is_none()
+                && let Some(cpath) = src_book.cover(root)
+            {
+                cover_bytes = Some(std::fs::read(cpath)?);
+            }
         }
         let dir = crate::journal::path_inside(root, &src_book.directory)?;
         let mut managed = Vec::with_capacity(src_book.formats.len());
         for fmt in &src_book.formats {
             let path = src_book.file(root, fmt)?;
-            if existing_formats.insert(fmt.name.to_ascii_uppercase()) {
+            let upper = fmt.name.to_ascii_uppercase();
+            if existing_formats.insert(upper.clone()) {
                 formats_to_attach.push(path.clone());
+                attached_format_names.push(upper);
             } else if delete_others
                 && let Some(kept) = target_book
                     .formats
@@ -813,7 +2099,13 @@ pub fn merge_books(
         extras.push((dir, managed));
     }
 
-    let (fields, ids_map) = merged.finish(&target_meta, &custom_cols);
+    let (fields, ids_map) = match merged {
+        Some(m) => {
+            let (f, ids) = m.finish(&target_meta, &custom_cols);
+            (f, Some(ids))
+        }
+        None => (BTreeMap::new(), None),
+    };
     let cover_opt = cover_bytes.as_deref().map(Some);
     // Commit the full target before any source can be trashed. Staging once also
     // avoids a temporary spool and one rewrite per attached format.
@@ -824,7 +2116,9 @@ pub fn merge_books(
         cover_opt,
         |_, _| Ok(()),
         |db, next| {
-            crate::metadata::replace_identifiers(db, target_id, &ids_map)?;
+            if let Some(ref ids) = ids_map {
+                crate::metadata::replace_identifiers(db, target_id, ids)?;
+            }
             crate::metadata::insert_formats(
                 db,
                 target_id,
@@ -836,13 +2130,19 @@ pub fn merge_books(
                     copy_extras(&dir, next, &managed, true)?;
                 }
             }
-            for &src_id in &sources {
-                crate::annotations::copy_into(db, src_id, db, target_id)?;
+            if merge_metadata {
+                for &src_id in &sources {
+                    crate::annotations::copy_into(db, src_id, db, target_id)?;
+                    copy_book_auxiliary_rows(db, src_id, db, target_id)?;
+                }
             }
             Ok(())
         },
     )?;
     report.added_formats = formats_to_attach.len();
+    for fmt in &attached_format_names {
+        crate::full_text::notify_calibre_fts(root, target_id, Some(fmt));
+    }
 
     if delete_others {
         for &src_id in &sources {
@@ -975,7 +2275,7 @@ fn copy_book(
     let source_first = (src_root < dst_root)
         .then(|| LibraryLock::take(src_root))
         .transpose()?;
-    crate::journal::write_book(dst_root, |db, next| {
+    let (lock, new_id, copied_formats) = crate::journal::write_book(dst_root, |db, next| {
         let lock = match source_first {
             Some(lock) => lock,
             None => LibraryLock::take(src_root)?,
@@ -986,6 +2286,7 @@ fn copy_book(
         let directory = Path::new(meta["path"].as_str().ok_or("Missing book path")?);
         let title = meta["title"].as_str().ok_or("Missing book title")?;
         let mut formats = Vec::new();
+        let mut copied_formats = Vec::new();
         let mut stmt = source.prepare("SELECT format,name FROM data WHERE book=?")?;
         for row in stmt.query_map([id], |row| {
             Ok(crate::library::Format {
@@ -993,9 +2294,11 @@ fn copy_book(
                 stem: row.get(1)?,
             })
         })? {
+            let fmt = row?;
             formats.push(crate::library::format_file(
-                src_root, directory, title, &row?,
+                src_root, directory, title, &fmt,
             )?);
+            copied_formats.push(fmt.name);
         }
         let dir = crate::journal::path_inside(src_root, directory)?;
         if dst_root.starts_with(&dir) {
@@ -1011,10 +2314,19 @@ fn copy_book(
             formats.iter().map(|p| p.as_path()),
         )?;
         if preserve_uuid && let Some(uuid) = meta["uuid"].as_str().filter(|s| !s.is_empty()) {
-            db.execute(
-                "UPDATE books SET uuid=? WHERE id=?",
+            // Never create duplicate UUIDs in the destination (e.g. move -> restore from
+            // source trash -> move again), which would make wireless/device UUID sync ambiguous.
+            let already_taken: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM books WHERE uuid=? COLLATE NOCASE AND id<>?)",
                 rusqlite::params![uuid, new_id],
+                |r| r.get(0),
             )?;
+            if !already_taken {
+                db.execute(
+                    "UPDATE books SET uuid=? WHERE id=?",
+                    rusqlite::params![uuid, new_id],
+                )?;
+            }
         }
         if let Some(ts) = meta["timestamp"]
             .as_str()
@@ -1058,8 +2370,12 @@ fn copy_book(
         crate::annotations::copy_into(&source, id, db, new_id)?;
         copy_book_settings(&source, id, db, new_id)?;
         crate::opf::save(db, new_id, next)?;
-        Ok((lock, None, dest))
-    })
+        Ok(((lock, new_id, copied_formats), None, dest))
+    })?;
+    for fmt in &copied_formats {
+        crate::full_text::notify_calibre_fts(dst_root, new_id, Some(fmt));
+    }
+    Ok(lock)
 }
 
 fn copy_metadata(dir: &Path, title: &str, meta: &serde_json::Value) -> Result<crate::Import> {
@@ -1171,6 +2487,54 @@ fn new_author_sorts(
     Ok(sorts)
 }
 
+const AUX_TABLES: &[(&str, &[&str])] = &[
+    ("conversion_options", &["format", "data"]),
+    (
+        "last_read_positions",
+        &["format", "user", "device", "cfi", "epoch", "pos_frac"],
+    ),
+    (
+        "book_storage",
+        &["format", "user_type", "user", "timestamp", "data"],
+    ),
+    ("books_plugin_data", &["name", "val"]),
+];
+
+/// Copy per-book auxiliary tables (`conversion_options`, `last_read_positions`,
+/// `book_storage`, `books_plugin_data`) as opaque SQLite values using
+/// `INSERT OR IGNORE` so existing target rows take precedence during merges.
+fn copy_book_auxiliary_rows(
+    source: &rusqlite::Connection,
+    src_id: i64,
+    db: &rusqlite::Connection,
+    dst_id: i64,
+) -> Result<()> {
+    for &(table, cols) in AUX_TABLES {
+        if !source.table_exists(None, table)? || !db.table_exists(None, table)? {
+            continue;
+        }
+        let cols_csv = cols.join(", ");
+        let mut stmt = source.prepare(&format!("SELECT {cols_csv} FROM {table} WHERE book=?"))?;
+        let rows: Vec<Vec<rusqlite::types::Value>> = stmt
+            .query_map([src_id], |r| {
+                let mut row = Vec::with_capacity(cols.len() + 1);
+                row.push(rusqlite::types::Value::Integer(dst_id));
+                for i in 0..cols.len() {
+                    row.push(r.get::<_, rusqlite::types::Value>(i)?);
+                }
+                Ok(row)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let placeholders = vec!["?"; cols.len() + 1].join(", ");
+        let insert_sql =
+            format!("INSERT OR IGNORE INTO {table}(book, {cols_csv}) VALUES({placeholders})");
+        for row in rows {
+            db.execute(&insert_sql, rusqlite::params_from_iter(row))?;
+        }
+    }
+    Ok(())
+}
+
 fn copy_book_settings(
     source: &rusqlite::Connection,
     id: i64,
@@ -1195,25 +2559,88 @@ fn copy_book_settings(
             params![count, algorithm, format, size, scan, new_id],
         )?;
     }
-    // Keep calibre's serialized conversion settings opaque.
-    let mut options = source.prepare("SELECT format,data FROM conversion_options WHERE book=?")?;
-    for row in options.query_map([id], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, rusqlite::types::Value>(1)?,
-        ))
-    })? {
-        let (format, data) = row?;
-        db.execute(
-            "INSERT INTO conversion_options(book,format,data) VALUES(?,?,?)",
-            params![new_id, format, data],
-        )?;
-    }
-    Ok(())
+    copy_book_auxiliary_rows(source, id, db, new_id)
 }
 
-/// Globally rename (or delete when `new_value` is `None` or blank) a category value across
-/// every matching book in the library (`authors`, `series`, `tags`, or `publisher`).
+fn update_user_categories_on_rename(
+    tx: &rusqlite::Connection,
+    colname: &str,
+    old_val: &str,
+    new_val: Option<&str>,
+) -> Result<bool> {
+    let raw: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
+        "SELECT val FROM preferences WHERE key = 'user_categories'",
+        [],
+        |r| r.get(0),
+    ))?;
+    let Some(raw_str) = raw else {
+        return Ok(false);
+    };
+    let Ok(mut val) = serde_json::from_str::<Value>(&raw_str) else {
+        return Ok(false);
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return Ok(false);
+    };
+    let old_lower = old_val.to_lowercase();
+    let new_lower = new_val.map(str::to_lowercase);
+    let mut changed = false;
+    for entries in obj.values_mut() {
+        let Some(arr) = entries.as_array_mut() else {
+            continue;
+        };
+        let mut rebuilt = Vec::with_capacity(arr.len());
+        let mut seen = BTreeSet::new();
+        for item in arr.iter() {
+            let Some(tuple) = item.as_array() else {
+                rebuilt.push(item.clone());
+                continue;
+            };
+            if tuple.len() >= 2
+                && let (Some(name), Some(cat)) = (tuple[0].as_str(), tuple[1].as_str())
+                && crate::links::CategoryTable::normalize_colname(cat) == colname
+                && name.to_lowercase() == old_lower
+            {
+                changed = true;
+                if let Some(rep) = new_val {
+                    let key = (
+                        new_lower.as_deref().unwrap_or_default().to_owned(),
+                        colname.to_owned(),
+                    );
+                    if seen.insert(key) {
+                        let mut updated_tuple = tuple.clone();
+                        updated_tuple[0] = Value::String(rep.to_owned());
+                        rebuilt.push(Value::Array(updated_tuple));
+                    }
+                }
+                continue;
+            }
+            if tuple.len() >= 2
+                && let (Some(name), Some(cat)) = (tuple[0].as_str(), tuple[1].as_str())
+            {
+                let norm_cat = crate::links::CategoryTable::normalize_colname(cat);
+                if !seen.insert((name.to_lowercase(), norm_cat)) {
+                    changed = true;
+                    continue;
+                }
+            }
+            rebuilt.push(item.clone());
+        }
+        *arr = rebuilt;
+    }
+    if changed {
+        tx.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES ('user_categories', ?1)",
+            [serde_json::to_string(&val)?],
+        )?;
+    }
+    Ok(changed)
+}
+
+/// Globally rename, merge, or delete (when `new_value` is `None` or blank) a category value
+/// across the library (`authors`, `series`, `tags`, `publisher`, or any normalized `#custom`
+/// column). Performs SQL-level in-place renames and merges to preserve category IDs, `link`
+/// URLs, `.calnotes/notes.db` notes, and `user_categories` references.
 pub fn rename_category(
     root: &Path,
     field: &str,
@@ -1228,204 +2655,241 @@ pub fn rename_category(
     if replacement == Some(old) {
         return Ok(0);
     }
-    if !matches!(field, "authors" | "series" | "tags" | "publisher") {
-        return Err(format!("Unsupported category field: {field}").into());
-    }
-    if let Some(rep) = replacement
-        && old.to_lowercase() == rep.to_lowercase()
-        && old != rep
-    {
-        let (table, link_table, fk) = match field {
-            "authors" => ("authors", "books_authors_link", "author"),
-            "tags" => ("tags", "books_tags_link", "tag"),
-            "series" => ("series", "books_series_link", "series"),
-            "publisher" => ("publishers", "books_publishers_link", "publisher"),
-            _ => unreachable!(),
+
+    let (affected_ids, is_authors): (Vec<i64>, bool) = {
+        crate::journal::recover(root)?;
+        let _lock = crate::journal::LibraryLock::take(root)?;
+        let mut db = crate::connect(root)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(cat) = crate::links::CategoryTable::resolve_on_db(&tx, field)? else {
+            return Err(format!("Unsupported category field: {field}").into());
         };
-        let db_old = if field == "authors" {
-            old.replace(',', "|")
-        } else {
-            old.to_owned()
-        };
-        let db_new = if field == "authors" {
-            rep.replace(',', "|")
-        } else {
-            rep.to_owned()
-        };
-        let affected_ids: Vec<i64> = {
-            crate::journal::recover(root)?;
-            let _lock = crate::journal::LibraryLock::take(root)?;
-            let mut db = crate::connect(root)?;
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let matched_ids: Vec<i64> = tx
-                .prepare(&format!(
-                    "SELECT id FROM {table} WHERE name = ?1 COLLATE NOCASE OR rune_lower(name) = rune_lower(?1)"
-                ))?
-                .query_map([&db_old], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            if matched_ids.is_empty() {
-                return Ok(0);
+        if !matches!(
+            cat.colname.as_str(),
+            "authors" | "series" | "tags" | "publisher"
+        ) && (!cat.colname.starts_with('#') || cat.is_rating)
+        {
+            return Err(format!("Unsupported category field: {field}").into());
+        }
+
+        let source_ids = cat.find_item_ids(&tx, old)?;
+        if source_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let mut book_ids = BTreeSet::new();
+        for &cat_id in &source_ids {
+            let mut q = tx.prepare(&format!(
+                "SELECT book FROM {} WHERE {} = ?1",
+                cat.link_table, cat.fk_col
+            ))?;
+            for b in q.query_map([cat_id], |r| r.get::<_, i64>(0))? {
+                book_ids.insert(b?);
             }
-            let mut book_ids = std::collections::BTreeSet::new();
-            for cat_id in &matched_ids {
-                let mut q =
-                    tx.prepare(&format!("SELECT book FROM {link_table} WHERE {fk} = ?1"))?;
-                for b in q.query_map([cat_id], |r| r.get::<_, i64>(0))? {
-                    book_ids.insert(b?);
+        }
+
+        let target = if let Some(rep) = replacement {
+            let db_new = cat.to_db_value(rep);
+            let target_matches = cat.find_item_ids(&tx, rep)?;
+            let external_target = target_matches
+                .iter()
+                .copied()
+                .find(|id| !source_ids.contains(id));
+
+            // A new name keeps the original row. Merging into an existing
+            // category keeps that row and any link it already has.
+            let target_id = external_target.unwrap_or(source_ids[0]);
+            let series_updates = if external_target.is_some() && cat.is_series {
+                let tweak = crate::metadata::series_index_tweak();
+                if tweak.as_str() == Some("no_change") {
+                    Vec::new()
+                } else {
+                    let existing_sql = if cat.colname == "series" {
+                        "SELECT b.series_index FROM books b JOIN books_series_link l ON l.book = b.id WHERE l.series = ?1".to_owned()
+                    } else {
+                        format!("SELECT extra FROM {} WHERE value = ?1", cat.link_table)
+                    };
+                    let mut existing: Vec<f64> = tx
+                        .prepare(&existing_sql)?
+                        .query_map([target_id], |r| r.get::<_, Option<f64>>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                        .into_iter()
+                        .flatten()
+                        .filter(|v| v.is_finite())
+                        .collect();
+                    let src_idx_sql = if cat.colname == "series" {
+                        "SELECT series_index FROM books WHERE id = ?1".to_owned()
+                    } else {
+                        format!("SELECT extra FROM {} WHERE book = ?1", cat.link_table)
+                    };
+                    let mut ordered: Vec<(f64, i64)> = Vec::with_capacity(book_ids.len());
+                    for &bid in &book_ids {
+                        let cur: f64 = tx
+                            .query_row(&src_idx_sql, [bid], |r| r.get::<_, Option<f64>>(0))?
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(1.0);
+                        ordered.push((cur, bid));
+                    }
+                    ordered.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    let mut out = Vec::with_capacity(ordered.len());
+                    for (_, bid) in ordered {
+                        let next = crate::metadata::compute_next_series_index(&existing, &tweak);
+                        existing.push(next);
+                        out.push((bid, next));
+                    }
+                    out
                 }
-            }
-            let primary_id = matched_ids[0];
-            for &extra_id in matched_ids.iter().skip(1) {
-                if matches!(field, "series" | "publisher") {
+            } else {
+                Vec::new()
+            };
+
+            let supports_links = cat.supports_links(&tx)?;
+            let table = &cat.table;
+            let links = &cat.link_table;
+            let key = cat.fk_col;
+            for &src_id in &source_ids {
+                if src_id == target_id {
+                    continue;
+                }
+                let ids = rusqlite::params![target_id, src_id];
+                if supports_links {
                     tx.execute(
-                        &format!("UPDATE {link_table} SET {fk} = ?1 WHERE {fk} = ?2"),
-                        rusqlite::params![primary_id, extra_id],
+                        &format!(
+                            "UPDATE {table} SET link=(SELECT link FROM {table} WHERE id=?2)
+                         WHERE id=?1 AND coalesce(link,'')='' AND EXISTS
+                         (SELECT 1 FROM {table} WHERE id=?2 AND link<>'')"
+                        ),
+                        ids,
+                    )?;
+                }
+                if !cat.single_per_book {
+                    // The link id orders authors and other multi-valued fields.
+                    // Keep the earliest credit if a book has both values.
+                    tx.execute(
+                        &format!(
+                            "DELETE FROM {links} WHERE {key} IN (?1,?2)
+                         AND id NOT IN (SELECT min(id) FROM {links}
+                                        WHERE {key} IN (?1,?2) GROUP BY book)"
+                        ),
+                        ids,
+                    )?;
+                }
+                tx.execute(&format!("UPDATE {links} SET {key}=?1 WHERE {key}=?2"), ids)?;
+                tx.execute(&format!("DELETE FROM {table} WHERE id=?1"), [src_id])?;
+            }
+            if external_target.is_none() {
+                if cat.colname == "authors" {
+                    tx.execute(
+                        "UPDATE authors SET name = ?1, sort = CASE WHEN sort IS NULL OR rune_lower(sort) = rune_lower(author_to_author_sort(name)) THEN author_to_author_sort(?1) ELSE sort END WHERE id = ?2",
+                        rusqlite::params![db_new, target_id],
                     )?;
                 } else {
                     tx.execute(
                         &format!(
-                            "INSERT OR IGNORE INTO {link_table}(book, {fk}) SELECT book, ?1 FROM {link_table} WHERE {fk} = ?2"
+                            "UPDATE {} SET {} = ?1 WHERE id = ?2",
+                            cat.table, cat.value_col
                         ),
-                        rusqlite::params![primary_id, extra_id],
-                    )?;
-                    tx.execute(
-                        &format!("DELETE FROM {link_table} WHERE {fk} = ?1"),
-                        [extra_id],
+                        rusqlite::params![db_new, target_id],
                     )?;
                 }
-                tx.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [extra_id])?;
             }
-            if field == "authors" {
-                tx.execute(
-                    "UPDATE authors SET name = ?1, sort = CASE WHEN sort IS NULL OR rune_lower(sort) = rune_lower(author_to_author_sort(name)) THEN author_to_author_sort(?1) ELSE sort END WHERE id = ?2",
-                    rusqlite::params![db_new, primary_id],
-                )?;
-            } else {
-                tx.execute(
-                    &format!("UPDATE {table} SET name = ?1 WHERE id = ?2"),
-                    rusqlite::params![db_new, primary_id],
-                )?;
-            }
-            for &book_id in &book_ids {
-                if field == "authors" {
+            for (bid, idx) in series_updates {
+                if cat.colname == "series" {
                     tx.execute(
-                        "UPDATE books SET author_sort=(SELECT group_concat(author_sort, ' & ') FROM (
-                            SELECT coalesce(a.sort,author_to_author_sort(a.name)) AS author_sort
-                            FROM books_authors_link l JOIN authors a ON a.id=l.author WHERE l.book=?1 ORDER BY l.id
-                         )) WHERE id=?1",
-                        [book_id],
+                        "UPDATE books SET series_index = ?1 WHERE id = ?2",
+                        rusqlite::params![idx, bid],
+                    )?;
+                } else {
+                    tx.execute(
+                        &format!("UPDATE {} SET extra = ?1 WHERE book = ?2", cat.link_table),
+                        rusqlite::params![idx, bid],
                     )?;
                 }
+            }
+            Some(target_id)
+        } else {
+            // Delete category value across all books.
+            for &src_id in &source_ids {
                 tx.execute(
-                    "UPDATE books SET last_modified=strftime('%Y-%m-%d %H:%M:%f+00:00','now') WHERE id=?1",
-                    [book_id],
+                    &format!("DELETE FROM {} WHERE {} = ?1", cat.link_table, cat.fk_col),
+                    [src_id],
                 )?;
                 tx.execute(
-                    "INSERT OR IGNORE INTO metadata_dirtied(book) VALUES(?1)",
-                    [book_id],
+                    &format!("DELETE FROM {} WHERE id = ?1", cat.table),
+                    [src_id],
                 )?;
             }
-            tx.commit()?;
-            book_ids.into_iter().collect()
+            if cat.colname == "authors" {
+                for &bid in &book_ids {
+                    let has_any: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM books_authors_link WHERE book = ?1)",
+                        [bid],
+                        |r| r.get(0),
+                    )?;
+                    if !has_any {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO authors(name, sort) VALUES ('Unknown', author_to_author_sort('Unknown'))",
+                            [],
+                        )?;
+                        let unk_id: i64 = tx.query_row(
+                            "SELECT id FROM authors WHERE name = 'Unknown' COLLATE NOCASE",
+                            [],
+                            |r| r.get(0),
+                        )?;
+                        tx.execute(
+                            "INSERT OR IGNORE INTO books_authors_link(book, author) VALUES (?1, ?2)",
+                            rusqlite::params![bid, unk_id],
+                        )?;
+                    }
+                }
+            }
+            None
         };
-        let lib = crate::library::Library::open(root)?;
-        for book_id in &affected_ids {
-            let mut fields = BTreeMap::<String, String>::new();
-            if field == "authors"
-                && let Some(book) = lib.books.iter().find(|b| b.id == *book_id)
-            {
-                fields.insert(
-                    "authors".into(),
-                    bindery_formats::join_authors(&book.authors),
-                );
-            }
-            edit(root, *book_id, &fields, None)?;
-        }
-        return Ok(affected_ids.len());
-    }
-    let lib = crate::library::Library::open(root)?;
-    let old_lower = old.to_lowercase();
-    let rep_lower = replacement.map(str::to_lowercase);
-    let mut updated = 0usize;
 
-    for book in &lib.books {
-        let mut fields = BTreeMap::<String, String>::new();
-        match field {
-            "authors" => {
-                if !book.authors.iter().any(|a| a.to_lowercase() == old_lower) {
-                    continue;
-                }
-                let mut next = Vec::new();
-                for a in &book.authors {
-                    if a.to_lowercase() == old_lower {
-                        if let (Some(rep), Some(rep_l)) = (replacement, rep_lower.as_deref())
-                            && !next.iter().any(|e: &String| e.to_lowercase() == rep_l)
-                        {
-                            next.push(rep.to_owned());
-                        }
-                    } else {
-                        let a_lower = a.to_lowercase();
-                        if !next.iter().any(|e| e.to_lowercase() == a_lower) {
-                            next.push(a.clone());
-                        }
-                    }
-                }
-                if next.is_empty() {
-                    next.push("Unknown".into());
-                }
-                fields.insert("authors".into(), bindery_formats::join_authors(&next));
+        for &book_id in &book_ids {
+            if cat.colname == "authors" {
+                crate::metadata::refresh_author_sort(&tx, book_id)?;
             }
-            "tags" => {
-                if !book.tags.iter().any(|t| t.to_lowercase() == old_lower) {
-                    continue;
-                }
-                let mut next = Vec::new();
-                for t in &book.tags {
-                    if t.to_lowercase() == old_lower {
-                        if let (Some(rep), Some(rep_l)) = (replacement, rep_lower.as_deref())
-                            && !next.iter().any(|e: &String| e.to_lowercase() == rep_l)
-                        {
-                            next.push(rep.to_owned());
-                        }
-                    } else {
-                        let t_lower = t.to_lowercase();
-                        if !next.iter().any(|e| e.to_lowercase() == t_lower) {
-                            next.push(t.clone());
-                        }
-                    }
-                }
-                fields.insert("tags".into(), next.join(", "));
-            }
-            "series" => {
-                if !book
-                    .series
-                    .as_deref()
-                    .is_some_and(|s| s.to_lowercase() == old_lower)
-                {
-                    continue;
-                }
-                fields.insert("series".into(), replacement.unwrap_or_default().to_owned());
-            }
-            "publisher" => {
-                let has_pub = book
-                    .extra
-                    .get("publisher")
-                    .and_then(|v| v.first())
-                    .is_some_and(|p| p.to_lowercase() == old_lower);
-                if !has_pub {
-                    continue;
-                }
-                fields.insert(
-                    "publisher".into(),
-                    replacement.unwrap_or_default().to_owned(),
-                );
-            }
-            _ => unreachable!(),
+            tx.execute(
+                "UPDATE books SET last_modified=strftime('%Y-%m-%d %H:%M:%f+00:00','now') WHERE id=?1",
+                [book_id],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO metadata_dirtied(book) VALUES(?1)",
+                [book_id],
+            )?;
         }
-        edit(root, book.id, &fields, None)?;
-        updated += 1;
+        crate::metadata::prune_unreferenced(&tx, &cat.table, &cat.link_table, cat.fk_col)?;
+        let prefs_changed = update_user_categories_on_rename(&tx, &cat.colname, old, replacement)?;
+        let backups = crate::notes::change_category(&tx, root, &cat, &source_ids, target)?;
+        tx.commit()?;
+        backups.publish()?;
+        if prefs_changed {
+            crate::recovery::backup_settings(&db, root)?;
+        }
+        (book_ids.into_iter().collect(), cat.colname == "authors")
+    };
+
+    // Refresh OPF sidecars (and move author folders + rename format stems when authors changed)
+    // without disturbing preserved category IDs, links, or notes.
+    let lib = if is_authors {
+        Some(crate::library::Library::open(root)?)
+    } else {
+        None
+    };
+    for book_id in &affected_ids {
+        let mut fields = BTreeMap::<String, String>::new();
+        if let Some(ref lib) = lib
+            && let Some(book) = lib.books.iter().find(|b| b.id == *book_id)
+        {
+            fields.insert(
+                "authors".into(),
+                bindery_formats::join_authors(&book.authors),
+            );
+        }
+        edit(root, *book_id, &fields, None)?;
     }
-    Ok(updated)
+    Ok(affected_ids.len())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1525,12 +2989,7 @@ pub fn empty_trash(root: &Path) -> Result<usize> {
         }
     }
     let db = crate::connect(root)?;
-    let has_rune_trash: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='rune_trash')",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_rune_trash {
+    if db.table_exists(None, "rune_trash")? {
         db.execute("DELETE FROM rune_trash", [])?;
     }
     Ok(removed)
@@ -1554,6 +3013,12 @@ mod tests {
 
     #[test]
     fn bulk_clear_sorts_series_step_and_destination_search_replace() {
+        if !crate::run_with_isolated_config(
+            "bulk::tests::bulk_clear_sorts_series_step_and_destination_search_replace",
+            "BINDERY_BULK_CLEAR_SORTS_CHILD",
+        ) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("lib");
         crate::create(&root).unwrap();
@@ -1760,7 +3225,16 @@ mod tests {
             regex: false,
             case_sensitive: true,
         };
-        let preview = preview_search_replace(&root, &[id], &sr_authors, 10).unwrap();
+        let preview = preview_search_replace_for_edit(
+            &root,
+            &[id],
+            &BulkEdit {
+                search_replace: Some(sr_authors.clone()),
+                ..Default::default()
+            },
+            10,
+        )
+        .unwrap();
         assert_eq!(preview[0].1, "Simon && Schuster & Alice Smith");
         assert_eq!(preview[0].2, "Simon && Schuster & Bob Jones");
         let rep = apply(
@@ -1789,7 +3263,16 @@ mod tests {
             regex: false,
             case_sensitive: true,
         };
-        let preview = preview_search_replace(&root, &[id], &sr_genre_append, 10).unwrap();
+        let preview = preview_search_replace_for_edit(
+            &root,
+            &[id],
+            &BulkEdit {
+                search_replace: Some(sr_genre_append.clone()),
+                ..Default::default()
+            },
+            10,
+        )
+        .unwrap();
         assert_eq!(preview[0].1, "Fantasy");
         assert_eq!(preview[0].2, "Fantasy, Classic");
         apply(
@@ -1815,7 +3298,16 @@ mod tests {
             regex: false,
             case_sensitive: true,
         };
-        let preview = preview_search_replace(&root, &[id], &sr_genre_prepend, 10).unwrap();
+        let preview = preview_search_replace_for_edit(
+            &root,
+            &[id],
+            &BulkEdit {
+                search_replace: Some(sr_genre_prepend.clone()),
+                ..Default::default()
+            },
+            10,
+        )
+        .unwrap();
         assert_eq!(preview[0].2, "Award, Fantasy, Classic");
         apply(
             &root,
@@ -1841,7 +3333,16 @@ mod tests {
             regex: false,
             case_sensitive: true,
         };
-        let preview = preview_search_replace(&root, &[id], &sr_editors, 10).unwrap();
+        let preview = preview_search_replace_for_edit(
+            &root,
+            &[id],
+            &BulkEdit {
+                search_replace: Some(sr_editors.clone()),
+                ..Default::default()
+            },
+            10,
+        )
+        .unwrap();
         assert_eq!(preview[0].1, "Barnes && Noble & Ada Lovelace");
         assert_eq!(
             preview[0].2,
@@ -1948,7 +3449,8 @@ mod tests {
                     .unwrap();
             }
         }
-        let report = merge_books(&root, id1, &[id1, id2, id2], false).unwrap();
+        let report =
+            merge_books_with_mode(&root, id1, &[id1, id2, id2], MergeMode::KeepOthers).unwrap();
         assert_eq!(report.merged_books, 1);
         assert_eq!(report.removed_books, 0);
         assert_eq!(
@@ -2022,7 +3524,7 @@ mod tests {
         let source_fields = BTreeMap::from([("#read_date".to_owned(), "2024-05-01".to_owned())]);
         crate::edit(&root, source, &source_fields, None).unwrap();
 
-        merge_books(&root, target, &[source], true).unwrap();
+        merge_books_with_mode(&root, target, &[source], MergeMode::DeleteOthers).unwrap();
         let merged = metadata(&root, target).unwrap();
         assert_eq!(
             crate::display_date(merged["#read_date"].as_str().unwrap_or_default()),
@@ -2073,7 +3575,16 @@ mod tests {
             regex: false,
             case_sensitive: true,
         };
-        let preview = preview_search_replace(&root, &[id], &sr_append, 10).unwrap();
+        let preview = preview_search_replace_for_edit(
+            &root,
+            &[id],
+            &BulkEdit {
+                search_replace: Some(sr_append.clone()),
+                ..Default::default()
+            },
+            10,
+        )
+        .unwrap();
         assert_eq!(preview[0].1, "isbn:9780140449136");
         assert_eq!(preview[0].2, "isbn:9780140449136, doi:10.1234/abc");
         apply(
@@ -2102,7 +3613,16 @@ mod tests {
             regex: false,
             case_sensitive: true,
         };
-        let preview = preview_search_replace(&root, &[id], &sr_prepend, 10).unwrap();
+        let preview = preview_search_replace_for_edit(
+            &root,
+            &[id],
+            &BulkEdit {
+                search_replace: Some(sr_prepend.clone()),
+                ..Default::default()
+            },
+            10,
+        )
+        .unwrap();
         assert_eq!(
             preview[0].2,
             "asin:B001234567, doi:10.1234/abc, isbn:9780140449136"
@@ -2165,7 +3685,7 @@ mod tests {
         std::fs::write(dir2.join("data/notes.txt"), b"keep").unwrap();
         std::fs::write(dir2.join("data/.DS_Store"), b"junk").unwrap();
 
-        merge_books(&root, id1, &[id2], false).unwrap();
+        merge_books_with_mode(&root, id1, &[id2], MergeMode::KeepOthers).unwrap();
         assert!(!dir1.join("merge conflict").exists());
         assert_eq!(std::fs::read(dir1.join("data/notes.txt")).unwrap(), b"keep");
         assert!(!dir1.join("data/.DS_Store").exists());
@@ -2285,7 +3805,7 @@ mod tests {
         let report = crate::check::library(&dst_lib).unwrap();
         assert!(report.is_empty(), "{report:?}");
 
-        merge_books(&src_lib, target_id, &[source_id], false).unwrap();
+        merge_books_with_mode(&src_lib, target_id, &[source_id], MergeMode::KeepOthers).unwrap();
         assert!(!target_dir.join("merge conflict").exists());
         let target_names: Vec<String> = std::fs::read_dir(&target_dir)
             .unwrap()
@@ -2318,5 +3838,661 @@ mod tests {
             })
             .collect();
         assert!(target_issues.is_empty(), "{target_issues:?}");
+    }
+
+    #[test]
+    fn calibre_921_chained_search_replace_options_preview_and_saved_queries() {
+        if !crate::run_with_isolated_config(
+            "bulk::tests::calibre_921_chained_search_replace_options_preview_and_saved_queries",
+            "BINDERY_BULK_921_SR_CHILD",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "alpha beta".into(),
+                authors: vec!["Ada Lovelace".into()],
+                fields: BTreeMap::from([
+                    ("identifiers".into(), "isbn:9780140449136, keep:ok".into()),
+                    ("tags".into(), "Initial".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Chained execution:
+        // Step 0 (`search_replace`): replace "beta" -> "gamma" in title ("alpha gamma").
+        // Step 1 (`search_replace_steps[0]`): `{template}` `{title}` -> Upper case into tags with split_result!
+        // Step 2 (`search_replace_steps[1]`): `src_ident="isbn"` -> `dst_ident="doi"` preserving `keep:ok`.
+        let spec = BulkEdit {
+            search_replace: Some(SearchReplace {
+                field: "title".into(),
+                destination: None,
+                mode: ReplaceMode::Replace,
+                search: "beta".into(),
+                replace: "gamma".into(),
+                regex: false,
+                case_sensitive: false,
+            }),
+            search_replace_steps: vec![
+                SearchReplaceStep {
+                    field: "{template}".into(),
+                    destination: Some("tags".into()),
+                    mode: ReplaceMode::Append,
+                    search: r"(\w+)\s+(\w+)".into(),
+                    replace: r"\1, \2".into(),
+                    regex: true,
+                    case_sensitive: false,
+                    template: Some("{title}".into()),
+                    replace_func: Some(TitleCase::Upper),
+                    split_result: true,
+                    ..Default::default()
+                },
+                SearchReplaceStep {
+                    field: "identifiers".into(),
+                    destination: Some("identifiers".into()),
+                    mode: ReplaceMode::Replace,
+                    search: r"^978(.*)$".into(),
+                    replace: r"10.1000/\1".into(),
+                    regex: true,
+                    src_ident: Some("isbn".into()),
+                    dst_ident: Some("doi".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let preview = preview_search_replace_for_edit(&lib, &[id], &spec, 5).unwrap();
+        assert_eq!(preview.len(), 1);
+        assert!(preview[0].2.contains("doi:10.1000/0140449136"));
+        assert!(preview[0].2.contains("keep:ok"));
+
+        let multi_preview = preview_search_replace_steps(&lib, &[id], &spec, 5).unwrap();
+        assert_eq!(multi_preview.len(), 3);
+        assert_eq!(multi_preview[0].1, "title");
+        assert_eq!(multi_preview[0].3, "alpha gamma");
+        assert_eq!(multi_preview[1].1, "tags");
+        assert_eq!(multi_preview[1].3, "Initial, ALPHA, GAMMA");
+        assert_eq!(multi_preview[2].1, "identifiers");
+
+        let report = apply(&lib, &[id], &spec).unwrap();
+        assert_eq!(report.updated, 1);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let meta = metadata(&lib, id).unwrap();
+        assert_eq!(meta["title"], "alpha gamma");
+        let tags: Vec<&str> = meta["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(tags, vec!["Initial", "ALPHA", "GAMMA"]);
+        assert_eq!(meta["identifiers"]["isbn"], "9780140449136");
+        assert_eq!(meta["identifiers"]["doi"], "10.1000/0140449136");
+        assert_eq!(meta["identifiers"]["keep"], "ok");
+
+        // Saved search & replace queries roundtrip in Calibre's `search_replace_queries.json` format.
+        let presets = vec![
+            SavedSearchReplace {
+                name: "TemplateToTags".into(),
+                step: spec.search_replace_steps[0].clone(),
+            },
+            SavedSearchReplace {
+                name: "IsbnToDoi".into(),
+                step: spec.search_replace_steps[1].clone(),
+            },
+        ];
+        save_search_replace_queries(&presets).unwrap();
+        let loaded = load_search_replace_queries();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].name, "IsbnToDoi");
+        assert_eq!(loaded[0].step, presets[1].step);
+        assert_eq!(loaded[1].name, "TemplateToTags");
+        assert_eq!(loaded[1].step, presets[0].step);
+    }
+
+    #[test]
+    fn rename_category_series_merge_honors_series_index_auto_increment_tweak() {
+        if !crate::run_with_isolated_config(
+            "bulk::tests::rename_category_series_merge_honors_series_index_auto_increment_tweak",
+            "BINDERY_BULK_921_SERIES_MERGE_CHILD",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+
+        let add_series_book = |title: &str, series: &str, idx: &str| {
+            crate::add(
+                &lib,
+                &src,
+                &crate::Import {
+                    title: title.into(),
+                    authors: vec!["Author".into()],
+                    fields: BTreeMap::from([
+                        ("series".into(), series.into()),
+                        ("series_index".into(), idx.into()),
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+
+        let _a1 = add_series_book("A1", "SerA", "2.0");
+        let b1 = add_series_book("B1", "SerB", "1.0");
+        // Default tweak (`next`): merging SerB into existing SerA sets index to floor(2.0)+1 = 3.0.
+        assert_eq!(
+            rename_category(&lib, "series", "SerB", Some("SerA")).unwrap(),
+            1
+        );
+        assert_eq!(metadata(&lib, b1).unwrap()["series"], "SerA");
+        assert_eq!(metadata(&lib, b1).unwrap()["series_index"], 3.0);
+
+        // Non-merge rename to a brand-new series preserves original series_index.
+        let c1 = add_series_book("C1", "SerC", "5.5");
+        assert_eq!(
+            rename_category(&lib, "series", "SerC", Some("BrandNew")).unwrap(),
+            1
+        );
+        assert_eq!(metadata(&lib, c1).unwrap()["series_index"], 5.5);
+
+        // With `series_index_auto_increment = "no_change"`, merge keeps original index.
+        let cfg = crate::preferences::config_dir().unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            cfg.join("tweaks.json"),
+            r#"{"series_index_auto_increment": "no_change"}"#,
+        )
+        .unwrap();
+        let d1 = add_series_book("D1", "SerD", "1.5");
+        assert_eq!(
+            rename_category(&lib, "series", "SerD", Some("SerA")).unwrap(),
+            1
+        );
+        assert_eq!(metadata(&lib, d1).unwrap()["series_index"], 1.5);
+
+        // With `series_index_auto_increment = "first_free"`, SerA has [1.5, 2.0, 3.0] -> picks 1.0!
+        std::fs::write(
+            cfg.join("tweaks.json"),
+            r#"{"series_index_auto_increment": "first_free"}"#,
+        )
+        .unwrap();
+        let e1 = add_series_book("E1", "SerE", "9.0");
+        assert_eq!(
+            rename_category(&lib, "series", "SerE", Some("SerA")).unwrap(),
+            1
+        );
+        assert_eq!(metadata(&lib, e1).unwrap()["series_index"], 1.0);
+
+        // With `series_index_auto_increment = "const"`, merge sets 1.0.
+        std::fs::write(
+            cfg.join("tweaks.json"),
+            r#"{"series_index_auto_increment": "const"}"#,
+        )
+        .unwrap();
+        let f1 = add_series_book("F1", "SerF", "7.0");
+        assert_eq!(
+            rename_category(&lib, "series", "SerF", Some("SerA")).unwrap(),
+            1
+        );
+        assert_eq!(metadata(&lib, f1).unwrap()["series_index"], 1.0);
+    }
+
+    #[test]
+    fn author_merge_keeps_the_first_credit_and_deduplicates_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, "test").unwrap();
+        let add = |title: &str, authors: &[&str]| {
+            crate::add(
+                &lib,
+                &src,
+                &crate::Import {
+                    title: title.into(),
+                    authors: authors.iter().map(|s| s.to_string()).collect(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let first = add("One", &["Ada", "Bob"]);
+        let both = add("Two", &["Ada", "Bob", "Grace"]);
+        let reversed = add("Three", &["Grace", "Bob", "Ada"]);
+        assert_eq!(
+            rename_category(&lib, "authors", "Ada", Some("Grace")).unwrap(),
+            3
+        );
+        for id in [first, both, reversed] {
+            assert_eq!(
+                metadata(&lib, id).unwrap()["authors"],
+                serde_json::json!(["Grace", "Bob"])
+            );
+        }
+    }
+
+    #[test]
+    fn rename_category_preserves_id_link_notes_custom_and_user_categories() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        crate::custom::create(&lib, "genre", "Genre", "text", true, serde_json::json!({})).unwrap();
+        let src = dir.path().join("b.txt");
+        std::fs::write(&src, b"text").unwrap();
+        let id1 = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "One".into(),
+                authors: vec!["Ada".into()],
+                fields: BTreeMap::from([
+                    ("tags".into(), "Solar".into()),
+                    ("#genre".into(), "OldGenre".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id2 = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Two".into(),
+                authors: vec!["Grace".into()],
+                fields: BTreeMap::from([("tags".into(), "Light".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let solar_id_before: i64 = {
+            let db = crate::connect(&lib).unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO preferences(key, val) VALUES ('user_categories', ?1)",
+                [r##"{"Favs": [["Solar", "tags", 0], ["OldGenre", "#genre", 0]]}"##],
+            )
+            .unwrap();
+            db.query_row("SELECT id FROM tags WHERE name='Solar'", [], |r| r.get(0))
+                .unwrap()
+        };
+        crate::links::set(&lib, "tags", "Solar", "https://example.org/solar").unwrap();
+        crate::notes::set(&lib, "tags", "Solar", "<p>Solar note</p>", None).unwrap();
+
+        let backups = lib.join(".calnotes/backup/tags");
+        let old_backup = backups.join(solar_id_before.to_string());
+        let original = std::fs::read(&old_backup).unwrap();
+        // A failed note write must roll the category and its links back too.
+        std::fs::rename(&backups, backups.with_extension("saved")).unwrap();
+        std::fs::write(&backups, b"not a directory").unwrap();
+        assert!(rename_category(&lib, "tags", "Solar", Some("Helios")).is_err());
+        assert_eq!(
+            metadata(&lib, id1).unwrap()["tags"],
+            serde_json::json!(["Solar"])
+        );
+        std::fs::remove_file(&backups).unwrap();
+        std::fs::rename(backups.with_extension("saved"), &backups).unwrap();
+        assert_eq!(std::fs::read(&old_backup).unwrap(), original);
+
+        // 1) In-place rename Solar -> Helios preserves row id, link, note, and updates user_categories.
+        assert_eq!(
+            rename_category(&lib, "tags", "Solar", Some("Helios")).unwrap(),
+            1
+        );
+        let helios_id: i64 = crate::connect_read(&lib)
+            .unwrap()
+            .query_row("SELECT id FROM tags WHERE name='Helios'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(helios_id, solar_id_before);
+        assert!(
+            std::fs::read_to_string(&old_backup)
+                .unwrap()
+                .ends_with("\0\x1c\0Helios")
+        );
+        assert_eq!(
+            crate::links::get(&lib, "tags", "Helios")
+                .unwrap()
+                .as_deref(),
+            Some("https://example.org/solar")
+        );
+        assert_eq!(
+            crate::notes::get(&lib, "tags", "Helios")
+                .unwrap()
+                .unwrap()
+                .html,
+            "<p>Solar note</p>"
+        );
+        let opened = crate::library::Library::open(&lib).unwrap();
+        assert!(
+            opened.user_categories["Favs"]
+                .iter()
+                .any(|(v, c, _)| v == "Helios" && c == "tags")
+        );
+
+        // 2) Merge Helios -> Light transfers link & note when Light has neither.
+        assert_eq!(
+            rename_category(&lib, "tags", "Helios", Some("Light")).unwrap(),
+            1
+        );
+        assert_eq!(
+            crate::links::get(&lib, "tags", "Light").unwrap().as_deref(),
+            Some("https://example.org/solar")
+        );
+        assert_eq!(
+            crate::notes::get(&lib, "tags", "Light")
+                .unwrap()
+                .unwrap()
+                .html,
+            "<p>Solar note</p>"
+        );
+        assert_eq!(
+            metadata(&lib, id1).unwrap()["tags"],
+            serde_json::json!(["Light"])
+        );
+        assert_eq!(
+            metadata(&lib, id2).unwrap()["tags"],
+            serde_json::json!(["Light"])
+        );
+
+        assert!(!old_backup.exists());
+        let moved = std::fs::read_dir(&backups)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(
+            std::fs::read_to_string(&moved)
+                .unwrap()
+                .ends_with("\0\x1c\0Light")
+        );
+        assert!(crate::notes::delete(&lib, "tags", "Light").unwrap());
+        assert!(!moved.exists());
+
+        // 3) Normalized custom column rename updates book + user_categories.
+        assert_eq!(
+            rename_category(&lib, "#genre", "OldGenre", Some("NewGenre")).unwrap(),
+            1
+        );
+        assert_eq!(
+            metadata(&lib, id1).unwrap()["#genre"],
+            serde_json::json!(["NewGenre"])
+        );
+        let opened2 = crate::library::Library::open(&lib).unwrap();
+        assert!(
+            opened2.user_categories["Favs"]
+                .iter()
+                .any(|(v, c, _)| v == "NewGenre" && c == "#genre")
+        );
+    }
+
+    #[test]
+    fn bulk_edit_timestamp_comments_swapcase_transforms_and_merge_only_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        let f_txt = dir.path().join("a.txt");
+        let f_md = dir.path().join("b.md");
+        std::fs::write(&f_txt, b"txt").unwrap();
+        std::fs::write(&f_md, b"md").unwrap();
+
+        let id1 = crate::add(
+            &lib,
+            &f_txt,
+            &crate::Import {
+                title: "Hello World".into(),
+                authors: vec!["ada lovelace".into()],
+                fields: BTreeMap::from([
+                    ("tags".into(), "sci-fi/space, Old, keepme".into()),
+                    ("publisher".into(), "old press".into()),
+                    ("series".into(), "my-series".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id2 = crate::add(
+            &lib,
+            &f_md,
+            &crate::Import {
+                title: "Source Book".into(),
+                authors: vec!["Other Author".into()],
+                fields: BTreeMap::from([("tags".into(), "SourceOnlyTag".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let spec = BulkEdit {
+            timestamp: Some("2025-07-04 12:00:00+00:00".into()),
+            comments: Some("<p>Bulk comment</p>".into()),
+            title_case: Some(TitleCase::SwapCase),
+            transform_tags: vec![
+                TransformRule {
+                    action: TransformAction::Keep,
+                    match_type: TransformMatch::OneOf,
+                    query: "keepme".into(),
+                    replace: String::new(),
+                },
+                TransformRule {
+                    action: TransformAction::Split,
+                    match_type: TransformMatch::Has,
+                    query: "/".into(),
+                    replace: "/".into(),
+                },
+                TransformRule {
+                    action: TransformAction::Remove,
+                    match_type: TransformMatch::OneOf,
+                    query: "old".into(),
+                    replace: String::new(),
+                },
+                TransformRule {
+                    action: TransformAction::Upper,
+                    match_type: TransformMatch::OneOf,
+                    query: "space".into(),
+                    replace: String::new(),
+                },
+            ],
+            transform_authors: vec![TransformRule {
+                action: TransformAction::Capitalize,
+                match_type: TransformMatch::Has,
+                query: "ada".into(),
+                replace: String::new(),
+            }],
+            transform_publisher: vec![TransformRule {
+                action: TransformAction::TitleCase,
+                match_type: TransformMatch::Has,
+                query: "press".into(),
+                replace: String::new(),
+            }],
+            transform_series: vec![TransformRule {
+                action: TransformAction::Replace,
+                match_type: TransformMatch::Matches,
+                query: r"my-(\w+)".into(),
+                replace: r"The \1".into(),
+            }],
+            ..Default::default()
+        };
+        let rep = apply(&lib, &[id1], &spec).unwrap();
+        assert_eq!(rep.updated, 1);
+        assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+        let m1 = metadata(&lib, id1).unwrap();
+        assert_eq!(m1["title"], "hELLO wORLD");
+        assert_eq!(m1["timestamp"], "2025-07-04 12:00:00+00:00");
+        assert_eq!(m1["comments"], "<p>Bulk comment</p>");
+        assert_eq!(m1["authors"], serde_json::json!(["Ada Lovelace"]));
+        assert_eq!(m1["tags"], serde_json::json!(["sci-fi", "SPACE", "keepme"]));
+        assert_eq!(m1["publisher"], "Old Press");
+        assert_eq!(m1["series"], "The series");
+
+        // Clear timestamp works too.
+        apply(
+            &lib,
+            &[id1],
+            &BulkEdit {
+                clear_timestamp: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            metadata(&lib, id1).unwrap()["timestamp"],
+            crate::UNDEFINED_DATE
+        );
+
+        // MergeMode::OnlyFormatsDeleteOthers merges MD format into id1 WITHOUT adding SourceOnlyTag,
+        // and deletes id2 to trash.
+        let mrep =
+            merge_books_with_mode(&lib, id1, &[id2], MergeMode::OnlyFormatsDeleteOthers).unwrap();
+        assert_eq!(mrep.added_formats, 1);
+        assert_eq!(mrep.removed_books, 1);
+        let after = metadata(&lib, id1).unwrap();
+        assert_eq!(after["formats"], serde_json::json!(["MD", "TXT"]));
+        assert_eq!(
+            after["tags"],
+            serde_json::json!(["sci-fi", "SPACE", "keepme"])
+        );
+        assert_eq!(crate::library::Library::open(&lib).unwrap().books.len(), 1);
+    }
+
+    #[test]
+    fn save_search_replace_queries_preserves_calibre_fields_and_non_object_entries() {
+        if !crate::run_with_isolated_config(
+            "bulk::tests::save_search_replace_queries_preserves_calibre_fields_and_non_object_entries",
+            "BINDERY_SR_MERGE_PRESERVE_CHILD",
+        ) {
+            return;
+        }
+        let cfg = crate::preferences::config_dir().unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            cfg.join("search_replace_queries.json"),
+            serde_json::json!({
+                "__version__": 1,
+                "KeepMe": {
+                    "name": "KeepMe",
+                    "results_count": 25,
+                    "starting_from": 3,
+                    "multiple_separator": " ::: ",
+                    "search_field": "title",
+                    "search_mode": "Character match",
+                    "search_for": "old",
+                    "replace_with": "new",
+                    "destination_field": "title",
+                    "replace_mode": "Replace field"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut loaded = load_search_replace_queries();
+        assert_eq!(loaded.len(), 1);
+        loaded[0].step.replace = "newer".into();
+        save_search_replace_queries(&loaded).unwrap();
+
+        let raw: Value = serde_json::from_str(
+            &std::fs::read_to_string(cfg.join("search_replace_queries.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw["__version__"], 1);
+        assert_eq!(raw["KeepMe"]["name"], "KeepMe");
+        assert_eq!(raw["KeepMe"]["results_count"], 25);
+        assert_eq!(raw["KeepMe"]["starting_from"], 3);
+        assert_eq!(raw["KeepMe"]["multiple_separator"], " ::: ");
+        assert_eq!(raw["KeepMe"]["replace_with"], "newer");
+    }
+
+    #[test]
+    fn transform_single_value_fields_preserve_commas_in_replace_and_one_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Rust Systems".into(),
+                authors: vec!["Ada Lovelace".into()],
+                fields: BTreeMap::from([
+                    ("publisher".into(), "OReilly".into()),
+                    ("series".into(), "Part 1, The Beginning".into()),
+                    ("tags".into(), "OldTag".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Single-value Replace must not split comma-containing publisher/series names,
+        // and OneOf/NotOneOf must match comma-containing single values verbatim.
+        apply(
+            &lib,
+            &[id],
+            &BulkEdit {
+                transform_publisher: vec![TransformRule {
+                    action: TransformAction::Replace,
+                    match_type: TransformMatch::OneOf,
+                    query: "OReilly".into(),
+                    replace: "O'Reilly Media, Inc.".into(),
+                }],
+                transform_series: vec![TransformRule {
+                    action: TransformAction::Replace,
+                    match_type: TransformMatch::OneOf,
+                    query: "Part 1, The Beginning".into(),
+                    replace: "Book One, Revised Edition".into(),
+                }],
+                transform_tags: vec![TransformRule {
+                    action: TransformAction::Replace,
+                    match_type: TransformMatch::OneOf,
+                    query: "OldTag, OtherTag".into(),
+                    replace: "Tech, Systems".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let meta = metadata(&lib, id).unwrap();
+        assert_eq!(meta["publisher"], "O'Reilly Media, Inc.");
+        assert_eq!(meta["series"], "Book One, Revised Edition");
+        assert_eq!(meta["tags"], serde_json::json!(["Tech", "Systems"]));
+
+        // OneOf & NotOneOf on comma-containing publisher match verbatim in Single mode.
+        let single_out = apply_transform_rules(
+            &["Little, Brown".to_owned()],
+            &[
+                TransformRule {
+                    action: TransformAction::Replace,
+                    match_type: TransformMatch::NotOneOf,
+                    query: "Little, Brown".into(),
+                    replace: "WRONG".into(),
+                },
+                TransformRule {
+                    action: TransformAction::Replace,
+                    match_type: TransformMatch::OneOf,
+                    query: "Little, Brown".into(),
+                    replace: "Little, Brown and Company".into(),
+                },
+            ],
+            TransformTarget::Single,
+        )
+        .unwrap();
+        assert_eq!(single_out, vec!["Little, Brown and Company".to_owned()]);
     }
 }

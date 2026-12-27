@@ -60,7 +60,7 @@ pub(crate) fn articles(tweaks: &Value, global: &Value, language: Option<&str>) -
     }
 }
 
-fn unquote(value: &str) -> &str {
+fn strip_quotes(value: &str) -> &str {
     let Some(first) = value.chars().next() else {
         return value;
     };
@@ -82,7 +82,7 @@ fn unquote(value: &str) -> &str {
     let body = &value[first.len_utf8()..];
     match body.chars().next_back() {
         Some(last) if closes.contains(last) => &body[..body.len() - last.len_utf8()],
-        _ => value,
+        _ => body,
     }
 }
 
@@ -102,23 +102,35 @@ impl TitleOrder {
         }
     }
     pub(crate) fn sort(&self, title: &str) -> String {
+        self.sort_with_strict(title, self.strict)
+    }
+    pub(crate) fn sort_with_order(&self, title: &str, order: Option<&str>) -> String {
+        let strict = match order {
+            Some(o) => o == "strictly_alphabetic",
+            None => self.strict,
+        };
+        self.sort_with_strict(title, strict)
+    }
+    fn sort_with_strict(&self, title: &str, strict: bool) -> String {
         let plain = title.trim();
-        if self.strict {
+        if strict {
             return plain.into();
         }
-        let plain = unquote(plain);
+        let mut current = strip_quotes(plain).to_owned();
         if let Some(prefix) = self
             .articles
             .as_ref()
-            .and_then(|re| re.find(plain))
+            .and_then(|re| re.find(&current))
             .filter(|m| !m.is_empty())
         {
-            let rest = unquote(plain[prefix.end()..].trim());
-            if !rest.is_empty() {
-                return format!("{rest}, {}", prefix.as_str().trim());
+            let prep = prefix.as_str();
+            let rest = &current[prep.len()..];
+            if !rest.trim().is_empty() {
+                let moved = format!("{rest}, {}", prep.trim());
+                current = strip_quotes(&moved).to_owned();
             }
         }
-        plain.trim().into()
+        current.trim().into()
     }
 }
 
@@ -145,5 +157,17 @@ mod tests {
         };
         assert_eq!(order.sort("L'"), "L'");
         assert_eq!(order.sort("L'Étranger"), "Étranger, L'");
+        assert_eq!(order.sort("«Le» Livre"), "Le» Livre");
+
+        let en_order = TitleOrder {
+            strict: false,
+            articles: articles(&json!({}), &empty_global, Some("eng")),
+        };
+        assert_eq!(en_order.sort("\"The\" Book"), "The\" Book");
+        assert_eq!(en_order.sort("The \"Book\""), "Book\", The");
+        assert_eq!(en_order.sort("\"The Book\""), "Book, The");
+        assert_eq!(en_order.sort("The \"A\" Book"), "A\" Book, The");
+        assert_eq!(en_order.sort("'A' Tale"), "A' Tale");
+        assert_eq!(en_order.sort("The"), "The");
     }
 }

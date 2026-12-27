@@ -484,48 +484,343 @@ impl State {
         let path = b.path.clone();
         let name = super::safe_remote_filename(&path);
         let activity = Arc::clone(&x.activity);
-        if import {
-            let Some(root) = self.root() else { return };
-            self.run("Adding X4 book to library…", move || {
+        self.receive_device_book(
+            tx,
+            import,
+            super::ReceiveBookSpec {
+                import_success: format!("Added {name}."),
+                file_name: name,
+                dialog_title: "Save X4 book",
+                import_label: "Adding X4 book to library…",
+                save_label: "Saving X4 book…",
+            },
+            move |s| s.devices.xteink.connected_label().as_deref() == Some(expected_id.as_str()),
+            move |dest| {
                 let _guard = InFlightGuard::acquire(&activity);
-                let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-                let book = tmp.path().join(&name);
-                session.download(&path, &book).map_err(|e| e.to_string())?;
-                super::import_staged_device_book(&root, &book, format!("Added {name}."))
-            });
-        } else {
-            tx.save_file(
-                FileDialogOptions {
-                    file_name: Some(name),
-                    ..dialog("Save X4 book")
-                },
-                move |s: &mut State, answer, _| {
-                    if s.busy
-                        || s.devices.xteink.connected_label().as_deref()
-                            != Some(expected_id.as_str())
-                    {
-                        return;
-                    }
-                    if let Some(dest) = s.picked(answer) {
-                        let remote = path;
-                        let reader = session;
-                        let library = s.root();
-                        s.run("Saving X4 book…", move || {
-                            let _guard = InFlightGuard::acquire(&activity);
-                            let dest =
-                                crate::actions::export_destination(library.as_deref(), &dest)?;
-                            reader.download(&remote, &dest).map_err(|e| e.to_string())?;
-                            Ok(Update::Notice(
-                                format!("Saved {}.", dest.display()),
-                                crate::theme::StatusLevel::Success,
-                            ))
-                        });
-                    }
-                },
-            );
-        }
+                session.download(&path, dest).map_err(|e| e.to_string())?;
+                Ok(dest.to_path_buf())
+            },
+        );
     }
 }
+
+fn xteink_settings_row(s: &State, x: &Panel, p: Palette) -> El {
+    let kit = crate::theme::kit_ref(p);
+    row()
+        .w_full()
+        .gap(8.)
+        .items_end()
+        .flex_wrap()
+        .child(
+            rune_kit::Field::new()
+                .label("Reader address")
+                .control(text_field(
+                    &x.address,
+                    "xteink-address",
+                    "X4 reader address",
+                    "Automatic discovery",
+                    p,
+                    !s.busy,
+                    |s: &mut State| &mut s.devices.xteink.address,
+                ))
+                .build(kit)
+                .grow(2.)
+                .min_w(180.),
+        )
+        .child(
+            rune_kit::Field::new()
+                .label("Destination folder")
+                .control(text_field(
+                    &x.directory,
+                    "xteink-directory",
+                    "X4 destination folder",
+                    "/",
+                    p,
+                    !s.busy,
+                    |s: &mut State| &mut s.devices.xteink.directory,
+                ))
+                .build(kit)
+                .grow(1.)
+                .min_w(120.),
+        )
+        .child(if x.state.is_some() {
+            tonal_button("xteink-connect", "Save settings", p, !s.busy, |s, _| {
+                s.save_xteink()
+            })
+        } else {
+            filled_button("xteink-connect", "Save and connect", p, !s.busy, |s, _| {
+                s.save_xteink()
+            })
+        })
+}
+
+fn xteink_details_row(st: &Snapshot, p: Palette) -> El {
+    let info = &st.session.reader.status;
+    let number = |k: &str| {
+        info[k]
+            .as_u64()
+            .or_else(|| info[k].as_str().and_then(|v| v.parse().ok()))
+    };
+    let mut details_row = row().w_full().center_y().gap(8.).flex_wrap().child(
+        badge(
+            crate::theme::plural(st.books.len(), "book", "books"),
+            BadgeTone::Neutral,
+            p,
+        )
+        .key("xteink-book-count"),
+    );
+    if let Some(v) = info["version"].as_str() {
+        details_row = details_row.child(badge(v, BadgeTone::Subtle, p).key("xteink-version"));
+    }
+    if let Some(total) = number("totalBytes") {
+        let free = total.saturating_sub(number("usedBytes").unwrap_or(0));
+        details_row = details_row.child(
+            muted(
+                format!(
+                    "{} of {} free",
+                    crate::ui::format_file_size(free),
+                    crate::ui::format_file_size(total)
+                ),
+                p,
+            )
+            .key("xteink-storage-free"),
+        );
+    }
+    details_row
+}
+
+fn xteink_action_bar(s: &State, x: &Panel, p: Palette) -> El {
+    let mut send_row = row().gap(8.).center_y().flex_wrap().child(filled_button(
+        "xteink-send",
+        "Send selected book",
+        p,
+        !s.busy && s.book().is_some_and(|b| !b.formats.is_empty()),
+        |s, _| s.xteink_send(),
+    ));
+    if s.selected_books.len() >= 2 {
+        send_row = send_row.child(tonal_button(
+            "xteink-send-checked",
+            &format!("Send {} selected books", s.selected_books.len()),
+            p,
+            !s.busy && s.any_selected_book_has_formats(),
+            |s, _| s.send_x4(&s.selected_book_ids()),
+        ));
+    }
+    send_row
+        .child(button("xteink-refresh", "Refresh", p, !s.busy, |s, _| {
+            s.xteink_work("Reading X4…", None, |_| Ok("X4 refreshed.".into()))
+        }))
+        .child(crate::ui::segmented_control(
+            "xteink-browse",
+            "X4 view",
+            &["Books", "Files"],
+            usize::from(x.browse),
+            p,
+            !s.busy,
+            |s, idx, _| {
+                let x = &mut s.devices.xteink;
+                x.browse = idx == 1;
+                x.selection = None;
+                x.confirm = None;
+            },
+        ))
+        .child(button("xteink-eject", "Eject X4", p, !s.busy, |s, _| {
+            let x = &mut s.devices.xteink;
+            if let Some(st) = x.state.take() {
+                let id = st.session.reader.identity;
+                x.ejected_identity = Some(id.clone());
+                if let Some(m) = &x.monitor {
+                    let _ = m.commands.send(Command::Eject(id));
+                }
+            }
+            x.selection = None;
+            x.confirm = None;
+            x.status = "X4 ejected.".into();
+            s.sync_on_device_filter();
+        }))
+}
+
+fn xteink_files_browser(s: &State, st: &Snapshot, p: Palette) -> El {
+    let kit = crate::theme::kit_ref(p);
+    let parent = st
+        .dir
+        .rsplit_once('/')
+        .map(|x| if x.0.is_empty() { "/" } else { x.0 })
+        .unwrap_or("/")
+        .to_owned();
+    let mut browser = col().key("xteink-files").w_full().gap(8.).child(
+        row()
+            .key("xteink-dir-header")
+            .w_full()
+            .min_w(0.)
+            .gap(8.)
+            .center_y()
+            .child(button(
+                "xteink-up",
+                "Up",
+                p,
+                !s.busy && st.dir != "/",
+                move |s, _| {
+                    s.xteink_work("Opening folder…", Some(parent.clone()), |_| {
+                        Ok(String::new())
+                    })
+                },
+            ))
+            .child(
+                muted(&st.dir, p)
+                    .grow(1.)
+                    .min_w(0.)
+                    .truncate()
+                    .help(st.dir.clone()),
+            ),
+    );
+    for (i, e) in st.entries.iter().enumerate() {
+        let path = format!("{}/{}", st.dir.trim_end_matches('/'), e.name);
+        let mut line = row()
+            .key(format!("xteink-entry-row-{i}"))
+            .w_full()
+            .gap(8.)
+            .center_y();
+        if e.folder {
+            line = line.child(
+                row().key("folder").grow(1.).min_w(0.).child(
+                    crate::theme::value_button(format!("{}/", e.name))
+                        .variant(rune_kit::ButtonVariant::Outline)
+                        .disabled(s.busy)
+                        .on_press(move |s: &mut State| {
+                            s.xteink_work("Opening folder…", Some(path.clone()), |_| {
+                                Ok(String::new())
+                            })
+                        })
+                        .build(kit)
+                        .max_w_full()
+                        .key(format!("xteink-enter-{i}")),
+                ),
+            );
+        } else {
+            line = line.child(muted(&e.name, p).key("file").truncate().grow(1.).min_w(0.));
+        }
+        let selection = (st.dir.clone(), e.clone());
+        browser = browser.child(line.child(crate::theme::danger_button_small(
+            &format!("xteink-file-remove-{i}"),
+            "Remove…",
+            p,
+            !s.busy,
+            move |s, _| {
+                s.devices.xteink.confirm = Some(selection.clone());
+            },
+        )));
+    }
+    if st.entries.is_empty() {
+        browser = browser.child(muted("This folder is empty.", p).key("xteink-dir-empty"));
+    }
+    browser
+}
+
+fn xteink_books_browser(s: &State, x: &Panel, st: &Snapshot, p: Palette) -> El {
+    let kit = crate::theme::kit_ref(p);
+    let mut browser = col().key("xteink-books").w_full().gap(8.);
+    if let Some(b) = x.selection.and_then(|i| st.books.get(i)) {
+        let mut actions = row()
+            .key("xteink-selection-actions")
+            .w_full()
+            .gap(8.)
+            .flex_wrap()
+            .child(button(
+                "xteink-save",
+                "Save copy…",
+                p,
+                !s.busy,
+                |s, tx| s.xteink_receive(tx, false),
+            ))
+            .child(tonal_button(
+                "xteink-import",
+                "Add to library",
+                p,
+                !s.busy && s.library.is_some(),
+                |s, tx| s.xteink_receive(tx, true),
+            ))
+            .child(button(
+                "xteink-match",
+                "Find in library",
+                p,
+                !s.busy && s.library.is_some(),
+                |s, _| s.xteink_library_match(),
+            ));
+        if let Ok((dir, name)) = bindery_devices::xteink::split_file(&b.path) {
+            let selection = (
+                dir.to_owned(),
+                Entry {
+                    name: name.to_owned(),
+                    folder: false,
+                    size: b.size,
+                },
+            );
+            actions = actions.child(danger_button(
+                "xteink-remove",
+                "Remove from reader…",
+                p,
+                !s.busy,
+                false,
+                move |s, _| s.devices.xteink.confirm = Some(selection.clone()),
+            ));
+        }
+        browser = browser.child(actions);
+    }
+    for (i, b) in st.books.iter().enumerate() {
+        let selected = x.selection == Some(i);
+        let authors = b.authors.join(" & ");
+        let mut row_el = rune_kit::SidebarRow::new(&b.title)
+            .selected(selected)
+            .on_select(move |s: &mut State, _| {
+                if !s.busy {
+                    s.devices.xteink.selection = Some(i);
+                    s.devices.xteink.confirm = None;
+                }
+            });
+        if !authors.is_empty() {
+            row_el = row_el.subtitle(authors);
+        }
+        browser = browser.child(row_el.build(kit).key(format!("xteink-book-{i}")));
+    }
+    if st.books.is_empty() {
+        browser =
+            browser.child(muted("No books on this X4 reader yet.", p).key("xteink-books-empty"));
+    }
+    browser
+}
+
+fn xteink_connected_section(s: &State, x: &Panel, st: &Snapshot, p: Palette) -> El {
+    let mut connected = col()
+        .key("xteink-connected")
+        .w_full()
+        .gap(12.)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.)
+                .flex_wrap()
+                .child(badge("Connected", BadgeTone::Success, p))
+                .child(
+                    crate::theme::title_sm(&st.session.reader.identity, p)
+                        .min_w(0.)
+                        .truncate(),
+                ),
+        )
+        .child(xteink_details_row(st, p))
+        .child(xteink_action_bar(s, x, p));
+    if let Some((dir, e)) = &x.confirm {
+        connected = connected.child(confirm_remove_box(dir, e, s.busy, p));
+    }
+    let browser = if x.browse {
+        xteink_files_browser(s, st, p)
+    } else {
+        xteink_books_browser(s, x, st, p)
+    };
+    connected.child(browser)
+}
+
 pub(super) fn view(s: &State, p: Palette) -> El {
     let kit = crate::theme::kit_ref(p);
     let x = &s.devices.xteink;
@@ -537,62 +832,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
             "Open PC Transfer on the X4, then join its hotspot or connect both devices to the same Wi-Fi network.",
             p,
         ))
-        .child(
-            row()
-                .w_full()
-                .gap(8.)
-                .items_end()
-                .flex_wrap()
-                .child(
-                    rune_kit::Field::new()
-                        .label("Reader address")
-                        .control(text_field(
-                            &x.address,
-                            "xteink-address",
-                            "X4 reader address",
-                            "Automatic discovery",
-                            p,
-                            !s.busy,
-                            |s: &mut State| &mut s.devices.xteink.address,
-                        ))
-                        .build(kit)
-                        .grow(2.)
-                        .min_w(180.),
-                )
-                .child(
-                    rune_kit::Field::new()
-                        .label("Destination folder")
-                        .control(text_field(
-                            &x.directory,
-                            "xteink-directory",
-                            "X4 destination folder",
-                            "/",
-                            p,
-                            !s.busy,
-                            |s: &mut State| &mut s.devices.xteink.directory,
-                        ))
-                        .build(kit)
-                        .grow(1.)
-                        .min_w(120.),
-                )
-                .child(if x.state.is_some() {
-                    tonal_button(
-                        "xteink-connect",
-                        "Save settings",
-                        p,
-                        !s.busy,
-                        |s, _| s.save_xteink(),
-                    )
-                } else {
-                    filled_button(
-                        "xteink-connect",
-                        "Save and connect",
-                        p,
-                        !s.busy,
-                        |s, _| s.save_xteink(),
-                    )
-                }),
-        );
+        .child(xteink_settings_row(s, x, p));
     if !x.status.is_empty() {
         section_body = section_body.child(
             muted(&x.status, p)
@@ -603,270 +843,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
         );
     }
     if let Some(st) = &x.state {
-        let reader = &st.session.reader;
-        let info = &reader.status;
-        let number = |k: &str| {
-            info[k]
-                .as_u64()
-                .or_else(|| info[k].as_str().and_then(|v| v.parse().ok()))
-        };
-        let mut details_row = row().w_full().center_y().gap(8.).flex_wrap().child(
-            badge(
-                crate::theme::plural(st.books.len(), "book", "books"),
-                BadgeTone::Neutral,
-                p,
-            )
-            .key("xteink-book-count"),
-        );
-        if let Some(v) = info["version"].as_str() {
-            details_row = details_row.child(badge(v, BadgeTone::Subtle, p).key("xteink-version"));
-        }
-        if let Some(total) = number("totalBytes") {
-            let free = total.saturating_sub(number("usedBytes").unwrap_or(0));
-            details_row = details_row.child(
-                muted(
-                    format!(
-                        "{} of {} free",
-                        crate::ui::format_file_size(free),
-                        crate::ui::format_file_size(total)
-                    ),
-                    p,
-                )
-                .key("xteink-storage-free"),
-            );
-        }
-        let mut send_row = row().gap(8.).center_y().flex_wrap().child(filled_button(
-            "xteink-send",
-            "Send selected book",
-            p,
-            !s.busy && s.book().is_some_and(|b| !b.formats.is_empty()),
-            |s, _| s.xteink_send(),
-        ));
-        if s.selected_books.len() >= 2 {
-            send_row = send_row.child(tonal_button(
-                "xteink-send-checked",
-                &format!("Send {} selected books", s.selected_books.len()),
-                p,
-                !s.busy && s.any_selected_book_has_formats(),
-                |s, _| s.send_x4(&s.selected_book_ids()),
-            ));
-        }
-        let mut connected = col()
-            .key("xteink-connected")
-            .w_full()
-            .gap(12.)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(8.)
-                    .flex_wrap()
-                    .child(badge("Connected", BadgeTone::Success, p))
-                    .child(
-                        crate::theme::title_sm(&reader.identity, p)
-                            .min_w(0.)
-                            .truncate(),
-                    ),
-            )
-            .child(details_row)
-            .child(
-                send_row
-                    .child(button("xteink-refresh", "Refresh", p, !s.busy, |s, _| {
-                        s.xteink_work("Reading X4…", None, |_| Ok("X4 refreshed.".into()))
-                    }))
-                    .child(crate::ui::segmented_control(
-                        "xteink-browse",
-                        "X4 view",
-                        &["Books", "Files"],
-                        usize::from(x.browse),
-                        p,
-                        !s.busy,
-                        |s, idx, _| {
-                            let x = &mut s.devices.xteink;
-                            x.browse = idx == 1;
-                            x.selection = None;
-                            x.confirm = None;
-                        },
-                    ))
-                    .child(button("xteink-eject", "Eject X4", p, !s.busy, |s, _| {
-                        let x = &mut s.devices.xteink;
-                        if let Some(st) = x.state.take() {
-                            let id = st.session.reader.identity;
-                            x.ejected_identity = Some(id.clone());
-                            if let Some(m) = &x.monitor {
-                                let _ = m.commands.send(Command::Eject(id));
-                            }
-                        }
-                        x.selection = None;
-                        x.confirm = None;
-                        x.status = "X4 ejected.".into();
-                        s.sync_on_device_filter();
-                    })),
-            );
-        if let Some((dir, e)) = &x.confirm {
-            connected = connected.child(confirm_remove_box(dir, e, s.busy, p));
-        }
-        let mut browser = col()
-            .key(if x.browse {
-                "xteink-files"
-            } else {
-                "xteink-books"
-            })
-            .w_full()
-            .gap(8.);
-        if x.browse {
-            let parent = st
-                .dir
-                .rsplit_once('/')
-                .map(|x| if x.0.is_empty() { "/" } else { x.0 })
-                .unwrap_or("/")
-                .to_owned();
-            browser = browser.child(
-                row()
-                    .key("xteink-dir-header")
-                    .w_full()
-                    .min_w(0.)
-                    .gap(8.)
-                    .center_y()
-                    .child(button(
-                        "xteink-up",
-                        "Up",
-                        p,
-                        !s.busy && st.dir != "/",
-                        move |s, _| {
-                            s.xteink_work("Opening folder…", Some(parent.clone()), |_| {
-                                Ok(String::new())
-                            })
-                        },
-                    ))
-                    .child(
-                        muted(&st.dir, p)
-                            .grow(1.)
-                            .min_w(0.)
-                            .truncate()
-                            .help(st.dir.clone()),
-                    ),
-            );
-            for (i, e) in st.entries.iter().enumerate() {
-                let path = format!("{}/{}", st.dir.trim_end_matches('/'), e.name);
-                let mut line = row()
-                    .key(format!("xteink-entry-row-{i}"))
-                    .w_full()
-                    .gap(8.)
-                    .center_y();
-                if e.folder {
-                    line = line.child(
-                        row().key("folder").grow(1.).min_w(0.).child(
-                            crate::theme::value_button(format!("{}/", e.name))
-                                .variant(rune_kit::ButtonVariant::Outline)
-                                .disabled(s.busy)
-                                .on_press(move |s: &mut State| {
-                                    s.xteink_work("Opening folder…", Some(path.clone()), |_| {
-                                        Ok(String::new())
-                                    })
-                                })
-                                .build(kit)
-                                .max_w_full()
-                                .key(format!("xteink-enter-{i}")),
-                        ),
-                    )
-                } else {
-                    line = line.child(muted(&e.name, p).key("file").truncate().grow(1.).min_w(0.))
-                }
-                let selection = (st.dir.clone(), e.clone());
-                browser = browser.child(
-                    line.child(
-                        rune_kit::Button::new("Remove…")
-                            .control_size(rune_kit::ControlSize::Small)
-                            .variant(rune_kit::ButtonVariant::Danger)
-                            .skin_with(move |skin| {
-                                skin.fill(p.error_container)
-                                    .ink(p.on_error_container)
-                                    .icon(p.on_error_container)
-                            })
-                            .disabled(s.busy)
-                            .on_press(move |s: &mut State| {
-                                s.devices.xteink.confirm = Some(selection.clone());
-                            })
-                            .build(kit)
-                            .max_w_full()
-                            .key(format!("xteink-file-remove-{i}")),
-                    ),
-                );
-            }
-            if st.entries.is_empty() {
-                browser = browser.child(muted("This folder is empty.", p).key("xteink-dir-empty"));
-            }
-        } else {
-            if let Some(b) = x.selection.and_then(|i| st.books.get(i)) {
-                let mut actions = row()
-                    .key("xteink-selection-actions")
-                    .w_full()
-                    .gap(8.)
-                    .flex_wrap()
-                    .child(button(
-                        "xteink-save",
-                        "Save copy…",
-                        p,
-                        !s.busy,
-                        |s, tx| s.xteink_receive(tx, false),
-                    ))
-                    .child(tonal_button(
-                        "xteink-import",
-                        "Add to library",
-                        p,
-                        !s.busy && s.library.is_some(),
-                        |s, tx| s.xteink_receive(tx, true),
-                    ))
-                    .child(button(
-                        "xteink-match",
-                        "Find in library",
-                        p,
-                        !s.busy && s.library.is_some(),
-                        |s, _| s.xteink_library_match(),
-                    ));
-                if let Ok((dir, name)) = bindery_devices::xteink::split_file(&b.path) {
-                    let selection = (
-                        dir.to_owned(),
-                        Entry {
-                            name: name.to_owned(),
-                            folder: false,
-                            size: b.size,
-                        },
-                    );
-                    actions = actions.child(danger_button(
-                        "xteink-remove",
-                        "Remove from reader…",
-                        p,
-                        !s.busy,
-                        false,
-                        move |s, _| s.devices.xteink.confirm = Some(selection.clone()),
-                    ));
-                }
-                browser = browser.child(actions);
-            }
-            for (i, b) in st.books.iter().enumerate() {
-                let selected = x.selection == Some(i);
-                let authors = b.authors.join(" & ");
-                let mut row_el = rune_kit::SidebarRow::new(&b.title)
-                    .selected(selected)
-                    .on_select(move |s: &mut State, _| {
-                        if !s.busy {
-                            s.devices.xteink.selection = Some(i);
-                            s.devices.xteink.confirm = None;
-                        }
-                    });
-                if !authors.is_empty() {
-                    row_el = row_el.subtitle(authors);
-                }
-                browser = browser.child(row_el.build(kit).key(format!("xteink-book-{i}")));
-            }
-            if st.books.is_empty() {
-                browser = browser
-                    .child(muted("No books on this X4 reader yet.", p).key("xteink-books-empty"));
-            }
-        }
-        section_body = section_body.child(connected.child(browser));
+        section_body = section_body.child(xteink_connected_section(s, x, st, p));
     }
     section_body = section_body.child(
         muted(

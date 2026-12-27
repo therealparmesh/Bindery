@@ -16,6 +16,7 @@ fn components(path: &str) -> io::Result<Vec<String>> {
     let normalized = path.replace('\\', "/");
     let trimmed = normalized.trim_matches('/');
     if trimmed.is_empty()
+        || trimmed.split('/').any(|c| matches!(c, "." | ".."))
         || !Path::new(trimmed)
             .components()
             .all(|c| matches!(c, Component::Normal(_)))
@@ -55,13 +56,6 @@ pub(super) async fn directory_from(
         }
     }
     Ok(parent)
-}
-pub(super) async fn directory(
-    storage: &Storage,
-    parts: &[String],
-    create: bool,
-) -> io::Result<Option<ObjectHandle>> {
-    directory_from(storage, None, parts, create).await
 }
 
 struct BookTarget<'a> {
@@ -283,7 +277,10 @@ pub(super) async fn default_path(
                 continue;
             }
             let parts = components(path)?;
-            if directory(storage, &parts, false).await?.is_some() {
+            if directory_from(storage, None, &parts, false)
+                .await?
+                .is_some()
+            {
                 prefix = Some(parts);
                 break;
             }
@@ -340,7 +337,7 @@ pub(super) async fn send(
     book: &TransferBook,
     settings: &Value,
     reader: &super::Reader,
-) -> io::Result<(Vec<String>, Value, Option<io::Error>)> {
+) -> io::Result<(Vec<String>, Option<io::Error>)> {
     let kindle = reader.is_kindle();
     let path = default_path(storage, book, settings).await?;
     check_destination(storage, &path, kindle, settings)?;
@@ -350,7 +347,7 @@ pub(super) async fn send(
     let prepared = book.prepared_for("MTP_DEVICE")?;
     let payload_len = prepared.path.metadata()?.len();
     reader.check_space(storage, payload_len).await?;
-    let parent = directory(storage, parents, true).await?;
+    let parent = directory_from(storage, None, parents, true).await?;
     put_book(
         reader,
         storage,
@@ -361,7 +358,7 @@ pub(super) async fn send(
     )
     .await?;
     if !kindle {
-        return Ok((path, prepared.metadata, None));
+        return Ok((path, None));
     }
     let extras_err = extras(
         storage,
@@ -379,7 +376,7 @@ pub(super) async fn send(
             "Book sent. Kindle cover or page-number update was incomplete: {e}"
         ))
     });
-    Ok((path, prepared.metadata, extras_err))
+    Ok((path, extras_err))
 }
 
 async fn extras(
@@ -397,8 +394,9 @@ async fn extras(
         if let Some(key) = crate::kindle::cover_for(prepared, &book.format, mobi.as_ref())?
             && let Some(t) = covers::thumbnail(&book.file, None, 500, 75)?
         {
-            let sys = directory(storage, &["system".into(), "thumbnails".into()], true).await?;
-            let cache = directory(storage, &["amazon-cover-bug".into()], true).await?;
+            let sys = directory_from(storage, None, &["system".into(), "thumbnails".into()], true)
+                .await?;
+            let cache = directory_from(storage, None, &["amazon-cover-bug".into()], true).await?;
             put_bytes(storage, sys, &key, t.jpeg.clone(), supports_rename).await?;
             put_bytes(storage, cache, &key, t.jpeg, supports_rename).await?;
             let hash = format!(
@@ -430,7 +428,7 @@ async fn extras(
         let stem = name.rsplit_once('.').map(|s| s.0).unwrap_or(name);
         let mut dirs = parents.to_vec();
         dirs.push(format!("{stem}.sdr"));
-        let dir = directory(storage, &dirs, true).await?;
+        let dir = directory_from(storage, None, &dirs, true).await?;
         let apnx_name = format!("{stem}.apnx");
         let exists = if overwrite_apnx {
             false
@@ -449,8 +447,8 @@ async fn extras(
 
 pub(super) async fn remove_cover(storage: &Storage, path: &str) -> io::Result<()> {
     let index_name = format!("{:x}", Sha1::digest(path.to_lowercase().as_bytes()));
-    let index_dir = directory(storage, &[".bindery-cover-index".into()], false).await?;
-    let cache = directory(storage, &["amazon-cover-bug".into()], false).await?;
+    let index_dir = directory_from(storage, None, &[".bindery-cover-index".into()], false).await?;
+    let cache = directory_from(storage, None, &["amazon-cover-bug".into()], false).await?;
     let mut index_files = Vec::new();
     if let Some(dir) = index_dir {
         index_files.extend(super::complete_listing(storage, Some(dir)).await?);
@@ -535,7 +533,13 @@ pub(super) async fn remove_cover(storage: &Storage, path: &str) -> io::Result<()
     if shared {
         return storage.delete(index.handle).await.map_err(io::Error::other);
     }
-    if let Some(sys) = directory(storage, &["system".into(), "thumbnails".into()], false).await?
+    if let Some(sys) = directory_from(
+        storage,
+        None,
+        &["system".into(), "thumbnails".into()],
+        false,
+    )
+    .await?
         && let Some(cover) = super::complete_listing(storage, Some(sys))
             .await?
             .iter()
@@ -558,12 +562,78 @@ pub(super) async fn remove_cover(storage: &Storage, path: &str) -> io::Result<()
     storage.delete(index.handle).await.map_err(io::Error::other)
 }
 
-pub(super) async fn restore(storage: &Storage, supports_rename: bool) -> io::Result<()> {
-    let Some(sys) = directory(storage, &["system".into(), "thumbnails".into()], false).await?
+async fn delete_folder_recursive(storage: &Storage, root: ObjectHandle) -> io::Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![(root, false)];
+    while let Some((handle, expanded)) = stack.pop() {
+        if expanded {
+            storage.delete(handle).await.map_err(io::Error::other)?;
+            continue;
+        }
+        if !seen.insert(handle) {
+            return Err(io::Error::other("Cycle in MTP sidecar folder"));
+        }
+        stack.push((handle, true));
+        for child in super::complete_listing(storage, Some(handle)).await? {
+            if child.is_folder() {
+                stack.push((child.handle, false));
+            } else {
+                storage
+                    .delete(child.handle)
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove a Kindle `<stem>.sdr` sidecar folder and its contents when no other
+/// sibling ebook in `parent` shares the same case-insensitive stem.
+pub(super) async fn remove_sidecar(
+    storage: &Storage,
+    parent: Option<ObjectHandle>,
+    filename: &str,
+) -> io::Result<()> {
+    let Some((stem, _)) = filename.rsplit_once('.').filter(|(s, _)| !s.is_empty()) else {
+        return Ok(());
+    };
+    let lower_stem = stem.to_lowercase();
+    let siblings = super::complete_listing(storage, parent).await?;
+    let shared_stem = siblings.iter().any(|obj| {
+        obj.is_file()
+            && super::is_ebook_filename(&obj.filename)
+            && obj
+                .filename
+                .rsplit_once('.')
+                .is_some_and(|(s, _)| !s.is_empty() && s.to_lowercase() == lower_stem)
+    });
+    if shared_stem {
+        return Ok(());
+    }
+    let sidecar_name = format!("{lower_stem}.sdr");
+    let Some(sidecar) = siblings
+        .into_iter()
+        .find(|obj| obj.is_folder() && obj.filename.to_lowercase() == sidecar_name)
     else {
         return Ok(());
     };
-    let Some(cache) = directory(storage, &["amazon-cover-bug".into()], false).await? else {
+    delete_folder_recursive(storage, sidecar.handle).await
+}
+
+pub(super) async fn restore(storage: &Storage, supports_rename: bool) -> io::Result<()> {
+    let Some(sys) = directory_from(
+        storage,
+        None,
+        &["system".into(), "thumbnails".into()],
+        false,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let Some(cache) = directory_from(storage, None, &["amazon-cover-bug".into()], false).await?
+    else {
         return Ok(());
     };
     let current = super::complete_listing(storage, Some(sys)).await?;
@@ -619,6 +689,38 @@ mod tests {
         MtpDevice,
         virtual_device::{VirtualDeviceConfig, VirtualStorageConfig},
     };
+
+    #[test]
+    fn components_rejects_dot_and_parent_segments() {
+        for invalid in [
+            "",
+            "/",
+            ".",
+            "..",
+            "./Books",
+            "../Books",
+            "Books/.",
+            "Books/./",
+            "Books/./Fiction",
+            "Books/./.",
+            "Books\\.",
+            "Books\\.\\Fiction",
+            "Books/../Fiction",
+            "Books/..",
+            "/Books/./Fiction/",
+        ] {
+            assert!(
+                components(invalid).is_err(),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+        assert_eq!(components("Books").unwrap(), ["Books"]);
+        assert_eq!(components("/Books/Fiction/").unwrap(), ["Books", "Fiction"]);
+        assert_eq!(
+            components("Books\\.hidden\\First... Last").unwrap(),
+            ["Books", ".hidden", "First... Last"]
+        );
+    }
 
     #[test]
     fn failed_replacement_preserves_the_only_copy_with_and_without_rename() {

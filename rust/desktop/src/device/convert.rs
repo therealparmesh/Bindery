@@ -19,10 +19,10 @@ pub(crate) struct AfterConversion {
     persisted_auto_convert: bool,
     send: SendJob,
 }
-pub(super) struct OfferItem {
-    pub(super) id: i64,
-    pub(super) title: String,
-    pub(super) offer: Offer,
+struct OfferItem {
+    id: i64,
+    title: String,
+    offer: Offer,
 }
 
 pub(crate) struct Prompt {
@@ -221,7 +221,7 @@ impl State {
             self.clear_message();
         }
     }
-    pub(super) fn convert_then_send(&mut self, prompt: Prompt, persist_always: bool) {
+    fn convert_then_send(&mut self, prompt: Prompt, persist_always: bool) {
         if !self.ensure_prompt_current(&prompt) {
             return;
         }
@@ -390,22 +390,7 @@ pub(super) fn mount_dialog(prompt: &Prompt, busy: bool, p: Palette, overlays: &m
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        fs,
-        time::{Duration, Instant},
-    };
-
-    fn result(s: &mut State) -> Update {
-        let stop = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < stop {
-            if let Some(r) = s.job.take() {
-                s.busy = false;
-                return r.unwrap();
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("Device job timed out")
-    }
+    use std::fs;
 
     #[test]
     fn mounted_send_can_decline_then_convert_attach_and_send() {
@@ -430,11 +415,8 @@ mod tests {
             storage: folder::Storage::Main,
         });
         s.devices.folder = Some(volume.clone());
-        s.send_folder();
-        let Update::DeviceSendPrompt(offer) = result(&mut s) else {
-            panic!("Send should offer conversion")
-        };
-        s.present_conversion_prompt(*offer);
+        s.send_folder_books(&[id], true);
+        crate::tests::drain_job(&mut s);
         let offer = s
             .devices
             .conversion
@@ -451,21 +433,16 @@ mod tests {
         drop(offer); // The same action as the Cancel button.
         assert!(fs::read_dir(&volume).unwrap().next().is_none());
         assert_eq!(Library::open(&lib).unwrap().books[0].formats.len(), 1);
-        s.send_folder();
-        let Update::DeviceSendPrompt(prompt) = result(&mut s) else {
-            panic!("Second send should offer conversion")
-        };
-        s.present_conversion_prompt(*prompt);
-        let prompt = s.devices.conversion.take().unwrap();
+        s.send_folder_books(&[id], true);
+        crate::tests::drain_job(&mut s);
+        let prompt = s
+            .devices
+            .conversion
+            .take()
+            .expect("Second send should offer conversion");
         s.convert_then_send(prompt, false);
-        let Update::DeviceConverted(library, after, warning) = result(&mut s) else {
-            panic!("Conversion result missing")
-        };
-        assert!(warning.is_none());
-        s.device_converted(library, after, warning);
-        let Update::Folder(_, books, _, _, _) = result(&mut s) else {
-            panic!("Folder transfer missing")
-        };
+        crate::tests::drain_job(&mut s);
+        crate::tests::drain_job(&mut s);
         let attached = s.book().unwrap();
         assert_eq!(attached.formats.len(), 2);
         let original = attached.formats.iter().find(|f| f.name == "TXT").unwrap();
@@ -473,12 +450,21 @@ mod tests {
             fs::read(attached.file(&lib, original).unwrap()).unwrap(),
             contents
         );
-        assert_eq!(books.len(), 1);
-        assert!(books[0].path.ends_with(".epub"));
-        assert!(fs::metadata(volume.join(&books[0].path)).unwrap().len() > 0);
-        s.send_folder();
+        assert_eq!(s.devices.books.len(), 1);
+        assert!(s.devices.books[0].path.ends_with(".epub"));
+        assert!(
+            fs::metadata(volume.join(&s.devices.books[0].path))
+                .unwrap()
+                .len()
+                > 0
+        );
+        assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
+        s.send_folder_books(&[id], true);
         assert!(s.devices.conversion.is_none());
-        assert!(matches!(result(&mut s), Update::Folder(..)));
+        crate::tests::drain_job(&mut s);
+        assert!(s.devices.conversion.is_none());
+        assert_eq!(s.devices.books.len(), 1);
+        assert_eq!(s.message_level, crate::theme::StatusLevel::Success);
 
         // Disconnecting the mounted folder before device_converted completes must NOT send.
         let mut disconnected = State::default();
@@ -529,14 +515,17 @@ mod tests {
         };
         let warning = "Converted 1 of 2 books; 1 failed (Broken: bad format).".to_owned();
         s.device_converted(Library::open(&lib).unwrap(), job, Some(warning.clone()));
-        let Update::Folder(_, _, _, msg, level) = result(&mut s) else {
-            panic!("Expected Update::Folder")
-        };
-        assert_eq!(level, crate::theme::StatusLevel::Error);
-        assert!(msg.starts_with(&warning), "missing warning prefix: {msg}");
+        crate::tests::drain_job(&mut s);
+        assert_eq!(s.message_level, crate::theme::StatusLevel::Error);
         assert!(
-            msg.contains("Sent 1 book to Reader."),
-            "missing send result: {msg}"
+            s.message.starts_with(&warning),
+            "missing warning prefix: {}",
+            s.message
+        );
+        assert!(
+            s.message.contains("Sent 1 book to Reader."),
+            "missing send result: {}",
+            s.message
         );
     }
 

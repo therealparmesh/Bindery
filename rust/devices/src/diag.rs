@@ -74,9 +74,9 @@ fn timestamp() -> String {
 }
 
 /// Zero-allocation single-line quoted value for diagnostic key-value fields.
-pub struct Quoted<'a>(&'a str);
+pub(crate) struct Quoted<'a>(&'a str);
 
-pub fn quote(value: &str) -> Quoted<'_> {
+pub(crate) fn quote(value: &str) -> Quoted<'_> {
     Quoted(value)
 }
 

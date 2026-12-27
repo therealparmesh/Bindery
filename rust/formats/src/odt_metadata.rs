@@ -1,6 +1,8 @@
 //! Read and edit OpenDocument Text (`meta.xml`) metadata, matching calibre 9.20's ODT writer.
 use crate::escape_xml_text as esc;
-use crate::metadata::{BookMetadata, node_text, save_edited};
+use crate::metadata::{
+    BookMetadata, is_undefined_pubdate, node_text, save_edited, split_comma_tags,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -13,6 +15,8 @@ const OFFICENS: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
 const METANS: &str = "urn:oasis:names:tc:opendocument:xmlns:meta:1.0";
 const DCNS: &str = "http://purl.org/dc/elements/1.1/";
 const MANIFESTNS: &str = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0";
+const DRAWNS: &str = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0";
+const XLINKNS: &str = "http://www.w3.org/1999/xlink";
 
 pub(crate) const FIELDS: &[&str] = &[
     "title",
@@ -69,6 +73,35 @@ fn iso639_3(lang: &str) -> String {
 
 fn extract_cover(zip: &mut ZipArchive<File>) -> Option<Vec<u8>> {
     const LIMIT: u64 = 32 << 20;
+    if zip.index_for_name("content.xml").is_some()
+        && let Ok(bytes) = crate::metadata::entry(zip, "content.xml", 16 * 1024 * 1024)
+        && let Ok(raw) = crate::decode_xml_text(&bytes, "content.xml")
+        && let Ok(doc) = crate::metadata::parse_xml_dtd(&raw)
+        && let Some(frame) = doc.descendants().find(|n| {
+            n.is_element()
+                && n.tag_name().name() == "frame"
+                && n.tag_name().namespace().is_none_or(|ns| ns == DRAWNS)
+                && n.attribute((DRAWNS, "name"))
+                    .or_else(|| n.attribute("name"))
+                    .is_some_and(|name| name.eq_ignore_ascii_case("opf.cover"))
+        })
+        && let Some(href) = frame
+            .descendants()
+            .find(|n| {
+                n.is_element()
+                    && n.tag_name().name() == "image"
+                    && n.tag_name().namespace().is_none_or(|ns| ns == DRAWNS)
+            })
+            .and_then(|img| {
+                img.attribute((XLINKNS, "href"))
+                    .or_else(|| img.attribute("href"))
+            })
+            .and_then(|h| crate::metadata::resolve("content.xml", h.trim().trim_start_matches('/')))
+        && let Ok(cover_bytes) = crate::metadata::entry(zip, &href, LIMIT)
+        && image::guess_format(&cover_bytes).is_ok()
+    {
+        return Some(cover_bytes);
+    }
     let mut candidates: Vec<(u8, String)> = (0..zip.len())
         .filter_map(|i| {
             let entry = zip.by_index(i).ok()?;
@@ -145,7 +178,7 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
         find(METANS, "initial-creator").or_else(|| find(DCNS, "creator"))
     };
     if let Some(a) = raw_authors {
-        let list = crate::edit::split_authors(&a);
+        let list = crate::edit::split_authors_with_tweak(&a);
         if !list.is_empty() {
             meta.authors = list;
         }
@@ -163,7 +196,8 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
     }
     let mut tags = Vec::new();
     for node in doc.descendants().filter(|n| {
-        (n.tag_name().namespace() == Some(METANS) && n.tag_name().name() == "keyword")
+        (n.tag_name().namespace() == Some(METANS)
+            && matches!(n.tag_name().name(), "keyword" | "keywords"))
             || (n.tag_name().namespace() == Some(DCNS) && n.tag_name().name() == "subject")
     }) {
         let text = node_text(node);
@@ -176,7 +210,10 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
     }
     meta.tags = tags;
     if let Some(lang) = find(DCNS, "language") {
-        meta.languages = vec![iso639_3(&lang)];
+        let code = iso639_3(&lang);
+        if !code.is_empty() && !code.eq_ignore_ascii_case("und") {
+            meta.languages = vec![code];
+        }
     }
     if opfmeta {
         if let Some(v) = user_defined.get("opf.titlesort") {
@@ -185,7 +222,9 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
         if let Some(v) = user_defined.get("opf.authorsort") {
             meta.author_sort = Some(v.clone());
         }
-        if let Some(v) = user_defined.get("opf.pubdate") {
+        if let Some(v) = user_defined.get("opf.pubdate")
+            && !is_undefined_pubdate(v)
+        {
             meta.pubdate = Some(v.clone());
         }
         if let Some(v) = user_defined.get("opf.publisher") {
@@ -217,8 +256,27 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
         {
             meta.rating = Some(v);
         }
+        if let Some(v) = user_defined.get("opf.language") {
+            let code = iso639_3(v);
+            if !code.is_empty() && !code.eq_ignore_ascii_case("und") {
+                meta.languages = vec![code];
+            }
+        }
     }
-    meta.cover = extract_cover(&mut zip);
+    if !meta.identifiers.contains_key("isbn")
+        && let Some(isbn) = user_defined.get("opf.isbn")
+    {
+        let cleaned = isbn.trim();
+        if !cleaned.is_empty() {
+            meta.identifiers.insert("isbn".into(), cleaned.to_owned());
+        }
+    }
+    let nocover = user_defined
+        .get("opf.nocover")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if !nocover {
+        meta.cover = extract_cover(&mut zip);
+    }
     Ok(meta)
 }
 
@@ -353,7 +411,10 @@ fn qualified_attr(node: roxmltree::Node<'_, '_>, attr: roxmltree::Attribute<'_, 
 fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u8>, String> {
     let doc = crate::metadata::parse_xml_dtd(raw).map_err(|e| e.to_string())?;
     let root = doc.root_element();
-    let version = root.attribute((OFFICENS, "version")).unwrap_or("1.3");
+    let version_attr = root
+        .attribute((OFFICENS, "version"))
+        .map(|v| format!(r#" office:version="{}""#, esc(v)))
+        .unwrap_or_default();
     let mut remove_tags: Vec<(&str, &str)> = Vec::new();
     let mut remove_um: Vec<&str> = Vec::new();
     let mut added = String::new();
@@ -425,31 +486,33 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
     }
     if let Some(v) = fields.get("tags") {
         remove_tags.push((METANS, "keyword"));
+        remove_tags.push((METANS, "keywords"));
         remove_tags.push((DCNS, "subject"));
-        let joined = v
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let joined = split_comma_tags(v).collect::<Vec<_>>().join(", ");
         if !joined.is_empty() {
             added.push_str(&format!("<meta:keyword>{}</meta:keyword>", esc(&joined)));
         }
     }
     if let Some(v) = fields.get("languages") {
-        if v.trim().is_empty() {
-            remove_tags.push((DCNS, "language"));
-        } else if let Some(first) = v.split(',').map(str::trim).find(|s| !s.is_empty())
-            && let Some(lang) = iso639_1(first)
-        {
-            remove_tags.push((DCNS, "language"));
-            added.push_str(&format!("<dc:language>{}</dc:language>", esc(&lang)));
+        let first = split_comma_tags(v).find(|raw| crate::languages::canonical(raw) != Some("und"));
+        match first {
+            None => {
+                remove_tags.push((DCNS, "language"));
+                remove_um.push("opf.language");
+            }
+            Some(raw) => {
+                if let Some(lang) = iso639_1(raw) {
+                    remove_tags.push((DCNS, "language"));
+                    remove_um.push("opf.language");
+                    added.push_str(&format!("<dc:language>{}</dc:language>", esc(&lang)));
+                }
+            }
         }
     }
     if let Some(v) = fields.get("pubdate") {
         remove_um.push("opf.pubdate");
         let trimmed = v.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && !is_undefined_pubdate(trimmed) {
             let day = trimmed
                 .split('T')
                 .next()
@@ -510,6 +573,7 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
     if let Some(v) = fields.get("identifiers") {
         remove_tags.push((DCNS, "identifier"));
         remove_um.push("opf.identifiers");
+        remove_um.push("opf.isbn");
         let mut map = BTreeMap::new();
         for (k, val) in crate::edit::split_identifier_pairs(v)? {
             if !k.is_empty() && !val.is_empty() {
@@ -607,8 +671,7 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
         .map(|(k, v)| format!(" xmlns:{k}=\"{}\"", esc(v)))
         .collect();
     let out = format!(
-        r#"<?xml version="1.0" encoding="utf-8"?><office:document-meta{ns_decls} office:version="{}"><office:meta>{inner}{added}</office:meta></office:document-meta>"#,
-        esc(version)
+        r#"<?xml version="1.0" encoding="utf-8"?><office:document-meta{ns_decls}{version_attr}><office:meta>{inner}{added}</office:meta></office:document-meta>"#,
     );
     roxmltree::Document::parse(&out)
         .map_err(|e| format!("Refusing to write malformed ODT meta.xml: {e}"))?;
@@ -776,5 +839,110 @@ mod tests {
             })
             .map(node_text);
         assert_eq!(idx.as_deref(), Some("4.5"));
+    }
+
+    #[test]
+    fn odt_filters_undefined_pubdate_sentinels_on_read_and_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sentinel.odt");
+        let meta_xml = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <office:document-meta xmlns:office="{OFFICENS}" xmlns:meta="{METANS}" xmlns:dc="{DCNS}" office:version="1.3">
+                <office:meta>
+                    <dc:title>Book</dc:title>
+                    <meta:user-defined meta:name="opf.metadata" meta:value-type="boolean">true</meta:user-defined>
+                    <meta:user-defined meta:name="opf.pubdate" meta:value-type="date">0101-01-01</meta:user-defined>
+                </office:meta>
+            </office:document-meta>"#
+        );
+        {
+            let mut z = ZipWriter::new(File::create(&path).unwrap());
+            z.start_file("meta.xml", SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(meta_xml.as_bytes()).unwrap();
+            z.finish().unwrap();
+        }
+        assert_eq!(read(&path).unwrap().pubdate, None);
+
+        // Set a real date, then write an undefined sentinel <= 0101 and confirm it clears opf.pubdate.
+        edit(
+            &path,
+            &BTreeMap::from([("pubdate".into(), "0102-01-01T00:00:00Z".into())]),
+        )
+        .unwrap();
+        assert_eq!(read(&path).unwrap().pubdate.as_deref(), Some("0102-01-01"));
+
+        for undef in [
+            "0101-01-01T00:00:00Z",
+            "0100-12-31T23:00:00+00:00",
+            "0001-01-01",
+            "0000-01-01",
+        ] {
+            edit(&path, &BTreeMap::from([("pubdate".into(), undef.into())])).unwrap();
+            assert_eq!(
+                read(&path).unwrap().pubdate,
+                None,
+                "sentinel {undef} must be cleared"
+            );
+        }
+    }
+
+    #[test]
+    fn odt_honors_opf_nocover_and_splits_authors_with_tweak() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nocover.odt");
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3])))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let meta_xml = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <office:document-meta xmlns:office="{OFFICENS}" xmlns:meta="{METANS}" xmlns:dc="{DCNS}">
+                <office:meta>
+                    <dc:title>No Cover</dc:title>
+                    <dc:creator>Alice and Bob with Carol</dc:creator>
+                    <meta:user-defined meta:name="opf.nocover" meta:value-type="boolean">TRUE</meta:user-defined>
+                </office:meta>
+            </office:document-meta>"#
+        );
+        {
+            let mut z = ZipWriter::new(File::create(&path).unwrap());
+            let o = SimpleFileOptions::default();
+            z.start_file("meta.xml", o).unwrap();
+            z.write_all(meta_xml.as_bytes()).unwrap();
+            z.start_file("Pictures/cover.png", o).unwrap();
+            z.write_all(&png).unwrap();
+            z.finish().unwrap();
+        }
+        let meta = read(&path).unwrap();
+        assert_eq!(meta.cover, None);
+        assert_eq!(meta.authors, vec!["Alice", "Bob", "Carol"]);
+    }
+
+    #[test]
+    fn odt_preserves_absent_office_version_on_edit() {
+        let raw = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><office:document-meta xmlns:office="{OFFICENS}" xmlns:meta="{METANS}" xmlns:dc="{DCNS}"><office:meta><dc:title>Legacy 1.0</dc:title></office:meta></office:document-meta>"#
+        );
+        let updated =
+            update_meta_xml(&raw, &BTreeMap::from([("title".into(), "Updated".into())])).unwrap();
+        let text = String::from_utf8(updated).unwrap();
+        assert!(
+            !text.contains("office:version"),
+            "unexpected office:version in {text}"
+        );
+        let doc = crate::metadata::parse_xml_dtd(&text).unwrap();
+        assert_eq!(doc.root_element().attribute((OFFICENS, "version")), None);
+
+        let lang_updated = update_meta_xml(
+            &raw,
+            &BTreeMap::from([("languages".into(), "und, fr".into())]),
+        )
+        .unwrap();
+        let lang_text = String::from_utf8(lang_updated).unwrap();
+        assert!(
+            lang_text.contains("<dc:language>fr</dc:language>"),
+            "expected fr language after skipping und: {lang_text}"
+        );
     }
 }

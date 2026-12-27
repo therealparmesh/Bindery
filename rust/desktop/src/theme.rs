@@ -16,42 +16,42 @@ use std::sync::OnceLock;
 
 /// Complete tonal color scheme (Editorial Indigo seed `#3B5BA9`).
 #[derive(Clone, Copy, Debug)]
-pub struct Palette {
-    pub dark: bool,
-    pub high_contrast: bool,
-    pub surface: Color,
-    pub surface_container_lowest: Color,
-    pub surface_container_low: Color,
-    pub surface_container: Color,
-    pub surface_container_high: Color,
-    pub surface_container_highest: Color,
-    pub on_surface: Color,
-    pub on_surface_variant: Color,
-    pub outline: Color,
-    pub outline_variant: Color,
-    pub primary: Color,
-    pub on_primary: Color,
-    pub primary_container: Color,
-    pub on_primary_container: Color,
-    pub secondary_container: Color,
-    pub on_secondary_container: Color,
-    pub tertiary_container: Color,
-    pub on_tertiary_container: Color,
-    pub error: Color,
-    pub on_error: Color,
-    pub error_container: Color,
-    pub on_error_container: Color,
-    pub success_container: Color,
-    pub on_success_container: Color,
-    pub shadow: Color,
+pub(crate) struct Palette {
+    dark: bool,
+    high_contrast: bool,
+    pub(crate) surface: Color,
+    surface_container_lowest: Color,
+    pub(crate) surface_container_low: Color,
+    pub(crate) surface_container: Color,
+    pub(crate) surface_container_high: Color,
+    pub(crate) surface_container_highest: Color,
+    pub(crate) on_surface: Color,
+    pub(crate) on_surface_variant: Color,
+    outline: Color,
+    pub(crate) outline_variant: Color,
+    pub(crate) primary: Color,
+    on_primary: Color,
+    pub(crate) primary_container: Color,
+    pub(crate) on_primary_container: Color,
+    pub(crate) secondary_container: Color,
+    on_secondary_container: Color,
+    tertiary_container: Color,
+    pub(crate) on_tertiary_container: Color,
+    error: Color,
+    on_error: Color,
+    error_container: Color,
+    pub(crate) on_error_container: Color,
+    success_container: Color,
+    on_success_container: Color,
+    pub(crate) shadow: Color,
 }
 
 #[cfg(test)]
-pub fn palette(dark: bool) -> Palette {
+pub(crate) fn palette(dark: bool) -> Palette {
     palette_with_contrast(dark, false)
 }
 
-pub fn palette_with_contrast(dark: bool, high_contrast: bool) -> Palette {
+pub(crate) fn palette_with_contrast(dark: bool, high_contrast: bool) -> Palette {
     if dark {
         Palette {
             dark: true,
@@ -280,7 +280,7 @@ fn build_kit(dark: bool, high_contrast: bool) -> Kit {
 }
 
 /// Borrow the cached [`rune_kit::Kit`] aligned with Bindery's Editorial Indigo palette `p`.
-pub fn kit_ref(p: Palette) -> &'static Kit {
+pub(crate) fn kit_ref(p: Palette) -> &'static Kit {
     static LIGHT: OnceLock<Kit> = OnceLock::new();
     static DARK: OnceLock<Kit> = OnceLock::new();
     static LIGHT_HC: OnceLock<Kit> = OnceLock::new();
@@ -293,43 +293,43 @@ pub fn kit_ref(p: Palette) -> &'static Kit {
     }
 }
 
-pub fn display(value: impl Into<String>, p: Palette) -> El {
+pub(crate) fn display(value: impl Into<String>, p: Palette) -> El {
     text(value.into())
         .font(TextStyle::new(28., 650.))
         .color(p.on_surface)
 }
 
-pub fn headline(value: impl Into<String>, p: Palette) -> El {
+pub(crate) fn headline(value: impl Into<String>, p: Palette) -> El {
     text(value.into())
         .font(TextStyle::new(22., 620.))
         .color(p.on_surface)
 }
 
-pub fn heading(value: impl Into<String>, size: f32, p: Palette) -> El {
+pub(crate) fn heading(value: impl Into<String>, size: f32, p: Palette) -> El {
     text(value.into())
         .font(TextStyle::new(size, 620.))
         .color(p.on_surface)
 }
 
-pub fn title_sm(value: impl Into<String>, p: Palette) -> El {
+pub(crate) fn title_sm(value: impl Into<String>, p: Palette) -> El {
     text(value.into())
         .font(TextStyle::new(14.5, 600.))
         .color(p.on_surface)
 }
 
-pub fn section(value: &str, p: Palette) -> El {
+pub(crate) fn section(value: &str, p: Palette) -> El {
     text(value.to_owned())
         .font(TextStyle::new(12.5, 650.))
         .color(p.on_surface_variant)
 }
 
-pub fn field_label(value: &str, p: Palette) -> El {
+pub(crate) fn field_label(value: &str, p: Palette) -> El {
     text(value.to_string())
         .font(TextStyle::new(12.5, 580.))
         .color(p.on_surface_variant)
 }
 
-pub fn muted(value: impl Into<String>, p: Palette) -> El {
+pub(crate) fn muted(value: impl Into<String>, p: Palette) -> El {
     text(value.into())
         .font(type_::BODY)
         .color(p.on_surface_variant)
@@ -351,7 +351,7 @@ pub(crate) fn plural(n: usize, singular: &str, plural_word: &str) -> String {
 }
 
 /// Sanitize an arbitrary string for safe use as a Rune element key segment (no `/` or spaces).
-pub fn key_slug(raw: &str) -> String {
+pub(crate) fn key_slug(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
@@ -364,7 +364,7 @@ pub fn key_slug(raw: &str) -> String {
 }
 
 /// Edge-to-edge native desktop top bar backed by [`rune_kit::Toolbar`] with a hairline divider.
-pub fn top_bar_toolbar(toolbar: Toolbar, insets: rune::ChromeInsets, p: Palette) -> El {
+pub(crate) fn top_bar_toolbar(toolbar: Toolbar, insets: rune::ChromeInsets, p: Palette) -> El {
     let k = kit_ref(p);
     let left = if insets.leading > 0.0 {
         insets.leading
@@ -395,7 +395,7 @@ pub fn top_bar_toolbar(toolbar: Toolbar, insets: rune::ChromeInsets, p: Palette)
 }
 
 /// Edge-to-edge native desktop top bar for custom multi-item rows with a hairline bottom divider.
-pub fn top_bar(content: El, insets: rune::ChromeInsets, p: Palette) -> El {
+pub(crate) fn top_bar(content: El, insets: rune::ChromeInsets, p: Palette) -> El {
     let left = if insets.leading > 0.0 {
         insets.leading + 12.0
     } else {
@@ -447,7 +447,7 @@ pub(crate) fn scroll_page(key: &'static str, content: El, max_width: f32, p: Pal
 }
 
 /// Clean elevated content surface (e.g., data table or primary pane).
-pub fn surface_card(p: Palette) -> El {
+pub(crate) fn surface_card(p: Palette) -> El {
     col()
         .w_full()
         .radius(14.)
@@ -457,7 +457,7 @@ pub fn surface_card(p: Palette) -> El {
 
 /// Semantic badge tones backed directly by [`rune_kit::Badge`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BadgeTone {
+pub(crate) enum BadgeTone {
     Neutral,
     Subtle,
     Accent,
@@ -468,7 +468,7 @@ pub enum BadgeTone {
 }
 
 /// Status pill backed directly by [`rune_kit::Badge`].
-pub fn badge(label: impl Into<String>, tone: BadgeTone, p: Palette) -> El {
+pub(crate) fn badge(label: impl Into<String>, tone: BadgeTone, p: Palette) -> El {
     let badge = Badge::new(label).standard();
     let styled = match tone {
         BadgeTone::Neutral => badge.colors(p.secondary_container, p.on_secondary_container, None),
@@ -522,7 +522,7 @@ pub(crate) fn reader_warning(message: &str, p: Palette) -> El {
         .build(kit_ref(p))
 }
 
-pub fn card(p: Palette) -> El {
+pub(crate) fn card(p: Palette) -> El {
     col()
         .w_full()
         .padding(16.)
@@ -533,11 +533,11 @@ pub fn card(p: Palette) -> El {
 }
 
 /// Full-width page/tool card with generous 20pt padding and standard 12pt section rhythm.
-pub fn page_card(p: Palette) -> El {
+pub(crate) fn page_card(p: Palette) -> El {
     card(p).padding(20.)
 }
 
-pub fn elevated_card(p: Palette) -> El {
+pub(crate) fn elevated_card(p: Palette) -> El {
     let k = kit_ref(p);
     k.elevate(
         col()
@@ -551,7 +551,7 @@ pub fn elevated_card(p: Palette) -> El {
 }
 
 /// Borderless tonal inset panel for nested sub-blocks inside a card or sidebar.
-pub fn inset_panel(p: Palette) -> El {
+pub(crate) fn inset_panel(p: Palette) -> El {
     col()
         .w_full()
         .padding(12.)
@@ -584,7 +584,7 @@ fn action_button(label: &str) -> Button {
 }
 
 /// Primary Filled Button backed by [`rune_kit::Button`] (`ButtonVariant::Contrast`).
-pub fn filled_button(
+pub(crate) fn filled_button(
     key: &str,
     label: &str,
     p: Palette,
@@ -600,20 +600,50 @@ pub fn filled_button(
         .key(key.to_owned())
 }
 
+/// Apply Bindery's tonal neutral button variant and secondary-container ink/icon colors.
+pub(crate) fn tonal_skin(btn: Button, p: Palette) -> Button {
+    btn.variant(ButtonVariant::Neutral).skin_with(move |skin| {
+        skin.ink(p.on_secondary_container)
+            .icon(p.on_secondary_container)
+    })
+}
+
+/// Build deduplicated [`rune_kit::SelectOption`] items for an enumeration column,
+/// skipping empty values, avoiding sentinel collisions with `empty_label`, and
+/// appending an out-of-enum legacy `current` value if non-empty.
+pub(crate) fn enum_select_options(
+    values: &[String],
+    current: &str,
+    empty_label: &str,
+) -> Vec<rune_kit::SelectOption> {
+    let sentinel_label = if values.iter().any(|v| v == empty_label) {
+        format!("({empty_label})")
+    } else {
+        empty_label.to_owned()
+    };
+    let mut options = Vec::with_capacity(values.len() + 2);
+    options.push(rune_kit::SelectOption::new("", sentinel_label));
+    let mut seen = std::collections::BTreeSet::new();
+    for v in values {
+        if !v.is_empty() && seen.insert(v.as_str()) {
+            options.push(rune_kit::SelectOption::new(v.as_str(), v.as_str()));
+        }
+    }
+    if !current.is_empty() && seen.insert(current) {
+        options.push(rune_kit::SelectOption::new(current, current));
+    }
+    options
+}
+
 /// Medium-emphasis Tonal Button backed by [`rune_kit::Button`] (`ButtonVariant::Neutral`).
-pub fn tonal_button(
+pub(crate) fn tonal_button(
     key: &str,
     label: &str,
     p: Palette,
     enabled: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    action_button(label)
-        .variant(ButtonVariant::Neutral)
-        .skin_with(move |skin| {
-            skin.ink(p.on_secondary_container)
-                .icon(p.on_secondary_container)
-        })
+    tonal_skin(action_button(label), p)
         .disabled(!enabled)
         .on_press(action)
         .build(kit_ref(p))
@@ -622,7 +652,7 @@ pub fn tonal_button(
 }
 
 /// Standard Outlined Button backed by [`rune_kit::Button`] (`ButtonVariant::Outline`).
-pub fn button(
+pub(crate) fn button(
     key: &str,
     label: &str,
     p: Palette,
@@ -638,29 +668,25 @@ pub fn button(
         .key(key.to_owned())
 }
 
-/// Destructive / Error Button backed directly by [`rune_kit::Button`].
-/// `solid = true` uses solid `error` for final irreversible confirmation;
-/// `solid = false` uses tonal `error_container` for initial destructive actions.
-pub fn danger_button(
+fn danger_button_sized(
     key: &str,
     label: &str,
+    size: ControlSize,
     p: Palette,
     enabled: bool,
     solid: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
+    let base = action_button(label).control_size(size);
     let styled = if solid {
-        action_button(label)
-            .variant(ButtonVariant::Contrast)
+        base.variant(ButtonVariant::Contrast)
             .skin_with(move |skin| skin.fill(p.error).ink(p.on_error).icon(p.on_error))
     } else {
-        action_button(label)
-            .variant(ButtonVariant::Danger)
-            .skin_with(move |skin| {
-                skin.fill(p.error_container)
-                    .ink(p.on_error_container)
-                    .icon(p.on_error_container)
-            })
+        base.variant(ButtonVariant::Danger).skin_with(move |skin| {
+            skin.fill(p.error_container)
+                .ink(p.on_error_container)
+                .icon(p.on_error_container)
+        })
     };
     styled
         .disabled(!enabled)
@@ -670,8 +696,33 @@ pub fn danger_button(
         .key(key.to_owned())
 }
 
+/// Destructive / Error Button backed directly by [`rune_kit::Button`].
+/// `solid = true` uses solid `error` for final irreversible confirmation;
+/// `solid = false` uses tonal `error_container` for initial destructive actions.
+pub(crate) fn danger_button(
+    key: &str,
+    label: &str,
+    p: Palette,
+    enabled: bool,
+    solid: bool,
+    action: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    danger_button_sized(key, label, ControlSize::Large, p, enabled, solid, action)
+}
+
+/// Compact tonal danger button for dense list rows (e.g., file browsers).
+pub(crate) fn danger_button_small(
+    key: &str,
+    label: &str,
+    p: Palette,
+    enabled: bool,
+    action: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    danger_button_sized(key, label, ControlSize::Small, p, enabled, false, action)
+}
+
 /// Accessible toggle switch backed by [`rune_kit::Switch`].
-pub fn switch_control(
+pub(crate) fn switch_control(
     key: impl Into<String>,
     label: impl Into<String>,
     checked: bool,
@@ -688,38 +739,199 @@ pub fn switch_control(
         .key(key.into())
 }
 
-/// Spec for [`combobox_trigger`].
-pub struct ComboboxTriggerSpec<'a> {
-    pub key: &'a str,
-    pub current: Option<&'a str>,
-    pub placeholder: &'a str,
-    pub label: &'a str,
-    pub width: Option<f32>,
-    pub fill: bool,
-    pub disabled: bool,
-    pub p: Palette,
+/// Spec for [`field_select`].
+pub(crate) struct FieldSelectSpec<'a> {
+    pub(crate) key: String,
+    pub(crate) label: String,
+    pub(crate) current: Option<&'a str>,
+    pub(crate) width: Option<f32>,
+    pub(crate) disabled: bool,
+    pub(crate) p: Palette,
 }
 
-/// Full-height (`ACTION_HEIGHT`) field trigger for [`rune_kit::Combobox`].
-pub fn combobox_trigger(spec: ComboboxTriggerSpec<'_>) -> El {
-    let mut s = rune_kit::Select::new::<&str>(format!("{}-value", spec.key), &[])
+/// Standard field-appearance [`rune_kit::Select`] at `ControlSize::Large`.
+pub(crate) fn field_select(
+    spec: FieldSelectSpec<'_>,
+    options: impl IntoIterator<Item = rune_kit::SelectOption>,
+    state: rune_kit::SelectState,
+    state_mut: impl Fn(&mut State) -> &mut rune_kit::SelectState + 'static,
+    on_choose: impl Fn(&mut State, &str, &mut Tx) + Clone + 'static,
+    overlays: &mut Vec<El>,
+) -> El {
+    let mut sel = rune_kit::Select::options(spec.key, options)
+        .label(spec.label)
         .current(spec.current)
+        .appearance(rune_kit::SelectAppearance::Field)
+        .control_size(ControlSize::Large)
+        .open_state(&state, state_mut)
+        .disabled(spec.disabled)
+        .on_choose(on_choose);
+    sel = match spec.width {
+        Some(w) => sel.width(w),
+        None => sel.fill(),
+    };
+    sel.build(kit_ref(spec.p), overlays)
+}
+
+/// Spec for [`field_combobox`].
+pub(crate) struct FieldComboboxSpec<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) label: &'a str,
+    pub(crate) current_id: Option<&'a str>,
+    pub(crate) current_label: Option<&'a str>,
+    pub(crate) placeholder: &'a str,
+    pub(crate) search_placeholder: String,
+    pub(crate) width: Option<f32>,
+    pub(crate) disabled: bool,
+    pub(crate) p: Palette,
+}
+
+/// Full-height (`ACTION_HEIGHT`) field-trigger [`rune_kit::Combobox`].
+pub(crate) fn field_combobox(
+    spec: FieldComboboxSpec<'_>,
+    options: &[rune_kit::ComboboxOption],
+    state: &rune_kit::ComboboxState,
+    state_mut: impl Fn(&mut State) -> &mut rune_kit::ComboboxState + 'static,
+    on_choose: impl Fn(&mut State, &str, &mut Tx) + 'static,
+    overlays: &mut Vec<El>,
+) -> El {
+    let fill = spec.width.is_none();
+    let mut trigger = rune_kit::Select::new::<&str>(format!("{}-value", spec.key), &[])
+        .current(spec.current_label)
         .placeholder(spec.placeholder)
         .label(spec.label)
         .appearance(rune_kit::SelectAppearance::Field)
         .control_size(ControlSize::Large)
         .disabled(spec.disabled);
     if let Some(w) = spec.width {
-        s = s.width(w);
+        trigger = trigger.width(w);
     }
-    if spec.fill {
-        s = s.fill();
+    if fill {
+        trigger = trigger.fill();
     }
-    s.trigger(kit_ref(spec.p))
+    let mut combo = rune_kit::Combobox::new(spec.key, state, options, state_mut)
+        .label(spec.label)
+        .placeholder(spec.placeholder)
+        .search_placeholder(spec.search_placeholder)
+        .trigger(trigger.trigger(kit_ref(spec.p)))
+        .disabled(spec.disabled)
+        .on_choose(on_choose);
+    if let Some(cur) = spec.current_id {
+        combo = combo.current(Some(cur));
+    }
+    combo = match spec.width {
+        Some(w) => combo.width(w),
+        None => combo.fill(),
+    };
+    combo.build(kit_ref(spec.p), overlays)
+}
+
+/// Spec for [`pick_value_combobox`] ("Pick…" button trigger paired with searchable value list).
+pub(crate) struct PickComboboxSpec<'a> {
+    pub(crate) combo_key: String,
+    pub(crate) trigger_key: String,
+    pub(crate) label: String,
+    pub(crate) search_placeholder: String,
+    pub(crate) current: Option<&'a str>,
+    pub(crate) disabled: bool,
+    pub(crate) p: Palette,
+}
+
+/// Compact "Pick…" button backed by a searchable [`rune_kit::Combobox`].
+pub(crate) fn pick_value_combobox(
+    spec: PickComboboxSpec<'_>,
+    values: &[String],
+    state: &rune_kit::ComboboxState,
+    state_mut: impl Fn(&mut State) -> &mut rune_kit::ComboboxState + 'static,
+    on_choose: impl Fn(&mut State, &str, &mut Tx) + 'static,
+    overlays: &mut Vec<El>,
+) -> Option<El> {
+    if values.is_empty() {
+        return None;
+    }
+    let kit = kit_ref(spec.p);
+    let options: Vec<rune_kit::ComboboxOption> = values
+        .iter()
+        .map(|v| rune_kit::ComboboxOption::new(v.clone(), v.clone()))
+        .collect();
+    let trigger = Button::new("Pick…")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Large)
+        .disabled(spec.disabled)
+        .build(kit)
+        .key(spec.trigger_key);
+    let mut combo = rune_kit::Combobox::new(spec.combo_key, state, &options, state_mut)
+        .label(spec.label)
+        .search_placeholder(spec.search_placeholder)
+        .width(240.)
+        .trigger(trigger)
+        .disabled(spec.disabled)
+        .on_choose(on_choose);
+    if let Some(cur) = spec.current {
+        combo = combo.current(Some(cur));
+    }
+    Some(combo.build(kit, overlays))
+}
+
+/// Suggestion chip tray shown under a focused metadata or bulk field.
+pub(crate) fn suggestion_chips_panel(
+    panel_key: String,
+    chip_key_prefix: &str,
+    heading_note: Option<&str>,
+    suggestions: Vec<String>,
+    p: Palette,
+    ready: bool,
+    on_pick: impl Fn(&mut State, &str) + Clone + 'static,
+) -> Option<El> {
+    if suggestions.is_empty() {
+        return None;
+    }
+    let kit = kit_ref(p);
+    let mut chips = row().w_full().gap(8.).flex_wrap();
+    for (idx, val) in suggestions.into_iter().enumerate() {
+        let picked = val.clone();
+        let cb = on_pick.clone();
+        chips = chips.child(
+            value_button(&val)
+                .variant(ButtonVariant::Outline)
+                .disabled(!ready)
+                .on_press(move |s: &mut State| cb(s, &picked))
+                .build(kit)
+                .max_w_full()
+                .key(format!("{chip_key_prefix}-{idx}")),
+        );
+    }
+    let mut panel = inset_panel(p).key(panel_key).padding(8.);
+    if let Some(note) = heading_note {
+        panel = panel.child(muted(note, p));
+    }
+    Some(panel.child(chips))
+}
+
+const EDITOR_RATING_LABELS: &[&str] = &["Off", "1 ★", "2 ★", "3 ★", "4 ★", "5 ★"];
+const BULK_RATING_LABELS: &[&str] = &["Keep", "Clear", "1 ★", "2 ★", "3 ★", "4 ★", "5 ★"];
+
+/// Shared 5-star rating segmented control for Metadata Editor (`allow_keep = false`) and
+/// Bulk Editor (`allow_keep = true`).
+pub(crate) fn rating_segmented(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    allow_keep: bool,
+    selected: usize,
+    p: Palette,
+    enabled: bool,
+    on_pick: impl Fn(&mut State, usize, &mut Tx) + Clone + 'static,
+) -> El {
+    let labels = if allow_keep {
+        BULK_RATING_LABELS
+    } else {
+        EDITOR_RATING_LABELS
+    };
+    segmented_control(key, label, labels, selected, p, enabled, on_pick)
 }
 
 /// Parse a Calibre/ISO date (`YYYY-MM-DD…`, `YYYY-MM`, or `YYYY`) into a [`rune_kit::DateValue`].
-pub fn parse_date_value(raw: &str) -> Option<DateValue> {
+pub(crate) fn parse_date_value(raw: &str) -> Option<DateValue> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "0101" || trimmed.starts_with("0101-") {
         return None;
@@ -742,12 +954,12 @@ pub fn parse_date_value(raw: &str) -> Option<DateValue> {
 }
 
 /// Local calendar date for highlighting "today" in [`rune_kit::DateField`].
-pub fn local_today_date() -> Option<DateValue> {
+fn local_today_date() -> Option<DateValue> {
     parse_date_value(&bindery_catalogue::local_today())
 }
 
 /// Pre-configured [`rune_kit::DateField`] builder with local today highlight.
-pub fn date_field(
+pub(crate) fn date_field(
     state: &DateFieldState,
     key: impl Into<String>,
     label: impl Into<String>,
@@ -800,7 +1012,7 @@ fn segmented_choice(
 }
 
 /// Exclusive segmented choice control backed directly by [`rune_kit::SegmentedControl`].
-pub fn segmented_control(
+pub(crate) fn segmented_control(
     key: impl Into<String>,
     label: impl Into<String>,
     options: &[&str],
@@ -813,7 +1025,7 @@ pub fn segmented_control(
 }
 
 /// Exclusive segmented choice control where none of the presets may currently be active.
-pub fn segmented_control_opt(
+pub(crate) fn segmented_control_opt(
     key: impl Into<String>,
     label: impl Into<String>,
     options: &[&str],
@@ -838,7 +1050,7 @@ pub fn segmented_control_opt(
 }
 
 /// Exclusive segmented choice control that scrolls horizontally when options exceed the container.
-pub fn segmented_control_scroll(
+pub(crate) fn segmented_control_scroll(
     key: impl Into<String>,
     label: impl Into<String>,
     options: &[&str],
@@ -863,7 +1075,7 @@ pub fn segmented_control_scroll(
 }
 
 /// Tab bar backed directly by [`rune_kit::SegmentedControl::as_tabs`].
-pub fn segmented_tabs(
+pub(crate) fn segmented_tabs(
     key: impl Into<String>,
     label: impl Into<String>,
     options: &[&str],
@@ -889,7 +1101,7 @@ pub fn segmented_tabs(
 
 /// Pre-configured [`rune_kit::TextInput`] builder for single-line fields that need extra input
 /// hooks (leading icons, `on_change`, `on_submit`, `on_focus_change`, etc.).
-pub fn text_input_control(
+pub(crate) fn text_input_control(
     edit: &TextEdit,
     label: impl Into<String>,
     placeholder: &str,
@@ -914,7 +1126,7 @@ pub fn text_input_control(
 
 /// Search/filter input backed by [`rune_kit::TextInput`] with `InputMode::Search`, search glyph,
 /// and a clear button whenever non-empty and enabled.
-pub fn search_input_control(
+pub(crate) fn search_input_control(
     edit: &TextEdit,
     label: impl Into<String>,
     placeholder: &str,
@@ -933,7 +1145,7 @@ pub fn search_input_control(
 }
 
 /// Single-line Outlined Text Field backed directly by [`rune_kit::TextInput`].
-pub fn text_field(
+pub(crate) fn text_field(
     edit: &TextEdit,
     key: impl Into<String>,
     label: impl Into<String>,
@@ -952,7 +1164,7 @@ pub fn text_field(
 
 /// Multi-line Outlined Text Area with OS spellcheck, Return-as-newline, and internal scroll bar
 /// for prose fields (descriptions, notes).
-pub fn prose_field(
+pub(crate) fn prose_field(
     edit: &TextEdit,
     key: impl Into<String>,
     label: impl Into<String>,
@@ -977,7 +1189,7 @@ pub fn prose_field(
 
 /// Semantic severity for the bottom status banner and screen-reader announcements.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum StatusLevel {
+pub(crate) enum StatusLevel {
     #[default]
     Info,
     Success,
@@ -986,7 +1198,7 @@ pub enum StatusLevel {
 
 /// Semantic status/feedback banner for the bottom of any screen, with a live
 /// [`rune_kit::Loader`] spinner when a background job is running.
-pub fn status_banner(message: &str, level: StatusLevel, busy: bool, p: Palette) -> El {
+pub(crate) fn status_banner(message: &str, level: StatusLevel, busy: bool, p: Palette) -> El {
     let k = kit_ref(p);
     let (mut banner, fg) = if busy {
         (Callout::info(), p.on_primary_container)
@@ -1038,7 +1250,7 @@ pub fn status_banner(message: &str, level: StatusLevel, busy: bool, p: Palette) 
 
 /// WCAG 2.1 relative contrast ratio between two Rune linear-sRGB colors.
 #[cfg(test)]
-pub fn contrast_ratio(a: Color, b: Color) -> f32 {
+fn contrast_ratio(a: Color, b: Color) -> f32 {
     let l1 = a.luminance().max(b.luminance());
     let l2 = a.luminance().min(b.luminance());
     (l1 + 0.05) / (l2 + 0.05)

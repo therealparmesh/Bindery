@@ -1,6 +1,4 @@
-use chrono::{
-    DateTime, Datelike, Local, Months, NaiveDate, NaiveDateTime, TimeDelta, Timelike, Utc,
-};
+use chrono::{DateTime, Datelike, Local, Months, NaiveDate, TimeDelta};
 use regex::{Regex, RegexBuilder};
 use std::cmp::Ordering;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -46,6 +44,7 @@ impl Comparison {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum NumberKind {
     Integer,
+    Pages,
     Float,
     Rating,
     HalfRating,
@@ -78,7 +77,10 @@ impl Number {
         let wanted = if mult > 1.
             || !matches!(
                 kind,
-                NumberKind::Integer | NumberKind::Rating | NumberKind::CustomRating
+                NumberKind::Integer
+                    | NumberKind::Pages
+                    | NumberKind::Rating
+                    | NumberKind::CustomRating
             ) {
             s.parse::<f64>().ok().filter(|n| n.is_finite())
         } else {
@@ -88,7 +90,11 @@ impl Number {
         .filter(|n| n.is_finite())
         .ok_or_else(|| format!("Non-numeric value in query: {s}"))?;
         let wanted = if kind == NumberKind::HalfRating {
-            let scaled = (wanted * 2.).round_ties_even();
+            let scaled = if matches!(op, Comparison::Equal | Comparison::Different) {
+                (wanted * 2.).round_ties_even()
+            } else {
+                wanted * 2.
+            };
             if !scaled.is_finite() {
                 return Err(format!("Non-numeric value in query: {s}"));
             }
@@ -100,6 +106,9 @@ impl Number {
     }
     pub(super) fn test(&self, value: f64) -> bool {
         if !value.is_finite() {
+            return false;
+        }
+        if self.kind == NumberKind::Pages && self.wanted > 0.0 && value <= 0.0 {
             return false;
         }
         let value = match self.kind {
@@ -119,25 +128,12 @@ pub(super) struct Date {
     day: Option<u32>,
 }
 fn stored_date(s: &str) -> Option<NaiveDate> {
-    let iso = crate::metadata::normalize_iso_string(s);
-    if let Ok(dt) = DateTime::parse_from_rfc3339(&iso) {
-        let utc = dt.with_timezone(&Utc);
-        if dt.offset().local_minus_utc() == 0
-            && utc.hour() == 0
-            && utc.minute() == 0
-            && utc.second() == 0
-        {
-            return Some(utc.date_naive());
-        }
-        return Some(dt.with_timezone(&Local).date_naive());
+    let (utc, utc_midnight) = crate::metadata::parse_utc_preserving_midnight(s)?;
+    if utc_midnight {
+        Some(utc.date_naive())
+    } else {
+        Some(utc.with_timezone(&Local).date_naive())
     }
-    if let Ok(dt) = NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f") {
-        if dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0 {
-            return Some(dt.date());
-        }
-        return Some(dt.and_utc().with_timezone(&Local).date_naive());
-    }
-    NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
 }
 pub(super) fn defined_date(s: &str) -> bool {
     stored_date(s).is_some_and(|d| d.year() > 101)
@@ -215,53 +211,7 @@ fn parse_date_query(input: &str) -> Option<(NaiveDate, u8)> {
         .map(|d| (d, 3))
 }
 fn template_date(s: &str) -> Option<NaiveDate> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(d) = stored_date(trimmed) {
-        return (d.year() > 101).then_some(d);
-    }
-    for fmt in [
-        "%d %b %Y",
-        "%d %B %Y",
-        "%b %d, %Y",
-        "%B %d, %Y",
-        "%Y/%m/%d",
-        "%m/%d/%Y",
-    ] {
-        if let Ok(d) = NaiveDate::parse_from_str(trimmed, fmt) {
-            return (d.year() > 101).then_some(d);
-        }
-    }
-    for fmt in ["%d %b %Y %H:%M:%S", "%d %b %Y %H:%M", "%Y-%m-%d %H:%M"] {
-        if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
-            let d = dt.date();
-            return (d.year() > 101).then_some(d);
-        }
-    }
-    let with_day = format!("1 {trimmed}");
-    for fmt in ["%d %b %Y", "%d %B %Y"] {
-        if let Ok(d) = NaiveDate::parse_from_str(&with_day, fmt) {
-            return (d.year() > 101).then_some(d);
-        }
-    }
-    if let Some((y, m)) = trimmed.split_once('-')
-        && y.len() == 4
-        && let (Ok(y), Ok(m)) = (y.parse::<i32>(), m.parse::<u32>())
-        && y > 101
-        && let Some(d) = NaiveDate::from_ymd_opt(y, m, 1)
-    {
-        return Some(d);
-    }
-    if trimmed.len() == 4
-        && let Ok(y) = trimmed.parse::<i32>()
-        && y > 101
-        && let Some(d) = NaiveDate::from_ymd_opt(y, 1, 1)
-    {
-        return Some(d);
-    }
-    None
+    crate::composite::parse_calibre_datetime(s).map(|(dt, _)| dt.date())
 }
 impl Date {
     pub(super) fn parse(s: &str) -> Result<Self, String> {
@@ -298,8 +248,8 @@ impl Date {
 enum Mode {
     Contains,
     Exact,
-    Hierarchy,
-    Component,
+    Hierarchy(String),
+    Component(String),
     Regex(Regex),
     Accent,
 }
@@ -347,13 +297,26 @@ impl Text {
         }
     }
     pub(super) fn new(raw: &str, sensitive: bool, primary: bool) -> Result<Self, String> {
+        Self::with_hierarchy(raw, sensitive, primary, ".")
+    }
+    pub(super) fn with_hierarchy(
+        raw: &str,
+        sensitive: bool,
+        primary: bool,
+        hierarchy_sep: &str,
+    ) -> Result<Self, String> {
+        let sep = if hierarchy_sep.is_empty() {
+            "."
+        } else {
+            hierarchy_sep
+        };
         let (mode, value) = if raw.len() > 1 {
             if let Some(s) = raw.strip_prefix('\\') {
                 (Mode::Contains, s)
             } else if let Some(s) = raw.strip_prefix("=..") {
-                (Mode::Component, s)
+                (Mode::Component(sep.to_owned()), s)
             } else if let Some(s) = raw.strip_prefix("=.") {
-                (Mode::Hierarchy, s)
+                (Mode::Hierarchy(sep.to_owned()), s)
             } else if let Some(s) = raw.strip_prefix('=') {
                 (Mode::Exact, s)
             } else if let Some(s) = raw.strip_prefix('~') {
@@ -395,22 +358,30 @@ impl Text {
         })
     }
     pub(super) fn test(&self, value: &str) -> bool {
-        if let Mode::Regex(r) = &self.mode {
-            return r.is_match(value);
-        }
-        if value.is_empty() {
-            return false;
-        }
-        let value = folded(value, self.sensitive, self.primary, self.strip_punct);
+        let fold = || folded(value, self.sensitive, self.primary, self.strip_punct);
         let q = &self.query;
-        match self.mode {
-            Mode::Contains | Mode::Accent => value.contains(q),
-            Mode::Exact => value == *q,
-            Mode::Component => value == format!(".{q}") || value.split('.').any(|p| p.trim() == q),
-            Mode::Hierarchy => {
-                value == *q || value.strip_prefix(q).is_some_and(|s| s.starts_with('.'))
+        match &self.mode {
+            Mode::Regex(r) => r.is_match(value),
+            _ if value.is_empty() => false,
+            Mode::Contains | Mode::Accent => fold().contains(q),
+            Mode::Exact => fold() == *q,
+            Mode::Component(sep) => {
+                let value = fold();
+                let sep = sep.as_str();
+                value == format!(".{q}")
+                    || value == *q
+                    || value.strip_prefix(q).is_some_and(|s| s.starts_with(sep))
+                    || value.split(sep).any(|p| p.trim() == q)
+                    || value.match_indices(sep).any(|(idx, _)| {
+                        let rest = &value[idx + sep.len()..];
+                        rest == *q || rest.strip_prefix(q).is_some_and(|s| s.starts_with(sep))
+                    })
             }
-            Mode::Regex(_) => false,
+            Mode::Hierarchy(sep) => {
+                let value = fold();
+                let sep = sep.as_str();
+                value == *q || value.strip_prefix(q).is_some_and(|s| s.starts_with(sep))
+            }
         }
     }
 }

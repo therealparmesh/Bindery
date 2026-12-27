@@ -13,22 +13,22 @@ use rune::{El, TextEdit, Tx, col, row};
 use rune_kit::{Field, Toolbar};
 use std::path::{Path, PathBuf};
 
-pub struct Pane {
-    pub book_id: Option<i64>,
-    pub scope_all: bool,
-    pub query: TextEdit,
-    pub stemming: bool,
-    pub type_filter: usize,
-    pub items: Vec<Annotation>,
-    pub new_type: usize,
-    pub new_color: usize,
-    pub new_format_idx: usize,
-    pub new_text: TextEdit,
-    pub new_location: TextEdit,
-    pub new_note: TextEdit,
-    pub editing: Option<(i64, TextEdit)>,
-    pub confirm_delete: Option<i64>,
-    pub add_open: bool,
+pub(crate) struct Pane {
+    book_id: Option<i64>,
+    scope_all: bool,
+    query: TextEdit,
+    stemming: bool,
+    type_filter: usize,
+    pub(crate) items: Vec<Annotation>,
+    new_type: usize,
+    new_color: usize,
+    new_format_idx: usize,
+    new_text: TextEdit,
+    new_location: TextEdit,
+    new_note: TextEdit,
+    pub(crate) editing: Option<(i64, TextEdit)>,
+    pub(crate) confirm_delete: Option<i64>,
+    pub(crate) add_open: bool,
     pub(crate) dirty: bool,
 }
 
@@ -49,7 +49,7 @@ struct ReloadFilter {
 }
 
 impl Pane {
-    pub fn new(book_id: Option<i64>) -> Self {
+    pub(crate) fn new(book_id: Option<i64>) -> Self {
         Self {
             book_id,
             scope_all: book_id.is_none(),
@@ -70,13 +70,9 @@ impl Pane {
         }
     }
 
-    fn reload_filter(&self, fallback_book_id: Option<i64>) -> ReloadFilter {
+    fn reload_filter(&self) -> ReloadFilter {
         ReloadFilter {
-            book_id: if self.scope_all {
-                None
-            } else {
-                self.book_id.or(fallback_book_id)
-            },
+            book_id: if self.scope_all { None } else { self.book_id },
             query: self.query.text.trim().to_owned(),
             stemming: self.stemming,
             type_filter: TYPE_FILTER_KEYS[self.type_filter].map(str::to_owned),
@@ -86,7 +82,11 @@ impl Pane {
 
 const MAX_SHOWN_ANNOTATIONS: usize = 500;
 
-fn load_annotations(root: &Path, filter: &ReloadFilter) -> crate::actions::Result<Vec<Annotation>> {
+fn load_annotations(
+    root: &Path,
+    filter: &ReloadFilter,
+    limit: Option<usize>,
+) -> crate::actions::Result<Vec<Annotation>> {
     let mut items = if filter.query.is_empty() {
         bindery_catalogue::annotations::list(
             root,
@@ -108,8 +108,38 @@ fn load_annotations(root: &Path, filter: &ReloadFilter) -> crate::actions::Resul
         }
         found
     };
-    items.truncate(MAX_SHOWN_ANNOTATIONS);
+    if let Some(max) = limit {
+        items.truncate(max);
+    }
     Ok(items)
+}
+
+fn export_annotations_to_file(
+    root: &Path,
+    filter: &ReloadFilter,
+    kind: &str,
+    dest: &Path,
+) -> crate::actions::Result<PathBuf> {
+    let dest = crate::actions::export_destination(Some(root), dest)?;
+    let items = load_annotations(root, filter, None)?;
+    let text = match kind {
+        "md" => bindery_catalogue::annotations::export_markdown_for_items(
+            filter.book_id.is_some(),
+            &items,
+        ),
+        "w3c" => {
+            let bid = filter
+                .book_id
+                .ok_or("Select a specific book to export Web Annotations.")?;
+            bindery_catalogue::annotations::export_w3c_json_for_items(bid, &items)
+                .map_err(|e| e.to_string())?
+        }
+        _ => bindery_catalogue::annotations::export_calibre_json_for_items(&items)
+            .map_err(|e| e.to_string())?,
+    };
+    bindery_catalogue::data_files::save_to(&mut text.as_bytes(), &dest, true)
+        .map_err(|e| e.to_string())?;
+    Ok(dest)
 }
 
 pub(crate) fn import_status_level(imported: usize) -> theme::StatusLevel {
@@ -121,24 +151,24 @@ pub(crate) fn import_status_level(imported: usize) -> theme::StatusLevel {
 }
 
 impl State {
-    pub fn open_annotations(&mut self, book_id: Option<i64>) {
+    pub(crate) fn open_annotations(&mut self, book_id: Option<i64>) {
         self.annotations = Some(Pane::new(book_id));
         self.clear_message();
         self.refresh_annotations();
     }
 
-    pub fn refresh_annotations(&mut self) {
+    fn refresh_annotations(&mut self) {
         let (Some(root), Some(pane)) = (self.root(), self.annotations.as_ref()) else {
             return;
         };
-        let filter = pane.reload_filter(None);
+        let filter = pane.reload_filter();
         self.run("Loading annotations…", move || {
-            let items = load_annotations(&root, &filter)?;
+            let items = load_annotations(&root, &filter, Some(MAX_SHOWN_ANNOTATIONS))?;
             Ok(Update::Annotations(root, items, None, false))
         });
     }
 
-    pub fn annotations_loaded(
+    pub(crate) fn annotations_loaded(
         &mut self,
         root: &Path,
         items: Vec<Annotation>,
@@ -216,7 +246,7 @@ impl State {
         } else {
             (String::new(), raw_text)
         };
-        let filter = pane.reload_filter(Some(book_id));
+        let filter = pane.reload_filter();
         let req = NewAnnotation {
             book_id,
             format,
@@ -230,7 +260,7 @@ impl State {
         };
         self.run("Saving annotation…", move || {
             bindery_catalogue::annotations::add(&root, &req).map_err(|e| e.to_string())?;
-            let items = load_annotations(&root, &filter)?;
+            let items = load_annotations(&root, &filter, Some(MAX_SHOWN_ANNOTATIONS))?;
             Ok(Update::Annotations(
                 root,
                 items,
@@ -251,11 +281,11 @@ impl State {
             return;
         }
         let notes = te.text.trim().to_owned();
-        let filter = pane.reload_filter(None);
+        let filter = pane.reload_filter();
         self.run("Updating annotation note…", move || {
             bindery_catalogue::annotations::update_note(&root, id, &notes, None)
                 .map_err(|e| e.to_string())?;
-            let items = load_annotations(&root, &filter)?;
+            let items = load_annotations(&root, &filter, Some(MAX_SHOWN_ANNOTATIONS))?;
             Ok(Update::Annotations(
                 root,
                 items,
@@ -272,10 +302,10 @@ impl State {
         let (Some(root), Some(pane)) = (self.root(), self.annotations.as_ref()) else {
             return;
         };
-        let filter = pane.reload_filter(None);
+        let filter = pane.reload_filter();
         self.run("Deleting annotation…", move || {
             bindery_catalogue::annotations::delete(&root, id).map_err(|e| e.to_string())?;
-            let items = load_annotations(&root, &filter)?;
+            let items = load_annotations(&root, &filter, Some(MAX_SHOWN_ANNOTATIONS))?;
             Ok(Update::Annotations(
                 root,
                 items,
@@ -288,16 +318,14 @@ impl State {
     fn import_book_pdf_annotations(&mut self, book_id: i64) {
         let (Some(root), Some(filter)) = (
             self.root(),
-            self.annotations
-                .as_ref()
-                .map(|a| a.reload_filter(Some(book_id))),
+            self.annotations.as_ref().map(Pane::reload_filter),
         ) else {
             return;
         };
         self.run("Extracting PDF annotations…", move || {
             let n = bindery_catalogue::annotations::import_book_embedded(&root, book_id)
                 .map_err(|e| e.to_string())?;
-            let items = load_annotations(&root, &filter)?;
+            let items = load_annotations(&root, &filter, Some(MAX_SHOWN_ANNOTATIONS))?;
             let level = import_status_level(n);
             Ok(Update::Annotations(
                 root,
@@ -318,58 +346,64 @@ impl State {
         let (Some(root), Some(pane)) = (self.root(), self.annotations.as_ref()) else {
             return;
         };
-        let Some(book_id) = pane.book_id.or(self.selected) else {
-            self.set_error("Select a book first to import annotations onto it.");
-            return;
-        };
-        let default_fmt = self
-            .library
-            .as_ref()
-            .and_then(|lib| lib.books.iter().find(|b| b.id == book_id))
-            .and_then(|b| b.formats.first())
-            .map(|f| f.name.to_ascii_uppercase())
+        let book_id = if pane.scope_all { None } else { pane.book_id };
+        let default_fmt = book_id
+            .and_then(|bid| {
+                self.library
+                    .as_ref()
+                    .and_then(|lib| lib.books.iter().find(|b| b.id == bid))
+                    .and_then(|b| b.formats.first())
+                    .map(|f| f.name.to_ascii_uppercase())
+            })
             .unwrap_or_else(|| "EPUB".to_owned());
-        let fallback_filter = pane.reload_filter(Some(book_id));
         let opts = dialog("Import annotations from file").filter(
             "Annotations",
-            &["pdf", "txt", "lua", "json", "calibre-annotations"],
+            &[
+                "pdf",
+                "epub",
+                "kepub",
+                "txt",
+                "lua",
+                "json",
+                "calibre-annotations",
+            ],
         );
         tx.open_file(opts, move |s: &mut State, answer, _| {
-            if s.busy || s.root().as_deref() != Some(root.as_path()) || s.annotations.is_none() {
+            if s.busy || s.root().as_deref() != Some(root.as_path()) {
                 return;
             }
+            let Some(pane) = s.annotations.as_ref() else {
+                return;
+            };
+            let filter = pane.reload_filter();
             let Some(path) = s.picked(answer) else {
                 return;
             };
             let root = root.clone();
             let default_fmt = default_fmt.clone();
-            let filter = s
-                .annotations
-                .as_ref()
-                .map(|a| a.reload_filter(Some(book_id)))
-                .unwrap_or_else(|| fallback_filter.clone());
             s.run("Importing annotations…", move || {
-                let n = bindery_catalogue::annotations::import_from_file(
+                let (n, unmatched) = bindery_catalogue::annotations::import_from_file_scoped(
                     &root,
                     book_id,
                     &default_fmt,
                     &path,
                 )
                 .map_err(|e| e.to_string())?;
-                let items = load_annotations(&root, &filter)?;
+                let items = load_annotations(&root, &filter, Some(MAX_SHOWN_ANNOTATIONS))?;
                 let level = import_status_level(n);
-                Ok(Update::Annotations(
-                    root,
-                    items,
-                    Some((
-                        format!(
-                            "Imported {}.",
-                            theme::plural(n, "annotation", "annotations")
-                        ),
-                        level,
-                    )),
-                    false,
-                ))
+                let msg = if unmatched > 0 {
+                    format!(
+                        "Imported {} ({}).",
+                        theme::plural(n, "annotation", "annotations"),
+                        theme::plural(unmatched, "unmatched entry", "unmatched entries")
+                    )
+                } else {
+                    format!(
+                        "Imported {}.",
+                        theme::plural(n, "annotation", "annotations")
+                    )
+                };
+                Ok(Update::Annotations(root, items, Some((msg, level)), false))
             });
         });
     }
@@ -378,12 +412,12 @@ impl State {
         let (Some(root), Some(pane)) = (self.root(), self.annotations.as_ref()) else {
             return;
         };
-        let filter = pane.reload_filter(None);
+        let filter = pane.reload_filter();
         self.run("Importing annotations from reader…", move || {
             let (imported, unmatched) =
                 bindery_devices::annotations::import_from_mounted(&device_root, &root)
                     .map_err(|e| e.to_string())?;
-            let items = load_annotations(&root, &filter)?;
+            let items = load_annotations(&root, &filter, Some(MAX_SHOWN_ANNOTATIONS))?;
             let msg = if unmatched > 0 {
                 format!(
                     "Imported {} from reader ({}).",
@@ -407,10 +441,9 @@ impl State {
     }
 
     fn export_annotations_as(&mut self, kind: &'static str, tx: &mut Tx) {
-        let (Some(root), Some(pane)) = (self.root(), self.annotations.as_ref()) else {
+        let (Some(root), Some(_)) = (self.root(), self.annotations.as_ref()) else {
             return;
         };
-        let book_id = if pane.scope_all { None } else { pane.book_id };
         let (title, default_name, ext) = match kind {
             "md" => ("Export annotations as Markdown", "annotations.md", "md"),
             "w3c" => ("Export Web Annotations", "annotations.jsonld", "jsonld"),
@@ -423,29 +456,19 @@ impl State {
         let mut opts = dialog(title).filter("Annotations", &[ext]);
         opts.file_name = Some(default_name.to_owned());
         tx.save_file(opts, move |s: &mut State, answer, _| {
-            if s.busy || s.root().as_deref() != Some(root.as_path()) || s.annotations.is_none() {
+            if s.busy || s.root().as_deref() != Some(root.as_path()) {
                 return;
             }
+            let Some(pane) = s.annotations.as_ref() else {
+                return;
+            };
+            let filter = pane.reload_filter();
             let Some(dest) = s.picked(answer) else {
                 return;
             };
             let root = root.clone();
             s.run("Exporting annotations…", move || {
-                let dest = crate::actions::export_destination(Some(&root), &dest)?;
-                let text = match kind {
-                    "md" => bindery_catalogue::annotations::export_markdown(&root, book_id)
-                        .map_err(|e| e.to_string())?,
-                    "w3c" => {
-                        let bid =
-                            book_id.ok_or("Select a specific book to export Web Annotations.")?;
-                        bindery_catalogue::annotations::export_w3c_json(&root, bid)
-                            .map_err(|e| e.to_string())?
-                    }
-                    _ => bindery_catalogue::annotations::export_calibre_json(&root, book_id)
-                        .map_err(|e| e.to_string())?,
-                };
-                bindery_catalogue::data_files::save_to(&mut text.as_bytes(), &dest, true)
-                    .map_err(|e| e.to_string())?;
+                let dest = export_annotations_to_file(&root, &filter, kind, &dest)?;
                 Ok(Update::Notice(
                     format!("Exported annotations to {}.", dest.display()),
                     theme::StatusLevel::Success,
@@ -528,7 +551,8 @@ fn annotations_controls_card(
         .map(|b| b.id);
     let has_book = active_book.is_some();
     let reader_folder = s.devices.folder.clone();
-    let can_import = has_book || reader_folder.is_some();
+    let can_import = has_book || pane.scope_all || reader_folder.is_some();
+    let can_import_file = has_book || pane.scope_all;
     let can_export = !pane.items.is_empty();
     let can_export_w3c = can_export && !pane.scope_all && pane.book_id.is_some();
 
@@ -578,8 +602,9 @@ fn annotations_controls_card(
             p,
             ready && can_import,
             move |_, tx| {
-                let mut menu = rune::PopupMenu::new()
-                    .item(rune::PopupItem::new("file", "Import from file…").enabled(has_book));
+                let mut menu = rune::PopupMenu::new().item(
+                    rune::PopupItem::new("file", "Import from file…").enabled(can_import_file),
+                );
                 if pdf_book_id.is_some() {
                     menu = menu.item(rune::PopupItem::new("pdf", "Scan attached PDF"));
                 }
@@ -963,7 +988,7 @@ fn annotation_item_card(pane: &Pane, ann: &Annotation, ready: bool, p: Palette) 
     }
 }
 
-pub fn view(s: &State, pane: &Pane, insets: rune::ChromeInsets, p: Palette) -> El {
+pub(crate) fn view(s: &State, pane: &Pane, insets: rune::ChromeInsets, p: Palette) -> El {
     let ready = !s.busy;
     let active_book = pane.book_id.or(s.selected).and_then(|id| {
         s.library
@@ -1096,4 +1121,105 @@ pub fn view(s: &State, pane: &Pane, insets: rune::ChromeInsets, p: Palette) -> E
         root = root.child(footer);
     }
     root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filtered_annotation_export_does_not_truncate_past_500_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
+        let f1 = dir.path().join("book1.txt");
+        let f2 = dir.path().join("book2.txt");
+        std::fs::write(&f1, "Book one").unwrap();
+        std::fs::write(&f2, "Book two").unwrap();
+        let id1 = bindery_catalogue::add(
+            &lib,
+            &f1,
+            &bindery_catalogue::Import {
+                title: "First Book".into(),
+                authors: vec!["Ada".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id2 = bindery_catalogue::add(
+            &lib,
+            &f2,
+            &bindery_catalogue::Import {
+                title: "Second Book".into(),
+                authors: vec!["Grace".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut batch = Vec::with_capacity(530);
+        for i in 0..520 {
+            batch.push(NewAnnotation {
+                book_id: id1,
+                format: "TXT".into(),
+                annot_type: "highlight".into(),
+                highlighted_text: format!("Highlight token_{i:04}"),
+                notes: if i % 2 == 0 {
+                    format!("Note {i}")
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            });
+        }
+        for i in 0..10 {
+            batch.push(NewAnnotation {
+                book_id: id2,
+                format: "TXT".into(),
+                annot_type: "highlight".into(),
+                highlighted_text: format!("Otherbook token_{i:04}"),
+                ..Default::default()
+            });
+        }
+        assert_eq!(
+            bindery_catalogue::annotations::add_many(&lib, &batch).unwrap(),
+            530
+        );
+
+        let pane_book1 = Pane::new(Some(id1));
+        let filter_book1 = pane_book1.reload_filter();
+        // UI load is capped at MAX_SHOWN_ANNOTATIONS (500).
+        let shown = load_annotations(&lib, &filter_book1, Some(MAX_SHOWN_ANNOTATIONS)).unwrap();
+        assert_eq!(shown.len(), MAX_SHOWN_ANNOTATIONS);
+
+        // Exports pass limit = None and include all 520 matching items for book 1.
+        let md_dest = dir.path().join("book1.md");
+        export_annotations_to_file(&lib, &filter_book1, "md", &md_dest).unwrap();
+        let md = std::fs::read_to_string(&md_dest).unwrap();
+        assert!(md.contains("token_0000"));
+        assert!(md.contains("token_0519"));
+        assert!(!md.contains("Otherbook"));
+
+        let w3c_dest = dir.path().join("book1.jsonld");
+        export_annotations_to_file(&lib, &filter_book1, "w3c", &w3c_dest).unwrap();
+        let w3c: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&w3c_dest).unwrap()).unwrap();
+        let total = w3c.as_array().map_or(0, Vec::len);
+        assert_eq!(total, 520, "W3C export must include all 520 annotations");
+
+        // All-books Calibre backup export includes all 530 annotations.
+        let mut pane_all = Pane::new(Some(id1));
+        pane_all.scope_all = true;
+        let filter_all = pane_all.reload_filter();
+        let cal_dest = dir.path().join("all.calibre-annotations");
+        export_annotations_to_file(&lib, &filter_all, "calibre", &cal_dest).unwrap();
+        let cal: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cal_dest).unwrap()).unwrap();
+        let exported_count = cal["annotations"].as_array().map_or(0, Vec::len);
+        assert_eq!(exported_count, 530);
+
+        // Atomic scope check: W3C export with scope_all (book_id = None) errors cleanly.
+        let bad_w3c = dir.path().join("bad.jsonld");
+        assert!(export_annotations_to_file(&lib, &filter_all, "w3c", &bad_w3c).is_err());
+    }
 }

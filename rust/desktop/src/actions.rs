@@ -5,26 +5,26 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub type Result<T> = std::result::Result<T, String>;
+pub(crate) type Result<T> = std::result::Result<T, String>;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct MetadataChanges {
-    pub fields: BTreeMap<String, String>,
-    pub cover: Option<Option<PathBuf>>,
+pub(crate) struct MetadataChanges {
+    pub(crate) fields: BTreeMap<String, String>,
+    pub(crate) cover: Option<Option<PathBuf>>,
 }
 
 impl MetadataChanges {
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.fields.is_empty() && self.cover.is_none()
     }
 }
 
-pub fn create(dir: &Path) -> Result<Library> {
+pub(crate) fn create(dir: &Path) -> Result<Library> {
     bindery_catalogue::create(dir).map_err(|e| e.to_string())?;
     Library::open(dir)
 }
 
-pub fn set_fields(dir: &Path, id: i64, changes: &MetadataChanges) -> Result<()> {
+pub(crate) fn set_fields(dir: &Path, id: i64, changes: &MetadataChanges) -> Result<()> {
     let cover = match &changes.cover {
         None => None,
         Some(None) => Some(None),
@@ -39,13 +39,13 @@ pub fn set_fields(dir: &Path, id: i64, changes: &MetadataChanges) -> Result<()> 
     .map_err(|e| e.to_string())
 }
 
-pub fn convert(root: &Path, id: i64, source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn convert(root: &Path, id: i64, source: &Path, destination: &Path) -> Result<()> {
     let destination = export_destination(Some(root), destination)?;
     bindery_catalogue::conversion::convert(root, id, source, &destination)
         .map_err(|e| e.to_string())
 }
 
-pub fn export_copy(root: &Path, id: i64, source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn export_copy(root: &Path, id: i64, source: &Path, destination: &Path) -> Result<()> {
     let destination = export_destination(Some(root), destination)?;
     let parent = destination.parent().ok_or("Invalid file path")?;
     let suffix = source
@@ -85,11 +85,11 @@ pub fn export_copy(root: &Path, id: i64, source: &Path, destination: &Path) -> R
     Ok(())
 }
 
-pub fn export_destination(root: Option<&Path>, dest: &Path) -> Result<std::path::PathBuf> {
+pub(crate) fn export_destination(root: Option<&Path>, dest: &Path) -> Result<std::path::PathBuf> {
     bindery_catalogue::export::file_destination(root, dest).map_err(|e| e.to_string())
 }
 
-pub fn save_file_copy(root: Option<&Path>, source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn save_file_copy(root: Option<&Path>, source: &Path, destination: &Path) -> Result<()> {
     let dest = export_destination(root, destination)?;
     let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
     bindery_catalogue::data_files::save_to(&mut file, &dest, true).map_err(|e| e.to_string())
@@ -112,14 +112,24 @@ fn validated_library_entry(root: &Path, path: &Path, want_dir: bool) -> Result<s
     Ok(target)
 }
 
-pub fn open_with_system(root: &Path, path: &Path, tx: &mut rune::Tx) -> Result<()> {
+pub(crate) fn open_with_system(root: &Path, path: &Path, tx: &mut rune::Tx) -> Result<()> {
     let target = validated_library_entry(root, path, false)?;
     tx.open_path(&target)
         .map_err(|e| format!("Could not open book in default reader app: {e}"))
 }
 
-pub fn open_folder_with_system(root: &Path, dir: &Path, tx: &mut rune::Tx) -> Result<()> {
+pub(crate) fn open_folder_with_system(root: &Path, dir: &Path, tx: &mut rune::Tx) -> Result<()> {
     let target = validated_library_entry(root, dir, true)?;
     tx.reveal_path(&target)
         .map_err(|e| format!("Could not reveal book folder: {e}"))
+}
+
+pub(crate) fn open_external_url(url: &str, tx: &mut rune::Tx) -> Result<()> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err("Only http and https links can be opened.".to_owned());
+    }
+    tx.open_url(trimmed)
+        .map_err(|e| format!("Could not open link in default browser: {e}"))
 }

@@ -10,7 +10,7 @@ use rusqlite::{
 };
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     path::{Component, Path},
 };
@@ -82,6 +82,7 @@ fn reading_status(name: &str) -> Option<i64> {
 struct CollectionTargets {
     shelves: BTreeSet<String>,
     status: Option<i64>,
+    template_failed: bool,
 }
 
 fn shelves_for_book(
@@ -89,11 +90,14 @@ fn shelves_for_book(
     legacy: bool,
     book_meta: &Value,
     stored: Option<&bindery_catalogue::template::Stored>,
+    globals: Option<&BTreeMap<String, String>>,
     exclude: &BTreeSet<String>,
     strict_columns: bool,
 ) -> Result<CollectionTargets> {
-    let use_columns = prefs["use_collections_columns"].as_bool().unwrap_or(true);
-    let use_template = prefs["use_collections_template"].as_bool().unwrap_or(false);
+    let use_columns =
+        crate::kobo_catalogue::json_bool(&prefs["use_collections_columns"]).unwrap_or(true);
+    let use_template =
+        crate::kobo_catalogue::json_bool(&prefs["use_collections_template"]).unwrap_or(false);
     let mut selected = CollectionTargets::default();
     let mut add = |value: &str| {
         let value = value.trim_matches([' ', ',']);
@@ -165,9 +169,20 @@ fn shelves_for_book(
             .as_str()
             .filter(|s| !s.trim().is_empty())
     {
-        let rendered = kobo_metadata::render_template(template, book_meta, stored)?;
-        for value in rendered.split(":@:") {
-            add(value);
+        match kobo_metadata::render_template_with_globals(template, book_meta, stored, globals) {
+            Ok(rendered) => {
+                for value in rendered.split(":@:") {
+                    add(value);
+                }
+            }
+            Err(err) => {
+                selected.template_failed = true;
+                crate::diag::record(
+                    "kobo",
+                    "collections_template_err",
+                    format_args!("err={}", crate::diag::quote(&err.to_string())),
+                );
+            }
         }
     }
     Ok(selected)
@@ -198,9 +213,11 @@ fn configured(
     library: Option<&Path>,
 ) -> Result<(BTreeSet<String>, bool)> {
     let legacy = profile.config == "KOBO";
-    let use_columns = prefs["use_collections_columns"].as_bool().unwrap_or(true);
-    let use_template = prefs["use_collections_template"].as_bool().unwrap_or(false);
-    let manage = prefs["manage_collections"].as_bool().unwrap_or(true);
+    let use_columns =
+        crate::kobo_catalogue::json_bool(&prefs["use_collections_columns"]).unwrap_or(true);
+    let use_template =
+        crate::kobo_catalogue::json_bool(&prefs["use_collections_template"]).unwrap_or(false);
+    let manage = crate::kobo_catalogue::json_bool(&prefs["manage_collections"]).unwrap_or(true);
     if !manage || (!use_columns && !use_template) {
         return Err("Collection management is disabled in this device’s settings".into());
     }
@@ -221,9 +238,21 @@ fn configured(
         .as_ref()
         .and_then(|db| bindery_catalogue::template::Stored::read(db).ok());
 
+    let normalized_path = crate::normalize_lpath(path);
     let cached_entry: Option<Value> = crate::folder::metadata_cache_for(root, profile)?
         .into_iter()
-        .find(|v| v["lpath"] == path);
+        .find(|v| {
+            v["lpath"]
+                .as_str()
+                .is_some_and(|lpath| crate::normalize_lpath(lpath) == normalized_path)
+        });
+    let (kobo_reader, ctx) = if crate::kobo_db::present(main)? {
+        let (reader, ctx) = crate::kobo_db::open_read(main)?;
+        (Some(reader), ctx)
+    } else {
+        (None, crate::kobo_db::Context::without_db(main))
+    };
+    let globals = kobo_metadata::template_globals(&ctx.version, ctx.db_version);
 
     let (book_meta, strict_columns) = if let Some(mut b) = cached_entry {
         if let Some(rating) = b["rating"].as_f64().filter(|r| r.is_finite()) {
@@ -244,7 +273,7 @@ fn configured(
             kobo: None,
             collections: vec![],
         };
-        if let Ok(reader) = crate::kobo_db::read(main) {
+        if let Some(reader) = kobo_reader.as_ref() {
             let kobo_db = &reader.db;
             let prefix = if slot == Storage::Main {
                 "/mnt/onboard/"
@@ -253,7 +282,7 @@ fn configured(
             };
             let raw_id = format!("{prefix}{path}");
             let url_id = format!("file://{raw_id}");
-            if let Ok(Some((title, attr))) = kobo_db
+            match kobo_db
                 .query_row(
                     "SELECT Title, Attribution FROM content WHERE BookID IS NULL AND ContentID IN (?,?) LIMIT 1",
                     params![url_id, raw_id],
@@ -266,12 +295,19 @@ fn configured(
                 )
                 .optional()
             {
-                if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
-                    dev_book.title = t;
+                Ok(Some((title, attr))) => {
+                    if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+                        dev_book.title = t;
+                    }
+                    if let Some(a) = attr.filter(|s| !s.trim().is_empty()) {
+                        dev_book.authors = bindery_formats::split_authors(&a);
+                    }
                 }
-                if let Some(a) = attr.filter(|s| !s.trim().is_empty()) {
-                    dev_book.authors = bindery_formats::split_authors(&a);
+                Ok(None) => {}
+                Err(e) if crate::kobo_db::is_corruption_error(&e) => {
+                    return Err(crate::kobo_db::map_error(e).into());
                 }
+                Err(_) => {}
             }
         } else if let Ok(embedded) = bindery_formats::read_metadata(&root.join(path)) {
             if !embedded.title.trim().is_empty() {
@@ -281,7 +317,8 @@ fn configured(
                 dev_book.authors = embedded.authors;
             }
         }
-        let Some((_, meta)) = kobo_metadata::resolve_library_book(lib_db, lib_dir, &dev_book)?
+        let Some((_, meta)) =
+            kobo_metadata::resolve_library_book(lib_db, lib_dir, &dev_book, false)?
         else {
             return Err(
                 "This book has no calibre metadata cache entry. Choose a shelf by name.".into(),
@@ -299,26 +336,34 @@ fn configured(
         legacy,
         &book_meta,
         stored.as_ref(),
+        Some(&globals),
         &exclude,
         strict_columns,
     )?;
-    Ok((selected.shelves, prefs["create_collections"] == true))
+    Ok((
+        selected.shelves,
+        crate::kobo_catalogue::json_bool(&prefs["create_collections"]).unwrap_or(false),
+    ))
 }
 
 /// Remove or soft-delete empty Kobo bookshelves, preserving protected/system
 /// shelves (`Shortlist`, `Wishlist`, `Type = 'SystemTag'`) and `ignore_names`.
-pub fn delete_empty_bookshelves(
+pub(crate) fn delete_empty_bookshelves(
     conn: &Connection,
     ignore_names: &BTreeSet<String>,
+    values: &ShelfValues,
 ) -> Result<usize> {
-    if !table_exists(conn, "Shelf")? || !table_exists(conn, "ShelfContent")? {
+    if !table_exists(conn, "Shelf").map_err(crate::kobo_db::map_error)?
+        || !table_exists(conn, "ShelfContent").map_err(crate::kobo_db::map_error)?
+    {
         return Ok(0);
     }
-    let has_type = contains_column(conn, "Shelf", "Type")?;
-    let has_internal = contains_column(conn, "Shelf", "InternalName")?;
-    let has_activity = table_exists(conn, "Activity")?
-        && contains_column(conn, "Activity", "Type")?
-        && contains_column(conn, "Activity", "Id")?;
+    let has_type = contains_column(conn, "Shelf", "Type").map_err(crate::kobo_db::map_error)?;
+    let has_internal =
+        contains_column(conn, "Shelf", "InternalName").map_err(crate::kobo_db::map_error)?;
+    let has_activity = table_exists(conn, "Activity").map_err(crate::kobo_db::map_error)?
+        && contains_column(conn, "Activity", "Type").map_err(crate::kobo_db::map_error)?
+        && contains_column(conn, "Activity", "Id").map_err(crate::kobo_db::map_error)?;
 
     let sql = format!(
         "SELECT s.Name, {}, {}, lower(CAST(COALESCE(s._IsSynced, 'false') AS TEXT)), typeof(s._IsDeleted) \
@@ -337,15 +382,16 @@ pub fn delete_empty_bookshelves(
         if has_type { "s.Type" } else { "NULL" },
     );
 
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare(&sql).map_err(crate::kobo_db::map_error)?;
     let candidates: Vec<(String, String, Option<String>, String, String)> = stmt
         .query_map([], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })?
-        .collect::<std::result::Result<_, _>>()?;
+        })
+        .map_err(crate::kobo_db::map_error)?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(crate::kobo_db::map_error)?;
     drop(stmt);
 
-    let time = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let mut removed = 0usize;
     for (name, internal, typ, synced, deleted_type) in candidates {
         if protected(&name)
@@ -358,25 +404,21 @@ pub fn delete_empty_bookshelves(
         }
         let is_synced = matches!(synced.as_str(), "true" | "1");
         if is_synced {
-            let is_int = deleted_type.eq_ignore_ascii_case("integer")
-                || (deleted_type.eq_ignore_ascii_case("null")
-                    && conn
-                        .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| {
-                            r.get::<_, i64>(0)
-                        })
-                        .ok()
-                        .is_some_and(|v| v >= 188));
-            let deleted_val = if is_int {
+            let deleted_val = if deleted_type.eq_ignore_ascii_case("integer") {
                 Sql::Integer(1)
+            } else if deleted_type.eq_ignore_ascii_case("null") {
+                values.t.clone()
             } else {
                 Sql::Text("true".into())
             };
             conn.execute(
                 "UPDATE Shelf SET _IsDeleted = ?, LastModified = ? WHERE Name = ?",
-                params![deleted_val, time, name],
-            )?;
+                params![deleted_val, values.time, name],
+            )
+            .map_err(crate::kobo_db::map_error)?;
         } else {
-            conn.execute("DELETE FROM Shelf WHERE Name = ?", [&name])?;
+            conn.execute("DELETE FROM Shelf WHERE Name = ?", [&name])
+                .map_err(crate::kobo_db::map_error)?;
         }
         removed += 1;
     }
@@ -388,7 +430,8 @@ pub fn delete_empty_bookshelves(
                 AND lower(CAST(COALESCE(Shelf._IsDeleted, 'false') AS TEXT)) IN ('false', '0')
             )",
             [],
-        )?;
+        )
+        .map_err(crate::kobo_db::map_error)?;
     }
     Ok(removed)
 }
@@ -397,7 +440,7 @@ fn is_protected_shelf(internal: &str, typ: Option<&str>) -> bool {
     protected(internal) || typ.is_some_and(|t| t.eq_ignore_ascii_case("SystemTag"))
 }
 
-struct ShelfValues {
+pub(crate) struct ShelfValues {
     version: i64,
     f: Sql,
     t: Sql,
@@ -437,7 +480,7 @@ fn apply(
     let row:Option<(String,Option<String>,bool)>=tx.query_row(
         if version>=64 {"SELECT coalesce(InternalName,''), Type, lower(CAST(coalesce(_IsDeleted,'false') AS TEXT)) IN ('true','1') FROM Shelf WHERE Name=?"}
         else{"SELECT coalesce(InternalName,''), NULL, lower(CAST(coalesce(_IsDeleted,'false') AS TEXT)) IN ('true','1') FROM Shelf WHERE Name=?"},
-        [name],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        [name],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(crate::kobo_db::map_error)?;
     if row
         .as_ref()
         .is_some_and(|(internal, typ, _)| is_protected_shelf(internal, typ.as_deref()))
@@ -454,20 +497,25 @@ fn apply(
                 params![id, name],
                 |r| r.get(0),
             )
-            .optional()?;
+            .optional()
+            .map_err(crate::kobo_db::map_error)?;
         let changed = match synced {
             None => false,
             Some(true) => {
                 tx.execute(
                     "UPDATE ShelfContent SET _IsDeleted=?, DateModified=? WHERE ContentId=? AND ShelfName=? AND lower(CAST(coalesce(_IsDeleted,'false') AS TEXT)) IN ('false','0')",
                     params![t, time, id, name],
-                )? != 0
+                )
+                .map_err(crate::kobo_db::map_error)?
+                    != 0
             }
             Some(false) => {
                 tx.execute(
                     "DELETE FROM ShelfContent WHERE ContentId=? AND ShelfName=?",
                     params![id, name],
-                )? != 0
+                )
+                .map_err(crate::kobo_db::map_error)?
+                    != 0
             }
         };
         if changed {
@@ -482,16 +530,17 @@ fn apply(
     match row {
         None if !allow_create => return Ok(false),
         None if version < 64 => {
-            tx.execute("INSERT INTO Shelf(CreationDate,InternalName,LastModified,Name,_IsDeleted,_IsVisible,_IsSynced) VALUES(?1,?2,?1,?2,?3,?4,?3)",params![time,name,f,t])?;
+            tx.execute("INSERT INTO Shelf(CreationDate,InternalName,LastModified,Name,_IsDeleted,_IsVisible,_IsSynced) VALUES(?1,?2,?1,?2,?3,?4,?3)",params![time,name,f,t]).map_err(crate::kobo_db::map_error)?;
         }
         None => {
-            tx.execute("INSERT INTO Shelf(CreationDate,InternalName,LastModified,Name,_IsDeleted,_IsVisible,_IsSynced,Id,Type) VALUES(?1,?2,?1,?2,?3,?4,?3,?2,'UserTag')",params![time,name,f,t])?;
+            tx.execute("INSERT INTO Shelf(CreationDate,InternalName,LastModified,Name,_IsDeleted,_IsVisible,_IsSynced,Id,Type) VALUES(?1,?2,?1,?2,?3,?4,?3,?2,'UserTag')",params![time,name,f,t]).map_err(crate::kobo_db::map_error)?;
         }
         Some((_, _, true)) if allow_create => {
             tx.execute(
                 "UPDATE Shelf SET _IsDeleted=?, LastModified=? WHERE Name=?",
                 params![f, time, name],
-            )?;
+            )
+            .map_err(crate::kobo_db::map_error)?;
         }
         Some((_, _, true)) => return Ok(false),
         Some(_) => {
@@ -508,31 +557,22 @@ fn apply(
             params![name, id],
             |r| r.get(0),
         )
-        .optional()?;
+        .optional()
+        .map_err(crate::kobo_db::map_error)?;
     match state {
         None => {
-            tx.execute("INSERT INTO ShelfContent(ShelfName,ContentId,DateModified,_IsDeleted,_IsSynced) VALUES(?1,?2,?3,?4,?4)",params![name,id,time,f])?;
+            tx.execute("INSERT INTO ShelfContent(ShelfName,ContentId,DateModified,_IsDeleted,_IsSynced) VALUES(?1,?2,?3,?4,?4)",params![name,id,time,f]).map_err(crate::kobo_db::map_error)?;
         }
         Some(true) => {
             tx.execute(
                 "UPDATE ShelfContent SET _IsDeleted=?, DateModified=? WHERE ShelfName=? AND ContentId=?",
                 params![f, time, name, id],
-            )?;
+            )
+            .map_err(crate::kobo_db::map_error)?;
         }
         Some(false) => (),
     }
     Ok(true)
-}
-
-pub fn edit(
-    volume: &Path,
-    profile: &Profile,
-    slot: Storage,
-    path: &str,
-    name: &str,
-    action: Action,
-) -> Result<usize> {
-    edit_for_library(volume, profile, slot, path, name, action, None)
 }
 
 pub fn edit_for_library(
@@ -585,15 +625,12 @@ pub fn edit_for_library(
         return Ok(0);
     }
     let mut db = crate::kobo_db::write(&main)?;
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let ver: i64 = tx
-        .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
-        .map_err(|_| "Kobo firmware database version is unavailable")?;
-    let fw = crate::kobo_catalogue::firmware(&main);
+    let (tx, ctx) = crate::kobo_db::begin_write(&mut db, &main)?;
+    let ver = ctx.db_version;
     if ver < 53 {
         return Err(format!("Kobo database version {ver} does not support bookshelves").into());
     }
-    crate::kobo_catalogue::check_database(ver, &fw, &prefs, legacy)?;
+    ctx.check(&prefs, legacy)?;
 
     for (table, fields) in [
         ("content", &["ContentID", "BookID"][..]),
@@ -621,7 +658,7 @@ pub fn edit_for_library(
         ),
     ] {
         for field in fields {
-            if !contains_column(&tx, table, field)? {
+            if !contains_column(&tx, table, field).map_err(crate::kobo_db::map_error)? {
                 return Err(
                     format!("Unsupported Kobo shelf schema: missing {table}.{field}").into(),
                 );
@@ -629,7 +666,8 @@ pub fn edit_for_library(
         }
     }
     if ver >= 64
-        && !(contains_column(&tx, "Shelf", "Type")? && contains_column(&tx, "Shelf", "Id")?)
+        && !(contains_column(&tx, "Shelf", "Type").map_err(crate::kobo_db::map_error)?
+            && contains_column(&tx, "Shelf", "Id").map_err(crate::kobo_db::map_error)?)
     {
         return Err("Unsupported Kobo shelf schema: Shelf.Id or Shelf.Type is missing".into());
     }
@@ -642,13 +680,17 @@ pub fn edit_for_library(
     let url = format!("file://{raw}");
     let mut find =
         "SELECT ContentID FROM content WHERE BookID IS NULL AND ContentID IN (?,?)".to_owned();
-    if contains_column(&tx, "content", "Accessibility")? {
+    if contains_column(&tx, "content", "Accessibility").map_err(crate::kobo_db::map_error)? {
         find.push_str(" AND Accessibility=-1");
     }
-    if contains_column(&tx, "content", "IsDownloaded")? {
+    if contains_column(&tx, "content", "IsDownloaded").map_err(crate::kobo_db::map_error)? {
         find.push_str(" AND lower(CAST(IsDownloaded AS TEXT)) IN ('true','1')");
     }
-    let id:String=tx.query_row(&find,params![url,raw],|r|r.get(0)).optional()?.ok_or("Kobo has no indexed, downloaded sideloaded book at this path. Eject and reconnect after transferring a new book.")?;
+    let id: String = tx
+        .query_row(&find, params![url, raw], |r| r.get(0))
+        .optional()
+        .map_err(crate::kobo_db::map_error)?
+        .ok_or("Kobo has no indexed, downloaded sideloaded book at this path. Eject and reconnect after transferring a new book.")?;
     let options = ShelfValues::for_device(ver, profile.usb_product, &main);
     let op = if matches!(action, Action::Remove) {
         Action::Remove
@@ -667,7 +709,7 @@ pub fn edit_for_library(
         }
         count += usize::from(ok);
     }
-    tx.commit()?;
+    tx.commit().map_err(crate::kobo_db::map_error)?;
     Ok(count)
 }
 
@@ -691,15 +733,12 @@ fn is_firmware_shelf(
     };
     let row: Option<(String, Option<String>)> = tx
         .query_row(sql, [name], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
+        .optional()
+        .map_err(crate::kobo_db::map_error)?;
     Ok(row.is_some_and(|(internal, typ)| is_protected_shelf(&internal, typ.as_deref())))
 }
 
 /// Reconcile Kobo bookshelves for all matched books on a connected Kobo reader.
-pub fn sync_all(root: &Path, library: &Path, books: &[DeviceBook]) -> Result<usize> {
-    sync_all_for_device(root, 0, library, books, "KOBOTOUCH", None)
-}
-
 pub fn sync_all_for_device(
     root: &Path,
     usb_product: u16,
@@ -792,13 +831,15 @@ fn legacy_status(db: &Connection, id: &str, tags: &Value, favourites: bool) -> R
             status = value;
         }
     }
-    let mut changed = set_status(db, id, status)?;
+    let mut changed = set_status(db, id, status).map_err(crate::kobo_db::map_error)?;
     if favourites {
-        changed += db.execute(
-            "UPDATE content SET FavouritesIndex=?1 WHERE BookID IS NULL
+        changed += db
+            .execute(
+                "UPDATE content SET FavouritesIndex=?1 WHERE BookID IS NULL
             AND ContentID=?2 AND FavouritesIndex IS NOT ?1",
-            params![shortlist, id],
-        )?;
+                params![shortlist, id],
+            )
+            .map_err(crate::kobo_db::map_error)?;
     }
     Ok(usize::from(changed != 0))
 }
@@ -823,11 +864,15 @@ fn sync(
         "device_drivers_KOBOTOUCH.py.json"
     };
     let prefs = folder::config_file(config_name)?;
-    if (!legacy && prefs.is_null()) || !prefs["manage_collections"].as_bool().unwrap_or(true) {
+    if (!legacy && prefs.is_null())
+        || !crate::kobo_catalogue::json_bool(&prefs["manage_collections"]).unwrap_or(true)
+    {
         return Ok(0);
     }
-    let use_columns = prefs["use_collections_columns"].as_bool().unwrap_or(true);
-    let use_template = prefs["use_collections_template"].as_bool().unwrap_or(false);
+    let use_columns =
+        crate::kobo_catalogue::json_bool(&prefs["use_collections_columns"]).unwrap_or(true);
+    let use_template =
+        crate::kobo_catalogue::json_bool(&prefs["use_collections_template"]).unwrap_or(false);
     let columns_empty = collection_columns(&prefs, legacy).trim().is_empty();
     let template_empty = prefs["collections_template"]
         .as_str()
@@ -843,7 +888,7 @@ fn sync(
     let automatic = matches!(mode, Some("on_send" | "on_connect"));
     // Match calibre: newly sent books are always added to configured shelves even in
     // manual mode; on_send replaces the sent book's shelves and prunes empty ones;
-    // explicit sync_all runs when configured, pruning stale shelves in on_connect mode.
+    // explicit sync_all_for_device runs when configured, pruning stale shelves in on_connect mode.
     if prefs.is_null() && !automatic {
         return Ok(0);
     }
@@ -852,10 +897,9 @@ fn sync(
     } else {
         mode == Some("on_connect")
     };
-    let create = prefs["create_collections"].as_bool().unwrap_or(false);
-    let delete_empty = prefs["delete_empty_collections"]
-        .as_bool()
-        .or_else(|| prefs["delete_empty_bookshelves"].as_bool())
+    let create = crate::kobo_catalogue::json_bool(&prefs["create_collections"]).unwrap_or(false);
+    let delete_empty = crate::kobo_catalogue::json_bool(&prefs["delete_empty_collections"])
+        .or_else(|| crate::kobo_catalogue::json_bool(&prefs["delete_empty_bookshelves"]))
         .unwrap_or(false);
     let exclude = parse_ignore_names(&prefs);
 
@@ -865,59 +909,67 @@ fn sync(
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
 
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let ver: i64 = tx
-        .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
-        .unwrap_or(0);
-    let fw = crate::kobo_catalogue::firmware(&root);
-    let supported =
-        ver >= 53 && crate::kobo_catalogue::check_database(ver, &fw, &prefs, legacy).is_ok();
+    let (tx, ctx) = crate::kobo_db::begin_write(&mut db, &root)?;
+    let ver = ctx.db_version;
+    let supported = ctx.supports_touch_writes(&prefs, legacy);
     if !(supported || crate::kobo_catalogue::pre_shelf(legacy, ver))
-        || !table_exists(&tx, "content")?
+        || !table_exists(&tx, "content").map_err(crate::kobo_db::map_error)?
     {
         return Ok(0);
     }
+    let allow_app_id = kobo_metadata::allow_application_id(&root, &lib_db);
+    let globals = kobo_metadata::template_globals(&ctx.version, ver);
     let mut changes = 0;
-    let sync_status = automatic && supports_status(&tx)?;
+    let sync_status = automatic && supports_status(&tx).map_err(crate::kobo_db::map_error)?;
     if legacy && sync_status {
-        let favourites = ver >= 14 && contains_column(&tx, "content", "FavouritesIndex")?;
+        let favourites = ver >= 14
+            && contains_column(&tx, "content", "FavouritesIndex")
+                .map_err(crate::kobo_db::map_error)?;
         // Scope resets to matched books on this storage. Unmatched reading history
         // can belong to another library or a purchased title.
         for book in books {
-            let Some(id) = kobo_metadata::find_content_id(&tx, book, storage)? else {
+            let Some(id) = kobo_metadata::find_content_id(&tx, book, storage)
+                .map_err(crate::kobo_db::map_error)?
+            else {
                 continue;
             };
             if !on_selected_storage(&id, storage) {
                 continue;
             }
-            if let Some((_, meta)) = kobo_metadata::resolve_library_book(&lib_db, library, book)? {
+            if let Some((_, meta)) =
+                kobo_metadata::resolve_library_book(&lib_db, library, book, allow_app_id)?
+            {
                 changes += legacy_status(&tx, &id, &meta["tags"], favourites)?;
             }
         }
     }
     if !supported
         || !configured_shelves
-        || !table_exists(&tx, "Shelf")?
-        || !table_exists(&tx, "ShelfContent")?
+        || !table_exists(&tx, "Shelf").map_err(crate::kobo_db::map_error)?
+        || !table_exists(&tx, "ShelfContent").map_err(crate::kobo_db::map_error)?
     {
-        tx.commit()?;
+        tx.commit().map_err(crate::kobo_db::map_error)?;
         return Ok(changes);
     }
     let stored = bindery_catalogue::template::Stored::read(&lib_db)?;
-    let has_internal = contains_column(&tx, "Shelf", "InternalName")?;
-    let has_type = contains_column(&tx, "Shelf", "Type")?;
+    let has_internal =
+        contains_column(&tx, "Shelf", "InternalName").map_err(crate::kobo_db::map_error)?;
+    let has_type = contains_column(&tx, "Shelf", "Type").map_err(crate::kobo_db::map_error)?;
     let options = ShelfValues::for_device(ver, usb_product, &root);
     let add_op = if create {
         Action::CreateAndAdd
     } else {
         Action::Add
     };
+    let mut any_template_failed = false;
 
     for book in books {
         if book.kobo.as_ref().is_some_and(|k| !k.allows_shelves) {
             continue;
         }
-        let Some((_, meta)) = kobo_metadata::resolve_library_book(&lib_db, library, book)? else {
+        let Some((_, meta)) =
+            kobo_metadata::resolve_library_book(&lib_db, library, book, allow_app_id)?
+        else {
             continue;
         };
         let content_id = if sending {
@@ -926,30 +978,49 @@ fn sync(
                 Some(Storage::CardA) => "sd",
                 _ => continue,
             };
-            format!("file:///mnt/{volume}/{}", book.path)
-        } else if let Some(id) = kobo_metadata::find_content_id(&tx, book, storage)? {
+            format!(
+                "file:///mnt/{volume}/{}",
+                crate::normalize_lpath(&book.path)
+            )
+        } else if let Some(id) =
+            kobo_metadata::find_content_id(&tx, book, storage).map_err(crate::kobo_db::map_error)?
+        {
             id
         } else {
             continue;
         };
-        let targets = shelves_for_book(&prefs, legacy, &meta, Some(&stored), &exclude, false)?;
+        let targets = shelves_for_book(
+            &prefs,
+            legacy,
+            &meta,
+            Some(&stored),
+            Some(&globals),
+            &exclude,
+            false,
+        )?;
+        any_template_failed |= targets.template_failed;
         // A Touch with shelves does not reset reading state when a tag disappears.
         if !legacy
             && sync_status
             && let Some(status) = targets.status
             && on_selected_storage(&content_id, storage)
         {
-            changes += set_status(&tx, &content_id, status)?;
+            changes += set_status(&tx, &content_id, status).map_err(crate::kobo_db::map_error)?;
         }
         let desired = targets.shelves;
         let mut current: BTreeSet<String> = {
-            let mut stmt = tx.prepare(
-                "SELECT ShelfName FROM ShelfContent \
+            let mut stmt = tx
+                .prepare(
+                    "SELECT ShelfName FROM ShelfContent \
                  WHERE ContentId = ? AND lower(CAST(_IsDeleted AS TEXT)) IN ('false', '0') \
                    AND typeof(ShelfName)='text'",
-            )?;
-            let rows = stmt.query_map([&content_id], |r| r.get::<_, String>(0))?;
-            rows.collect::<std::result::Result<_, _>>()?
+                )
+                .map_err(crate::kobo_db::map_error)?;
+            let rows = stmt
+                .query_map([&content_id], |r| r.get::<_, String>(0))
+                .map_err(crate::kobo_db::map_error)?;
+            rows.collect::<std::result::Result<_, _>>()
+                .map_err(crate::kobo_db::map_error)?
         };
 
         for shelf in &desired {
@@ -963,7 +1034,7 @@ fn sync(
             current.remove(shelf);
         }
 
-        if remove_stale {
+        if remove_stale && !targets.template_failed {
             for stale in current {
                 if stale.trim().is_empty()
                     || stale.chars().any(char::is_control)
@@ -979,11 +1050,11 @@ fn sync(
         }
     }
 
-    if automatic && delete_empty {
-        changes += delete_empty_bookshelves(&tx, &exclude)?;
+    if automatic && delete_empty && !any_template_failed {
+        changes += delete_empty_bookshelves(&tx, &exclude, &options)?;
     }
 
-    tx.commit()?;
+    tx.commit().map_err(crate::kobo_db::map_error)?;
     Ok(changes)
 }
 
@@ -1038,7 +1109,16 @@ mod tests {
                  ('synced','Shelf'), ('unsynced','Shelf'), ('gone','Shelf'), ('gone','Book');",
         )
         .unwrap();
-        assert_eq!(delete_empty_bookshelves(&db, &BTreeSet::new()).unwrap(), 2);
+        let values = ShelfValues {
+            version: 175,
+            f: Sql::Text("false".into()),
+            t: Sql::Text("true".into()),
+            time: "2026-01-01T00:00:00Z".into(),
+        };
+        assert_eq!(
+            delete_empty_bookshelves(&db, &BTreeSet::new(), &values).unwrap(),
+            2
+        );
         let tiles: Vec<String> = db
             .prepare("SELECT Type || ':' || Id FROM Activity ORDER BY Type, Id")
             .unwrap()
@@ -1058,6 +1138,7 @@ mod tests {
                 &prefs,
                 false,
                 &meta,
+                None,
                 None,
                 &ignore.iter().map(|s| s.to_string()).collect(),
                 false,
@@ -1079,7 +1160,7 @@ mod tests {
         let meta =
             json!({"rating":0.0,"user_metadata":{"#stars":{"datatype":"rating","#value#":0}}});
         assert!(
-            shelves_for_book(&prefs, false, &meta, None, &BTreeSet::new(), false)
+            shelves_for_book(&prefs, false, &meta, None, None, &BTreeSet::new(), false)
                 .unwrap()
                 .shelves
                 .is_empty()
@@ -1090,10 +1171,18 @@ mod tests {
             "collections_template": "{rating}"
         });
         assert!(
-            shelves_for_book(&template_prefs, false, &meta, None, &BTreeSet::new(), false)
-                .unwrap()
-                .shelves
-                .is_empty()
+            shelves_for_book(
+                &template_prefs,
+                false,
+                &meta,
+                None,
+                None,
+                &BTreeSet::new(),
+                false
+            )
+            .unwrap()
+            .shelves
+            .is_empty()
         );
     }
 
@@ -1101,7 +1190,8 @@ mod tests {
     fn collections_preserve_commas_and_exclude_private_and_system_tags() {
         let prefs = json!({"collections_columns":"Tags,Rating,#stars,#private","use_collections_template":true,"collections_template":"Smith, Jane:@:Books"});
         let meta = json!({"tags":["Visible","[Private]","OverDrive","Archived","Deleted"],"rating":4,"user_metadata":{"#stars":{"datatype":"rating","#value#":7},"#private":{"datatype":"text","#value#":"[Hidden]"}}});
-        let names = shelves_for_book(&prefs, false, &meta, None, &BTreeSet::new(), false).unwrap();
+        let names =
+            shelves_for_book(&prefs, false, &meta, None, None, &BTreeSet::new(), false).unwrap();
         assert_eq!(
             names.shelves,
             BTreeSet::from(["Visible", "Smith, Jane", "Books", "4.0", "3.5"].map(String::from))
@@ -1222,13 +1312,14 @@ mod tests {
             .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
             .unwrap();
         assert!(
-            edit(
+            edit_for_library(
                 &root,
                 profile,
                 Storage::Main,
                 "link.epub",
                 "Favorites",
                 Action::CreateAndAdd,
+                None,
             )
             .is_err()
         );
@@ -1259,28 +1350,676 @@ mod tests {
             .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
             .unwrap();
         assert_eq!(
-            edit(
+            edit_for_library(
                 &root,
                 profile,
                 Storage::Main,
                 "One.epub",
                 "SciFi",
                 Action::CreateAndAdd,
+                None,
             )
             .unwrap(),
             1
         );
         assert_eq!(
-            edit(
+            edit_for_library(
                 &root,
                 profile,
                 Storage::Main,
                 "Two.epub",
                 "SciFi",
                 Action::Add,
+                None,
             )
             .unwrap(),
             1
+        );
+    }
+
+    #[test]
+    fn collections_template_exposes_kobo_device_template_globals() {
+        folder::run_in_isolated_config(
+            "kobo_shelves::tests::collections_template_exposes_kobo_device_template_globals",
+            "BINDERY_KOBO_SHELF_GLOBALS_CHILD",
+            |cfg| {
+                let dir = tempfile::tempdir().unwrap();
+                let lib = dir.path().join("Lib");
+                bindery_catalogue::create(&lib).unwrap();
+                let src = dir.path().join("dune.epub");
+                fs::write(&src, b"dummy").unwrap();
+                let id = bindery_catalogue::add(
+                    &lib,
+                    &src,
+                    &bindery_catalogue::Import {
+                        title: "Dune".into(),
+                        authors: vec!["Frank Herbert".into()],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let uuid: String = Connection::open(lib.join("metadata.db"))
+                    .unwrap()
+                    .query_row("SELECT uuid FROM books WHERE id=?", [id], |r| r.get(0))
+                    .unwrap();
+
+                let dev = dir.path().join("Kobo");
+                fs::create_dir_all(dev.join(".kobo")).unwrap();
+                fs::write(dev.join("Dune.epub"), b"dummy").unwrap();
+                fs::write(
+                    dev.join(".kobo/version"),
+                    "N418123456,4.9.77,4.38.23038,hash1,hash2,00000000-0000-0000-0000-000000000389",
+                )
+                .unwrap();
+                let db = Connection::open(dev.join(".kobo/KoboReader.sqlite")).unwrap();
+                db.execute_batch(
+                    "CREATE TABLE dbversion (version INTEGER);
+                     INSERT INTO dbversion VALUES (174);
+                     CREATE TABLE content (ContentID TEXT, BookID TEXT, Title TEXT, Attribution TEXT, Accessibility INTEGER, IsDownloaded TEXT);
+                     CREATE TABLE Shelf (CreationDate TEXT, Id TEXT, InternalName TEXT, LastModified TEXT, Name TEXT, Type TEXT, _IsDeleted TEXT, _IsVisible TEXT, _IsSynced TEXT);
+                     CREATE TABLE ShelfContent (ShelfName TEXT, ContentId TEXT, DateModified TEXT, _IsDeleted TEXT, _IsSynced TEXT);
+                     INSERT INTO content VALUES ('file:///mnt/onboard/Dune.epub', NULL, 'Dune', 'Frank Herbert', -1, 'true');",
+                )
+                .unwrap();
+                drop(db);
+
+                let template = "program: strcat('SN-', globals(serial_number), ':@:FW-', globals(firmware_version), ':@:DFW-', globals(display_firmware_version), ':@:DB-', globals(dbversion))";
+                let prefs = json!({
+                    "manage_collections": true,
+                    "use_collections_columns": false,
+                    "use_collections_template": true,
+                    "collections_template": template,
+                    "create_collections": true
+                });
+                fs::write(
+                    cfg.join("device_drivers_KOBOTOUCH.py.json"),
+                    serde_json::to_vec(&prefs).unwrap(),
+                )
+                .unwrap();
+
+                let profile = crate::DRIVERS
+                    .iter()
+                    .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
+                    .unwrap();
+                let expected = BTreeSet::from([
+                    "SN-N418123456".to_string(),
+                    "FW-4.38.23038".to_string(),
+                    "DFW-4.38.23038".to_string(),
+                    "DB-174".to_string(),
+                ]);
+
+                // 1. `configured` path (Action::Configured)
+                let (cfg_shelves, create) = configured(
+                    &dev.canonicalize().unwrap(),
+                    &dev.canonicalize().unwrap(),
+                    profile,
+                    Storage::Main,
+                    "Dune.epub",
+                    &prefs,
+                    Some(&lib),
+                )
+                .unwrap();
+                assert!(create);
+                assert_eq!(cfg_shelves, expected);
+
+                // 2. `sync_all_for_device` path
+                let book = DeviceBook {
+                    title: "Dune".into(),
+                    authors: vec!["Frank Herbert".into()],
+                    path: "Dune.epub".into(),
+                    uuid: Some(uuid),
+                    application_id: Some(id),
+                    kobo: None,
+                    collections: vec![],
+                };
+                assert_eq!(
+                    sync_all_for_device(&dev, 0, &lib, &[book], "KOBOTOUCH", Some(Storage::Main))
+                        .unwrap(),
+                    4
+                );
+                let db = Connection::open(dev.join(".kobo/KoboReader.sqlite")).unwrap();
+                let stored: BTreeSet<String> = db
+                    .prepare("SELECT ShelfName FROM ShelfContent WHERE _IsDeleted = 'false'")
+                    .unwrap()
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                assert_eq!(stored, expected);
+            },
+        );
+    }
+
+    #[test]
+    fn collections_template_error_does_not_abort_shelf_sync_and_corrupt_shelf_surfaces_guidance() {
+        folder::run_in_isolated_config(
+            "kobo_shelves::tests::collections_template_error_does_not_abort_shelf_sync_and_corrupt_shelf_surfaces_guidance",
+            "BINDERY_KOBO_SHELF_TEMPLATE_ERR_CHILD",
+            |cfg| {
+                let dir = tempfile::tempdir().unwrap();
+                let lib = dir.path().join("Lib");
+                bindery_catalogue::create(&lib).unwrap();
+                let s1 = dir.path().join("one.epub");
+                let s2 = dir.path().join("two.epub");
+                fs::write(&s1, b"one").unwrap();
+                fs::write(&s2, b"two").unwrap();
+                let id1 = bindery_catalogue::add(
+                    &lib,
+                    &s1,
+                    &bindery_catalogue::Import {
+                        title: "Dune".into(),
+                        authors: vec!["Frank Herbert".into()],
+                        fields: [("tags".into(), "SciFi".into())].into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let id2 = bindery_catalogue::add(
+                    &lib,
+                    &s2,
+                    &bindery_catalogue::Import {
+                        title: "Earthsea".into(),
+                        authors: vec!["Ursula K. Le Guin".into()],
+                        fields: [("tags".into(), "Fantasy".into())].into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+
+                let lib_db = Connection::open(lib.join("metadata.db")).unwrap();
+                let uuid1: String = lib_db
+                    .query_row("SELECT uuid FROM books WHERE id=?", [id1], |r| r.get(0))
+                    .unwrap();
+                let uuid2: String = lib_db
+                    .query_row("SELECT uuid FROM books WHERE id=?", [id2], |r| r.get(0))
+                    .unwrap();
+                drop(lib_db);
+
+                let dev = dir.path().join("Kobo");
+                fs::create_dir_all(dev.join(".kobo")).unwrap();
+                let db_path = dev.join(".kobo/KoboReader.sqlite");
+                let db = Connection::open(&db_path).unwrap();
+                db.execute_batch(
+                    "CREATE TABLE dbversion (version INTEGER);
+                     INSERT INTO dbversion VALUES (174);
+                     CREATE TABLE content (ContentID TEXT, BookID TEXT, Title TEXT, Attribution TEXT);
+                     CREATE TABLE Shelf (CreationDate TEXT, Id TEXT, InternalName TEXT, LastModified TEXT, Name TEXT, Type TEXT, _IsDeleted TEXT, _IsVisible TEXT, _IsSynced TEXT);
+                     CREATE TABLE ShelfContent (ShelfName TEXT, ContentId TEXT, DateModified TEXT, _IsDeleted TEXT, _IsSynced TEXT);
+                     INSERT INTO content VALUES
+                         ('file:///mnt/onboard/Dune.epub', NULL, 'Dune', 'Frank Herbert'),
+                         ('file:///mnt/onboard/Earthsea.epub', NULL, 'Earthsea', 'Ursula K. Le Guin');",
+                )
+                .unwrap();
+                drop(db);
+
+                let prefs = json!({
+                    "manage_collections": true,
+                    "use_collections_columns": true,
+                    "collections_columns": "tags",
+                    "use_collections_template": true,
+                    "collections_template": "python: def evaluate(book, context): return 'Bad'",
+                    "create_collections": true
+                });
+                fs::write(
+                    cfg.join("device_drivers_KOBOTOUCH.py.json"),
+                    serde_json::to_vec(&prefs).unwrap(),
+                )
+                .unwrap();
+
+                let books = vec![
+                    DeviceBook {
+                        title: "Dune".into(),
+                        authors: vec!["Frank Herbert".into()],
+                        path: "Dune.epub".into(),
+                        uuid: Some(uuid1),
+                        application_id: Some(id1),
+                        kobo: None,
+                        collections: vec![],
+                    },
+                    DeviceBook {
+                        title: "Earthsea".into(),
+                        authors: vec!["Ursula K. Le Guin".into()],
+                        path: "Earthsea.epub".into(),
+                        uuid: Some(uuid2),
+                        application_id: Some(id2),
+                        kobo: None,
+                        collections: vec![],
+                    },
+                ];
+
+                assert_eq!(
+                    sync_all_for_device(&dev, 0, &lib, &books, "KOBOTOUCH", Some(Storage::Main))
+                        .unwrap(),
+                    2
+                );
+                let db = Connection::open(&db_path).unwrap();
+                let stored: BTreeSet<String> = db
+                    .prepare("SELECT ShelfName FROM ShelfContent WHERE _IsDeleted = 'false'")
+                    .unwrap()
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                assert_eq!(
+                    stored,
+                    BTreeSet::from(["SciFi".to_string(), "Fantasy".to_string()])
+                );
+
+                // Invalid UTF-8 in ShelfContent.ShelfName surfaces Kobo corruption guidance.
+                db.execute(
+                    "INSERT INTO ShelfContent VALUES (CAST(X'41e3' AS TEXT), 'file:///mnt/onboard/Dune.epub', '2026-01-01T00:00:00Z', 'false', 'false')",
+                    [],
+                )
+                .unwrap();
+                drop(db);
+                let err =
+                    sync_all_for_device(&dev, 0, &lib, &books, "KOBOTOUCH", Some(Storage::Main))
+                        .unwrap_err();
+                assert!(
+                    err.to_string().contains("The Kobo database is corrupted"),
+                    "{err}"
+                );
+                assert!(err.to_string().contains("sign back in"), "{err}");
+            },
+        );
+    }
+
+    #[test]
+    fn collections_template_error_preserves_existing_shelves_in_automatic_modes() {
+        folder::run_in_isolated_config(
+            "kobo_shelves::tests::collections_template_error_preserves_existing_shelves_in_automatic_modes",
+            "BINDERY_KOBO_SHELF_TEMPLATE_ERR_PRESERVE_CHILD",
+            |cfg| {
+                let dir = tempfile::tempdir().unwrap();
+                let lib = dir.path().join("Lib");
+                bindery_catalogue::create(&lib).unwrap();
+                let src = dir.path().join("dune.epub");
+                fs::write(&src, b"dune").unwrap();
+                let id = bindery_catalogue::add(
+                    &lib,
+                    &src,
+                    &bindery_catalogue::Import {
+                        title: "Dune".into(),
+                        authors: vec!["Frank Herbert".into()],
+                        fields: [("tags".into(), "ColumnShelf".into())].into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let uuid: String = Connection::open(lib.join("metadata.db"))
+                    .unwrap()
+                    .query_row("SELECT uuid FROM books WHERE id=?", [id], |r| r.get(0))
+                    .unwrap();
+
+                let dev = dir.path().join("Kobo");
+                fs::create_dir_all(dev.join(".kobo")).unwrap();
+                let db_path = dev.join(".kobo/KoboReader.sqlite");
+                let db = Connection::open(&db_path).unwrap();
+                db.execute_batch(
+                    "CREATE TABLE dbversion (version INTEGER);
+                     INSERT INTO dbversion VALUES (174);
+                     CREATE TABLE content (ContentID TEXT, BookID TEXT, Title TEXT, Attribution TEXT);
+                     CREATE TABLE Shelf (CreationDate TEXT, Id TEXT, InternalName TEXT, LastModified TEXT, Name TEXT, Type TEXT, _IsDeleted TEXT, _IsVisible TEXT, _IsSynced TEXT);
+                     CREATE TABLE ShelfContent (ShelfName TEXT, ContentId TEXT, DateModified TEXT, _IsDeleted TEXT, _IsSynced TEXT);
+                     CREATE TABLE Activity (Id TEXT, Type TEXT);
+                     INSERT INTO content VALUES ('file:///mnt/onboard/Dune.epub', NULL, 'Dune', 'Frank Herbert');
+                     INSERT INTO Shelf VALUES
+                         ('2026-01-01T00:00:00Z', 'SciFi', 'SciFi', '2026-01-01T00:00:00Z', 'SciFi', 'UserTag', 'false', 'true', 'false'),
+                         ('2026-01-01T00:00:00Z', 'EmptyShelf', 'EmptyShelf', '2026-01-01T00:00:00Z', 'EmptyShelf', 'UserTag', 'false', 'true', 'false');
+                     INSERT INTO ShelfContent VALUES
+                         ('SciFi', 'file:///mnt/onboard/Dune.epub', '2026-01-01T00:00:00Z', 'false', 'false');
+                     INSERT INTO Activity VALUES ('SciFi', 'Shelf'), ('EmptyShelf', 'Shelf');",
+                )
+                .unwrap();
+                drop(db);
+
+                let book = DeviceBook {
+                    title: "Dune".into(),
+                    authors: vec!["Frank Herbert".into()],
+                    path: "Dune.epub".into(),
+                    uuid: Some(uuid),
+                    application_id: Some(id),
+                    kobo: None,
+                    collections: vec![],
+                };
+                let profile = crate::DRIVERS
+                    .iter()
+                    .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
+                    .unwrap();
+
+                let read_state = || {
+                    let db = Connection::open(&db_path).unwrap();
+                    let content: BTreeSet<String> = db
+                        .prepare("SELECT ShelfName FROM ShelfContent WHERE _IsDeleted = 'false'")
+                        .unwrap()
+                        .query_map([], |r| r.get(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<_>>()
+                        .unwrap();
+                    let shelves: BTreeSet<String> = db
+                        .prepare("SELECT Name FROM Shelf WHERE _IsDeleted = 'false'")
+                        .unwrap()
+                        .query_map([], |r| r.get(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<_>>()
+                        .unwrap();
+                    let activity: BTreeSet<String> = db
+                        .prepare("SELECT Id FROM Activity WHERE Type = 'Shelf'")
+                        .unwrap()
+                        .query_map([], |r| r.get(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<_>>()
+                        .unwrap();
+                    (content, shelves, activity)
+                };
+
+                let template_only_prefs = json!({
+                    "manage_collections": true,
+                    "use_collections_columns": false,
+                    "use_collections_template": true,
+                    "collections_template": "python: def evaluate(book, context): return 'SciFi'",
+                    "create_collections": true,
+                    "delete_empty_collections": true
+                });
+                fs::write(
+                    cfg.join("device_drivers_KOBOTOUCH.py.json"),
+                    serde_json::to_vec(&template_only_prefs).unwrap(),
+                )
+                .unwrap();
+
+                // 1. on_connect sync_all_for_device with failing template must not wipe shelves.
+                fs::write(
+                    cfg.join("global.py.json"),
+                    serde_json::to_vec(&json!({"manage_device_metadata": "on_connect"})).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    sync_all_for_device(
+                        &dev,
+                        0,
+                        &lib,
+                        std::slice::from_ref(&book),
+                        "KOBOTOUCH",
+                        Some(Storage::Main),
+                    )
+                    .unwrap(),
+                    0
+                );
+                let (content, shelves, activity) = read_state();
+                assert_eq!(content, BTreeSet::from(["SciFi".to_string()]));
+                assert_eq!(
+                    shelves,
+                    BTreeSet::from(["EmptyShelf".to_string(), "SciFi".to_string()])
+                );
+                assert_eq!(
+                    activity,
+                    BTreeSet::from(["EmptyShelf".to_string(), "SciFi".to_string()])
+                );
+
+                // 2. on_send after_send with failing template must not wipe shelves.
+                fs::write(
+                    cfg.join("global.py.json"),
+                    serde_json::to_vec(&json!({"manage_device_metadata": "on_send"})).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    after_send(&dev, profile, &lib, &book, Storage::Main).unwrap(),
+                    0
+                );
+                let (content, shelves, activity) = read_state();
+                assert_eq!(content, BTreeSet::from(["SciFi".to_string()]));
+                assert_eq!(
+                    shelves,
+                    BTreeSet::from(["EmptyShelf".to_string(), "SciFi".to_string()])
+                );
+                assert_eq!(
+                    activity,
+                    BTreeSet::from(["EmptyShelf".to_string(), "SciFi".to_string()])
+                );
+
+                // 3. With columns enabled alongside a failing template in on_connect mode,
+                // column shelves are still added while existing shelves remain intact.
+                let mixed_prefs = json!({
+                    "manage_collections": true,
+                    "use_collections_columns": true,
+                    "collections_columns": "tags",
+                    "use_collections_template": true,
+                    "collections_template": "python: def evaluate(book, context): return 'SciFi'",
+                    "create_collections": true,
+                    "delete_empty_collections": true
+                });
+                fs::write(
+                    cfg.join("device_drivers_KOBOTOUCH.py.json"),
+                    serde_json::to_vec(&mixed_prefs).unwrap(),
+                )
+                .unwrap();
+                fs::write(
+                    cfg.join("global.py.json"),
+                    serde_json::to_vec(&json!({"manage_device_metadata": "on_connect"})).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    sync_all_for_device(
+                        &dev,
+                        0,
+                        &lib,
+                        std::slice::from_ref(&book),
+                        "KOBOTOUCH",
+                        Some(Storage::Main),
+                    )
+                    .unwrap(),
+                    1
+                );
+                let (content, shelves, activity) = read_state();
+                assert_eq!(
+                    content,
+                    BTreeSet::from(["ColumnShelf".to_string(), "SciFi".to_string()])
+                );
+                assert_eq!(
+                    shelves,
+                    BTreeSet::from([
+                        "ColumnShelf".to_string(),
+                        "EmptyShelf".to_string(),
+                        "SciFi".to_string()
+                    ])
+                );
+                assert_eq!(
+                    activity,
+                    BTreeSet::from(["EmptyShelf".to_string(), "SciFi".to_string()])
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn delete_empty_bookshelves_respects_is_tolino_when_is_deleted_is_null() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Non-Tolino Kobo with dbversion = 190 and synced empty shelf where _IsDeleted IS NULL
+        //    must write text 'true', NOT integer 1.
+        let kobo_main = dir.path().join("Kobo190");
+        fs::create_dir_all(kobo_main.join(".kobo")).unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE dbversion (version INTEGER);
+             INSERT INTO dbversion VALUES (190);
+             CREATE TABLE Shelf (Name TEXT, InternalName TEXT, Type TEXT, LastModified TEXT, _IsDeleted, _IsSynced);
+             CREATE TABLE ShelfContent (ShelfName TEXT, _IsDeleted);
+             INSERT INTO Shelf VALUES ('NullSynced', 'NullSynced', 'UserTag', '2025-01-01T00:00:00Z', NULL, 'true');",
+        )
+        .unwrap();
+        let kobo_vals = ShelfValues::for_device(190, 0x4234, &kobo_main);
+        assert_eq!(
+            delete_empty_bookshelves(&db, &BTreeSet::new(), &kobo_vals).unwrap(),
+            1
+        );
+        let (kind, text_val): (String, String) = db
+            .query_row(
+                "SELECT typeof(_IsDeleted), CAST(_IsDeleted AS TEXT) FROM Shelf WHERE Name = 'NullSynced'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "text");
+        assert_eq!(text_val, "true");
+
+        // 2. Tolino with dbversion = 190 (both dedicated PID 0x5237 and shared PID 0x4237 + model 690)
+        //    must write integer 1 when _IsDeleted IS NULL.
+        let tolino_shared = dir.path().join("TolinoShared");
+        fs::create_dir_all(tolino_shared.join(".kobo")).unwrap();
+        fs::write(
+            tolino_shared.join(".kobo/version"),
+            "N690,1,5.0.0,1,1,00000000-0000-0000-0000-000000000690",
+        )
+        .unwrap();
+        for (pid, main) in [(0x5237u16, &kobo_main), (0x4237u16, &tolino_shared)] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(
+                "CREATE TABLE dbversion (version INTEGER);
+                 INSERT INTO dbversion VALUES (190);
+                 CREATE TABLE Shelf (Name TEXT, InternalName TEXT, Type TEXT, LastModified TEXT, _IsDeleted, _IsSynced);
+                 CREATE TABLE ShelfContent (ShelfName TEXT, _IsDeleted);
+                 INSERT INTO Shelf VALUES ('NullSynced', 'NullSynced', 'UserTag', '2025-01-01T00:00:00Z', NULL, 1);",
+            )
+            .unwrap();
+            let tolino_vals = ShelfValues::for_device(190, pid, main);
+            assert_eq!(
+                delete_empty_bookshelves(&db, &BTreeSet::new(), &tolino_vals).unwrap(),
+                1
+            );
+            let (kind, int_val): (String, i64) = db
+                .query_row(
+                    "SELECT typeof(_IsDeleted), _IsDeleted FROM Shelf WHERE Name = 'NullSynced'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(kind, "integer", "pid={pid:#x}");
+            assert_eq!(int_val, 1, "pid={pid:#x}");
+        }
+
+        // 3. NullShelf / EmptyNull case: NullShelf with NULL-flag membership is kept,
+        //    EmptyNull with NULL flags and no members is deleted, and removing from NullShelf works.
+        let kobo_null = dir.path().join("KoboNull");
+        fs::create_dir_all(kobo_null.join(".kobo")).unwrap();
+        fs::write(kobo_null.join("Side.epub"), b"epub").unwrap();
+        let db = Connection::open(kobo_null.join(".kobo/KoboReader.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE dbversion (version INTEGER);
+             INSERT INTO dbversion VALUES (175);
+             CREATE TABLE content (ContentID TEXT PRIMARY KEY, ContentType TEXT, Title TEXT, Attribution TEXT, BookID TEXT, IsDownloaded TEXT, Accessibility INTEGER);
+             CREATE TABLE Shelf (CreationDate TEXT, Id TEXT, InternalName TEXT, LastModified TEXT, Name TEXT, Type TEXT, _IsDeleted TEXT, _IsVisible TEXT, _IsSynced TEXT);
+             CREATE TABLE ShelfContent (ShelfName TEXT, ContentId TEXT, DateModified TEXT, _IsDeleted TEXT, _IsSynced TEXT, PRIMARY KEY (ShelfName, ContentId));
+             INSERT INTO content VALUES ('file:///mnt/onboard/Side.epub', '6', 'Side', 'Auth', NULL, 'true', -1);
+             INSERT INTO Shelf VALUES ('2025-01-01T00:00:00Z', 'NullShelf', 'NullShelf', '2025-01-01T00:00:00Z', 'NullShelf', 'UserTag', NULL, 'true', NULL);
+             INSERT INTO Shelf VALUES ('2025-01-01T00:00:00Z', 'EmptyNull', 'EmptyNull', '2025-01-01T00:00:00Z', 'EmptyNull', 'UserTag', NULL, 'true', NULL);
+             INSERT INTO ShelfContent VALUES ('NullShelf', 'file:///mnt/onboard/Side.epub', '2025-01-01T00:00:00Z', NULL, NULL);",
+        )
+        .unwrap();
+        let vals = ShelfValues::for_device(175, 0x4234, &kobo_null);
+        assert_eq!(
+            delete_empty_bookshelves(&db, &BTreeSet::new(), &vals).unwrap(),
+            1
+        );
+        let remaining: Vec<String> = db
+            .prepare("SELECT Name FROM Shelf ORDER BY Name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(remaining, ["NullShelf"]);
+        drop(db);
+        let profile = crate::DRIVERS
+            .iter()
+            .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
+            .unwrap();
+        assert_eq!(
+            edit_for_library(
+                &kobo_null,
+                profile,
+                Storage::Main,
+                "Side.epub",
+                "NullShelf",
+                Action::Remove,
+                None,
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn configured_matches_windows_backslash_lpath_in_metadata_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let profile = crate::DRIVERS
+            .iter()
+            .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
+            .unwrap();
+        fs::write(
+            root.join(&profile.cache),
+            serde_json::to_vec(&json!([{
+                "lpath": "Frank Herbert\\Dune.epub",
+                "title": "Dune",
+                "authors": ["Frank Herbert"],
+                "tags": ["Classic"]
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        let prefs = json!({
+            "manage_collections": 1,
+            "use_collections_columns": 1,
+            "collections_columns": "tags",
+            "create_collections": 1
+        });
+        let (shelves, create) = configured(
+            &root,
+            &root,
+            profile,
+            Storage::Main,
+            "Frank Herbert/Dune.epub",
+            &prefs,
+            None,
+        )
+        .unwrap();
+        assert!(create);
+        assert_eq!(shelves, BTreeSet::from(["Classic".to_string()]));
+    }
+
+    #[test]
+    fn shelves_handles_zero_row_dbversion_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = dir.path().join("Kobo");
+        fs::create_dir_all(dev.join(".kobo")).unwrap();
+        fs::write(dev.join("Dune.epub"), b"epub").unwrap();
+        let db = Connection::open(dev.join(".kobo/KoboReader.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE dbversion (version INTEGER);
+             CREATE TABLE content (ContentID TEXT, BookID TEXT, Title TEXT, Attribution TEXT);",
+        )
+        .unwrap();
+        drop(db);
+
+        let profile = crate::DRIVERS
+            .iter()
+            .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
+            .unwrap();
+        let err = edit_for_library(
+            &dev,
+            profile,
+            Storage::Main,
+            "Dune.epub",
+            "SciFi",
+            Action::CreateAndAdd,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Kobo database version 0 does not support bookshelves"),
+            "{err}"
         );
     }
 }

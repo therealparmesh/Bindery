@@ -1,5 +1,5 @@
 use bindery_catalogue::{self as catalogue, Import, library::Library};
-use bindery_repair::{Edition, Mode, Sources, edition, preview_with};
+use bindery_repair::{Edition, Mode, Sources, edition, preview_with_decider};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use std::{
     collections::BTreeMap,
@@ -135,10 +135,18 @@ fn labelled_ebook_merge_and_wipe_update_library_only() {
     let stop = AtomicBool::new(false);
     let old_path = book_file(&root);
     let old = catalogue::metadata(&root, id).unwrap();
-    let repair = preview_with(&root, &[id, id], Mode::Merge, &stop, &mut retailers)
-        .unwrap()
-        .pop()
-        .unwrap();
+    let repair = preview_with_decider(
+        &root,
+        &[id, id],
+        Mode::Merge,
+        &stop,
+        &mut retailers,
+        None,
+        |_, _| {},
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
     assert!(repair.actionable(), "{repair:?}");
     assert_eq!(repair.changes["author_sort"], "Bhatia, Nik");
     assert!(retailers.keys.iter().all(|s| s == DIGITAL));
@@ -157,25 +165,49 @@ fn labelled_ebook_merge_and_wipe_update_library_only() {
     assert!(m["identifiers"]["amazon"].is_null());
     assert_eq!(m["comments"], "Personal note");
     assert!(m["pubdate"].as_str().unwrap().starts_with("2025-03-17"));
-    let repeat = preview_with(&root, &[id], Mode::Merge, &stop, &mut retailers)
-        .unwrap()
-        .pop()
-        .unwrap();
+    let repeat = preview_with_decider(
+        &root,
+        &[id],
+        Mode::Merge,
+        &stop,
+        &mut retailers,
+        None,
+        |_, _| {},
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
     assert!(!repeat.actionable(), "{repeat:?}");
     let mut offline = Retailers {
         offline: true,
         ..Default::default()
     };
-    let denied = preview_with(&root, &[id], Mode::Wipe, &stop, &mut offline)
-        .unwrap()
-        .pop()
-        .unwrap();
+    let denied = preview_with_decider(
+        &root,
+        &[id],
+        Mode::Wipe,
+        &stop,
+        &mut offline,
+        None,
+        |_, _| {},
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
     assert!(denied.skipped.is_some());
     assert!(!denied.apply(&root).unwrap());
-    let wipe = preview_with(&root, &[id], Mode::Wipe, &stop, &mut retailers)
-        .unwrap()
-        .pop()
-        .unwrap();
+    let wipe = preview_with_decider(
+        &root,
+        &[id],
+        Mode::Wipe,
+        &stop,
+        &mut retailers,
+        None,
+        |_, _| {},
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
     assert!(wipe.apply(&root).unwrap());
     let m = catalogue::metadata(&root, id).unwrap();
     assert!(m["comments"].as_str().unwrap_or("").is_empty());
@@ -191,7 +223,7 @@ fn concurrent_changes_and_library_switch_preserve_current_state() {
     let stop = AtomicBool::new(false);
     let mut retailers = Retailers::default();
     let make = |s: &mut Retailers| {
-        preview_with(&root, &[id], Mode::Merge, &stop, s)
+        preview_with_decider(&root, &[id], Mode::Merge, &stop, s, None, |_, _| {})
             .unwrap()
             .pop()
             .unwrap()
@@ -306,12 +338,14 @@ fn repair_reads_edition_ids_from_additional_formats_without_changing_files() {
         )
         .unwrap();
         let mut retailers = Retailers::default();
-        let previews = preview_with(
+        let previews = preview_with_decider(
             &root,
             &[id],
             Mode::Merge,
             &AtomicBool::new(false),
             &mut retailers,
+            None,
+            |_, _| {},
         )
         .unwrap();
         let preview = &previews[0];
@@ -340,12 +374,14 @@ fn supplemental_formats_require_identifiers_and_cannot_override_conflicting_edit
         fs::write(&path,format!(r"{{\rtf1{{\info{{\title Other Book}}{{\keywords {keywords}}}}}ISBN: 9780156030304}}")).unwrap();
         catalogue::attach_format(&root, id, &path, true).unwrap();
         let mut stores = Retailers::default();
-        let previews = preview_with(
+        let previews = preview_with_decider(
             &root,
             &[id],
             Mode::Merge,
             &AtomicBool::new(false),
             &mut stores,
+            None,
+            |_, _| {},
         )
         .unwrap();
         assert_eq!(previews[0].actionable(), !conflict, "{:?}", previews[0]);

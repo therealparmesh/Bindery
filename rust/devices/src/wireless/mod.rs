@@ -65,9 +65,9 @@ pub enum Event {
 enum Operation {
     Storage(SyncSender<(u64, u64)>),
     Refresh,
-    Send(TransferBook),
     SendBatch(Vec<TransferBook>),
     UpdateMetadata(TransferBook),
+    RenameDevice(String),
     Download(String, PathBuf),
     Delete(String),
     Eject,
@@ -120,13 +120,16 @@ impl Connection {
         self.run(Operation::Refresh)
     }
     pub fn send(&self, book: TransferBook) -> io::Result<()> {
-        self.run(Operation::Send(book))
+        self.run(Operation::SendBatch(vec![book]))
     }
     pub fn send_batch(&self, books: Vec<TransferBook>) -> io::Result<()> {
         self.run(Operation::SendBatch(books))
     }
     pub fn update_metadata(&self, book: TransferBook) -> io::Result<()> {
         self.run(Operation::UpdateMetadata(book))
+    }
+    pub fn rename_device(&self, name: String) -> io::Result<()> {
+        self.run(Operation::RenameDevice(name))
     }
     pub fn download(&self, path: String, output: PathBuf) -> io::Result<()> {
         self.run(Operation::Download(path, output))
@@ -470,9 +473,9 @@ impl Wireless {
                         let op_name = match &operation {
                             Operation::Storage(_) => "storage",
                             Operation::Refresh => "refresh",
-                            Operation::Send(_) => "send",
                             Operation::SendBatch(_) => "send_batch",
                             Operation::UpdateMetadata(_) => "update_metadata",
+                            Operation::RenameDevice(_) => "rename_device",
                             Operation::Download(_, _) => "download",
                             Operation::Delete(_) => "delete",
                             Operation::Eject => "eject",
@@ -484,9 +487,6 @@ impl Wireless {
                             Operation::Refresh => {
                                 p.books(&mut cache).map(|books| report(Event::Books(books)))
                             }
-                            Operation::Send(book) => p
-                                .upload(book, &mut cache)
-                                .map(|books| report(Event::Books(books))),
                             Operation::SendBatch(books) => {
                                 match p.upload_batch(books, &mut cache) {
                                     Ok(books) => {
@@ -522,7 +522,15 @@ impl Wireless {
                                     Err(e) => Err(e),
                                 }
                             }
-                            Operation::Download(path, to) => p.download(&path, &to),
+                            Operation::RenameDevice(name) => p.rename_device(&name),
+                            Operation::Download(path, to) => {
+                                let wire_path = cache
+                                    .get(&path)
+                                    .and_then(|e| e["lpath"].as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(&path);
+                                p.download(wire_path, &to)
+                            }
                             Operation::Delete(path) => p
                                 .delete(&path, &mut cache)
                                 .map(|books| report(Event::Books(books))),
@@ -807,6 +815,250 @@ mod tests {
             Ok(Event::Connected { .. })
         ));
         drop(service);
+        client_handle.join().unwrap();
+    }
+
+    #[test]
+    fn rename_device_sends_opcode_2_updates_name_and_handles_rejection() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let service = Wireless::start(
+            Options {
+                bind: Ipv4Addr::LOCALHOST,
+                port: 0,
+                password: String::new(),
+                library: LibraryIdentity::default(),
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let port = service.port;
+        let read_frame = |r: &mut BufReader<TcpStream>| -> (u8, serde_json::Value) {
+            let mut prefix = Vec::new();
+            loop {
+                let b = r.fill_buf().unwrap()[0];
+                if b == b'[' {
+                    break;
+                }
+                prefix.push(b);
+                r.consume(1);
+            }
+            let len: usize = std::str::from_utf8(&prefix).unwrap().parse().unwrap();
+            let mut buf = vec![0u8; len];
+            r.read_exact(&mut buf).unwrap();
+            serde_json::from_slice(&buf).unwrap()
+        };
+        let client_handle = thread::spawn(move || {
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let write_frame = |s: &mut TcpStream, code: u8, body: serde_json::Value| {
+                let bytes = serde_json::to_vec(&(code, body)).unwrap();
+                write!(s, "{}", bytes.len()).unwrap();
+                s.write_all(&bytes).unwrap();
+                s.flush().unwrap();
+            };
+            assert_eq!(read_frame(&mut reader).0, 9);
+            write_frame(
+                reader.get_mut(),
+                0,
+                serde_json::json!({
+                    "versionOK": true, "canStreamBooks": true, "canStreamMetadata": true,
+                    "canReceiveBookBinary": true, "canDeleteMultipleBooks": true,
+                    "maxBookContentPacketLen": 4096, "deviceName": "Initial Reader",
+                    "acceptedExtensions": ["epub"]
+                }),
+            );
+            assert_eq!(read_frame(&mut reader).0, 3);
+            write_frame(reader.get_mut(), 0, serde_json::json!({"device_info": {}}));
+            assert_eq!(read_frame(&mut reader).0, 1);
+            write_frame(reader.get_mut(), 0, serde_json::json!({}));
+            assert_eq!(read_frame(&mut reader).0, 6);
+            write_frame(reader.get_mut(), 0, serde_json::json!({"count": 0}));
+
+            // 1. Accepted SET_CALIBRE_DEVICE_NAME (opcode 2)
+            let (op, body) = read_frame(&mut reader);
+            assert_eq!(op, 2);
+            assert_eq!(
+                body,
+                serde_json::json!({"location_code": "main", "name": "Bedroom Kobo"})
+            );
+            write_frame(reader.get_mut(), 0, serde_json::json!({}));
+
+            // 2. Rejected SET_CALIBRE_DEVICE_NAME must keep the session synchronized
+            let (op, body) = read_frame(&mut reader);
+            assert_eq!(op, 2);
+            assert_eq!(
+                body,
+                serde_json::json!({"location_code": "main", "name": "Rejected Name"})
+            );
+            write_frame(
+                reader.get_mut(),
+                20,
+                serde_json::json!({"message": "Rename unsupported"}),
+            );
+
+            // 3. Eject still succeeds cleanly on the same connection
+            let (op, body) = read_frame(&mut reader);
+            assert_eq!(op, 12);
+            assert_eq!(body["ejecting"], true);
+            write_frame(reader.get_mut(), 0, serde_json::json!({}));
+        });
+
+        assert!(matches!(
+            service.events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::Connected { .. })
+        ));
+        // Empty/whitespace name fails locally without touching the wire.
+        assert_eq!(
+            service
+                .connection
+                .rename_device("   ".into())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        // Valid rename updates peer name cleanly.
+        service
+            .connection
+            .rename_device("  Bedroom Kobo  ".into())
+            .unwrap();
+        // A second connecting peer sees CALIBRE_BUSY with the renamed device name.
+        let busy_stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        busy_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut busy_reader = BufReader::new(busy_stream);
+        let (busy_op, busy_body) = read_frame(&mut busy_reader);
+        assert_eq!(busy_op, 18);
+        assert_eq!(busy_body["otherDevice"], "Wireless device: Bedroom Kobo");
+        drop(busy_reader);
+
+        // Peer rejection returns Err without disconnecting the active session.
+        let rej = service
+            .connection
+            .rename_device("Rejected Name".into())
+            .unwrap_err();
+        assert!(rej.to_string().contains("Rename unsupported"), "{rej}");
+        service.connection.eject().unwrap();
+        client_handle.join().unwrap();
+    }
+
+    #[test]
+    fn download_resolves_wire_lpath_from_cache_for_backslash_peers() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let service = Wireless::start(
+            Options {
+                bind: Ipv4Addr::LOCALHOST,
+                port: 0,
+                password: String::new(),
+                library: LibraryIdentity::default(),
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let port = service.port;
+        let client_handle = thread::spawn(move || {
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let read_frame = |r: &mut BufReader<TcpStream>| -> (u8, serde_json::Value) {
+                let mut prefix = Vec::new();
+                loop {
+                    let b = r.fill_buf().unwrap()[0];
+                    if b == b'[' {
+                        break;
+                    }
+                    prefix.push(b);
+                    r.consume(1);
+                }
+                let len: usize = std::str::from_utf8(&prefix).unwrap().parse().unwrap();
+                let mut buf = vec![0u8; len];
+                r.read_exact(&mut buf).unwrap();
+                serde_json::from_slice(&buf).unwrap()
+            };
+            let write_ok = |s: &mut TcpStream, body: serde_json::Value| {
+                let bytes = serde_json::to_vec(&(0u8, body)).unwrap();
+                write!(s, "{}", bytes.len()).unwrap();
+                s.write_all(&bytes).unwrap();
+                s.flush().unwrap();
+            };
+            assert_eq!(read_frame(&mut reader).0, 9);
+            write_ok(
+                reader.get_mut(),
+                serde_json::json!({
+                    "versionOK": true, "canStreamBooks": true, "canStreamMetadata": true,
+                    "canReceiveBookBinary": true, "canDeleteMultipleBooks": true,
+                    "maxBookContentPacketLen": 4096, "deviceName": "ExactPath",
+                    "acceptedExtensions": ["epub"]
+                }),
+            );
+            assert_eq!(read_frame(&mut reader).0, 3);
+            write_ok(reader.get_mut(), serde_json::json!({"device_info": {}}));
+            assert_eq!(read_frame(&mut reader).0, 1);
+            write_ok(reader.get_mut(), serde_json::json!({}));
+            assert_eq!(read_frame(&mut reader).0, 6);
+            write_ok(reader.get_mut(), serde_json::json!({"count": 1}));
+            write_ok(
+                reader.get_mut(),
+                serde_json::json!({
+                    "lpath": r"Author\Dune.epub",
+                    "title": "Dune",
+                    "authors": ["Frank Herbert"],
+                    "uuid": "u-dune"
+                }),
+            );
+
+            // 1. Cached book: opcode 14 must carry the peer's exact wire lpath (backslashes).
+            let (op, req) = read_frame(&mut reader);
+            assert_eq!(op, 14);
+            assert_eq!(req["lpath"], r"Author\Dune.epub");
+            write_ok(reader.get_mut(), serde_json::json!({"fileLength": 9}));
+            reader.get_mut().write_all(b"DUNE-EPUB").unwrap();
+            reader.get_mut().flush().unwrap();
+
+            // 2. Uncached fallback path: opcode 14 passes the requested path through.
+            let (op, req) = read_frame(&mut reader);
+            assert_eq!(op, 14);
+            assert_eq!(req["lpath"], "Other/Fallback.epub");
+            write_ok(reader.get_mut(), serde_json::json!({"fileLength": 8}));
+            reader.get_mut().write_all(b"FALLBACK").unwrap();
+            reader.get_mut().flush().unwrap();
+
+            let (op, body) = read_frame(&mut reader);
+            assert_eq!(op, 12);
+            assert_eq!(body["ejecting"], true);
+            write_ok(reader.get_mut(), serde_json::json!({}));
+        });
+
+        let books = match service.events.recv_timeout(Duration::from_secs(5)) {
+            Ok(Event::Connected { books, .. }) => books,
+            other => panic!("expected Connected event, got {other:?}"),
+        };
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].path, "Author/Dune.epub");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dune.epub");
+        service
+            .connection
+            .download(books[0].path.clone(), dest.clone())
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"DUNE-EPUB");
+
+        let fallback = tmp.path().join("fallback.epub");
+        service
+            .connection
+            .download("Other/Fallback.epub".into(), fallback.clone())
+            .unwrap();
+        assert_eq!(std::fs::read(&fallback).unwrap(), b"FALLBACK");
+
+        service.connection.eject().unwrap();
         client_handle.join().unwrap();
     }
 }

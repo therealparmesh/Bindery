@@ -2,7 +2,7 @@
 mod transaction;
 
 use crate::{Result, conversion, data_files::BookData, library::Book};
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
+use chrono::Datelike;
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -45,7 +45,24 @@ impl Default for Options {
     }
 }
 
+fn strictly_alphabetic_sorting() -> bool {
+    crate::preferences::read_tweaks()
+        .get("save_template_title_series_sorting")
+        .and_then(Value::as_str)
+        == Some("strictly_alphabetic")
+}
+
 pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<String> {
+    filename_field_inner(m, key, id, timefmt, strictly_alphabetic_sorting)
+}
+
+fn filename_field_inner(
+    m: &Value,
+    key: &str,
+    id: i64,
+    timefmt: &str,
+    is_strictly_alphabetic: impl FnOnce() -> bool,
+) -> Result<String> {
     let key = match key {
         "author" => "authors",
         "tag" => "tags",
@@ -76,33 +93,7 @@ pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<St
             if crate::metadata::is_undefined_datetime(raw) {
                 return Ok(String::new());
             }
-            let t = crate::metadata::normalize_iso_string(raw);
-            use chrono::Timelike;
-            let parsed: Option<(DateTime<Utc>, bool)> = DateTime::parse_from_rfc3339(&t)
-                .ok()
-                .map(|dt| {
-                    let utc = dt.to_utc();
-                    let utc_midnight = dt.offset().local_minus_utc() == 0
-                        && utc.hour() == 0
-                        && utc.minute() == 0
-                        && utc.second() == 0;
-                    (utc, utc_midnight)
-                })
-                .or_else(|| {
-                    NaiveDateTime::parse_from_str(&t, "%Y-%m-%dT%H:%M:%S%.f")
-                        .ok()
-                        .map(|dt| {
-                            let utc_midnight =
-                                dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0;
-                            (dt.and_utc(), utc_midnight)
-                        })
-                })
-                .or_else(|| {
-                    NaiveDate::parse_from_str(&t, "%Y-%m-%d")
-                        .ok()?
-                        .and_hms_opt(12, 0, 0)
-                        .map(|dt| (dt.and_utc(), true))
-                });
+            let parsed = crate::metadata::parse_utc_preserving_midnight(raw);
             Ok(parsed
                 .filter(|(d, _)| d.year() > 101)
                 .map(|(d, utc_midnight)| {
@@ -119,30 +110,16 @@ pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<St
         .and_then(|a| a.first())
         .and_then(Value::as_str);
     let value = match key {
-        "title" => {
-            if crate::preferences::read_tweaks()
-                .get("save_template_title_series_sorting")
-                .and_then(Value::as_str)
-                == Some("strictly_alphabetic")
-            {
+        "title" | "series" => {
+            if is_strictly_alphabetic() {
                 text.to_owned()
             } else {
-                m["title_sort"]
-                    .as_str()
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| crate::title_sort_for_language(text, first_lang))
-            }
-        }
-        "series" => {
-            if crate::preferences::read_tweaks()
-                .get("save_template_title_series_sorting")
-                .and_then(Value::as_str)
-                == Some("strictly_alphabetic")
-            {
-                text.to_owned()
-            } else {
-                m["series_sort"]
+                let sort_key = if key == "title" {
+                    "title_sort"
+                } else {
+                    "series_sort"
+                };
+                m[sort_key]
                     .as_str()
                     .filter(|v| !v.is_empty())
                     .map(str::to_owned)
@@ -241,7 +218,11 @@ pub fn filename_field(m: &Value, key: &str, id: i64, timefmt: &str) -> Result<St
 
 /// Apply the Python-style display specifier after a field or program returns its value.
 pub(crate) fn display(fmt: &str, value: &str) -> Result<String> {
-    if value.is_empty() || fmt.is_empty() || fmt == "s" {
+    display_value(fmt, value, false)
+}
+
+pub(crate) fn display_value(fmt: &str, value: &str, numeric: bool) -> Result<String> {
+    if value.is_empty() || fmt.is_empty() {
         return Ok(value.to_owned());
     }
     let width = |s: &str| -> Result<usize> {
@@ -262,12 +243,14 @@ pub(crate) fn display(fmt: &str, value: &str) -> Result<String> {
     } else {
         (' ', None, fmt)
     };
-    let ty = rest
+    let explicit_ty = rest
         .chars()
         .next_back()
-        .filter(|c| c.is_ascii_alphabetic() || *c == '%')
-        .unwrap_or('s');
-    let rest = rest.strip_suffix(ty).unwrap_or(rest);
+        .filter(|c| c.is_ascii_alphabetic() || *c == '%');
+    let ty = explicit_ty.unwrap_or('s');
+    let rest = explicit_ty.map_or(rest, |c| rest.strip_suffix(c).unwrap_or(rest));
+    let sign = rest.chars().next().filter(|c| matches!(c, '+' | '-' | ' '));
+    let rest = sign.map_or(rest, |_| &rest[1..]);
     let (digits_raw, prec) = rest
         .split_once('.')
         .map_or((rest, None), |(w, p)| (w, Some(p)));
@@ -301,14 +284,60 @@ pub(crate) fn display(fmt: &str, value: &str) -> Result<String> {
         }
         out
     };
-    let string = match ty {
+    let format_sci = |v: f64, decimals: usize, upper: bool, trim_trailing: bool| -> String {
+        let raw = format!("{v:.decimals$e}");
+        let Some((mantissa_raw, exp_str)) = raw.split_once('e') else {
+            return raw;
+        };
+        let mantissa = if trim_trailing && mantissa_raw.contains('.') {
+            mantissa_raw.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            mantissa_raw
+        };
+        let exp: i32 = exp_str.parse().unwrap_or(0);
+        let sign = if exp >= 0 { '+' } else { '-' };
+        let letter = if upper { 'E' } else { 'e' };
+        format!("{mantissa}{letter}{sign}{:02}", exp.unsigned_abs())
+    };
+    let format_gen = |v: f64, prec: usize, upper: bool| -> String {
+        if !v.is_finite() {
+            return v.to_string();
+        }
+        let sig = prec.max(1);
+        let sci = format!("{:.w$e}", v.abs(), w = sig - 1);
+        let exp: i32 = sci
+            .split_once('e')
+            .and_then(|(_, e)| e.parse().ok())
+            .unwrap_or(0);
+        if (-4..sig as i32).contains(&exp) {
+            let decimals = (sig as i32 - 1 - exp).max(0) as usize;
+            let raw = format!("{v:.decimals$}");
+            let trimmed = if raw.contains('.') {
+                raw.trim_end_matches('0').trim_end_matches('.')
+            } else {
+                raw.as_str()
+            };
+            group_int(trimmed)
+        } else {
+            format_sci(v, sig - 1, upper, true)
+        }
+    };
+    let is_numeric_default = explicit_ty.is_none() && (numeric || grouping);
+    let mut string = match ty {
+        's' if is_numeric_default => {
+            let v: f64 = value.parse()?;
+            let raw =
+                serde_json::Number::from_f64(v).map_or_else(|| v.to_string(), |n| n.to_string());
+            group_int(&raw)
+        }
+        's' if numeric || sign.is_some() => return Err("Invalid numeric format".into()),
         's' => value.chars().take(p.unwrap_or(usize::MAX)).collect(),
         'd' | 'x' | 'X' | 'o' | 'b' => {
             let n: i64 = value.parse::<i64>().or_else(|e| {
                 value
                     .parse::<f64>()
                     .ok()
-                    .filter(|f| f.is_finite())
+                    .filter(|f| f.is_finite() && (!numeric || f.fract() == 0.0))
                     .map(|f| f.trunc() as i64)
                     .ok_or(e)
             })?;
@@ -340,18 +369,29 @@ pub(crate) fn display(fmt: &str, value: &str) -> Result<String> {
                 group_int(&format!("{v:.p$}"))
             }
         }
+        'e' | 'E' => {
+            let v: f64 = value.parse()?;
+            format_sci(v, p.unwrap_or(6), ty == 'E', false)
+        }
+        'g' | 'G' | 'n' => {
+            let v: f64 = value.parse()?;
+            format_gen(v, p.unwrap_or(6), ty == 'G')
+        }
         _ => return Err(format!("Unsupported save template format: {fmt}").into()),
     };
-    let gap = w.saturating_sub(string.chars().count());
-    if dir.is_none() && digits.starts_with('0') && ty != 's' {
-        let sign = if string.starts_with('-') { "-" } else { "" };
-        return Ok(format!(
-            "{sign}{}{}",
-            "0".repeat(gap),
-            string.trim_start_matches('-')
-        ));
+    let is_numeric = is_numeric_default || ty != 's';
+    if let Some(prefix @ ('+' | ' ')) = sign
+        && !string.starts_with('-')
+    {
+        string.insert(0, prefix);
     }
-    let left = match dir.unwrap_or(if ty == 's' { '<' } else { '>' }) {
+    let gap = w.saturating_sub(string.chars().count());
+    if dir.is_none() && digits.starts_with('0') && is_numeric {
+        let start = usize::from(string.starts_with(['-', '+', ' ']));
+        string.insert_str(start, &"0".repeat(gap));
+        return Ok(string);
+    }
+    let left = match dir.unwrap_or(if is_numeric { '>' } else { '<' }) {
         '<' => 0,
         '^' => gap / 2,
         _ => gap,
@@ -370,7 +410,12 @@ fn render(
     opts: &Options,
     stored: Option<&crate::template::Stored>,
 ) -> Result<String> {
-    let lookup = |key: &str| filename_field(m, &key.to_lowercase(), id, &opts.timefmt);
+    let strictly_alphabetic = std::cell::OnceCell::new();
+    let lookup = |key: &str| {
+        filename_field_inner(m, &key.to_lowercase(), id, &opts.timefmt, || {
+            *strictly_alphabetic.get_or_init(strictly_alphabetic_sorting)
+        })
+    };
     crate::template::Context {
         metadata: m,
         stored,
@@ -743,15 +788,15 @@ impl Options {
             .iter()
             .filter(|f| self.includes(&f.name))
             .collect();
-        if formats.is_empty() {
-            return Err(format!("No requested formats available for “{}”", book.title).into());
-        }
         let library = root.canonicalize()?;
         let m = crate::metadata_with_definitions(root, book.id, true)?;
         let stored = crate::template::Stored::for_library(root)?;
+        // Match Calibre 9.21.0 save_to_disk.do_save_book_to_disk: always create the
+        // target directory and emit cover, OPF, and extra data/ files BEFORE checking
+        // whether any requested formats matched.
         let output =
             Destination::with_stored(out, &m, book.id, self, Some(&stored), Some(&library))?;
-        let cover = if self.cover || self.update {
+        let cover = if self.cover || (self.update && !formats.is_empty()) {
             conversion::library_cover(root, &m)?
         } else {
             None
@@ -766,51 +811,64 @@ impl Options {
             .extra_files
             .then(|| BookData::open(root, book.id))
             .transpose()?;
-        let folder = transaction::Folder::open(&output.directory, &library)?;
-        let stage = tempfile::tempdir_in(&output.directory)?;
-        let dest = Destination {
-            directory: stage.path().to_owned(),
-            stem: output.stem,
-        };
-        dest.companions(
-            if self.cover { cover.as_deref() } else { None },
-            opf.as_deref(),
-        )?;
-        if let Some(data) = data {
-            data.stage(&dest.directory)?;
-        }
-        let boards = if self.update {
-            crate::plugboard::for_library(root)?
-        } else {
-            Value::Null
-        };
-        for f in formats {
-            if (self.opf && f.name.eq_ignore_ascii_case("opf"))
-                || (self.cover && cover.is_some() && f.name.eq_ignore_ascii_case("jpg"))
-            {
-                return Err(format!(
-                    "The {} format and a companion file have the same export name",
-                    f.name
-                )
-                .into());
-            }
-            let src = book.file(root, f)?;
-            dest.format(&f.name, |p| {
-                fs::copy(&src, p)?;
-                if self.update && conversion::can_embed(p) {
-                    let written = crate::plugboard::apply_with_stored(
-                        &m,
-                        &boards,
-                        &f.name,
-                        "save_to_disk",
-                        Some(&stored),
-                    )?;
-                    conversion::embed_export(&written, p, cover.as_deref())?;
+        if (self.cover && cover.is_some()) || opf.is_some() || data.is_some() || !formats.is_empty()
+        {
+            let folder = transaction::Folder::open(&output.directory, &library)?;
+            let stage = tempfile::tempdir_in(&output.directory)?;
+            let dest = Destination {
+                directory: stage.path().to_owned(),
+                stem: output.stem,
+            };
+            dest.companions(
+                if self.cover { cover.as_deref() } else { None },
+                opf.as_deref(),
+            )?;
+            if let Some(data) = data {
+                if self.single_dir {
+                    data.stage(&dest.directory.join(&dest.stem))?;
+                } else {
+                    data.stage(&dest.directory)?;
                 }
-                Ok(())
-            })?;
+            }
+            if !formats.is_empty() {
+                let boards = if self.update {
+                    crate::plugboard::for_library(root)?
+                } else {
+                    Value::Null
+                };
+                for f in &formats {
+                    if (self.opf && f.name.eq_ignore_ascii_case("opf"))
+                        || (self.cover && cover.is_some() && f.name.eq_ignore_ascii_case("jpg"))
+                    {
+                        return Err(format!(
+                            "The {} format and a companion file have the same export name",
+                            f.name
+                        )
+                        .into());
+                    }
+                    let src = book.file(root, f)?;
+                    dest.format(&f.name, |p| {
+                        fs::copy(&src, p)?;
+                        if self.update && conversion::can_embed(p) {
+                            let written = crate::plugboard::apply_with_stored(
+                                &m,
+                                &boards,
+                                &f.name,
+                                "save_to_disk",
+                                Some(&stored),
+                            )?;
+                            conversion::embed_export(&written, p, cover.as_deref())?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            folder.publish(stage, saved)?;
         }
-        folder.publish(stage, saved)
+        if formats.is_empty() {
+            return Err(format!("No requested formats available for “{}”", book.title).into());
+        }
+        Ok(())
     }
 }
 
@@ -968,5 +1026,256 @@ mod tests {
             .unwrap();
         assert!(status.success());
         assert!(!root.join("nested_export").exists());
+    }
+
+    #[test]
+    fn single_dir_save_books_stages_extra_files_per_book_stem_without_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+        let id1 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "FirstBook".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id2 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "SecondBook".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        BookData::open(&root, id1)
+            .unwrap()
+            .add("notes.txt", std::io::Cursor::new(b"first-notes"), false)
+            .unwrap();
+        BookData::open(&root, id2)
+            .unwrap()
+            .add("notes.txt", std::io::Cursor::new(b"second-notes"), false)
+            .unwrap();
+
+        let lib = crate::library::Library::open(&root).unwrap();
+        let out = dir.path().join("out");
+        let opts = Options {
+            single_dir: true,
+            template: "{title}".into(),
+            ..Default::default()
+        };
+        let report = opts.save_books(&root, &lib.books, &out);
+        assert_eq!(report.saved, 2);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            fs::read(out.join("FirstBook/data/notes.txt")).unwrap(),
+            b"first-notes"
+        );
+        assert_eq!(
+            fs::read(out.join("SecondBook/data/notes.txt")).unwrap(),
+            b"second-notes"
+        );
+        assert!(!out.join("data/notes.txt").exists());
+    }
+
+    #[test]
+    fn single_dir_reexport_with_numeric_id_stem_and_extra_files_succeeds() {
+        if !crate::run_with_isolated_config(
+            "export::tests::single_dir_reexport_with_numeric_id_stem_and_extra_files_succeeds",
+            "BINDERY_SINGLE_DIR_ID_REEXPORT_CHILD",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"v1").unwrap();
+        let id = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "NumericStem".into(),
+                authors: vec!["Author".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(id, 1);
+        BookData::open(&root, id)
+            .unwrap()
+            .add("notes.txt", std::io::Cursor::new(b"notes-v1"), false)
+            .unwrap();
+
+        let out = dir.path().join("out");
+        let opts = Options {
+            single_dir: true,
+            template: "{id}".into(),
+            ..Default::default()
+        };
+        let lib = crate::library::Library::open(&root).unwrap();
+        opts.save_book(&root, &lib.books[0], &out).unwrap();
+        assert_eq!(fs::read(out.join("1.txt")).unwrap(), b"v1");
+        assert_eq!(fs::read(out.join("1/data/notes.txt")).unwrap(), b"notes-v1");
+
+        // Update both format and extra file, then re-export into the same folder.
+        // Previously, backup file `staging/1` collided with directory `staging/1/data/...` (EISDIR).
+        fs::write(&src, b"v2").unwrap();
+        crate::attach_format(&root, id, &src, true).unwrap();
+        BookData::open(&root, id)
+            .unwrap()
+            .add("notes.txt", std::io::Cursor::new(b"notes-v2"), true)
+            .unwrap();
+        let lib2 = crate::library::Library::open(&root).unwrap();
+        opts.save_book(&root, &lib2.books[0], &out).unwrap();
+        assert_eq!(fs::read(out.join("1.txt")).unwrap(), b"v2");
+        assert_eq!(fs::read(out.join("1/data/notes.txt")).unwrap(), b"notes-v2");
+    }
+
+    #[test]
+    fn save_to_disk_zero_matching_formats_still_emits_dir_cover_opf_and_extra_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.epub");
+        fs::write(&src, b"dummy epub").unwrap();
+        let id1 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Alpha Book".into(),
+                authors: vec!["Ada North".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id2 = crate::add_checked(
+            &root,
+            None,
+            &crate::Import {
+                title: "Beta Empty".into(),
+                authors: vec!["Grace Hopper".into()],
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        // Attach a valid 1x1 JPEG cover and an extra data/ file to book 1.
+        let mut cover_buf = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(1, 1, image::Rgb([12, 34, 56]))
+            .write_to(&mut cover_buf, image::ImageFormat::Jpeg)
+            .unwrap();
+        crate::edit(
+            &root,
+            id1,
+            &Default::default(),
+            Some(Some(&cover_buf.into_inner())),
+        )
+        .unwrap();
+        BookData::open(&root, id1)
+            .unwrap()
+            .add("extra.txt", std::io::Cursor::new(b"extra-payload"), false)
+            .unwrap();
+        BookData::open(&root, id2)
+            .unwrap()
+            .add("notes.txt", std::io::Cursor::new(b"beta-notes"), false)
+            .unwrap();
+
+        let lib = crate::library::Library::open(&root).unwrap();
+        let book1 = lib.books.iter().find(|b| b.id == id1).unwrap();
+        let book2 = lib.books.iter().find(|b| b.id == id2).unwrap();
+
+        // 1. Cover + OPF + extra_files ON, requesting unavailable format "mobi":
+        let out1 = dir.path().join("out_on");
+        let opts_on = Options {
+            formats: "mobi".into(),
+            cover: true,
+            opf: true,
+            extra_files: true,
+            single_dir: false,
+            ..Default::default()
+        };
+        assert!(opts_on.save_book(&root, book1, &out1).is_err());
+        let book1_dir = out1.join("North, Ada/Alpha Book");
+        assert!(book1_dir.join("Alpha Book - Ada North.jpg").is_file());
+        assert!(book1_dir.join("Alpha Book - Ada North.opf").is_file());
+        assert_eq!(
+            fs::read(book1_dir.join("data/extra.txt")).unwrap(),
+            b"extra-payload"
+        );
+        assert!(!book1_dir.join("Alpha Book - Ada North.epub").exists());
+
+        // 2. Cover + OPF + extra_files OFF, single_dir OFF: target directory is still created.
+        let out2 = dir.path().join("out_off");
+        let opts_off = Options {
+            formats: "mobi".into(),
+            cover: false,
+            opf: false,
+            extra_files: false,
+            single_dir: false,
+            ..Default::default()
+        };
+        assert!(opts_off.save_book(&root, book1, &out2).is_err());
+        assert!(out2.join("North, Ada/Alpha Book").is_dir());
+
+        // 3. single_dir ON with missing format writes sidecars directly into out dir.
+        let out3 = dir.path().join("out_single");
+        let opts_single = Options {
+            formats: "mobi".into(),
+            cover: true,
+            opf: true,
+            extra_files: true,
+            single_dir: true,
+            ..Default::default()
+        };
+        assert!(opts_single.save_book(&root, book1, &out3).is_err());
+        assert!(out3.join("Alpha Book - Ada North.jpg").is_file());
+        assert!(out3.join("Alpha Book - Ada North.opf").is_file());
+        assert_eq!(
+            fs::read(out3.join("Alpha Book - Ada North/data/extra.txt")).unwrap(),
+            b"extra-payload"
+        );
+
+        // 4. Book with zero formats requesting "all" emits dir + OPF + extra files and reports error in save_books.
+        let out4 = dir.path().join("out_empty_book");
+        let report = Options::default().save_books(&root, std::slice::from_ref(book2), &out4);
+        assert_eq!(report.saved, 0);
+        assert_eq!(report.errors.len(), 1);
+        let book2_dir = out4.join("Hopper, Grace/Beta Empty");
+        assert!(book2_dir.join("Beta Empty - Grace Hopper.opf").is_file());
+        assert_eq!(
+            fs::read(book2_dir.join("data/notes.txt")).unwrap(),
+            b"beta-notes"
+        );
+    }
+
+    #[test]
+    fn desktop_options_falls_back_to_legacy_save_to_disk_py() {
+        if !crate::run_with_isolated_config(
+            "export::tests::desktop_options_falls_back_to_legacy_save_to_disk_py",
+            "BINDERY_SAVE_TO_DISK_PY_FALLBACK_CHILD",
+        ) {
+            return;
+        }
+        let dir = crate::preferences::config_dir().unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("save_to_disk.py"),
+            "template = u'{authors}/{title}'\nformats = u'epub, pdf'\nsingle_dir = True\nsave_cover = False\n",
+        )
+        .unwrap();
+        let loaded = Options::desktop();
+        assert_eq!(loaded.template, "{authors}/{title}");
+        assert_eq!(loaded.formats, "epub, pdf");
+        assert!(loaded.single_dir);
+        assert!(!loaded.cover);
     }
 }

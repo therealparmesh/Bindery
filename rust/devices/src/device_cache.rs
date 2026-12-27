@@ -1,7 +1,7 @@
 //! Calibre metadata.calibre entries shared by mounted readers and MTP.
 use bindery_formats::BookMetadata;
-use serde_json::{Value, json};
-use std::path::Path;
+use serde_json::{Map, Value, json};
+use std::{path::Path, sync::LazyLock};
 
 // Shared by USBMS and MTP. Calibre only inspects the final template component.
 pub(crate) fn filename_pattern(template: Option<&str>) -> regex::Regex {
@@ -85,17 +85,28 @@ pub(crate) fn scanned(row: &mut Value, m: &BookMetadata, rel: &str, size: u64) {
     );
 }
 
-pub(super) fn record() -> Value {
+static DEFAULT_FIELDS: LazyLock<Map<String, Value>> = LazyLock::new(|| {
     json!({"application_id":null,"author_sort":"Unknown","author_sort_map":{},"authors":["Unknown"],
         "book_producer":null,"comments":null,"cover":null,"db_id":null,"identifiers":{},
         "languages":[],"last_modified":"None","link_maps":{},"lpath":"","mime":null,"pages":null,
         "pubdate":"None","publication_type":null,"publisher":null,"rating":null,"rights":null,
         "series":null,"series_index":null,"size":null,"tags":[],"thumbnail":null,"timestamp":"None",
         "title":"Unknown","title_sort":null,"user_categories":{},"user_metadata":{},"uuid":null})
+    .as_object()
+    .cloned()
+    .expect("default device_cache record must be a JSON object")
+});
+
+pub(super) fn default_fields() -> &'static Map<String, Value> {
+    &DEFAULT_FIELDS
+}
+
+pub(super) fn record() -> Value {
+    Value::Object(DEFAULT_FIELDS.clone())
 }
 
 pub(super) fn update(row: &mut Value, fields: &Value) {
-    for key in record().as_object().unwrap().keys() {
+    for key in DEFAULT_FIELDS.keys() {
         if let Some(value) = fields.get(key).filter(|v| !v.is_null()) {
             row[key] = value.clone();
         }
@@ -103,25 +114,38 @@ pub(super) fn update(row: &mut Value, fields: &Value) {
     if let Some(columns) = row["user_metadata"].as_object_mut() {
         for column in columns
             .values_mut()
-            .filter(|v| v.is_object() && v.get("is_multiple2").is_none())
+            .filter(|v| v.is_object() && v.get("is_multiple2").is_none_or(Value::is_null))
         {
-            let multi = column["is_multiple"]
+            if column["is_multiple"]
                 .as_object()
-                .is_some_and(|o| !o.is_empty());
-            column["is_multiple2"] = if multi {
-                column["is_multiple"].clone()
-            } else {
-                json!({})
-            };
-            column["is_multiple"] = if multi {
-                json!(if column["datatype"] == "composite" {
+                .is_some_and(|o| !o.is_empty())
+            {
+                column["is_multiple2"] = column["is_multiple"].clone();
+                column["is_multiple"] = json!(if column["datatype"] == "composite" {
                     ","
                 } else {
                     "|"
-                })
+                });
+            } else if let Some(sep) = column["is_multiple"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            {
+                let is_names = column["display"]["is_names"].as_bool().unwrap_or(false);
+                let (ui_to_list, list_to_ui) = if is_names || sep == "&" {
+                    ("&", " & ")
+                } else {
+                    (",", ", ")
+                };
+                column["is_multiple2"] = json!({
+                    "cache_to_list": sep,
+                    "ui_to_list": ui_to_list,
+                    "list_to_ui": list_to_ui,
+                });
             } else {
-                Value::Null
-            };
+                column["is_multiple2"] = json!({});
+                column["is_multiple"] = Value::Null;
+            }
         }
     }
 }
@@ -162,4 +186,82 @@ pub(super) fn merge_embedded(row: &mut Value, mut metadata: Value) {
         metadata["comments"] = Value::Null;
     }
     update(row, &metadata);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_scalar_is_multiple_synthesizes_is_multiple2() {
+        let mut row = record();
+        update(
+            &mut row,
+            &json!({
+                "user_metadata": {
+                    "#tags2": {
+                        "datatype": "text",
+                        "is_multiple": "|",
+                        "display": {},
+                        "#value#": ["sci-fi", "classic"]
+                    },
+                    "#coauthors": {
+                        "datatype": "text",
+                        "is_multiple": "&",
+                        "display": { "is_names": true },
+                        "#value#": ["Alice", "Bob"]
+                    },
+                    "#single": {
+                        "datatype": "text",
+                        "is_multiple": null,
+                        "#value#": "only"
+                    }
+                }
+            }),
+        );
+        assert_eq!(row["user_metadata"]["#tags2"]["is_multiple"], "|");
+        assert_eq!(
+            row["user_metadata"]["#tags2"]["is_multiple2"],
+            json!({"cache_to_list": "|", "ui_to_list": ",", "list_to_ui": ", "})
+        );
+        assert_eq!(row["user_metadata"]["#coauthors"]["is_multiple"], "&");
+        assert_eq!(
+            row["user_metadata"]["#coauthors"]["is_multiple2"],
+            json!({"cache_to_list": "&", "ui_to_list": "&", "list_to_ui": " & "})
+        );
+        assert_eq!(row["user_metadata"]["#single"]["is_multiple"], Value::Null);
+        assert_eq!(row["user_metadata"]["#single"]["is_multiple2"], json!({}));
+
+        // Explicit "is_multiple2": null with legacy scalar "is_multiple" must also synthesize.
+        let mut row_null = record();
+        update(
+            &mut row_null,
+            &json!({
+                "user_metadata": {
+                    "#legacy_null": {
+                        "datatype": "text",
+                        "is_multiple": "|",
+                        "is_multiple2": null,
+                        "display": {},
+                        "#value#": ["a", "b"]
+                    },
+                    "#keep_existing": {
+                        "datatype": "text",
+                        "is_multiple": "|",
+                        "is_multiple2": {"cache_to_list": ";", "ui_to_list": ";", "list_to_ui": "; "},
+                        "display": {},
+                        "#value#": ["x"]
+                    }
+                }
+            }),
+        );
+        assert_eq!(
+            row_null["user_metadata"]["#legacy_null"]["is_multiple2"],
+            json!({"cache_to_list": "|", "ui_to_list": ",", "list_to_ui": ", "})
+        );
+        assert_eq!(
+            row_null["user_metadata"]["#keep_existing"]["is_multiple2"],
+            json!({"cache_to_list": ";", "ui_to_list": ";", "list_to_ui": "; "})
+        );
+    }
 }

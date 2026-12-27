@@ -40,7 +40,8 @@ fn file_id(path: &Path) -> Option<FileId> {
 }
 
 fn alias_key(root: &Path, rel: &str) -> Option<(FileId, String)> {
-    let path = Path::new(rel);
+    let rel = crate::normalize_lpath(rel);
+    let path = Path::new(&rel);
     if !path.components().all(|c| matches!(c, Component::Normal(_))) {
         return None;
     }
@@ -49,18 +50,41 @@ fn alias_key(root: &Path, rel: &str) -> Option<(FileId, String)> {
     Some((fid, rel.nfc().collect::<String>().to_lowercase()))
 }
 
+pub(crate) fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BoolOrInt {
+    Bool(bool),
+    Int(i64),
+}
+
+fn nullable_bool<'de, D: serde::Deserializer<'de>>(d: D, default: bool) -> Result<bool, D::Error> {
+    match Option::<BoolOrInt>::deserialize(d)? {
+        None => Ok(default),
+        Some(BoolOrInt::Bool(b)) => Ok(b),
+        Some(BoolOrInt::Int(0)) => Ok(false),
+        Some(BoolOrInt::Int(1)) => Ok(true),
+        Some(BoolOrInt::Int(n)) => Err(serde::de::Error::custom(format!(
+            "expected boolean or 0/1 integer, got {n}"
+        ))),
+    }
+}
+
 pub(crate) fn nullable_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
 }
 
 pub(crate) fn nullable_bool_true<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
-    Ok(Option::<bool>::deserialize(d)?.unwrap_or(true))
+    nullable_bool(d, true)
 }
 
 pub(crate) fn nullable_bool_false<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<bool, D::Error> {
-    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
+    nullable_bool(d, false)
 }
 
 fn format_sqlite_timestamp(v: Option<String>) -> String {
@@ -198,14 +222,7 @@ fn read_authors_and_sort_map(
 }
 
 fn read_book_pages(db: &Connection, id: i64) -> io::Result<Value> {
-    let has_pages: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='books_pages_link')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(db_error)?;
-    if !has_pages {
+    if !crate::device_db::table_exists(db, "books_pages_link").map_err(db_error)? {
         return Ok(Value::Null);
     }
     let pages = db
@@ -343,8 +360,8 @@ pub(crate) struct PreparedBook {
     _temporary: Option<tempfile::TempDir>,
 }
 /// Apply a device plugboard to 0–10 device-scale metadata while presenting
-/// `rating` on the 0–5 star scale expected by templates, then restore the
-/// original 0–10 `rating` on the returned metadata.
+/// `rating` on the 0–5 star scale expected by templates, then restore or
+/// rescale `rating` back onto the 0–10 device scale.
 pub(crate) fn apply_device_plugboard(
     source: &Value,
     boards: &Value,
@@ -361,17 +378,21 @@ pub(crate) fn apply_device_plugboard(
         copy["rating"] = json!(r.as_f64().unwrap() / 2.0);
         copy
     });
-    let mut output = bindery_catalogue::plugboard::apply_with_stored(
-        adjusted.as_ref().unwrap_or(source),
-        boards,
-        format,
-        device,
-        stored,
-    )
-    .map_err(io::Error::other)?
-    .into_owned();
-    if let Some(rating) = original_rating {
-        output["rating"] = rating;
+    let input = adjusted.as_ref().unwrap_or(source);
+    let mut output =
+        bindery_catalogue::plugboard::apply_with_stored(input, boards, format, device, stored)
+            .map_err(io::Error::other)?
+            .into_owned();
+    if output.get("rating") == input.get("rating") {
+        if let Some(rating) = original_rating {
+            output["rating"] = rating;
+        }
+    } else if let Some(r) = output
+        .get("rating")
+        .and_then(Value::as_f64)
+        .filter(|r| r.is_finite())
+    {
+        output["rating"] = json!((r * 2.0).clamp(0.0, 10.0));
     }
     Ok(output)
 }
@@ -394,7 +415,7 @@ impl TransferBook {
         std::borrow::Cow::Owned(data)
     }
     /// Compute plugboard-transformed metadata for a given device & format.
-    pub(crate) fn plugboarded(&self, device: &str, format: &str) -> io::Result<Value> {
+    fn plugboarded(&self, device: &str, format: &str) -> io::Result<Value> {
         let source = self.template_metadata();
         apply_device_plugboard(
             &source,
@@ -477,13 +498,13 @@ impl TransferBook {
             }
         }
         if let Some(ids) = metadata["identifiers"].as_object() {
-            fields.insert(
-                "identifiers".into(),
-                ids.iter()
-                    .filter_map(|(k, v)| Some(format!("{k}:{}", v.as_str()?)))
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
+            let clean: BTreeMap<&str, &str> = ids
+                .iter()
+                .filter_map(|(k, v)| Some((k.as_str(), v.as_str()?)))
+                .collect();
+            if let Ok(encoded) = serde_json::to_string(&clean) {
+                fields.insert("identifiers".into(), encoded);
+            }
         }
         if let Some(user_meta) = metadata["user_metadata"].as_object()
             && !user_meta.is_empty()
@@ -493,10 +514,7 @@ impl TransferBook {
         }
         // calibre writes a separate metadata copy when a format plugboard
         // applies. Only the untransformed PRS-505 copy gets the compatibility text.
-        if device == "PRS505"
-            && !has_format_plugboard(&self.plugboards, format, device)
-            && !has_format_plugboard(&self.plugboards, "any format", device)
-        {
+        if device == "PRS505" && !has_any_plugboard(&self.plugboards, format, device) {
             fields.insert(
                 "comments".into(),
                 "Comments have been removed as the SONY reader chokes on them".into(),
@@ -840,7 +858,7 @@ pub(crate) fn is_windows_reserved_stem(stem: &str) -> bool {
 
 /// Guard Windows / FAT32 reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
 /// `COM1`..`COM9`, `LPT1`..`LPT9`) so transfers to FAT32/exFAT readers never fail.
-pub fn sanitize_windows_reserved(component: &str) -> String {
+pub(crate) fn sanitize_windows_reserved(component: &str) -> String {
     let (stem, rest) = match component.find('.') {
         Some(idx) => (&component[..idx], &component[idx..]),
         None => (component, ""),
@@ -923,7 +941,7 @@ fn limit_component(x: &str, limit: usize) -> String {
 
 /// Faithful port of `calibre.utils.filenames.shorten_components_to` keeping
 /// device paths within Calibre's `MAX_PATH_LEN = 250` budget.
-pub fn shorten_components_to(
+pub(crate) fn shorten_components_to(
     length: usize,
     components: &[String],
     last_has_extension: bool,
@@ -1205,10 +1223,6 @@ impl Profile {
         }
     }
 
-    pub fn book_name(&self, book: &TransferBook, settings: &Value) -> io::Result<String> {
-        self.book_name_in(book, settings, Path::new(""))
-    }
-
     pub fn book_name_in(
         &self,
         book: &TransferBook,
@@ -1368,10 +1382,11 @@ pub(crate) fn read_device_json<T: serde::de::DeserializeOwned + Default>(
         let Some(data) = read_contained_file(root, &root.join(name))? else {
             continue;
         };
-        if data.is_empty() {
+        let slice = strip_utf8_bom(&data);
+        if slice.iter().all(u8::is_ascii_whitespace) {
             break;
         }
-        return serde_json::from_slice(&data).map_err(|e| {
+        return serde_json::from_slice(slice).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Cannot read {name} on the reader. Back up and repair the file before making changes. {e}"),
@@ -1390,13 +1405,20 @@ pub(crate) fn metadata_cache_for(root: &Path, profile: &Profile) -> io::Result<V
     )
 }
 
-pub(crate) fn has_format_plugboard(boards: &Value, format: &str, device: &str) -> bool {
+fn has_format_plugboard(boards: &Value, format: &str, device: &str) -> bool {
     let devices = &boards[format.to_ascii_lowercase()];
     devices
         .get(device)
         .or_else(|| devices.get("any device"))
         .and_then(Value::as_array)
         .is_some_and(|v| !v.is_empty())
+}
+
+/// Checks Calibre's full 4-step `find_plugboard` lookup:
+/// `(format, device) -> (format, "any device") -> ("any format", device) -> ("any format", "any device")`.
+pub(crate) fn has_any_plugboard(boards: &Value, format: &str, device: &str) -> bool {
+    has_format_plugboard(boards, format, device)
+        || has_format_plugboard(boards, "any format", device)
 }
 
 pub(crate) fn is_ignored_system_dir(name: &str) -> bool {
@@ -1559,7 +1581,7 @@ fn scan_mounted(
     {
         crate::device_db::kobo(main, &root, &profile, true, &settings)?
     } else if profile.config == "PRS505" {
-        crate::sony::xml_books(&root, storage)?
+        crate::sony::xml_inventory(&root, storage)?.0
     } else if profile.kobo()
         && storage == Storage::Main
         && root.join(".kobo/KoboReader.sqlite").is_file()
@@ -1587,7 +1609,7 @@ fn scan_mounted(
                 if b.uuid.is_none() {
                     b.uuid.clone_from(&c.uuid);
                 }
-                if b.application_id.is_none() {
+                if b.application_id.is_none() && b.uuid.is_some() {
                     b.application_id = c.application_id;
                 }
             }
@@ -1711,14 +1733,15 @@ fn scan_mounted(
     if refresh {
         let old_count = records.len();
         records.retain(|row| {
-            let Some(rel) = row["lpath"].as_str() else {
+            let Some(raw) = row["lpath"].as_str() else {
                 return true;
             };
-            indexed.contains(rel)
-                || !Path::new(rel)
+            let rel = crate::normalize_lpath(raw);
+            indexed.contains(&rel)
+                || !Path::new(&rel)
                     .components()
                     .all(|c| matches!(c, Component::Normal(_)))
-                || root.join(rel).try_exists().unwrap_or(true)
+                || root.join(&rel).try_exists().unwrap_or(true)
         });
         if dirty || old_count != records.len() {
             // Browsing read-only media remains possible. Explicit writes report errors.
@@ -1788,7 +1811,11 @@ fn update_driveinfo(
         Storage::CardA => "A",
         Storage::CardB => "B",
     });
-    info["last_library_uuid"] = json!(library.map(library_uuid).transpose()?);
+    if let Some(lib) = library {
+        info["last_library_uuid"] = json!(library_uuid(lib)?);
+    } else if info.get("last_library_uuid").is_none() {
+        info["last_library_uuid"] = Value::Null;
+    }
     info["calibre_version"] = json!(crate::CALIBRE_COMPAT_VERSION);
     info["date_last_connected"] = json!(chrono::Utc::now().to_rfc3339());
     let prefix = root.to_string_lossy().replace('\\', "/");
@@ -1796,14 +1823,6 @@ fn update_driveinfo(
     let prefix = prefix.strip_prefix("//?/").unwrap_or(&prefix);
     info["prefix"] = json!(format!("{}/", prefix.trim_end_matches('/')));
     save_json(&path, &info)
-}
-
-pub fn open_mounted(
-    root: &Path,
-    profile: &Profile,
-    storage: Storage,
-) -> io::Result<Vec<DeviceBook>> {
-    open_mounted_for_library(root, profile, storage, None)
 }
 
 pub fn open_mounted_for_library(
@@ -1939,8 +1958,6 @@ pub fn update_mounted_metadata(
     };
     let mut by_uuid: std::collections::HashMap<String, Vec<usize>> =
         std::collections::HashMap::new();
-    let mut by_app_id: std::collections::HashMap<i64, Vec<usize>> =
-        std::collections::HashMap::new();
     let mut by_title: std::collections::HashMap<String, Vec<usize>> =
         std::collections::HashMap::new();
     for (idx, rec) in records.iter().enumerate() {
@@ -1950,9 +1967,6 @@ pub fn update_mounted_metadata(
             .filter(|s| !s.is_empty())
         {
             by_uuid.entry(u.to_ascii_lowercase()).or_default().push(idx);
-        }
-        if let Some(app_id) = rec["application_id"].as_i64() {
-            by_app_id.entry(app_id).or_default().push(idx);
         }
         let title = norm(rec["title"].as_str().unwrap_or_default());
         if !title.is_empty() {
@@ -1965,8 +1979,6 @@ pub fn update_mounted_metadata(
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .map_err(db_error)?;
-    let plugboards = bindery_catalogue::plugboard::read(&db).map_err(io::Error::other)?;
-    let stored = bindery_catalogue::template::Stored::read(&db).map_err(io::Error::other)?;
     let mut updated = 0usize;
     for &id in book_ids {
         let Some((raw_uuid, raw_title)) = db
@@ -1990,9 +2002,6 @@ pub fn update_mounted_metadata(
         {
             candidate_indices.extend(idxs.iter().copied());
         }
-        if let Some(idxs) = by_app_id.get(&id) {
-            candidate_indices.extend(idxs.iter().copied());
-        }
         if !target_title.is_empty()
             && let Some(idxs) = by_title.get(&target_title)
         {
@@ -2001,61 +2010,45 @@ pub fn update_mounted_metadata(
         if candidate_indices.is_empty() {
             continue;
         }
-        let Some((meta, custom)) = read_library_metadata_for_cache(&db, &library, id)? else {
+        let Some((mut fresh, custom)) = read_library_metadata_for_cache(&db, &library, id)? else {
             continue;
         };
-        let target_authors = norm_authors(&meta["authors"]);
-        let mut source_for_pb = meta;
-        source_for_pb["user_metadata"] = Value::Object(custom);
+        let target_authors = norm_authors(&fresh["authors"]);
+        fresh["user_metadata"] = Value::Object(custom);
         for idx in candidate_indices {
             let rec = &mut records[idx];
             let rec_uuid = rec["uuid"]
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let matched = match (target_uuid, rec_uuid) {
-                (Some(tu), Some(ru)) => tu.eq_ignore_ascii_case(ru),
-                _ => {
-                    rec["application_id"].as_i64() == Some(id)
-                        || (!target_title.is_empty()
-                            && norm(rec["title"].as_str().unwrap_or_default()) == target_title
-                            && norm_authors(&rec["authors"]) == target_authors)
-                }
-            };
-            if !matched {
-                continue;
-            }
-            let fmt = match rec["lpath"].as_str() {
-                Some(p) if p.to_ascii_lowercase().ends_with(".kepub.epub") => {
-                    let pb_dev = profile.plugboard_device(&plugboards, "kepub");
-                    if has_format_plugboard(&plugboards, "kepub", pb_dev) {
-                        "kepub".to_owned()
-                    } else {
-                        "epub".to_owned()
+            let matched_by_uuid = match (target_uuid, rec_uuid) {
+                (Some(tu), Some(ru)) => {
+                    if !tu.eq_ignore_ascii_case(ru) {
+                        continue;
                     }
+                    true
                 }
-                Some(p) => Path::new(p)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(str::to_ascii_lowercase)
-                    .unwrap_or_else(|| "epub".into()),
-                None => "epub".into(),
+                // Never match a UUID-less record solely by library-local `application_id`,
+                // and never let a UUID-less library row overwrite a UUID-bound device record.
+                (_, None) => {
+                    if target_title.is_empty()
+                        || norm(rec["title"].as_str().unwrap_or_default()) != target_title
+                        || norm_authors(&rec["authors"]) != target_authors
+                    {
+                        continue;
+                    }
+                    false
+                }
+                (None, Some(_)) => continue,
             };
-            let pb_device = profile.plugboard_device(&plugboards, &fmt);
-            let fresh = apply_device_plugboard(
-                &source_for_pb,
-                &plugboards,
-                &fmt,
-                pb_device,
-                Some(&stored),
-            )?;
             if let (Some(dst), Some(src)) = (rec.as_object_mut(), fresh.as_object()) {
                 for (k, v) in src {
                     if !matches!(
                         k.as_str(),
                         // A title or library-local ID match cannot establish identity.
                         "uuid" | "lpath" | "size" | "device_collections" | "path" | "mime"
-                    ) {
+                    ) && (matched_by_uuid || k != "application_id")
+                    {
                         dst.insert(k.clone(), v.clone());
                     }
                 }
@@ -2186,14 +2179,16 @@ pub fn remove_mounted(
     let selected_alias = alias_key(&root, &selected.path);
     let mut records = metadata_cache_for(&root, profile)?;
     records.retain(|r| {
-        if r["lpath"] == selected.path {
-            return false;
-        }
-        if let Some(target_alias) = &selected_alias
-            && let Some(p) = r["lpath"].as_str()
-            && alias_key(&root, p).as_ref() == Some(target_alias)
-        {
-            return false;
+        if let Some(p) = r["lpath"].as_str() {
+            let norm = crate::normalize_lpath(p);
+            if norm == selected.path {
+                return false;
+            }
+            if let Some(target_alias) = &selected_alias
+                && alias_key(&root, &norm).as_ref() == Some(target_alias)
+            {
+                return false;
+            }
         }
         true
     });
@@ -2376,16 +2371,17 @@ fn resolve_send_name(
     let target_alias = alias_key(root, &name);
     let mut matched = false;
     for record in records {
-        let Some(path) = record["lpath"].as_str() else {
+        let Some(raw_path) = record["lpath"].as_str() else {
             continue;
         };
+        let path = crate::normalize_lpath(raw_path);
         if path != name {
             // Preserve the spelling of existing files on case-insensitive or
             // normalization-insensitive readers without following any symlinks.
-            if target_alias.is_none() || alias_key(root, path) != target_alias {
+            if target_alias.is_none() || alias_key(root, &path) != target_alias {
                 continue;
             }
-            name = path.to_owned();
+            name = path;
         }
         crate::require_same_book(&name, uuid, record["uuid"].as_str())?;
         matched = true;
@@ -2615,7 +2611,7 @@ pub fn send_mounted(
         }
         // Apply library/plugboard metadata and cover to the ebook-rs output.
         let pb_format = if (copy.kepub || book.format == "kepub")
-            && has_format_plugboard(
+            && has_any_plugboard(
                 &book.plugboards,
                 "kepub",
                 profile.plugboard_device(&book.plugboards, "kepub"),
@@ -2634,7 +2630,7 @@ pub fn send_mounted(
     } else {
         let pb_format = if profile.kobo()
             && book.format.eq_ignore_ascii_case("kepub")
-            && !has_format_plugboard(
+            && !has_any_plugboard(
                 &book.plugboards,
                 "kepub",
                 profile.plugboard_device(&book.plugboards, "kepub"),
@@ -2656,7 +2652,9 @@ pub fn send_mounted(
     } else {
         None
     };
-    book.metadata = prepared.metadata;
+    // Keep unmodified library metadata for metadata.calibre (plugboards apply
+    // only to the embedded file copy and Sony/Kobo device databases).
+    book.metadata["user_metadata"] = Value::Object(book.template_fields.clone());
     // The final suffix may have changed to .kepub.epub during conversion.
     name = profile.fit_name_in(&name, &destination)?;
     if !directory.is_empty() {
@@ -2768,7 +2766,6 @@ pub fn send_mounted(
     book.metadata["lpath"] = json!(name);
     let record = DeviceBook::from_metadata(&book.metadata)?;
     let sony_plan = if let Some((ref library_meta, ref device_db)) = sony_incoming {
-        book.metadata["user_metadata"] = Value::Object(book.template_fields.clone());
         Some(crate::sony::plan(
             &root,
             &profile,
@@ -2783,7 +2780,11 @@ pub fn send_mounted(
             }),
         )?)
     } else {
-        records.retain(|v| v["lpath"] != name);
+        records.retain(|v| {
+            v["lpath"]
+                .as_str()
+                .is_none_or(|p| crate::normalize_lpath(p) != name)
+        });
         None
     };
     // These two scalar inputs are only used to choose Kindle page offsets.
@@ -3132,6 +3133,21 @@ pub(crate) fn edit_config_json(
     save_json(&dir.join(name), &settings)
 }
 
+pub(crate) fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
+    match fs::read(path) {
+        Ok(b) => {
+            let slice = strip_utf8_bom(&b);
+            if slice.iter().all(u8::is_ascii_whitespace) {
+                Ok(T::default())
+            } else {
+                serde_json::from_slice(slice).map_err(io::Error::other)
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e),
+    }
+}
+
 pub(crate) fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
     let dir = dest_parent(path)?;
     fs::create_dir_all(dir)?;
@@ -3148,11 +3164,12 @@ pub fn config_file(name: &str) -> io::Result<Value> {
     };
     let read_one = |path: PathBuf| -> io::Result<Option<Value>> {
         match fs::read(path) {
-            Ok(v) if v.iter().all(u8::is_ascii_whitespace) => {
-                Ok(Some(Value::Object(serde_json::Map::new())))
-            }
             Ok(v) => {
-                let mut value = serde_json::from_slice(&v).map_err(io::Error::other)?;
+                let slice = strip_utf8_bom(&v);
+                if slice.iter().all(u8::is_ascii_whitespace) {
+                    return Ok(Some(Value::Object(serde_json::Map::new())));
+                }
+                let mut value = serde_json::from_slice(slice).map_err(io::Error::other)?;
                 if name == "device_drivers_KOBOTOUCH.py.json" {
                     crate::kobo_catalogue::migrate_options(&mut value);
                 }
@@ -3191,9 +3208,26 @@ pub fn config_file(name: &str) -> io::Result<Value> {
 }
 
 #[cfg(test)]
+pub(crate) fn run_in_isolated_config(test_name: &str, env_var: &str, body: impl FnOnce(&Path)) {
+    if std::env::var_os(env_var).is_none() {
+        let cfg = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env(env_var, "1")
+            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let cfg = bindery_catalogue::preferences::config_dir().unwrap();
+    fs::create_dir_all(&cfg).unwrap();
+    body(&cfg);
+}
+
+#[cfg(test)]
 mod driver_prefs_tests {
     use super::*;
-    use std::process::Command;
 
     #[test]
     fn removal_rollback_reports_a_conflict_and_restores_the_other_files() {
@@ -3376,90 +3410,79 @@ mod driver_prefs_tests {
 
     #[test]
     fn driver_preferences_roundtrip_preserves_extra_customization() {
-        let child = "BINDERY_DRIVER_PREFS_ROUNDTRIP_CHILD";
-        if std::env::var_os(child).is_none() {
-            let cfg = tempfile::tempdir().unwrap();
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "folder::driver_prefs_tests::driver_preferences_roundtrip_preserves_extra_customization",
-                    "--nocapture",
-                ])
-                .env(child, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-                .status()
+        run_in_isolated_config(
+            "folder::driver_prefs_tests::driver_preferences_roundtrip_preserves_extra_customization",
+            "BINDERY_DRIVER_PREFS_ROUNDTRIP_CHILD",
+            |dir| {
+                let legacy_file = dir.join("device_drivers_FOLDER_DEVICE.py.json");
+                fs::write(
+                    &legacy_file,
+                    r#"{"extra_customization": ["preserve-me", true], "read_metadata": false, "use_subdirs": false}"#,
+                )
                 .unwrap();
-            assert!(status.success());
-            return;
-        }
-        let dir = bindery_catalogue::preferences::config_dir().unwrap();
-        fs::create_dir_all(&dir).unwrap();
-        let legacy_file = dir.join("device_drivers_FOLDER_DEVICE.py.json");
-        fs::write(
-            &legacy_file,
-            r#"{"extra_customization": ["preserve-me", true], "read_metadata": false, "use_subdirs": false}"#,
-        )
-        .unwrap();
 
-        let profile = Profile::folder();
-        assert_eq!(profile.config, "FOLDER_DEVICE_FOR_CONFIG");
-        let mut prefs = profile.driver_preferences().unwrap();
-        assert!(!prefs.use_subdirs);
-        prefs.format_map = vec!["EPUB".into(), "azw3".into(), "epub".into()];
-        prefs.save_template = "{authors}/{title}".into();
-        prefs.use_subdirs = true;
-        prefs.save().unwrap();
+                let profile = Profile::folder();
+                assert_eq!(profile.config, "FOLDER_DEVICE_FOR_CONFIG");
+                let mut prefs = profile.driver_preferences().unwrap();
+                assert!(!prefs.use_subdirs);
+                prefs.format_map = vec!["EPUB".into(), "azw3".into(), "epub".into()];
+                prefs.save_template = "{authors}/{title}".into();
+                prefs.use_subdirs = true;
+                prefs.save().unwrap();
 
-        let reloaded = profile.driver_preferences().unwrap();
-        assert_eq!(reloaded.format_map, vec!["epub", "azw3"]);
-        assert_eq!(reloaded.save_template, "{authors}/{title}");
-        assert!(reloaded.use_subdirs);
-        // Saving a flat template with use_subdirs = false disables subdirs cleanly.
-        prefs.save_template = "{title} - {authors}".into();
-        prefs.use_subdirs = false;
-        prefs.save().unwrap();
-        assert!(!profile.driver_preferences().unwrap().use_subdirs);
-        prefs.save_template = "{authors}/{title}".into();
-        prefs.use_subdirs = true;
-        prefs.save().unwrap();
-        let reader = tempfile::tempdir().unwrap();
-        let file = reader.path().join("The_New_Title.epub");
-        fs::write(
-            &file,
-            include_bytes!("../../formats/tests/fixtures/harbour.epub"),
-        )
-        .unwrap();
-        let scan = || {
-            mounted_books(reader.path(), &profile, Storage::Main)
-                .unwrap()
-                .remove(0)
-        };
-        assert_eq!(scan().title, "The New Title");
-        prefs.save_template = "{series}/{authors} - {title}".into();
-        prefs.save().unwrap();
-        fs::rename(
-            file,
-            reader.path().join("Jane_Doe & Sam_West - My_Title.epub"),
-        )
-        .unwrap();
-        let book = scan();
-        assert_eq!(book.title, "My Title");
-        assert_eq!(book.authors, ["Jane Doe", "Sam West"]);
-        fs::write(
-            reader.path().join(profile.mounted_cache()),
-            json!([{"lpath":book.path,"size":1,"title":"Stale"}]).to_string(),
-        )
-        .unwrap();
-        assert_eq!(scan().title, "Harbour Ledger");
-        for model in ["PRST1", "PRS505"] {
-            let mut forced = profile.clone();
-            forced.config = model.into();
-            assert!(forced.read_metadata(&json!({"read_metadata":false})));
-        }
+                let reloaded = profile.driver_preferences().unwrap();
+                assert_eq!(reloaded.format_map, vec!["epub", "azw3"]);
+                assert_eq!(reloaded.save_template, "{authors}/{title}");
+                assert!(reloaded.use_subdirs);
+                // Saving a flat template with use_subdirs = false disables subdirs cleanly.
+                prefs.save_template = "{title} - {authors}".into();
+                prefs.use_subdirs = false;
+                prefs.save().unwrap();
+                assert!(!profile.driver_preferences().unwrap().use_subdirs);
+                prefs.save_template = "{authors}/{title}".into();
+                prefs.use_subdirs = true;
+                prefs.save().unwrap();
+                let reader = tempfile::tempdir().unwrap();
+                let file = reader.path().join("The_New_Title.epub");
+                fs::write(
+                    &file,
+                    include_bytes!("../../formats/tests/fixtures/harbour.epub"),
+                )
+                .unwrap();
+                let scan = || {
+                    mounted_books(reader.path(), &profile, Storage::Main)
+                        .unwrap()
+                        .remove(0)
+                };
+                assert_eq!(scan().title, "The New Title");
+                prefs.save_template = "{series}/{authors} - {title}".into();
+                prefs.save().unwrap();
+                fs::rename(
+                    file,
+                    reader.path().join("Jane_Doe & Sam_West - My_Title.epub"),
+                )
+                .unwrap();
+                let book = scan();
+                assert_eq!(book.title, "My Title");
+                assert_eq!(book.authors, ["Jane Doe", "Sam West"]);
+                fs::write(
+                    reader.path().join(profile.mounted_cache()),
+                    json!([{"lpath":book.path,"size":1,"title":"Stale"}]).to_string(),
+                )
+                .unwrap();
+                assert_eq!(scan().title, "Harbour Ledger");
+                for model in ["PRST1", "PRS505"] {
+                    let mut forced = profile.clone();
+                    forced.config = model.into();
+                    assert!(forced.read_metadata(&json!({"read_metadata":false})));
+                }
 
-        let canonical_file = dir.join("device_drivers_FOLDER_DEVICE_FOR_CONFIG.py.json");
-        let raw: Value = serde_json::from_slice(&fs::read(&canonical_file).unwrap()).unwrap();
-        assert_eq!(raw["extra_customization"], json!(["preserve-me", true]));
+                let canonical_file = dir.join("device_drivers_FOLDER_DEVICE_FOR_CONFIG.py.json");
+                let raw: Value =
+                    serde_json::from_slice(&fs::read(&canonical_file).unwrap()).unwrap();
+                assert_eq!(raw["extra_customization"], json!(["preserve-me", true]));
+            },
+        );
     }
 
     #[test]
@@ -3498,32 +3521,20 @@ mod driver_prefs_tests {
 
     #[test]
     fn config_file_treats_empty_and_whitespace_files_as_empty_object() {
-        let child = "BINDERY_CONFIG_FILE_EMPTY_JSON_CHILD";
-        if std::env::var_os(child).is_none() {
-            let cfg = tempfile::tempdir().unwrap();
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "folder::driver_prefs_tests::config_file_treats_empty_and_whitespace_files_as_empty_object",
-                    "--nocapture",
-                ])
-                .env(child, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
-        }
-        let dir = bindery_catalogue::preferences::config_dir().unwrap();
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("empty.json"), b"").unwrap();
-        fs::write(dir.join("whitespace.json"), b" \t\r\n ").unwrap();
-        fs::write(dir.join("corrupt.json"), b"{bad").unwrap();
+        run_in_isolated_config(
+            "folder::driver_prefs_tests::config_file_treats_empty_and_whitespace_files_as_empty_object",
+            "BINDERY_CONFIG_FILE_EMPTY_JSON_CHILD",
+            |dir| {
+                fs::write(dir.join("empty.json"), b"").unwrap();
+                fs::write(dir.join("whitespace.json"), b" \t\r\n ").unwrap();
+                fs::write(dir.join("corrupt.json"), b"{bad").unwrap();
 
-        assert_eq!(config_file("empty.json").unwrap(), json!({}));
-        assert_eq!(config_file("whitespace.json").unwrap(), json!({}));
-        assert!(config_file("corrupt.json").is_err());
-        assert_eq!(config_file("missing.json").unwrap(), Value::Null);
+                assert_eq!(config_file("empty.json").unwrap(), json!({}));
+                assert_eq!(config_file("whitespace.json").unwrap(), json!({}));
+                assert!(config_file("corrupt.json").is_err());
+                assert_eq!(config_file("missing.json").unwrap(), Value::Null);
+            },
+        );
     }
 
     #[cfg(unix)]
@@ -3593,6 +3604,84 @@ mod driver_prefs_tests {
                 .unwrap();
         assert_eq!(unrated_out["title"], "Dune");
         assert!(unrated_out["rating"].is_null());
+
+        // Plugboards targeting `rating` directly must NOT be overwritten by the old rating
+        // and must scale 0–5 star output back onto the 0–10 device scale (or keep null if cleared).
+        let set_rating_boards = json!({
+            "epub": {
+                "any device": [["4.5", "rating"]]
+            }
+        });
+        let rated_changed = apply_device_plugboard(
+            &json!({"title": "Dune", "rating": 6}),
+            &set_rating_boards,
+            "epub",
+            "KOBOTOUCH",
+            None,
+        )
+        .unwrap();
+        assert_eq!(rated_changed["rating"], 9.0);
+
+        let unrated_changed = apply_device_plugboard(
+            &json!({"title": "Dune", "rating": Value::Null}),
+            &set_rating_boards,
+            "epub",
+            "KOBOTOUCH",
+            None,
+        )
+        .unwrap();
+        assert_eq!(unrated_changed["rating"], 9.0);
+
+        let clear_rating_boards = json!({
+            "epub": {
+                "any device": [["", "rating"]]
+            }
+        });
+        let cleared = apply_device_plugboard(
+            &json!({"title": "Dune", "rating": 8}),
+            &clear_rating_boards,
+            "epub",
+            "KOBOTOUCH",
+            None,
+        )
+        .unwrap();
+        assert!(cleared["rating"].is_null());
+    }
+
+    #[test]
+    fn prepared_for_format_preserves_commas_and_colons_inside_identifier_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("harbour.epub");
+        fs::write(
+            &src,
+            include_bytes!("../../formats/tests/fixtures/harbour.epub"),
+        )
+        .unwrap();
+        let book = TransferBook {
+            file: src,
+            format: "epub".into(),
+            metadata: json!({
+                "title": "Harbour Ledger",
+                "authors": ["Ada"],
+                "identifiers": {
+                    "uri": "https://example.com/a,isbn:0000000000",
+                    "isbn": "9780441172696"
+                }
+            }),
+            plugboards: json!({}),
+            stored: Default::default(),
+            template_fields: Default::default(),
+        };
+        let prepared = book.prepared_for("KOBOTOUCH").unwrap();
+        let embedded = bindery_formats::read_metadata(&prepared.path).unwrap();
+        assert_eq!(
+            embedded.identifiers.get("uri").map(String::as_str),
+            Some("https://example.com/a,isbn:0000000000")
+        );
+        assert_eq!(
+            embedded.identifiers.get("isbn").map(String::as_str),
+            Some("9780441172696")
+        );
     }
 
     #[test]
@@ -3852,7 +3941,7 @@ mod driver_prefs_tests {
         let second = send_mounted(&dev, &lib, id2, &profile, Storage::Main).unwrap();
         let overwritten = send_mounted(&dev, &lib, id1, &profile, Storage::Main).unwrap();
         assert_eq!(overwritten.path, first.path);
-        let books = open_mounted(&dev, &profile, Storage::Main).unwrap();
+        let books = open_mounted_for_library(&dev, &profile, Storage::Main, None).unwrap();
         assert_eq!(books.len(), 2);
         assert!(books.iter().any(|b| b.path == first.path));
         assert!(books.iter().any(|b| b.path == second.path));
@@ -3893,7 +3982,7 @@ mod driver_prefs_tests {
                 "size": epub_bytes.len(),
             }]);
             save_json(&dev.join(cache_name), &cache).unwrap();
-            let books = open_mounted(&dev, &profile, Storage::Main).unwrap();
+            let books = open_mounted_for_library(&dev, &profile, Storage::Main, None).unwrap();
             assert_eq!(
                 books.len(),
                 1,
@@ -3932,7 +4021,7 @@ mod driver_prefs_tests {
                 "size": epub_bytes.len(),
             }]);
             save_json(&nfd_dev.join(cache_name), &cache).unwrap();
-            let books = open_mounted(&nfd_dev, &profile, Storage::Main).unwrap();
+            let books = open_mounted_for_library(&nfd_dev, &profile, Storage::Main, None).unwrap();
             assert_eq!(
                 books.len(),
                 1,
@@ -3991,5 +4080,260 @@ mod driver_prefs_tests {
                 fs::Permissions::from_mode(0o755),
             );
         }
+    }
+
+    #[test]
+    fn uuidless_metadata_sync_never_stamps_or_matches_application_id_across_libraries() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_a = dir.path().join("LibA");
+        let lib_b = dir.path().join("LibB");
+        bindery_catalogue::create(&lib_a).unwrap();
+        bindery_catalogue::create(&lib_b).unwrap();
+        let epub = dir.path().join("book.epub");
+        fs::write(&epub, b"dummy").unwrap();
+        let id_a = bindery_catalogue::add(
+            &lib_a,
+            &epub,
+            &bindery_catalogue::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                fields: [("publisher".into(), "Chilton".into())].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id_b = bindery_catalogue::add(
+            &lib_b,
+            &epub,
+            &bindery_catalogue::Import {
+                title: "Sourdough Baking".into(),
+                authors: vec!["Jane Doe".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(id_a, id_b);
+
+        let dev = dir.path().join("Kobo");
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(dev.join("Dune.epub"), b"dummy").unwrap();
+        let profile = Profile::folder();
+        let cache = profile.mounted_cache();
+        save_json(
+            &dev.join(cache),
+            &[json!({
+                "lpath": "Dune.epub",
+                "title": "Dune",
+                "authors": ["Frank Herbert"],
+                "publisher": null,
+                "uuid": null,
+                "application_id": null,
+                "size": 5
+            })],
+        )
+        .unwrap();
+
+        assert_eq!(
+            update_mounted_metadata(&dev, &lib_a, &profile, &[id_a]).unwrap(),
+            1
+        );
+        let after_a: Vec<Value> = read_device_json(&dev, cache, None).unwrap();
+        assert_eq!(after_a[0]["publisher"], "Chilton");
+        assert!(
+            after_a[0]["application_id"].is_null(),
+            "title match must not stamp library-local application_id: {:?}",
+            after_a[0]
+        );
+
+        // Even if an external tool left `application_id: 1` with `uuid: null`,
+        // switching to LibB must never overwrite Dune with Sourdough Baking.
+        let mut poisoned = after_a;
+        poisoned[0]["application_id"] = json!(id_b);
+        save_json(&dev.join(cache), &poisoned).unwrap();
+        assert_eq!(
+            update_mounted_metadata(&dev, &lib_b, &profile, &[id_b]).unwrap(),
+            0
+        );
+        let after_b: Vec<Value> = read_device_json(&dev, cache, None).unwrap();
+        assert_eq!(after_b[0]["title"], "Dune");
+        assert_eq!(after_b[0]["publisher"], "Chilton");
+        let scanned = mounted_books(&dev, &profile, Storage::Main).unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].application_id, None);
+
+        // A UUID-less library row with the same title+author must NEVER overwrite
+        // a UUID-bound device record.
+        let dup_b = bindery_catalogue::add(
+            &lib_b,
+            &epub,
+            &bindery_catalogue::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                fields: [("publisher".into(), "WrongLib".into())].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let db_b = Connection::open(lib_b.join("metadata.db")).unwrap();
+        db_b.execute_batch("DROP TRIGGER IF EXISTS books_update_trg;")
+            .unwrap();
+        db_b.execute("UPDATE books SET uuid = NULL WHERE id = ?", [dup_b])
+            .unwrap();
+        drop(db_b);
+        save_json(
+            &dev.join(cache),
+            &[json!({
+                "lpath": "Dune.epub",
+                "title": "Dune",
+                "authors": ["Frank Herbert"],
+                "publisher": "Chilton",
+                "uuid": "bound-device-uuid",
+                "application_id": id_a,
+                "size": 5
+            })],
+        )
+        .unwrap();
+        assert_eq!(
+            update_mounted_metadata(&dev, &lib_b, &profile, &[dup_b]).unwrap(),
+            0
+        );
+        let after_bound: Vec<Value> = read_device_json(&dev, cache, None).unwrap();
+        assert_eq!(after_bound[0]["publisher"], "Chilton");
+    }
+
+    #[test]
+    fn windows_backslash_lpath_and_bom_whitespace_json_and_driveinfo_preservation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
+        let epub_src = tmp.path().join("dune.epub");
+        let epub_bytes = include_bytes!("../../formats/tests/fixtures/harbour.epub");
+        fs::write(&epub_src, epub_bytes).unwrap();
+        let id = bindery_catalogue::add(
+            &lib,
+            &epub_src,
+            &bindery_catalogue::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let book_uuid = bindery_catalogue::metadata(&lib, id).unwrap()["uuid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let dev = tmp.path().join("Reader");
+        fs::create_dir_all(dev.join("Frank Herbert")).unwrap();
+        let profile = Profile::folder();
+        let rel = profile
+            .book_name_in(
+                &TransferBook::from_library(&lib, id, &["epub".into()]).unwrap(),
+                &Value::Null,
+                Path::new(""),
+            )
+            .unwrap();
+        let target = dev.join(&rel);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, epub_bytes).unwrap();
+        let win_lpath = rel.replace('/', "\\");
+
+        // Write UTF-8 BOM-prefixed metadata.calibre with Windows backslash lpath and device_collections.
+        let mut cache_bytes = b"\xEF\xBB\xBF".to_vec();
+        cache_bytes.extend_from_slice(
+            serde_json::to_string(&json!([{
+                "lpath": win_lpath,
+                "title": "Dune",
+                "authors": ["Frank Herbert"],
+                "uuid": book_uuid,
+                "application_id": id,
+                "device_collections": ["SciFi"],
+                "size": epub_bytes.len(),
+            }]))
+            .unwrap()
+            .as_bytes(),
+        );
+        fs::write(dev.join("metadata.calibre"), cache_bytes).unwrap();
+        // Whitespace-only driveinfo.calibre must be treated as empty/default.
+        fs::write(dev.join("driveinfo.calibre"), b"\xEF\xBB\xBF  \r\n\t ").unwrap();
+
+        let books = open_mounted_for_library(&dev, &profile, Storage::Main, Some(&lib)).unwrap();
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].path, rel);
+        assert_eq!(books[0].uuid.as_deref(), Some(book_uuid.as_str()));
+        assert_eq!(books[0].application_id, Some(id));
+        assert_eq!(books[0].collections, vec!["SciFi"]);
+
+        // Same-book replacement must succeed despite original backslash lpath in cache.
+        let replaced = send_mounted(&dev, &lib, id, &profile, Storage::Main).unwrap();
+        assert_eq!(replaced.path, rel);
+        let cache_after: Vec<Value> =
+            read_device_json(&dev, profile.mounted_cache(), None).unwrap();
+        assert_eq!(cache_after.len(), 1);
+        assert_eq!(cache_after[0]["lpath"], rel);
+
+        // Opening without a library (None) must preserve existing last_library_uuid in driveinfo.
+        let lib_uuid = library_uuid(&lib).unwrap();
+        let (drive_primary, drive_legacy) = profile.drive_info_names();
+        let drive_before: Value =
+            read_device_json(&dev, drive_primary, Some(drive_legacy)).unwrap();
+        assert_eq!(drive_before["last_library_uuid"], lib_uuid);
+        let _ = open_mounted_for_library(&dev, &profile, Storage::Main, None).unwrap();
+        let drive_after: Value = read_device_json(&dev, drive_primary, Some(drive_legacy)).unwrap();
+        assert_eq!(drive_after["last_library_uuid"], lib_uuid);
+
+        // read_json and config_file tolerate UTF-8 BOM and whitespace-only content.
+        let bom_path = tmp.path().join("bom.json");
+        fs::write(&bom_path, b"\xEF\xBB\xBF{\"k\": 1}").unwrap();
+        let parsed: Value = read_json(&bom_path).unwrap();
+        assert_eq!(parsed["k"], 1);
+        fs::write(&bom_path, b"\xEF\xBB\xBF \n\t").unwrap();
+        let empty: Value = read_json(&bom_path).unwrap();
+        assert_eq!(empty, Value::Null);
+    }
+
+    #[test]
+    fn config_file_accepts_utf8_bom_and_whitespace_only() {
+        run_in_isolated_config(
+            "folder::driver_prefs_tests::config_file_accepts_utf8_bom_and_whitespace_only",
+            "BINDERY_TEST_BOM_CFG",
+            |cfg| {
+                fs::write(cfg.join("bom_test.json"), b"\xEF\xBB\xBF{\"flag\":true}").unwrap();
+                assert_eq!(config_file("bom_test.json").unwrap()["flag"], true);
+                fs::write(cfg.join("ws_test.json"), b"\xEF\xBB\xBF  \n\t ").unwrap();
+                assert_eq!(config_file("ws_test.json").unwrap(), json!({}));
+            },
+        );
+    }
+
+    #[test]
+    fn sanitize_windows_reserved_and_shorten_components_preserve_guards() {
+        assert_eq!(sanitize_windows_reserved("NUL.txt"), "NUL_.txt");
+        assert_eq!(sanitize_windows_reserved("CON"), "CON_");
+        assert_eq!(sanitize_windows_reserved("CON.epub"), "CON_.epub");
+        assert_eq!(sanitize_windows_reserved("AUX.1"), "AUX_.1");
+        assert_eq!(sanitize_windows_reserved("CON .epub"), "CON_.epub");
+        assert_eq!(sanitize_windows_reserved("COM9.txt"), "COM9_.txt");
+        assert_eq!(sanitize_windows_reserved("Normal.epub"), "Normal.epub");
+
+        let long_parts = vec![
+            "A".repeat(120),
+            "B".repeat(120),
+            format!("{}.kepub.epub", "C".repeat(120)),
+        ];
+        let short = shorten_components_to(120, &long_parts, true);
+        assert!(short.iter().all(|p| !p.is_empty()), "{short:?}");
+        assert!(short.last().unwrap().ends_with(".kepub.epub"), "{short:?}");
+
+        let tight_parts = vec!["AuthorName".into(), "ShortTitle.kepub.epub".into()];
+        let shortened = shorten_components_to(22, &tight_parts, true);
+        let joined = shortened.join("/");
+        assert!(
+            joined.chars().count() <= 22,
+            "stalled at len {}: {joined}",
+            joined.chars().count()
+        );
+        assert!(joined.ends_with(".kepub.epub"), "{joined}");
     }
 }

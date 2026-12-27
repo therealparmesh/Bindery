@@ -3,13 +3,14 @@
 use crate::escape_xml_text as xml_escape;
 use crate::metadata::{
     DC, OPF, archive_package, attr as opf_attr, element_inner_range, expand_self_closing,
-    metadata_root, node_text, parse_xml_dtd, resolve, save_edited_with_meta, xml_source,
+    metadata_items, metadata_root, node_text, parse_xml_dtd, resolve, save_edited_with_meta,
+    xml_source,
 };
 use roxmltree::{Document, Node};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{Cursor, Write},
+    io::Write,
     ops::Range,
     path::Path,
 };
@@ -41,24 +42,89 @@ pub fn split_authors(s: &str) -> Vec<String> {
     authors
 }
 
+fn split_authors_with_regex(s: &str, pattern: &str) -> Vec<String> {
+    let base = split_authors(s);
+    let Ok(re) = regex::Regex::new(pattern) else {
+        return base;
+    };
+    let mut out = Vec::with_capacity(base.len());
+    for chunk in base {
+        for part in re.split(&chunk) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Split an author string using `&` (with `&&` escaping) plus Calibre's
+/// `authors_split_regex` tweak (default `(?i),?\s+(?:and|with)\s+`).
+pub fn split_authors_with_tweak(s: &str) -> Vec<String> {
+    const DEFAULT_AUTHORS_SPLIT_REGEX: &str = r"(?i),?\s+(?:and|with)\s+";
+    let pat = crate::kindle_authors::read_tweak_string("authors_split_regex");
+    split_authors_with_regex(s, pat.as_deref().unwrap_or(DEFAULT_AUTHORS_SPLIT_REGEX))
+}
+
+pub(crate) fn normalize_user_metadata_is_multiple(column: &mut serde_json::Value) {
+    let Some(obj) = column.as_object_mut() else {
+        return;
+    };
+    let already_canonical = match (obj.get("is_multiple"), obj.get("is_multiple2")) {
+        (Some(serde_json::Value::String(sep)), Some(serde_json::Value::Object(m2))) => {
+            !sep.is_empty() && !m2.is_empty()
+        }
+        (Some(serde_json::Value::Null), Some(serde_json::Value::Object(m2))) => m2.is_empty(),
+        _ => false,
+    };
+    if already_canonical {
+        return;
+    }
+    if let Some(m2) = obj
+        .get("is_multiple2")
+        .and_then(serde_json::Value::as_object)
+        && !m2.is_empty()
+        && !obj
+            .get("is_multiple")
+            .is_some_and(serde_json::Value::is_object)
+    {
+        if let Some(sep) = m2.get("cache_to_list").cloned() {
+            obj.insert("is_multiple".into(), sep);
+        }
+        return;
+    }
+    if let Some(multiple) = obj.get_mut("is_multiple") {
+        if multiple.is_object() {
+            let separator = multiple["cache_to_list"].clone();
+            let original = std::mem::replace(multiple, separator);
+            obj.insert("is_multiple2".into(), original);
+        } else if let Some(sep) = multiple.as_str().filter(|s| !s.is_empty()) {
+            let sep = sep.to_owned();
+            let is_names = obj
+                .get("display")
+                .and_then(|d| d.get("is_names"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let (ui_to_list, list_to_ui) = if is_names { ("&", " & ") } else { (",", ", ") };
+            obj.insert(
+                "is_multiple2".into(),
+                serde_json::json!({
+                    "cache_to_list": sep,
+                    "ui_to_list": ui_to_list,
+                    "list_to_ui": list_to_ui,
+                }),
+            );
+        }
+    }
+}
+
 pub fn join_authors<S: AsRef<str>>(authors: impl IntoIterator<Item = S>) -> String {
     authors
         .into_iter()
         .map(|a| a.as_ref().replace('&', "&&"))
         .collect::<Vec<_>>()
         .join(" & ")
-}
-
-fn metadata_items<'a>(metadata: Node<'a, 'a>) -> Vec<Node<'a, 'a>> {
-    let mut items = Vec::new();
-    for child in metadata.children().filter(Node::is_element) {
-        if matches!(child.tag_name().name(), "dc-metadata" | "x-metadata") {
-            items.extend(child.children().filter(Node::is_element));
-        } else {
-            items.push(child);
-        }
-    }
-    items
 }
 
 #[derive(Default)]
@@ -345,7 +411,7 @@ fn write_epub2_authors(
     edits: &mut Edits,
     added: &mut MetadataAdded,
 ) {
-    let nodes: Vec<_> = metadata_items(metadata)
+    let mut nodes: Vec<_> = metadata_items(metadata)
         .into_iter()
         .filter(|n| {
             n.tag_name().namespace() == Some(DC)
@@ -355,6 +421,19 @@ fn write_epub2_authors(
                     .is_none_or(|r| r.eq_ignore_ascii_case("aut"))
         })
         .collect();
+    let editor_fallback = nodes.is_empty();
+    if editor_fallback {
+        nodes = metadata_items(metadata)
+            .into_iter()
+            .filter(|n| {
+                n.tag_name().namespace() == Some(DC)
+                    && n.tag_name().name().eq_ignore_ascii_case("creator")
+                    && (opf_attr(*n, "role").is_some_and(|r| r.eq_ignore_ascii_case("edt"))
+                        || crate::metadata::refined(metadata, *n, "role")
+                            .is_some_and(|r| r.eq_ignore_ascii_case("edt")))
+            })
+            .collect();
+    }
     let author_sort = fields.get("author_sort").map(|s| s.trim());
     if let Some(authors_raw) = fields.get("authors") {
         let values: Vec<String> = split_authors(authors_raw.trim())
@@ -378,7 +457,8 @@ fn write_epub2_authors(
             }
         };
         for (i, n) in nodes.iter().enumerate() {
-            if let Some(val) = values.get(i)
+            if !editor_fallback
+                && let Some(val) = values.get(i)
                 && n.tag_name().name() == "creator"
                 && element_inner_range(src, *n).is_some()
             {
@@ -565,25 +645,12 @@ struct CoverUpdate {
     path: String,
     bytes: Vec<u8>,
     extra_entries: Vec<(String, Vec<u8>)>,
+    remove_entries: BTreeSet<String>,
 }
 
 fn transcode_to_jpeg(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| format!("Could not decode cover image: {e}"))?
-        .to_rgb8();
-    let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
-        .encode_image(&img)
-        .map_err(|e| format!("Could not encode JPEG cover: {e}"))?;
-    Ok(out)
-}
-
-fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()
+    let img = crate::cover::decode_oriented(bytes)?;
+    crate::cover::encode_jpeg(&img, 90)
 }
 
 fn update_svg_cover_wrapper(
@@ -695,11 +762,7 @@ fn modify_cover(
     edits: &mut Edits,
 ) -> Result<Option<CoverUpdate>, String> {
     let opf_el_prefix = opf_element_prefix(doc);
-    let metadata = doc
-        .root_element()
-        .children()
-        .find(|n| n.tag_name().name() == "metadata")
-        .ok_or("Missing EPUB metadata")?;
+    let metadata = metadata_root(doc).ok_or("Missing EPUB metadata")?;
     let manifest = doc
         .root_element()
         .children()
@@ -708,10 +771,15 @@ fn modify_cover(
     let meta_target = metadata
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "x-metadata")
+        .or_else(|| {
+            doc.root_element()
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "x-metadata")
+        })
         .unwrap_or(metadata);
     let metas: Vec<_> = metadata_items(metadata)
         .into_iter()
-        .filter(|n| n.attribute("name") == Some("cover"))
+        .filter(|n| n.tag_name().name() == "meta" && n.attribute("name") == Some("cover"))
         .collect();
     let old_id = metas.first().and_then(|n| n.attribute("content"));
     let mut items = manifest
@@ -725,17 +793,68 @@ fn modify_cover(
         })
         .or_else(|| items.find(|n| old_id.is_some() && n.attribute("id") == old_id));
     let Some(bytes) = cover else {
+        let removed_cover_path = crate::metadata::cover_resource(archive, doc, package);
         for n in metas {
             edits.push((n.range(), String::new()));
         }
-        if let Some(item) = old {
+        for item in manifest.children().filter(|n| {
+            n.tag_name().name() == "item"
+                && n.attribute("properties")
+                    .is_some_and(|v| v.split_whitespace().any(|p| p == "cover-image"))
+        }) {
             remove_property_token(edits, src, item, "cover-image");
         }
+        let mut cover_hrefs = BTreeSet::new();
         for n in doc
             .descendants()
             .filter(|n| n.tag_name().name() == "reference" && n.attribute("type") == Some("cover"))
         {
+            if let Some(href) = n.attribute("href").and_then(|h| resolve(package, h)) {
+                cover_hrefs.insert(href);
+            }
             edits.push((n.range(), String::new()));
+        }
+        let spine_refs: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.tag_name().name() == "itemref")
+            .collect();
+        if let Some(&first_ref) = spine_refs.first()
+            && let Some(idref) = first_ref.attribute("idref")
+            && let Some(first_item) = manifest
+                .children()
+                .find(|n| n.tag_name().name() == "item" && n.attribute("id") == Some(idref))
+            && let Some(first_path) = first_item
+                .attribute("href")
+                .and_then(|h| resolve(package, h))
+        {
+            let remove_via_guide = spine_refs.len() > 1
+                && !cover_hrefs.is_empty()
+                && cover_hrefs.contains(&first_path)
+                && (removed_cover_path.as_deref() == Some(first_path.as_str())
+                    || crate::metadata::entry(archive, &first_path, 16 * 1024 * 1024)
+                        .ok()
+                        .is_none_or(|first_bytes| {
+                            crate::metadata::markup_body_text_len(&first_bytes) == 0
+                        }));
+            let remove_image_only_cover_page = !remove_via_guide
+                && spine_refs.len() > 1
+                && removed_cover_path.as_deref().is_some_and(|cov_path| {
+                    first_path == cov_path
+                        || crate::metadata::entry(archive, &first_path, 16 * 1024 * 1024)
+                            .ok()
+                            .is_some_and(|first_bytes| {
+                                crate::metadata::markup_body_text_len(&first_bytes) == 0
+                                    && crate::metadata::extract_cover_from_markup(
+                                        &first_path,
+                                        &first_bytes,
+                                    )
+                                    .as_deref()
+                                        == Some(cov_path)
+                            })
+                });
+            if remove_via_guide || remove_image_only_cover_page {
+                edits.push((first_ref.range(), String::new()));
+            }
         }
         return Ok(None);
     };
@@ -778,7 +897,9 @@ fn modify_cover(
             .next()
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
-        let needs_jpeg = matches!(format, image::ImageFormat::WebP | image::ImageFormat::Gif)
+        let keep_webp = format == image::ImageFormat::WebP && existing_ext == "webp";
+        let needs_jpeg = (!keep_webp
+            && matches!(format, image::ImageFormat::WebP | image::ImageFormat::Gif))
             || (matches!(existing_ext.as_str(), "jpg" | "jpeg")
                 && format != image::ImageFormat::Jpeg);
         let (final_bytes, media) = if needs_jpeg {
@@ -810,7 +931,7 @@ fn modify_cover(
             attribute(edits, src, item, "properties", &properties.join(" "));
         }
         let mut extra_entries = Vec::new();
-        if let Some((w, h)) = image_dimensions(&final_bytes)
+        if let Some((w, h)) = crate::cover::oriented_dimensions(&final_bytes)
             && let Some(updated_wrapper) =
                 update_svg_cover_wrapper(archive, doc, package, &path, w, h)
         {
@@ -820,6 +941,7 @@ fn modify_cover(
             path,
             bytes: final_bytes,
             extra_entries,
+            remove_entries: BTreeSet::new(),
         }));
     }
     let (final_bytes, ext, media) =
@@ -873,7 +995,49 @@ fn modify_cover(
         path,
         bytes: final_bytes,
         extra_entries: Vec::new(),
+        remove_entries: BTreeSet::new(),
     }))
+}
+
+fn extz_stale_cover_entries(
+    archive: &mut ZipArchive<File>,
+    package: &str,
+    previous: Option<&str>,
+) -> BTreeSet<String> {
+    let mut stale = BTreeSet::new();
+    if let Some(prev) = previous {
+        stale.insert(prev.to_owned());
+    }
+    let pkg_dir = package.rsplit_once('/').map_or("", |(d, _)| d);
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        let Ok(name_cow) = entry.name() else {
+            continue;
+        };
+        let name = name_cow.as_ref();
+        let rel = if pkg_dir.is_empty() {
+            name
+        } else if let Some(rest) = name.strip_prefix(&format!("{pkg_dir}/")) {
+            rest
+        } else {
+            continue;
+        };
+        if rel.contains('/') {
+            continue;
+        }
+        if let Some((stem, ext)) = rel.rsplit_once('.')
+            && stem.eq_ignore_ascii_case("cover")
+            && matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp"
+            )
+        {
+            stale.insert(name.to_owned());
+        }
+    }
+    stale
 }
 
 // TXT/HTML archives may have only a metadata section, with the artwork named
@@ -908,25 +1072,28 @@ fn extz_cover(
             _ => (),
         }
     }
-    let Some(bytes) = cover else { return Ok(None) };
+    let mut remove_entries = extz_stale_cover_entries(archive, package, previous.as_deref());
+    let Some(bytes) = cover else {
+        return Ok(if remove_entries.is_empty() {
+            None
+        } else {
+            Some(CoverUpdate {
+                path: String::new(),
+                bytes: Vec::new(),
+                extra_entries: Vec::new(),
+                remove_entries,
+            })
+        });
+    };
     let (final_bytes, ext) = match image::guess_format(bytes).map_err(|e| e.to_string())? {
         image::ImageFormat::Jpeg => (bytes.to_vec(), "jpg"),
         image::ImageFormat::Png => (bytes.to_vec(), "png"),
         image::ImageFormat::WebP | image::ImageFormat::Gif => (transcode_to_jpeg(bytes)?, "jpg"),
         _ => return Err("Use a PNG, JPEG, GIF or WebP archive cover".into()),
     };
-    let (href, path) = (0..)
-        .find_map(|i| {
-            let href = if i == 0 {
-                format!("bindery-cover.{ext}")
-            } else {
-                format!("bindery-cover-{i}.{ext}")
-            };
-            let path = resolve(package, &href)?;
-            (archive.index_for_name(&path).is_none() || previous.as_ref() == Some(&path))
-                .then_some((href, path))
-        })
-        .ok_or("Could not allocate an archive cover path")?;
+    let href = format!("cover.{ext}");
+    let path = resolve(package, &href).ok_or("Could not allocate an archive cover path")?;
+    remove_entries.remove(&path);
     if root.tag_name().name() == "metadata" {
         insert_before_close(
             edits,
@@ -935,12 +1102,30 @@ fn extz_cover(
             format!("<cover-relpath-from-base>{href}</cover-relpath-from-base>"),
         )?;
     } else {
-        insert_before_close(edits, src, meta, meta_node(opf_el_prefix, "cover", &href))?;
+        let meta_target = meta
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "x-metadata")
+            .or_else(|| {
+                (meta.tag_name().name() == "dc-metadata")
+                    .then(|| {
+                        root.children()
+                            .find(|n| n.is_element() && n.tag_name().name() == "x-metadata")
+                    })
+                    .flatten()
+            })
+            .unwrap_or(meta);
+        insert_before_close(
+            edits,
+            src,
+            meta_target,
+            meta_node(opf_el_prefix, "cover", &href),
+        )?;
     }
     Ok(Some(CoverUpdate {
         path,
         bytes: final_bytes,
         extra_entries: Vec::new(),
+        remove_entries,
     }))
 }
 
@@ -954,7 +1139,7 @@ const MINIMAL_EXTZ_OPF: &str = concat!(
 
 /// Change the indicated fields in the EPUB itself. Cover removal clears the
 /// cover designations while retaining artwork referenced by the book's pages.
-pub fn edit_epub(
+pub(crate) fn edit_epub(
     path: &Path,
     fields: &BTreeMap<String, String>,
     cover: Option<Option<&[u8]>>,
@@ -989,10 +1174,7 @@ pub fn edit_epub(
     let doc = parse_xml_dtd(&src).map_err(|e| e.to_string())?;
     let metadata = metadata_root(&doc).ok_or("Missing EPUB metadata")?;
     let mut edits = fields::modify_fields(metadata, fields)?;
-    let has_epub_structure = doc
-        .root_element()
-        .children()
-        .any(|n| n.tag_name().name() == "metadata")
+    let has_epub_structure = metadata_root(&doc).is_some()
         && doc
             .root_element()
             .children()
@@ -1037,10 +1219,19 @@ pub fn edit_epub(
             for i in 0..archive.len() {
                 let entry = archive.by_index(i).map_err(|e| e.to_string())?;
                 let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+                if cover_update
+                    .as_ref()
+                    .is_some_and(|cu| cu.remove_entries.contains(&name))
+                {
+                    continue;
+                }
                 let data = if name == package {
                     wrote_package = true;
                     Some(package_bytes.as_slice())
-                } else if cover_update.as_ref().is_some_and(|cu| cu.path == name) {
+                } else if cover_update
+                    .as_ref()
+                    .is_some_and(|cu| !cu.path.is_empty() && cu.path == name)
+                {
                     wrote_cover = true;
                     cover_update.as_ref().map(|cu| cu.bytes.as_slice())
                 } else {
@@ -1067,7 +1258,10 @@ pub fn edit_epub(
                     .write_all(&package_bytes)
                     .map_err(|e| e.to_string())?;
             }
-            if !wrote_cover && let Some(cu) = &cover_update {
+            if !wrote_cover
+                && let Some(cu) = &cover_update
+                && !cu.path.is_empty()
+            {
                 writer
                     .start_file(
                         &cu.path,

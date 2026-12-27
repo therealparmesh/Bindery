@@ -30,25 +30,30 @@ pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Open and acquire an advisory lock file inside Bindery's state `locks/` directory
-/// (falling back to `<temp_dir>/bindery-locks`), keeping lock files out of both
-/// Calibre library folders and `~/.config/calibre`.
-pub(crate) fn acquire_state_lock(filename: &str) -> io::Result<fs::File> {
+/// Open (without locking) an advisory lock file inside Bindery's state `locks/`
+/// directory (falling back to `<temp_dir>/bindery-locks`), keeping lock files out
+/// of both Calibre library folders and `~/.config/calibre`.
+fn open_state_lock(filename: &str) -> io::Result<fs::File> {
     let open_in = |dir: PathBuf| -> io::Result<fs::File> {
         fs::create_dir_all(&dir)?;
-        let f = fs::OpenOptions::new()
+        fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(dir.join(filename))?;
-        f.lock()?;
-        Ok(f)
+            .open(dir.join(filename))
     };
-    match open_in(bindery_state_dir().join("locks")) {
-        Ok(f) => Ok(f),
-        Err(_) => open_in(env::temp_dir().join("bindery-locks")),
-    }
+    open_in(bindery_state_dir().join("locks"))
+        .or_else(|_| open_in(env::temp_dir().join("bindery-locks")))
+}
+
+/// Open and acquire an advisory lock file inside Bindery's state `locks/` directory
+/// (falling back to `<temp_dir>/bindery-locks`), keeping lock files out of both
+/// Calibre library folders and `~/.config/calibre`.
+pub(crate) fn acquire_state_lock(filename: &str) -> io::Result<fs::File> {
+    let f = open_state_lock(filename)?;
+    f.lock()?;
+    Ok(f)
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -112,11 +117,22 @@ pub(crate) fn canonicalize_for_lock(path: &Path) -> PathBuf {
     normalize_lexical(path)
 }
 
+fn path_lock_filename(prefix: &str, path: &Path) -> String {
+    let canon = canonicalize_for_lock(path);
+    let hash = fnv1a64(canon.as_os_str().as_encoded_bytes());
+    format!("{prefix}-{hash:016x}.lock")
+}
+
+/// Open (without locking) an advisory lock file for `path` inside Bindery's state
+/// `locks/` directory (falling back to `<temp_dir>/bindery-locks`), keyed by FNV-1a
+/// hash of the canonicalized path.
+pub fn open_path_lock(prefix: &str, path: &Path) -> io::Result<fs::File> {
+    open_state_lock(&path_lock_filename(prefix, path))
+}
+
 /// Acquire an exclusive advisory lock for `path` inside Bindery's state `locks/`
 /// directory (falling back to `<temp_dir>/bindery-locks`), keyed by FNV-1a hash of
 /// the canonicalized path.
 pub fn acquire_path_lock(prefix: &str, path: &Path) -> io::Result<fs::File> {
-    let canon = canonicalize_for_lock(path);
-    let hash = fnv1a64(canon.as_os_str().as_encoded_bytes());
-    acquire_state_lock(&format!("{prefix}-{hash:016x}.lock"))
+    acquire_state_lock(&path_lock_filename(prefix, path))
 }

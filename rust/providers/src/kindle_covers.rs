@@ -138,6 +138,7 @@ impl Providers {
             let first_author = crate::metadata::split_authors_escaped(&q.authors)
                 .into_iter()
                 .next()
+                .map(|a| crate::metadata::normalize_query_author(&a))
                 .unwrap_or_default();
             [q.title.trim(), first_author.trim()]
                 .into_iter()
@@ -235,17 +236,13 @@ impl Providers {
         db.execute("DELETE FROM kindle_images WHERE fetched<? OR asin IN (SELECT asin FROM (SELECT asin, SUM(length(image)) OVER (ORDER BY fetched DESC, asin) AS bytes FROM kindle_images) WHERE bytes>67108864)",[now-FRESH]).map_err(|e|e.to_string())?;
         Ok(())
     }
-    fn kindle_image(
-        &self,
-        asin: &str,
-        fetch: impl FnOnce(Url) -> Result<Vec<u8>, FetchError>,
-    ) -> Result<Option<KindleCover>, FetchError> {
+    fn kindle_image(&self, asin: &str) -> Result<Option<KindleCover>, FetchError> {
         if let Some(cover) = self.cached_kindle_image(asin)? {
             return Ok(Some(cover));
         }
         self.pace_search(CDN)?;
         let url = Url::parse(&image_url(asin)).map_err(|e| e.to_string())?;
-        let bytes = fetch(url)?;
+        let bytes = self.get(url)?;
         let Some(dimensions) = image_size(&bytes) else {
             check_image_challenge(&bytes)?;
             return Ok(None);
@@ -273,7 +270,7 @@ impl Providers {
             .into_iter()
             .take(limit)
         {
-            match self.kindle_image(&id, |url| self.get(url)) {
+            match self.kindle_image(&id) {
                 Ok(Some(image)) => result.editions.push(image),
                 Ok(None) => (),
                 Err(e @ FetchError::Refused(_)) => {

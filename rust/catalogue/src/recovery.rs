@@ -24,6 +24,7 @@ struct Book {
     custom: BTreeMap<String, Value>,
     annotations: Vec<Value>,
     links: crate::links::LinkMaps,
+    warnings: Vec<String>,
 }
 fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
     let path = journal::path_inside(root, &dir.join("metadata.opf"))?;
@@ -46,6 +47,7 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
     let mut annotations = Vec::new();
     let mut links = None;
     let mut author_links = None;
+    let mut warnings = Vec::new();
     for node in mi.children().filter(|n| n.is_element()) {
         match node.tag_name().name() {
             "identifier" => {
@@ -56,18 +58,31 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
                     .unwrap_or_default();
                 let attr_id = node.attribute("id");
                 let v = node.text().unwrap_or_default().trim();
-                if scheme.eq_ignore_ascii_case("calibre") {
+                if scheme.eq_ignore_ascii_case("calibre")
+                    || (scheme.is_empty() && attr_id == Some("calibre_id"))
+                {
+                    let num = v
+                        .get(..8)
+                        .filter(|p| p.eq_ignore_ascii_case("calibre:"))
+                        .map_or(v, |_| v[8..].trim());
                     if attr_id == Some("calibre_id") {
-                        record = Some(v.parse::<i64>()?);
+                        record = Some(num.parse::<i64>()?);
                     } else if record.is_none()
-                        && let Ok(parsed) = v.parse::<i64>()
+                        && let Ok(parsed) = num.parse::<i64>()
                     {
                         record = Some(parsed);
                     }
                 }
-                if scheme.eq_ignore_ascii_case("uuid")
+                let stripped_urn_uuid = v
+                    .get(..9)
+                    .filter(|p| p.eq_ignore_ascii_case("urn:uuid:"))
+                    .map(|_| v[9..].trim());
+                let is_uuid_candidate = scheme.eq_ignore_ascii_case("uuid")
+                    || attr_id == Some("uuid_id")
+                    || stripped_urn_uuid.is_some();
+                if is_uuid_candidate
                     && (attr_id == Some("uuid_id") || uuid.is_none())
-                    && let Ok(parsed) = uuid::Uuid::parse_str(v.trim_start_matches("urn:uuid:"))
+                    && let Ok(parsed) = uuid::Uuid::parse_str(stripped_urn_uuid.unwrap_or(v))
                 {
                     uuid = Some(parsed.to_string());
                 }
@@ -86,7 +101,19 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
                 if let Some(k) = name.strip_prefix("calibre:user_metadata:")
                     && k.starts_with('#')
                 {
-                    custom.insert(k.to_owned(), serde_json::from_str(v)?);
+                    match serde_json::from_str::<Value>(v) {
+                        Ok(val) if val.is_object() => {
+                            custom.insert(k.to_owned(), val);
+                        }
+                        Ok(_) => warnings.push(format!(
+                            "{}: skipped non-object custom metadata {k}",
+                            dir.display()
+                        )),
+                        Err(e) => warnings.push(format!(
+                            "{}: skipped malformed custom metadata {k}: {e}",
+                            dir.display()
+                        )),
+                    }
                 }
                 if name == "calibre:annotation"
                     && let Ok(val) = serde_json::from_str::<Value>(v)
@@ -119,6 +146,7 @@ fn read_sidecar(root: &Path, dir: PathBuf, id: i64) -> Result<Book> {
                 .map(|values| BTreeMap::from([("authors".into(), values)]))
                 .unwrap_or_default()
         }),
+        warnings,
     })
 }
 fn scan(root: &Path, problems: &mut Vec<String>) -> Result<Vec<Book>> {
@@ -148,7 +176,10 @@ fn scan(root: &Path, problems: &mut Vec<String>) -> Result<Vec<Book>> {
                 .flatten();
             if let Some(id) = id {
                 match read_sidecar(root, next.clone(), id) {
-                    Ok(book) => books.push(book),
+                    Ok(mut book) => {
+                        problems.append(&mut book.warnings);
+                        books.push(book);
+                    }
                     Err(e) => problems.push(format!("{}: {e}", next.display())),
                 }
             } else {
@@ -178,15 +209,18 @@ fn add_columns(stage: &Path, books: &[Book], prefs: &Value, report: &mut Recover
         let kind = v["datatype"].as_str().unwrap_or_default();
         let display = v
             .get("display")
+            .filter(|d| d.is_object())
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
         let label = key.trim_start_matches('#');
+        let multiple = crate::custom::is_multiple_value(&v["is_multiple"])
+            || crate::custom::is_multiple_value(&v["is_multiple2"]);
         match custom::create(
             stage,
             label,
             v["name"].as_str().unwrap_or(label),
             kind,
-            crate::custom::is_multiple_value(&v["is_multiple"]),
+            multiple,
             display,
         ) {
             Ok(col) if v["is_editable"] == false => {
@@ -235,7 +269,7 @@ pub(crate) fn restore_trash_links(
             && let Some(v) = book.custom.get(&col.key)
             && v["datatype"].as_str() == Some(col.kind.as_str())
         {
-            col.restore(db, id, &v["#value#"], &v["#extra#"])?;
+            let _ = col.restore(db, id, &v["#value#"], &v["#extra#"]);
         }
     }
     crate::links::fill_missing(db, &columns, &book.links)?;
@@ -254,7 +288,7 @@ pub(crate) fn restore_trash_entry(
 ) -> Result<PathBuf> {
     let book = read_sidecar(root, dir.to_owned(), id)?;
     let columns = custom::columns(db)?;
-    restore_book(root, db, &book, &columns, true)?;
+    restore_book(root, db, &book, &columns, true, None)?;
     let title = book
         .fields
         .get("title")
@@ -280,6 +314,7 @@ fn restore_book(
     book: &Book,
     columns: &[custom::Column],
     from_trash: bool,
+    mut problems: Option<&mut Vec<String>>,
 ) -> Result<()> {
     let dir = journal::path_inside(root, &book.dir)?;
     let title = book
@@ -317,8 +352,10 @@ fn restore_book(
     for col in columns {
         if let Some(v) = book.custom.get(&col.key)
             && v["datatype"].as_str() == Some(col.kind.as_str())
+            && let Err(e) = col.restore(db, book.id, &v["#value#"], &v["#extra#"])
+            && let Some(problems) = problems.as_deref_mut()
         {
-            col.restore(db, book.id, &v["#value#"], &v["#extra#"])?;
+            problems.push(format!("{}: skipped {}: {e}", book.dir.display(), col.key));
         }
     }
     if from_trash {
@@ -471,23 +508,7 @@ pub fn restore(root: &Path) -> Result<Recovery> {
     let mut db = crate::connect(stage.path())?;
     {
         let tx = db.transaction()?;
-        if let Some(prefs_map) = prefs.as_object() {
-            for (k, v) in prefs_map {
-                tx.execute(
-                    "INSERT OR REPLACE INTO preferences(key,val) VALUES(?,?)",
-                    params![k, v.to_string()],
-                )?;
-            }
-        }
-        let rebuilt = rebuild_field_metadata(&tx, prefs.get("field_metadata"))?;
-        if prefs.get("field_metadata").is_some()
-            || rebuilt.as_object().is_some_and(|m| !m.is_empty())
-        {
-            tx.execute(
-                "INSERT OR REPLACE INTO preferences(key,val) VALUES('field_metadata',?)",
-                [rebuilt.to_string()],
-            )?;
-        }
+        write_preferences(&tx, &prefs, false)?;
         tx.commit()?;
     }
     if let Some(old) = &original
@@ -503,10 +524,12 @@ pub fn restore(root: &Path) -> Result<Recovery> {
     let mut recovered_links = Vec::new();
     for book in &books {
         let tx = db.transaction()?;
-        match restore_book(&root, &tx, book, &columns, false) {
+        let mut book_warnings = Vec::new();
+        match restore_book(&root, &tx, book, &columns, false, Some(&mut book_warnings)) {
             Ok(()) => {
                 tx.commit()?;
                 report.books += 1;
+                report.problems.extend(book_warnings);
                 if !book.links.is_empty() {
                     recovered_links.push(book);
                 }
@@ -550,6 +573,32 @@ pub fn restore(root: &Path) -> Result<Recovery> {
     Ok(report)
 }
 
+fn write_preferences(
+    tx: &Connection,
+    prefs: &Value,
+    always_write_field_metadata: bool,
+) -> Result<()> {
+    if let Some(prefs_map) = prefs.as_object() {
+        for (k, v) in prefs_map {
+            tx.execute(
+                "INSERT OR REPLACE INTO preferences(key,val) VALUES(?,?)",
+                params![k, v.to_string()],
+            )?;
+        }
+    }
+    let rebuilt = rebuild_field_metadata(tx, prefs.get("field_metadata"))?;
+    if always_write_field_metadata
+        || prefs.get("field_metadata").is_some()
+        || rebuilt.as_object().is_some_and(|m| !m.is_empty())
+    {
+        tx.execute(
+            "INSERT OR REPLACE INTO preferences(key,val) VALUES('field_metadata',?)",
+            [rebuilt.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
 fn rebuild_field_metadata(db: &Connection, existing: Option<&Value>) -> Result<Value> {
     let mut fields = existing
         .and_then(Value::as_object)
@@ -569,9 +618,18 @@ fn rebuild_field_metadata(db: &Connection, existing: Option<&Value>) -> Result<V
 fn settings(db: &Connection) -> Result<Value> {
     let mut prefs = serde_json::Map::new();
     let mut q = db.prepare("SELECT key,val FROM preferences")?;
-    for pair in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+    for pair in q.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+    })? {
         let (k, v) = pair?;
-        prefs.insert(k, serde_json::from_str(&v)?);
+        let Some(v) = v else {
+            continue;
+        };
+        if v.trim().is_empty() {
+            continue;
+        }
+        let parsed = serde_json::from_str(&v).unwrap_or(Value::String(v));
+        prefs.insert(k, parsed);
     }
     let existing = prefs.remove("field_metadata");
     let fields = rebuild_field_metadata(db, existing.as_ref())?;
@@ -618,19 +676,7 @@ pub fn clone_settings(source: &Path, dest: &Path) -> Result<()> {
     }
     let mut out = crate::connect(stage.path())?;
     let tx = out.transaction()?;
-    if let Some(prefs) = preferences.as_object() {
-        for (k, v) in prefs {
-            tx.execute(
-                "INSERT OR REPLACE INTO preferences(key,val) VALUES(?,?)",
-                params![k, v.to_string()],
-            )?;
-        }
-    }
-    let rebuilt = rebuild_field_metadata(&tx, preferences.get("field_metadata"))?;
-    tx.execute(
-        "INSERT OR REPLACE INTO preferences(key,val) VALUES('field_metadata',?)",
-        [rebuilt.to_string()],
-    )?;
+    write_preferences(&tx, &preferences, true)?;
     tx.commit()?;
     drop(out);
     let mut file = tempfile::NamedTempFile::new_in(&dest)?;
@@ -848,5 +894,125 @@ mod tests {
         assert!(report.problems.is_empty(), "{:?}", report.problems);
         let meta = crate::metadata(&root, id).unwrap();
         assert_eq!(meta["formats"], json!(["TXT"]));
+    }
+
+    #[test]
+    fn backup_settings_and_clone_tolerate_empty_and_non_json_preference_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        let cloned = dir.path().join("Cloned");
+        crate::create(&root).unwrap();
+        {
+            let db = crate::connect(&root).unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO preferences(key,val) VALUES('empty_legacy','')",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO preferences(key,val) VALUES('raw_legacy','NaN')",
+                [],
+            )
+            .unwrap();
+            backup_settings(&db, &root).unwrap();
+        }
+        let backup: Value =
+            serde_json::from_slice(&fs::read(root.join("metadata_db_prefs_backup.json")).unwrap())
+                .unwrap();
+        assert!(backup.get("empty_legacy").is_none());
+        assert_eq!(backup["raw_legacy"], "NaN");
+
+        clone_settings(&root, &cloned).unwrap();
+        assert!(cloned.join("metadata.db").is_file());
+    }
+
+    #[test]
+    fn restore_handles_opf3_uuid_null_display_is_multiple2_floats_and_warns_on_bad_custom_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        let book_dir = root.join("Author").join("Legacy Book (7)");
+        fs::create_dir_all(&book_dir).unwrap();
+        fs::write(book_dir.join("Legacy Book - Author.txt"), b"body").unwrap();
+
+        let expected_uuid = "12345678-1234-4234-8234-123456789abc";
+        let tags2_meta = json!({
+            "datatype": "text",
+            "name": "Tags 2",
+            "label": "tags2",
+            "is_multiple": null,
+            "is_multiple2": {"cache_to_list": "|", "list_to_ui": ", ", "ui_to_list": ","},
+            "display": null,
+            "#value#": ["Alpha", "Beta"],
+            "#extra#": null
+        });
+        let score_meta = json!({
+            "datatype": "int",
+            "name": "Score",
+            "label": "score",
+            "is_multiple": false,
+            "display": {},
+            "#value#": 8.0,
+            "#extra#": null
+        });
+        let stars_meta = json!({
+            "datatype": "rating",
+            "name": "Stars",
+            "label": "stars",
+            "is_multiple": false,
+            "display": {},
+            "#value#": 6.0,
+            "#extra#": null
+        });
+        let status_meta = json!({
+            "datatype": "enumeration",
+            "name": "Status",
+            "label": "status",
+            "is_multiple": false,
+            "display": {"enum_values": ["Read", "Unread"]},
+            "#value#": "LegacyRemovedValue",
+            "#extra#": null
+        });
+        let esc = bindery_formats::escape_xml_text;
+        let opf = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uuid_id" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:identifier opf:scheme="calibre" id="calibre_id">7</dc:identifier>
+    <dc:identifier id="uuid_id">urn:uuid:{expected_uuid}</dc:identifier>
+    <dc:title>Legacy Book</dc:title>
+    <dc:creator>Author</dc:creator>
+    <meta name="calibre:user_metadata:#tags2" content="{}"/>
+    <meta name="calibre:user_metadata:#score" content="{}"/>
+    <meta name="calibre:user_metadata:#stars" content="{}"/>
+    <meta name="calibre:user_metadata:#status" content="{}"/>
+    <meta name="calibre:user_metadata:#broken" content="{{not valid json"/>
+  </metadata>
+</package>"#,
+            esc(&tags2_meta.to_string()),
+            esc(&score_meta.to_string()),
+            esc(&stars_meta.to_string()),
+            esc(&status_meta.to_string()),
+        );
+        fs::write(book_dir.join("metadata.opf"), opf).unwrap();
+
+        let report = restore(&root).unwrap();
+        assert_eq!(report.books, 1);
+        assert!(
+            report.problems.iter().any(|p| p.contains("#broken")),
+            "{:?}",
+            report.problems
+        );
+        assert!(
+            report.problems.iter().any(|p| p.contains("#status")),
+            "{:?}",
+            report.problems
+        );
+
+        let meta = crate::metadata(&root, 7).unwrap();
+        assert_eq!(meta["uuid"], expected_uuid);
+        assert_eq!(meta["#tags2"], json!(["Alpha", "Beta"]));
+        assert_eq!(meta["#score"], 8);
+        assert_eq!(meta["#stars"], 6);
+        assert!(meta["#status"].is_null());
     }
 }

@@ -2,9 +2,10 @@
 mod predicate;
 use crate::library::{Book, Format};
 use predicate::{Date, Number, NumberKind, Text};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
 const MAX_TEMPLATE_SEARCH_DEPTH: usize = 8;
 
@@ -51,9 +52,11 @@ pub(crate) struct Fields {
     groups: BTreeMap<String, Vec<String>>,
     categories: BTreeMap<String, Vec<(String, String, u32)>>,
     grouped_categories: Vec<String>,
+    hierarchy_separators: HashMap<String, String>,
     limits: Vec<String>,
     columns: Vec<crate::custom::Column>,
     stored: Option<crate::template::Stored>,
+    notes: BTreeMap<String, BTreeMap<i64, Vec<String>>>,
     tristate: bool,
     sensitive: bool,
     primary: bool,
@@ -81,8 +84,9 @@ impl Default for Fields {
             ),
             (
                 Kind::Number(NumberKind::Integer),
-                &["id", "size", "cover", "pages"][..],
+                &["id", "size", "cover"][..],
             ),
+            (Kind::Number(NumberKind::Pages), &["pages"][..]),
             (Kind::Number(NumberKind::Float), &["series_index"][..]),
             (Kind::Number(NumberKind::Rating), &["rating"][..]),
             (Kind::Identifiers, &["identifiers"][..]),
@@ -99,14 +103,17 @@ impl Default for Fields {
             virtual_libraries: BTreeMap::new(),
             limits: Vec::new(),
             grouped_categories: Vec::new(),
+            hierarchy_separators: HashMap::new(),
             columns: Vec::new(),
             stored: None,
+            notes: BTreeMap::new(),
             tristate: true,
             sensitive: false,
             primary: true,
         }
     }
 }
+
 impl Fields {
     pub(crate) fn load(db: &Connection, columns: &[crate::custom::Column]) -> crate::Result<Self> {
         let global = crate::preferences::read_json("global.py.json");
@@ -117,32 +124,36 @@ impl Fields {
             sensitive: global["case_sensitive"].as_bool().unwrap_or(false),
             ..Self::default()
         };
-        fn preference<T: serde::de::DeserializeOwned>(
-            db: &Connection,
-            key: &str,
-        ) -> crate::Result<Option<T>> {
-            let val: Option<String> = db
-                .query_row("SELECT val FROM preferences WHERE key=?", [key], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            Ok(val.and_then(|s| serde_json::from_str(&s).ok()))
-        }
-        f.tristate = preference(db, "bools_are_tristate")?.unwrap_or(true);
-        f.virtual_libraries = preference(db, "virtual_libraries")?.unwrap_or_default();
-        f.groups = preference::<BTreeMap<String, Vec<String>>>(db, "grouped_search_terms")?
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(k, v)| {
-                (
-                    k.to_lowercase(),
-                    v.into_iter().map(|c| c.to_lowercase()).collect(),
-                )
-            })
-            .collect();
-        f.categories = preference(db, "user_categories")?.unwrap_or_default();
-        f.grouped_categories =
-            preference(db, "grouped_search_make_user_categories")?.unwrap_or_default();
+        let backup = db
+            .path()
+            .and_then(|p| Path::new(p).parent())
+            .and_then(crate::library::read_prefs_backup);
+        f.tristate = crate::library::load_db_pref(db, backup.as_ref(), "bools_are_tristate")?
+            .unwrap_or(true);
+        f.virtual_libraries =
+            crate::saved::read_virtual_libraries_with_backup(db, backup.as_ref())?;
+        f.groups = crate::library::load_db_pref::<BTreeMap<String, Vec<String>>>(
+            db,
+            backup.as_ref(),
+            "grouped_search_terms",
+        )?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k.to_lowercase(),
+                v.into_iter().map(|c| c.to_lowercase()).collect(),
+            )
+        })
+        .collect();
+        f.categories = crate::library::load_user_categories(db, backup.as_ref())?;
+        f.grouped_categories = crate::library::load_db_pref(
+            db,
+            backup.as_ref(),
+            "grouped_search_make_user_categories",
+        )?
+        .unwrap_or_default();
+        f.hierarchy_separators = crate::library::load_hierarchy_separators(db, backup.as_ref())?;
         if global["limit_search_columns"].as_bool() == Some(true) {
             f.limits = if global["limit_search_columns_to"].is_null() {
                 ["title", "authors", "tags", "series", "publisher"]
@@ -183,6 +194,7 @@ impl Fields {
             }
         }
         f.columns = columns.to_vec();
+        f.notes = crate::notes::load_notes_index(db, columns);
         Ok(f)
     }
     pub(crate) fn set_stored(&mut self, stored: crate::template::Stored) {
@@ -239,7 +251,6 @@ fn values<'a>(book: &'a Book, field: &str) -> Values<'a> {
 
 #[derive(Debug)]
 enum TemplateMatch {
-    Truthy,
     Presence(bool),
     NumberPresence(bool),
     DatePresence(bool),
@@ -272,8 +283,12 @@ enum Test {
         value: Option<Text>,
     },
     PairPresence {
-        key: String,
+        key: Option<Text>,
         present: bool,
+    },
+    BookSet {
+        ids: BTreeSet<i64>,
+        negated: bool,
     },
     Template(Box<TemplateTest>),
 }
@@ -306,7 +321,8 @@ impl Term {
                             Kind::Number(
                                 NumberKind::Rating
                                 | NumberKind::HalfRating
-                                | NumberKind::CustomRating,
+                                | NumberKind::CustomRating
+                                | NumberKind::Pages,
                             ),
                         ) => v.any(|s| s.parse::<f64>().is_ok_and(|v| v > 0.)),
                         _ => v.len() > 0,
@@ -334,10 +350,11 @@ impl Term {
                 *present
                     == v.any(|s| {
                         s.split_once(':').is_some_and(|(k, v)| {
-                            (key.is_empty() || key.eq_ignore_ascii_case(k)) && !v.is_empty()
+                            key.as_ref().is_none_or(|t| t.test(k)) && !v.is_empty()
                         })
                     })
             }
+            Test::BookSet { ids, negated } => *negated != ids.contains(&book.id),
             Test::Template(t) => {
                 let Some(_guard) = TemplateSearchGuard::enter() else {
                     return false;
@@ -353,7 +370,6 @@ impl Term {
                 };
                 let trimmed = rendered.trim();
                 match &t.matcher {
-                    TemplateMatch::Truthy => !trimmed.is_empty(),
                     TemplateMatch::Presence(wanted) => *wanted == !trimmed.is_empty(),
                     TemplateMatch::NumberPresence(wanted) => {
                         *wanted == trimmed.parse::<f64>().is_ok_and(f64::is_finite)
@@ -365,12 +381,10 @@ impl Term {
                     TemplateMatch::Number(n) => trimmed.parse::<f64>().is_ok_and(|x| n.test(x)),
                     TemplateMatch::Date(d) => d.test_template(trimmed),
                     TemplateMatch::Bool(wanted) => {
-                        let low = trimmed.to_ascii_lowercase();
-                        let is_blank = trimmed.is_empty() || low == "none";
-                        let is_true = !is_blank && !matches!(low.as_str(), "false" | "no" | "0");
+                        let is_true = !trimmed.is_empty();
                         match wanted.as_str() {
                             "true" | "yes" | "checked" => is_true,
-                            "blank" | "empty" => is_blank,
+                            "blank" | "empty" => !is_true,
                             _ => !is_true,
                         }
                     }
@@ -488,61 +502,121 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
     let normalized = raw.to_lowercase();
     let canonical = canonical(field);
     if canonical == "has_note" {
-        return Ok(if normalized == "false" {
-            Search::All
-        } else {
+        if let Some(wanted) = bool_word(&normalized) {
+            let mut ids = BTreeSet::new();
+            for book_map in f.notes.values() {
+                ids.extend(book_map.keys().copied());
+            }
+            return Ok(if ids.is_empty() {
+                if wanted { Search::None } else { Search::All }
+            } else {
+                Search::Term(Term {
+                    field: "has_note".to_owned(),
+                    test: Test::BookSet {
+                        ids,
+                        negated: !wanted,
+                    },
+                })
+            });
+        }
+        let (col_raw, item_pat) = match raw.split_once(':') {
+            Some((c, p)) => (c, Some(p)),
+            None => (raw, None),
+        };
+        let col = crate::links::CategoryTable::normalize_colname(col_raw);
+        let Some(book_map) = f.notes.get(&col) else {
+            return Ok(
+                if item_pat.is_some_and(|p| p.eq_ignore_ascii_case("false")) {
+                    Search::All
+                } else {
+                    Search::None
+                },
+            );
+        };
+        if let Some(pat) = item_pat {
+            if let Some(wanted) = bool_word(&pat.to_lowercase()) {
+                let ids: BTreeSet<i64> = book_map.keys().copied().collect();
+                return Ok(Search::Term(Term {
+                    field: "has_note".to_owned(),
+                    test: Test::BookSet {
+                        ids,
+                        negated: !wanted,
+                    },
+                }));
+            }
+            let matcher = Text::new(pat, f.sensitive, f.primary)?;
+            let ids: BTreeSet<i64> = book_map
+                .iter()
+                .filter_map(|(&bid, names)| names.iter().any(|n| matcher.test(n)).then_some(bid))
+                .collect();
+            return Ok(if ids.is_empty() {
+                Search::None
+            } else {
+                Search::Term(Term {
+                    field: "has_note".to_owned(),
+                    test: Test::BookSet {
+                        ids,
+                        negated: false,
+                    },
+                })
+            });
+        }
+        let ids: BTreeSet<i64> = book_map.keys().copied().collect();
+        return Ok(if ids.is_empty() {
             Search::None
+        } else {
+            Search::Term(Term {
+                field: "has_note".to_owned(),
+                test: Test::BookSet {
+                    ids,
+                    negated: false,
+                },
+            })
         });
     }
     if canonical == "template" {
-        let (template_str, matcher) = if let Some((tmpl, spec)) = raw.split_once("#@#") {
-            let spec = spec.strip_prefix(':').unwrap_or(spec);
-            let matcher = if let Some((ty, val)) = spec.split_once(':') {
-                let val_lower = val.to_lowercase();
-                match ty.to_ascii_lowercase().as_str() {
-                    "n" => {
-                        if let Some(b) = bool_word(&val_lower) {
-                            TemplateMatch::NumberPresence(b)
-                        } else {
-                            TemplateMatch::Number(Number::parse(&val_lower, NumberKind::Float)?)
-                        }
-                    }
-                    "d" => {
-                        if let Some(b) = bool_word(&val_lower) {
-                            TemplateMatch::DatePresence(b)
-                        } else {
-                            TemplateMatch::Date(Date::parse(&val_lower)?)
-                        }
-                    }
-                    "b" => {
-                        let wanted = val_lower.trim_start_matches('_');
-                        if !is_bool_query_word(wanted) {
-                            return Err(format!("Invalid boolean template query: {val}"));
-                        }
-                        TemplateMatch::Bool(wanted.to_owned())
-                    }
-                    "t" | "s" => {
-                        if let Some(b) = bool_word(&val_lower) {
-                            TemplateMatch::Presence(b)
-                        } else {
-                            TemplateMatch::Text(Text::new(val, f.sensitive, f.primary)?)
-                        }
-                    }
-                    _ => TemplateMatch::Text(Text::new(spec, f.sensitive, f.primary)?),
+        const INVALID_SEP: &str =
+            "search template: missing or invalid separator. Valid separators are: #@#:[tdnb]:";
+        let (template_str, spec) = raw
+            .split_once("#@#:")
+            .ok_or_else(|| INVALID_SEP.to_owned())?;
+        let (ty, val) = spec.split_once(':').ok_or_else(|| INVALID_SEP.to_owned())?;
+        let val_lower = val.to_lowercase();
+        let matcher = match ty {
+            "n" => {
+                if let Some(b) = bool_word(&val_lower) {
+                    TemplateMatch::NumberPresence(b)
+                } else {
+                    TemplateMatch::Number(Number::parse(&val_lower, NumberKind::Float)?)
                 }
-            } else if let Some(b) = bool_word(&spec.to_lowercase()) {
-                TemplateMatch::Presence(b)
-            } else {
-                TemplateMatch::Text(Text::new(spec, f.sensitive, f.primary)?)
-            };
-            (tmpl, matcher)
-        } else {
-            (raw, TemplateMatch::Truthy)
+            }
+            "d" => {
+                if let Some(b) = bool_word(&val_lower) {
+                    TemplateMatch::DatePresence(b)
+                } else {
+                    TemplateMatch::Date(Date::parse(&val_lower)?)
+                }
+            }
+            "b" => {
+                let wanted = val_lower.trim_start_matches('_');
+                if !is_bool_query_word(wanted) {
+                    return Err(format!("Invalid boolean template query: {val}"));
+                }
+                TemplateMatch::Bool(wanted.to_owned())
+            }
+            "t" => {
+                if let Some(b) = bool_word(&val_lower) {
+                    TemplateMatch::Presence(b)
+                } else {
+                    TemplateMatch::Text(Text::new(val, f.sensitive, f.primary)?)
+                }
+            }
+            _ => return Err(INVALID_SEP.to_owned()),
         };
         if template_str.trim().is_empty() {
             return Err("Empty template search expression".into());
         }
-        crate::template::validate_template(template_str).map_err(|e| e.to_string())?;
+        crate::template::validate(template_str).map_err(|e| e.to_string())?;
         return Ok(Search::Term(Term {
             field: "template".to_owned(),
             test: Test::Template(Box::new(TemplateTest {
@@ -580,52 +654,70 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
         });
     }
     if let Some(name) = canonical.strip_prefix('@')
-        && let Some(key) = f.categories.keys().find(|k| k.to_lowercase() == name)
+        && !name.is_empty()
     {
-        if !expand {
-            return Err(format!("Recursive user category: {key}"));
-        }
+        let sep = f
+            .hierarchy_separators
+            .get("user_categories")
+            .filter(|s| !s.is_empty())
+            .map_or(".", String::as_str);
         let (sub, raw_q) = raw.strip_prefix('.').map_or((false, raw), |s| (true, s));
-        if raw_q.is_empty() {
-            return Ok(Search::None);
-        }
-        let q = raw_q.to_lowercase();
-        let value_matcher = if matches!(q.as_str(), "true" | "false") {
-            None
-        } else {
-            Some(Text::new(raw_q, f.sensitive, f.primary)?)
-        };
-        let prefix = format!("{}.", key.to_lowercase());
-        let mut members = Vec::new();
-        for (category, values) in &f.categories {
-            if category == key || (sub && category.to_lowercase().starts_with(&prefix)) {
-                for (value, col, _) in values {
-                    if let Some(ref m) = value_matcher
-                        && !m.test(value)
-                    {
-                        continue;
-                    }
-                    let col_lower = col.to_lowercase();
-                    let col_canon = self::canonical(&col_lower);
-                    if value.starts_with('.')
-                        && matches!(f.types.get(col_canon), Some(Kind::Text | Kind::Multiple))
-                    {
-                        members.push(Search::Term(Term {
-                            field: col_canon.to_owned(),
-                            test: Test::Text(Text::exact(value, f.sensitive)),
-                        }));
-                    } else {
-                        members.push(compile_field(&col_lower, &format!("={value}"), f, false)?);
+        let prefix = format!("{name}{}", sep.to_lowercase());
+        let has_exact = f.categories.keys().any(|k| k.to_lowercase() == name);
+        let has_descendant = sub
+            && f.categories
+                .keys()
+                .any(|k| k.to_lowercase().starts_with(&prefix));
+        if has_exact || has_descendant {
+            if !expand {
+                return Err(format!("Recursive user category: {name}"));
+            }
+            if raw_q.is_empty() {
+                return Ok(Search::None);
+            }
+            let q = raw_q.to_lowercase();
+            let value_matcher = if matches!(q.as_str(), "true" | "false") {
+                None
+            } else {
+                Some(Text::new(raw_q, f.sensitive, f.primary)?)
+            };
+            let mut members = Vec::new();
+            for (category, values) in &f.categories {
+                let cat_lower = category.to_lowercase();
+                if cat_lower == name || (sub && cat_lower.starts_with(&prefix)) {
+                    for (value, col, _) in values {
+                        if let Some(ref m) = value_matcher
+                            && !m.test(value)
+                        {
+                            continue;
+                        }
+                        let col_lower = col.to_lowercase();
+                        let col_canon = self::canonical(&col_lower);
+                        if value.starts_with('.')
+                            && matches!(f.types.get(col_canon), Some(Kind::Text | Kind::Multiple))
+                        {
+                            members.push(Search::Term(Term {
+                                field: col_canon.to_owned(),
+                                test: Test::Text(Text::exact(value, f.sensitive)),
+                            }));
+                        } else {
+                            members.push(compile_field(
+                                &col_lower,
+                                &format!("={value}"),
+                                f,
+                                false,
+                            )?);
+                        }
                     }
                 }
             }
+            let any = Search::Any(members);
+            return Ok(if q == "false" {
+                Search::Not(Box::new(any))
+            } else {
+                any
+            });
         }
-        let any = Search::Any(members);
-        return Ok(if q == "false" {
-            Search::Not(Box::new(any))
-        } else {
-            any
-        });
     }
     let text = |q: &str| Text::new(q, f.sensitive, f.primary);
     let as_term = |k: &str, test| {
@@ -687,9 +779,15 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
             } else if let Kind::Number(ty) = kind
                 && let Ok(n) = literal.trim_start_matches('=').parse::<f64>()
             {
+                if matches!(ty, NumberKind::Pages) && n <= 0. {
+                    continue;
+                }
                 if matches!(
                     ty,
-                    NumberKind::Integer | NumberKind::CustomRating | NumberKind::Rating
+                    NumberKind::Integer
+                        | NumberKind::Pages
+                        | NumberKind::CustomRating
+                        | NumberKind::Rating
                 ) && n.fract() != 0.
                 {
                     continue;
@@ -720,14 +818,30 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
         };
         let key = key.trim();
         let val = val.trim();
-        if let Some(present) = bool_word(val.trim_start_matches('=').to_lowercase().as_str()) {
+        let val_is_contains = !val.starts_with(['=', '~', '^', '\\']);
+        if val_is_contains && let Some(present) = bool_word(&val.to_lowercase()) {
             Test::PairPresence {
-                key: key.trim_start_matches('=').to_lowercase(),
+                key: (!key.is_empty())
+                    .then(|| {
+                        if key.len() > 1 && key.starts_with('~') {
+                            Text::new(key, false, f.primary)
+                        } else {
+                            let exact_key = if key.len() > 1 {
+                                key.strip_prefix('=').unwrap_or(key)
+                            } else {
+                                key
+                            };
+                            Ok(Text::exact(exact_key, false))
+                        }
+                    })
+                    .transpose()?,
                 present,
             }
         } else {
             Test::Pair {
-                key: (!key.is_empty()).then(|| text(key)).transpose()?,
+                key: (!key.is_empty())
+                    .then(|| Text::new(key, false, f.primary))
+                    .transpose()?,
                 value: (!val.is_empty()).then(|| text(val)).transpose()?,
             }
         }
@@ -751,7 +865,16 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
                 let lang = (canonical == "languages")
                     .then(|| language_pattern(raw))
                     .flatten();
-                Test::Text(text(lang.as_deref().unwrap_or(raw))?)
+                let sep = f
+                    .hierarchy_separators
+                    .get(canonical)
+                    .map_or(".", String::as_str);
+                Test::Text(Text::with_hierarchy(
+                    lang.as_deref().unwrap_or(raw),
+                    f.sensitive,
+                    f.primary,
+                    sep,
+                )?)
             }
         }
     };
@@ -1239,14 +1362,37 @@ mod tests {
         assert!(Search::parse(r#"template:"0#@#:n:true""#).matches(&book));
         assert!(!Search::parse(r#"template:"0#@#:n:false""#).matches(&book));
 
-        assert!(!Search::parse(r#"template:"program: 'None'#@#:b:true""#).matches(&book));
-        assert!(Search::parse(r#"template:"program: 'None'#@#:b:false""#).matches(&book));
-        assert!(Search::parse(r#"template:"program: 'None'#@#:b:blank""#).matches(&book));
-        assert!(Search::parse(r#"template:"program: 'None'#@#:b:empty""#).matches(&book));
-        assert!(Search::parse(r#"template:"program: 'True'#@#:b:true""#).matches(&book));
-        assert!(!Search::parse(r#"template:"program: 'True'#@#:b:blank""#).matches(&book));
-        assert!(!Search::parse(r#"template:"program: 'False'#@#:b:true""#).matches(&book));
-        assert!(!Search::parse(r#"template:"program: 'False'#@#:b:blank""#).matches(&book));
+        // Calibre 9.21 `template:` `b:` uses Python non-empty-string truthiness:
+        // `'0'`, `'False'`, `'No'`, `'None'` are ALL True; only empty/whitespace is False.
+        for truthy in [
+            r#"template:"program: '0'#@#:b:true""#,
+            r#"template:"program: 'False'#@#:b:true""#,
+            r#"template:"program: 'No'#@#:b:true""#,
+            r#"template:"program: 'None'#@#:b:true""#,
+            r#"template:"program: 'True'#@#:b:true""#,
+        ] {
+            assert!(Search::parse(truthy).matches(&book), "{truthy}");
+        }
+        assert!(!Search::parse(r#"template:"program: ''#@#:b:true""#).matches(&book));
+        assert!(!Search::parse(r#"template:"program: '   '#@#:b:true""#).matches(&book));
+        assert!(Search::parse(r#"template:"program: ''#@#:b:false""#).matches(&book));
+        assert!(Search::parse(r#"template:"program: ''#@#:b:blank""#).matches(&book));
+        assert!(Search::parse(r#"template:"program: ''#@#:b:empty""#).matches(&book));
+        assert!(!Search::parse(r#"template:"program: '0'#@#:b:false""#).matches(&book));
+        assert!(!Search::parse(r#"template:"program: 'None'#@#:b:blank""#).matches(&book));
+
+        // Strict `#@#:([tdnb]):` grammar rejects missing `#@#`, `#@#t:`, `#@#:s:`, `#@#:x:`.
+        for bad in [
+            r#"template:"program: 'x'""#,
+            r#"template:"program: 'x'#@#t:x""#,
+            r#"template:"program: 'x'#@#:s:x""#,
+            r#"template:"program: 'x'#@#:x:foo""#,
+        ] {
+            assert!(
+                Search::checked(bad, &fields, &saved).is_err(),
+                "{bad} must fail strict #@#:[tdnb]: grammar"
+            );
+        }
 
         // Punctuation-, whitespace-, and combining-mark-only queries must not fold to empty and match everything.
         for q in [
@@ -1265,5 +1411,176 @@ mod tests {
         assert!(!Search::parse(r#"title:"?""#).matches(&book));
         book.title = "Cafe\u{0301}".into();
         assert!(Search::parse("title:\"^\u{0301}\"").matches(&book));
+    }
+
+    #[test]
+    fn calibre_921_keypair_half_rating_and_custom_hierarchy_separators() {
+        let book1 = crate::library::Book {
+            id: 1,
+            title: "One".into(),
+            authors: vec!["Ada".into()],
+            tags: vec!["Fiction/SciFi/Space".into()],
+            series: None,
+            modified: "2024-01-01T00:00:00Z".into(),
+            formats: vec![],
+            directory: std::path::PathBuf::from("Ada/One (1)"),
+            extra: std::collections::BTreeMap::from([
+                (
+                    "identifiers".into(),
+                    vec!["isbn:9780140449136".into(), "my_flag:hello".into()],
+                ),
+                ("#hr".into(), vec!["5".into()]),
+                ("#path".into(), vec!["A > B > C".into()]),
+            ]),
+        };
+        let book2 = crate::library::Book {
+            id: 2,
+            title: "Two".into(),
+            authors: vec!["Bob".into()],
+            tags: vec!["History/Ancient".into()],
+            series: None,
+            modified: "2024-01-01T00:00:00Z".into(),
+            formats: vec![],
+            directory: std::path::PathBuf::from("Bob/Two (2)"),
+            extra: std::collections::BTreeMap::from([
+                ("identifiers".into(), vec!["my_flag:true".into()]),
+                ("#hr".into(), vec!["4".into()]),
+                ("#path".into(), vec!["X > Y".into()]),
+            ]),
+        };
+
+        let mut fields = super::Fields::default();
+        fields.types.insert(
+            "#hr".into(),
+            super::Kind::Number(super::NumberKind::HalfRating),
+        );
+        fields.types.insert("#path".into(), super::Kind::Multiple);
+        fields
+            .hierarchy_separators
+            .insert("tags".into(), "/".into());
+        fields
+            .hierarchy_separators
+            .insert("#path".into(), " > ".into());
+        let saved = crate::saved::Searches::new();
+        let books = [&book1, &book2];
+        let matched = |q: &str| -> Vec<i64> {
+            let s = Search::checked(q, &fields, &saved).unwrap();
+            books
+                .iter()
+                .filter(|b| s.matches(b))
+                .map(|b| b.id)
+                .collect()
+        };
+
+        // #10 KeyPairSearch: regex key presence + `=true`/`=false` literal matching.
+        assert_eq!(matched("identifiers:~^is:true"), vec![1]);
+        assert_eq!(matched("identifiers:~^is:false"), vec![2]);
+        assert_eq!(matched("identifiers:my_flag:=true"), vec![2]);
+        assert_eq!(matched("identifiers:my_flag:=false"), Vec::<i64>::new());
+        assert_eq!(matched("identifiers:my_flag:true"), vec![1, 2]);
+
+        // #11 Half-rating inequalities use exact unrounded float * 2.0, while = / != round_ties_even.
+        assert_eq!(matched("#hr:>2.3"), vec![1]);
+        assert_eq!(matched("#hr:<2.25"), vec![2]);
+        assert_eq!(matched("#hr:>=2.25"), vec![1]);
+        assert_eq!(matched("#hr:=2.25"), vec![2]);
+        assert_eq!(matched("#hr:!=2.25"), vec![1]);
+
+        // #15 Per-category custom hierarchy separators in =. and =.. searches.
+        assert_eq!(matched("tags:=.Fiction"), vec![1]);
+        assert_eq!(matched("tags:=.Fiction/SciFi"), vec![1]);
+        assert_eq!(matched("tags:=..SciFi"), vec![1]);
+        assert_eq!(matched("tags:=..Space"), vec![1]);
+        assert_eq!(matched("tags:=.Fiction.SciFi"), Vec::<i64>::new());
+        assert_eq!(matched("#path:=.A"), vec![1]);
+        assert_eq!(matched("#path:\"=.A > B\""), vec![1]);
+        assert_eq!(matched("#path:=..B"), vec![1]);
+        assert_eq!(matched("#path:=..C"), vec![1]);
+    }
+
+    #[test]
+    fn keypair_presence_uses_exact_key_matching_and_virtual_user_categories_respect_separators() {
+        let book_isbn13 = crate::library::Book {
+            id: 1,
+            title: "One".into(),
+            authors: vec!["Ada".into()],
+            tags: vec!["SciFi".into()],
+            series: None,
+            modified: "2024-01-01T00:00:00Z".into(),
+            formats: vec![],
+            directory: std::path::PathBuf::from("Ada/One (1)"),
+            extra: std::collections::BTreeMap::from([(
+                "identifiers".into(),
+                vec!["isbn13:9780140449136".into(), "my_id:1".into()],
+            )]),
+        };
+        let book_plain = crate::library::Book {
+            id: 2,
+            title: "Two".into(),
+            authors: vec!["Bob".into()],
+            tags: vec!["History".into()],
+            series: None,
+            modified: "2024-01-01T00:00:00Z".into(),
+            formats: vec![],
+            directory: std::path::PathBuf::from("Bob/Two (2)"),
+            extra: std::collections::BTreeMap::from([(
+                "identifiers".into(),
+                vec!["isbn:0140449132".into()],
+            )]),
+        };
+
+        // Bug #7: bare key presence queries match exact keys, not substring / stripped-punct.
+        assert!(!Search::parse("identifiers:isbn:true").matches(&book_isbn13));
+        assert!(Search::parse("identifiers:isbn:false").matches(&book_isbn13));
+        assert!(!Search::parse("identifiers:myid:true").matches(&book_isbn13));
+        assert!(Search::parse("identifiers:myid:false").matches(&book_isbn13));
+        assert!(Search::parse("identifiers:isbn13:true").matches(&book_isbn13));
+        assert!(Search::parse("identifiers:ISBN13:true").matches(&book_isbn13));
+        assert!(Search::parse("identifiers:=isbn13:true").matches(&book_isbn13));
+        assert!(Search::parse("identifiers:my_id:true").matches(&book_isbn13));
+        assert!(Search::parse("identifiers:~isbn.*:true").matches(&book_isbn13));
+        assert!(!Search::parse("identifiers:~isbn.*:false").matches(&book_isbn13));
+        assert!(Search::parse("identifiers:isbn:true").matches(&book_plain));
+        assert!(!Search::parse("identifiers:isbn:false").matches(&book_plain));
+
+        // Bug #8 + #38 item 8: virtual parent user_categories with default "." and custom separators.
+        let saved = crate::saved::Searches::new();
+        let mut fields = super::Fields::default();
+        fields.categories.insert(
+            "Fiction.SciFi".into(),
+            vec![("SciFi".into(), "tags".into(), 0)],
+        );
+        let q_true = Search::checked("@Fiction:.true", &fields, &saved).unwrap();
+        let q_false = Search::checked("@Fiction:.false", &fields, &saved).unwrap();
+        let q_val = Search::checked("@Fiction:.Sci", &fields, &saved).unwrap();
+        let q_direct = Search::checked("@Fiction:true", &fields, &saved).unwrap();
+        assert!(q_true.matches(&book_isbn13));
+        assert!(!q_true.matches(&book_plain));
+        assert!(!q_false.matches(&book_isbn13));
+        assert!(q_false.matches(&book_plain));
+        assert!(q_val.matches(&book_isbn13));
+        assert!(!q_val.matches(&book_plain));
+        assert!(!q_direct.matches(&book_isbn13));
+
+        let mut custom_fields = super::Fields::default();
+        custom_fields
+            .hierarchy_separators
+            .insert("user_categories".into(), " > ".into());
+        custom_fields.categories.insert(
+            "Books > SciFi".into(),
+            vec![("SciFi".into(), "tags".into(), 0)],
+        );
+        custom_fields.categories.insert(
+            "Wrong.SciFi".into(),
+            vec![("SciFi".into(), "tags".into(), 0)],
+        );
+        let cq_true = Search::checked("\"@Books\":.true", &custom_fields, &saved).unwrap();
+        let cq_false = Search::checked("\"@Books\":.false", &custom_fields, &saved).unwrap();
+        let cq_wrong = Search::checked("@Wrong:.true", &custom_fields, &saved).unwrap();
+        assert!(cq_true.matches(&book_isbn13));
+        assert!(!cq_true.matches(&book_plain));
+        assert!(!cq_false.matches(&book_isbn13));
+        assert!(cq_false.matches(&book_plain));
+        assert!(!cq_wrong.matches(&book_isbn13));
     }
 }

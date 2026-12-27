@@ -62,25 +62,29 @@ const MAX_FRAME: usize = 32 * 1024 * 1024;
 // A reader can change the destination in its SEND_BOOK acknowledgement.
 // Keep both requested and acknowledged names reserved until the batch ends.
 #[derive(Default)]
-struct UploadTargets(std::collections::HashMap<unicase::UniCase<String>, Option<String>>);
+struct UploadTargets(std::collections::HashMap<unicase::UniCase<String>, (String, Option<String>)>);
 
 impl UploadTargets {
     fn from_inventory<'a>(books: impl Iterator<Item = &'a Value>) -> Self {
         let mut targets = Self::default();
         for book in books {
             if let Some(path) = book["lpath"].as_str() {
-                targets
-                    .0
-                    .entry(unicase::UniCase::new(path.to_owned()))
-                    .and_modify(|uuid| *uuid = None)
-                    .or_insert_with(|| book["uuid"].as_str().map(str::to_owned));
+                let cache_key = crate::normalize_lpath(path);
+                let key = cache_key.trim_start_matches('/');
+                if !key.is_empty() {
+                    targets
+                        .0
+                        .entry(unicase::UniCase::new(key.to_owned()))
+                        .and_modify(|(_, uuid)| *uuid = None)
+                        .or_insert_with(|| (cache_key, book["uuid"].as_str().map(str::to_owned)));
+                }
             }
         }
         targets
     }
 
     fn normalize(path: &str) -> io::Result<String> {
-        let normalized = path.replace('\\', "/");
+        let normalized = crate::normalize_lpath(path);
         let normalized = normalized.trim_start_matches('/');
         if normalized.is_empty()
             || normalized
@@ -98,20 +102,107 @@ impl UploadTargets {
     fn reserve(&mut self, path: &str, incoming: Option<&str>) -> io::Result<()> {
         let normalized = Self::normalize(path)?;
         let key = unicase::UniCase::new(normalized.clone());
-        if let Some(existing) = self.0.get(&key) {
+        if let Some((_, existing)) = self.0.get(&key) {
             crate::require_same_book(&normalized, incoming, existing.as_deref())?;
         }
-        self.0.insert(key, incoming.map(str::to_owned));
+        match self.0.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().1 = incoming.map(str::to_owned);
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((normalized, incoming.map(str::to_owned)));
+            }
+        }
         Ok(())
     }
 
     // Reservations are case-insensitive, but the inventory uses the reader's exact spelling.
     fn acknowledge(&mut self, path: &str) -> Option<String> {
-        let actual = unicase::UniCase::new(path.to_owned());
-        let (previous, uuid) = self.0.remove_entry(&actual)?;
-        self.0.insert(actual, uuid);
-        Some(previous.into_inner())
+        let normalized = crate::normalize_lpath(path);
+        let actual = unicase::UniCase::new(normalized.trim_start_matches('/').to_owned());
+        let (_, (previous, uuid)) = self.0.remove_entry(&actual)?;
+        self.0.insert(actual, (normalized, uuid));
+        Some(previous)
     }
+}
+
+struct StagedPayload {
+    book_file: std::path::PathBuf,
+    path: String,
+    prepared: folder::PreparedBook,
+    metadata: Value,
+    size: u64,
+}
+
+fn stage_upload<T>(
+    targets: &mut UploadTargets,
+    total_bytes: &mut u64,
+    skipped: &mut Vec<String>,
+    tag: T,
+    path: String,
+    book: TransferBook,
+    collections: Option<&Value>,
+) -> io::Result<Option<(T, StagedPayload)>> {
+    if let Err(e) = targets.reserve(&path, book.metadata["uuid"].as_str()) {
+        skipped.push(e.to_string());
+        return Ok(None);
+    }
+    let prepared = book
+        .prepared_for("SMART_DEVICE_APP")
+        .map_err(TransferRefused::wrap)?;
+    let size = prepared
+        .path
+        .metadata()
+        .map_err(TransferRefused::wrap)?
+        .len();
+    *total_bytes = total_bytes.checked_add(size).ok_or_else(|| {
+        io::Error::other(TransferRefused::new(
+            "Wireless transfer batch is too large".into(),
+        ))
+    })?;
+    // Keep unmodified library metadata for SmartDevice wire frames (plugboards
+    // apply only to the embedded file copy in `prepared.path`).
+    let mut metadata = book.template_metadata().into_owned();
+    if let Some(shelves) = collections {
+        metadata["device_collections"] = shelves.clone();
+    }
+    Ok(Some((
+        tag,
+        StagedPayload {
+            book_file: book.file,
+            path,
+            prepared,
+            metadata,
+            size,
+        },
+    )))
+}
+
+fn finish_batch_errors(
+    mut skipped: Vec<String>,
+    mut refused: Option<io::Error>,
+    sent_count: usize,
+    report_partial: bool,
+) -> io::Result<()> {
+    if !skipped.is_empty() {
+        if let Some(err) = refused {
+            skipped.push(err.to_string());
+        }
+        refused = Some(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            TransferRefused::new(skipped.join("\n")),
+        ));
+    }
+    if let Some(err) = refused {
+        if report_partial && sent_count > 0 {
+            return Err(io::Error::new(
+                err.kind(),
+                TransferRefused::partial(err.to_string(), sent_count),
+            ));
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub(super) struct Peer {
@@ -306,7 +397,7 @@ impl Peer {
             "pubdateFormat": tweaks["gui_pubdate_display_format"].as_str().unwrap_or("MMM yyyy"),
             "timestampFormat": tweaks["gui_timestamp_display_format"].as_str().unwrap_or("dd MMM yyyy"),
             "lastModifiedFormat": tweaks["gui_last_modified_display_format"].as_str().unwrap_or("dd MMM yyyy"),
-            "calibre_version": [9, 20, 0],
+            "calibre_version": crate::CALIBRE_COMPAT_VERSION_TUPLE,
             "canSupportUpdateBooks": true,
             "canSupportLpathChanges": true
         }))?;
@@ -382,10 +473,11 @@ impl Peer {
             .into_iter()
             .flatten()
             .filter_map(|(ext, v)| {
-                Some((
-                    ext.to_ascii_lowercase(),
-                    usize::try_from(json_u64(v)?).ok()?,
-                ))
+                let ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+                if ext.is_empty() {
+                    return None;
+                }
+                Some((ext, usize::try_from(json_u64(v)?).ok()?))
             })
             .collect();
         peer.uuid_filenames = info["useUuidFileNames"] == true;
@@ -393,14 +485,14 @@ impl Peer {
         peer.ack = info["canSendOkToSendbook"] == true;
         peer.can_delete = info["canDeleteMultipleBooks"] == true;
         peer.use_cache = info["canUseCachedMetadata"] == true && use_cache_pref;
+        let mut seen_formats = std::collections::HashSet::new();
         peer.formats = info["acceptedExtensions"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|ext| !ext.is_empty())
-            .map(str::to_lowercase)
+            .map(|ext| ext.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|ext| !ext.is_empty() && seen_formats.insert(ext.clone()))
             .collect();
         if peer.formats.is_empty() {
             return Err(io::Error::new(
@@ -648,23 +740,24 @@ impl Peer {
     }
     pub(super) fn books(&mut self, cache: &mut BookCache) -> io::Result<Vec<DeviceBook>> {
         cache.select(&self.device_id, &self.library);
-        let count = json_u64(
-            &self.call(
-                6,
-                json!({"canStream":true,"canScan":true,"willUseCachedMetadata":self.use_cache,"supportsSync":self.sync.read(),"canSupportBookFormatSync":self.sync.root.is_some()}),
-            )?["count"],
-        )
-        .ok_or_else(|| io::Error::other("Reader omitted book count"))?;
+        let reply = self.call(
+            6,
+            json!({"canStream":true,"canScan":true,"willUseCachedMetadata":self.use_cache,"supportsSync":self.sync.read(),"canSupportBookFormatSync":self.sync.root.is_some()}),
+        )?;
+        let count = json_u64(&reply["count"])
+            .ok_or_else(|| io::Error::other("Reader omitted book count"))?;
         if count > 1_000_000 {
             return Err(io::Error::other("Reader reported too many books"));
         }
+        let will_use_cache = self.use_cache && !flag_disabled(&reply["willUseCachedMetadata"]);
         let mut metadata = Vec::new();
-        if self.use_cache {
+        if will_use_cache {
             let mut by_ext = std::collections::HashMap::new();
             for (path, book) in &cache.books {
+                let normalized = crate::normalize_lpath(path);
                 if let (Some(uuid), Some(ext)) = (
                     book["uuid"].as_str(),
-                    Path::new(path).extension().and_then(|s| s.to_str()),
+                    Path::new(&normalized).extension().and_then(|s| s.to_str()),
                 ) {
                     by_ext
                         .entry((uuid.to_ascii_lowercase(), ext.to_ascii_lowercase()))
@@ -676,7 +769,7 @@ impl Peer {
             for _ in 0..count {
                 let index = self.receive()?;
                 let known = match index["lpath"].as_str().filter(|s| !s.is_empty()) {
-                    Some(path) => cache.books.get(path),
+                    Some(path) => cache.get(path),
                     None => index["uuid"]
                         .as_str()
                         .zip(
@@ -712,13 +805,14 @@ impl Peer {
                         }
                     }
                     metadata.push(book);
+                } else if let Some(key) = index.get("priKey").filter(|v| !v.is_null()) {
+                    missing.push(key.clone());
+                } else if index["lpath"].as_str().is_some_and(|s| !s.is_empty())
+                    && index["title"].as_str().is_some()
+                {
+                    metadata.push(index);
                 } else {
-                    missing.push(
-                        index
-                            .get("priKey")
-                            .ok_or_else(|| io::Error::other("Reader omitted book cache key"))?
-                            .clone(),
-                    );
+                    return Err(io::Error::other("Reader omitted book cache key"));
                 }
             }
             self.write(12, json!({"count":missing.len()}))?;
@@ -767,7 +861,7 @@ impl Peer {
         let mut seen = std::collections::HashSet::new();
         for row in &mut metadata {
             if let Some(path) = row["lpath"].as_str()
-                && !seen.insert(unicase::UniCase::new(path.to_owned()))
+                && !seen.insert(unicase::UniCase::new(crate::normalize_lpath(path)))
             {
                 row["uuid"] = Value::Null;
             }
@@ -811,10 +905,27 @@ impl Peer {
         );
         self.sync.apply_read_state(metadata);
     }
-    pub(super) fn metadata_for_format(&self, book: &TransferBook, format: &str) -> Value {
-        let mut metadata = book
-            .plugboarded("SMART_DEVICE_APP", format)
-            .unwrap_or_else(|_| book.metadata.clone());
+    pub(super) fn rename_device(&mut self, name: &str) -> io::Result<()> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                TransferRefused::new("Device name cannot be empty.".into()),
+            ));
+        }
+        match self.call(2, json!({"location_code": "main", "name": trimmed})) {
+            Ok(_) => {
+                self.name = trimmed.to_owned();
+                Ok(())
+            }
+            Err(e) if e.get_ref().is_some_and(|v| v.is::<PeerRejected>()) => {
+                Err(TransferRefused::wrap(e))
+            }
+            Err(e) => Err(e),
+        }
+    }
+    pub(super) fn wire_metadata(&self, book: &TransferBook) -> Value {
+        let mut metadata = book.template_metadata().into_owned();
         self.decorate_metadata(book.file.parent(), &mut metadata);
         metadata
     }
@@ -834,18 +945,14 @@ impl Peer {
         };
         let mut paths = Vec::new();
         let mut updates = Vec::new();
+        let mut fresh: Option<Value> = None;
         for (path, old) in cache.books.iter().filter(|(_, v)| {
             v["uuid"]
                 .as_str()
                 .map(str::trim)
                 .is_some_and(|u| u.eq_ignore_ascii_case(uuid))
         }) {
-            let ext = Path::new(path)
-                .extension()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&book.format);
-            let fresh = self.metadata_for_format(book, ext);
+            let fresh = fresh.get_or_insert_with(|| self.wire_metadata(book));
             let mut merged = old.clone();
             for (key, value) in fresh.as_object().into_iter().flatten() {
                 if !matches!(
@@ -869,7 +976,7 @@ impl Peer {
             .chain(updates.iter());
         let collections = self.send_metadata(&updates, all_books, true)?;
         for (path, merged) in paths.into_iter().zip(&updates) {
-            cache.books.insert(path, merged.clone());
+            cache.insert(&path, merged.clone());
         }
         if let Some(collections) = collections {
             cache.remember_collections(&collections);
@@ -943,16 +1050,46 @@ impl Peer {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("{title} - {authors} ({id})"),
                 settings["use_subdirs"].as_bool().unwrap_or(true),
-                self.path_lengths.get(&book.format).copied().unwrap_or(40),
+                self.path_lengths
+                    .get(
+                        &book
+                            .format
+                            .trim()
+                            .trim_start_matches('.')
+                            .to_ascii_lowercase(),
+                    )
+                    .copied()
+                    .unwrap_or(40),
             )
         }
     }
-    pub(super) fn upload(
+    fn execute_staged_batch<T>(
         &mut self,
-        book: TransferBook,
-        cache: &mut BookCache,
-    ) -> io::Result<Vec<DeviceBook>> {
-        self.upload_batch(vec![book], cache)
+        batch: Vec<(T, StagedPayload)>,
+        total_bytes: u64,
+        targets: &mut UploadTargets,
+        mut on_sent: impl FnMut(T, Value, &mut UploadTargets) -> Value,
+    ) -> io::Result<(Vec<Value>, Option<io::Error>)> {
+        if !batch.is_empty() {
+            self.check_space(total_bytes)?;
+        }
+        let total = batch.len();
+        let mut sent = Vec::with_capacity(total);
+        let mut refused = None;
+        for (pos, (tag, payload)) in batch.into_iter().enumerate() {
+            match self.send_payload(payload, targets, (pos, total)) {
+                Ok(meta) => sent.push(on_sent(tag, meta, targets)),
+                Err(e)
+                    if e.get_ref()
+                        .is_some_and(|inner| inner.is::<TransferRefused>()) =>
+                {
+                    refused = Some(e);
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((sent, refused))
     }
     pub(super) fn upload_batch(
         &mut self,
@@ -974,56 +1111,35 @@ impl Peer {
             let path = self
                 .resolve_upload_path(&book, cache, &settings)
                 .map_err(TransferRefused::wrap)?;
-            let incoming = book.metadata["uuid"].as_str();
-            if let Err(e) = targets.reserve(&path, incoming) {
-                skipped.push(e.to_string());
-                continue;
+            if let Some(staged) = stage_upload(
+                &mut targets,
+                &mut total_bytes,
+                &mut skipped,
+                (),
+                path,
+                book,
+                None,
+            )? {
+                batch.push(staged);
             }
-            let prepared = book
-                .prepared_for("SMART_DEVICE_APP")
-                .map_err(TransferRefused::wrap)?;
-            let size = prepared
-                .path
-                .metadata()
-                .map_err(TransferRefused::wrap)?
-                .len();
-            total_bytes = total_bytes.checked_add(size).ok_or_else(|| {
-                io::Error::other(TransferRefused::new(
-                    "Wireless transfer batch is too large".into(),
-                ))
-            })?;
-            batch.push((book, path, prepared, size));
         }
-        if !batch.is_empty() {
-            self.check_space(total_bytes)?;
-        }
-        let total = batch.len();
-        let mut uploaded = Vec::with_capacity(total);
-        let mut refused = None;
-        for (pos, (book, path, prepared, size)) in batch.into_iter().enumerate() {
-            match self.send_payload(&book.file, prepared, path, &mut targets, size, (pos, total)) {
-                Ok(mut meta) => {
-                    if let Some(path) = meta["lpath"].as_str().map(str::to_owned) {
-                        if let Some(previous) = targets.acknowledge(&path)
-                            && let Some(existing) = cache.books.remove(&previous)
-                            && let Some(shelves) = existing.get("device_collections")
-                        {
-                            meta["device_collections"] = shelves.clone();
-                        }
-                        cache.books.insert(path, meta.clone());
+        let (uploaded, refused) = self.execute_staged_batch(
+            batch,
+            total_bytes,
+            &mut targets,
+            |(), mut meta, targets| {
+                if let Some(path) = meta["lpath"].as_str().map(str::to_owned) {
+                    if let Some(previous) = targets.acknowledge(&path)
+                        && let Some(existing) = cache.remove(&previous)
+                        && let Some(shelves) = existing.get("device_collections")
+                    {
+                        meta["device_collections"] = shelves.clone();
                     }
-                    uploaded.push(meta);
+                    cache.insert(&path, meta.clone());
                 }
-                Err(e)
-                    if e.get_ref()
-                        .is_some_and(|inner| inner.is::<TransferRefused>()) =>
-                {
-                    refused = Some(e);
-                    break;
-                }
-                Err(e) => return Err(e),
-            }
-        }
+                meta
+            },
+        )?;
         if !uploaded.is_empty() {
             let collections = self.send_metadata(&uploaded, cache.books.values(), true)?;
             // Later batches treat these as existing books. Keep the memberships
@@ -1033,24 +1149,7 @@ impl Peer {
             }
             let _ = cache.persist();
         }
-        if !skipped.is_empty() {
-            if let Some(err) = refused {
-                skipped.push(err.to_string());
-            }
-            refused = Some(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                TransferRefused::new(skipped.join("\n")),
-            ));
-        }
-        if let Some(err) = refused {
-            if !uploaded.is_empty() {
-                return Err(io::Error::new(
-                    err.kind(),
-                    TransferRefused::partial(err.to_string(), uploaded.len()),
-                ));
-            }
-            return Err(err);
-        }
+        finish_batch_errors(skipped, refused, uploaded.len(), true)?;
         Ok(cache.device_books())
     }
     pub(super) fn refresh_formats(
@@ -1062,74 +1161,36 @@ impl Peer {
             return Ok(());
         }
         let mut batch = Vec::with_capacity(books.len());
-        let mut bytes = 0u64;
+        let mut total_bytes = 0u64;
         let mut targets = UploadTargets::from_inventory(inventory.iter());
         let mut skipped = Vec::new();
         for (index, path, book) in books {
-            if let Err(e) = targets.reserve(&path, book.metadata["uuid"].as_str()) {
-                skipped.push(e.to_string());
-                continue;
-            }
-            let mut prepared = book
-                .prepared_for("SMART_DEVICE_APP")
-                .map_err(TransferRefused::wrap)?;
             // Refreshing the file must not drop the reader's own shelves from
             // either SEND_BOOK or the following SEND_BOOKLISTS inventory.
-            if let Some(collections) = inventory[index].get("device_collections") {
-                prepared.metadata["device_collections"] = collections.clone();
+            let collections = inventory[index].get("device_collections");
+            if let Some(staged) = stage_upload(
+                &mut targets,
+                &mut total_bytes,
+                &mut skipped,
+                index,
+                path,
+                book,
+                collections,
+            )? {
+                batch.push(staged);
             }
-            let len = prepared
-                .path
-                .metadata()
-                .map_err(TransferRefused::wrap)?
-                .len();
-            bytes = bytes.checked_add(len).ok_or_else(|| {
-                io::Error::other(TransferRefused::new(
-                    "Wireless transfer batch is too large".into(),
-                ))
+        }
+        let (refreshed, refused) =
+            self.execute_staged_batch(batch, total_bytes, &mut targets, |index, meta, _| {
+                inventory[index] = meta.clone();
+                meta
             })?;
-            batch.push((index, path, book, prepared, len));
-        }
-        if !batch.is_empty() {
-            self.check_space(bytes)?;
-        }
-        let total = batch.len();
-        let mut refreshed = Vec::with_capacity(total);
-        let mut refused = None;
-        for (position, (index, path, book, copy, len)) in batch.into_iter().enumerate() {
-            match self.send_payload(&book.file, copy, path, &mut targets, len, (position, total)) {
-                Ok(meta) => {
-                    inventory[index] = meta.clone();
-                    refreshed.push(meta);
-                }
-                Err(e)
-                    if e.get_ref()
-                        .is_some_and(|inner| inner.is::<TransferRefused>()) =>
-                {
-                    refused = Some(e);
-                    break;
-                }
-                Err(e) => return Err(e),
-            }
-        }
         if !refreshed.is_empty()
             && let Some(collections) = self.send_metadata(&refreshed, inventory.iter(), true)?
         {
             super::cache::remember_collections_in_slice(inventory, &collections);
         }
-        if !skipped.is_empty() {
-            if let Some(err) = refused {
-                skipped.push(err.to_string());
-            }
-            refused = Some(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                TransferRefused::new(skipped.join("\n")),
-            ));
-        }
-        if let Some(err) = refused {
-            return Err(err);
-        }
-        Ok(())
+        finish_batch_errors(skipped, refused, refreshed.len(), false)
     }
     fn space_value(&mut self, opcode: u8, field: &str) -> io::Result<u64> {
         let reply = match self.call(opcode, json!({})) {
@@ -1152,10 +1213,19 @@ impl Peer {
     }
 
     pub(super) fn storage(&mut self) -> io::Result<(u64, u64)> {
-        Ok((
-            self.space_value(4, "total_space_on_device")?,
-            self.space_value(5, "free_space_on_device")?,
-        ))
+        let total = match self.space_value(4, "total_space_on_device") {
+            Ok(bytes) => bytes,
+            // Match Calibre's total_space(): a non-OK or missing TOTAL_SPACE
+            // leaves the stream synchronized and reports 0 when FREE_SPACE succeeds.
+            Err(e)
+                if e.kind() == io::ErrorKind::Unsupported
+                    && e.get_ref().is_some_and(|v| v.is::<TransferRefused>()) =>
+            {
+                0
+            }
+            Err(e) => return Err(e),
+        };
+        Ok((total, self.space_value(5, "free_space_on_device")?))
     }
 
     fn check_space(&mut self, len: u64) -> io::Result<()> {
@@ -1177,15 +1247,18 @@ impl Peer {
     }
     fn send_payload(
         &mut self,
-        book_file: &Path,
-        prepared: folder::PreparedBook,
-        mut path: String,
+        payload: StagedPayload,
         targets: &mut UploadTargets,
-        len: u64,
         position: (usize, usize),
     ) -> io::Result<Value> {
+        let StagedPayload {
+            book_file,
+            mut path,
+            prepared,
+            mut metadata,
+            size: len,
+        } = payload;
         let mut file = File::open(&prepared.path).map_err(TransferRefused::wrap)?;
-        let mut metadata = prepared.metadata;
         self.decorate_metadata(book_file.parent(), &mut metadata);
         if self.sync.formats() {
             metadata["_format_mtime_"] = json!(chrono::Utc::now().to_rfc3339());
@@ -1240,13 +1313,18 @@ impl Peer {
         let mut file = folder::dest_parent(output)
             .and_then(NamedTempFile::new_in)
             .map_err(TransferRefused::wrap)?;
-        let length = json_u64(
-            &self.call(
-                14,
-                json!({"lpath":lpath,"position":0,"thisBook":position,"totalBooks":total,"canStream":true,"canStreamBinary":true}),
-            )?["fileLength"],
-        )
-        .ok_or_else(|| io::Error::other("Reader omitted the file length"))?;
+        let reply = self.call(
+            14,
+            json!({"lpath":lpath,"position":0,"thisBook":position,"totalBooks":total,"canStream":true,"canStreamBinary":true}),
+        )?;
+        if flag_disabled(&reply["willStream"]) || flag_disabled(&reply["willStreamBinary"]) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Wireless reader requested unsupported non-streaming or non-binary download mode",
+            ));
+        }
+        let length = json_u64(&reply["fileLength"])
+            .ok_or_else(|| io::Error::other("Reader omitted the file length"))?;
         if io::copy(&mut (&mut self.input).take(length), &mut file)? != length {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -1273,14 +1351,15 @@ impl Peer {
                 ),
             ));
         }
-        if !cache.books.contains_key(path) {
+        let Some(entry) = cache.get(path) else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 TransferRefused::new("The book is no longer listed on this reader.".into()),
             ));
-        }
+        };
+        let wire_path = entry["lpath"].as_str().unwrap_or(path).to_owned();
         match self
-            .call(13, json!({"lpaths":[path]}))
+            .call(13, json!({"lpaths":[wire_path]}))
             .and_then(|_| self.receive())
         {
             Ok(_) => {}
@@ -1289,7 +1368,7 @@ impl Peer {
             }
             Err(e) => return Err(e),
         }
-        cache.books.remove(path);
+        cache.remove(path);
         if let Some(collections) = self.send_metadata(&[], cache.books.values(), false)? {
             cache.remember_collections(&collections);
         }
@@ -1298,10 +1377,58 @@ impl Peer {
     }
 }
 
+fn flag_disabled(v: &Value) -> bool {
+    v == false || v.as_i64() == Some(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, TcpListener};
+
+    fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    fn spawn_peer_pair() -> (Peer, TcpStream) {
+        let (client, server) = loopback_pair();
+        let peer = Peer {
+            input: BufReader::new(client),
+            sync: Default::default(),
+            name: String::new(),
+            formats: vec!["epub".into()],
+            ack: false,
+            can_delete: false,
+            uuid_filenames: false,
+            path_lengths: Default::default(),
+            cover_width: None,
+            cover_height: 160,
+            packet_size: 4096,
+            cover_quality: 75,
+            auto_disconnect_secs: None,
+            use_cache: false,
+            device_id: String::new(),
+            library: String::new(),
+        };
+        (peer, server)
+    }
+
+    fn read_frame(reader: &mut BufReader<TcpStream>) -> (u8, Value) {
+        let mut len_buf = Vec::new();
+        reader.read_until(b'[', &mut len_buf).unwrap();
+        let n: usize = std::str::from_utf8(&len_buf[..len_buf.len() - 1])
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut body = vec![0u8; n];
+        body[0] = b'[';
+        reader.read_exact(&mut body[1..]).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
 
     #[test]
     fn wireless_cover_quality_uses_the_stock_fallback_for_invalid_values() {
@@ -1321,29 +1448,7 @@ mod tests {
 
     #[test]
     fn wireless_fallback_cover_does_not_double_escape_ampersands() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = TcpStream::connect(addr).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        let _keep = server;
-        let peer = Peer {
-            input: BufReader::new(client),
-            sync: Default::default(),
-            name: String::new(),
-            formats: vec![],
-            ack: false,
-            can_delete: false,
-            uuid_filenames: false,
-            path_lengths: Default::default(),
-            cover_width: None,
-            cover_height: 160,
-            packet_size: 4096,
-            cover_quality: 75,
-            auto_disconnect_secs: None,
-            use_cache: false,
-            device_id: String::new(),
-            library: String::new(),
-        };
+        let (peer, _keep) = spawn_peer_pair();
         let dir = tempfile::tempdir().unwrap();
         let mut meta = json!({
             "title": "The Elements of Style",
@@ -1408,31 +1513,11 @@ mod tests {
 
     #[test]
     fn pre_wire_upload_and_refresh_errors_wrap_as_transfer_refused() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = TcpStream::connect(addr).unwrap();
-        let (server, _) = listener.accept().unwrap();
+        let (mut peer, mut server) = spawn_peer_pair();
         server
             .set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();
-        let mut peer = Peer {
-            input: BufReader::new(client),
-            sync: Default::default(),
-            name: String::new(),
-            formats: vec!["epub".into()],
-            ack: false,
-            can_delete: false,
-            uuid_filenames: true,
-            path_lengths: Default::default(),
-            cover_width: None,
-            cover_height: 160,
-            packet_size: 4096,
-            cover_quality: 75,
-            auto_disconnect_secs: None,
-            use_cache: false,
-            device_id: String::new(),
-            library: String::new(),
-        };
+        peer.uuid_filenames = true;
 
         // Missing source file fails in prepared_for before any wire bytes are sent.
         let missing = TransferBook {
@@ -1478,7 +1563,6 @@ mod tests {
         );
         // No bytes should have been written to the wire.
         let mut probe = [0u8; 1];
-        let mut server = server;
         let read_err = server.read(&mut probe).unwrap_err();
         assert!(matches!(
             read_err.kind(),
@@ -1488,20 +1572,10 @@ mod tests {
 
     #[test]
     fn books_deduplicates_lpath_case_insensitively() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = TcpStream::connect(addr).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
+        let (mut peer, mut server) = spawn_peer_pair();
         let reader_thread = std::thread::spawn(move || {
             let mut reader = BufReader::new(server.try_clone().unwrap());
-            let mut len_buf = Vec::new();
-            reader.read_until(b'[', &mut len_buf).unwrap();
-            let n: usize = std::str::from_utf8(&len_buf[..len_buf.len() - 1])
-                .unwrap()
-                .parse()
-                .unwrap();
-            let mut rest = vec![0u8; n - 1];
-            reader.read_exact(&mut rest).unwrap();
+            assert_eq!(read_frame(&mut reader).0, 6);
             Peer::write_frame(&mut server, 0, json!({"count": 2})).unwrap();
             Peer::write_frame(
                 &mut server,
@@ -1516,30 +1590,305 @@ mod tests {
             )
             .unwrap();
         });
-        let mut peer = Peer {
-            input: BufReader::new(client),
-            sync: Default::default(),
-            name: String::new(),
-            formats: vec!["epub".into()],
-            ack: false,
-            can_delete: false,
-            uuid_filenames: false,
-            path_lengths: Default::default(),
-            cover_width: None,
-            cover_height: 160,
-            packet_size: 4096,
-            cover_quality: 75,
-            auto_disconnect_secs: None,
-            use_cache: false,
-            device_id: String::new(),
-            library: String::new(),
-        };
         let mut cache = BookCache::default();
+        cache.select_in_memory(&peer.device_id, &peer.library);
         let books = peer.books(&mut cache).unwrap();
         reader_thread.join().unwrap();
         assert_eq!(books.len(), 2);
         assert_eq!(books[0].uuid.as_deref(), Some("u1"));
         assert_eq!(books[1].uuid, None);
+    }
+
+    #[test]
+    fn books_respects_will_use_cached_metadata_false_and_zero_without_sending_noop_count() {
+        for flag in [json!(false), json!(0)] {
+            let (mut peer, mut server) = spawn_peer_pair();
+            peer.use_cache = true;
+            let reader_thread = std::thread::spawn(move || {
+                let mut reader = BufReader::new(server.try_clone().unwrap());
+                let (op, body) = read_frame(&mut reader);
+                assert_eq!(op, 6);
+                assert_eq!(body["willUseCachedMetadata"], true);
+                Peer::write_frame(
+                    &mut server,
+                    0,
+                    json!({"count": 1, "willUseCachedMetadata": flag}),
+                )
+                .unwrap();
+                Peer::write_frame(
+                    &mut server,
+                    0,
+                    json!({
+                        "lpath": r"Author\Full.epub",
+                        "title": "Full Record",
+                        "authors": ["Writer"],
+                        "uuid": "u-full"
+                    }),
+                )
+                .unwrap();
+                // Next command must be keepalive (not a stray cached-mode NOOP {"count": 0}).
+                let (op, ka) = read_frame(&mut reader);
+                assert_eq!(op, 12);
+                assert!(ka.get("count").is_none());
+                Peer::write_frame(&mut server, 0, json!({})).unwrap();
+            });
+
+            let mut cache = BookCache::default();
+            cache.select_in_memory(&peer.device_id, &peer.library);
+            let books = peer.books(&mut cache).unwrap();
+            assert_eq!(books.len(), 1);
+            assert_eq!(books[0].path, "Author/Full.epub");
+            assert_eq!(books[0].title, "Full Record");
+            peer.keepalive().unwrap();
+            reader_thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn books_cached_mode_hits_backslash_lpath_and_accepts_full_record_without_prikey() {
+        let (mut peer, mut server) = spawn_peer_pair();
+        peer.use_cache = true;
+        peer.device_id = "dev-cache-test".into();
+        peer.library = "lib-cache-test".into();
+
+        let mut cache = BookCache::default();
+        cache.select_in_memory(&peer.device_id, &peer.library);
+        cache.insert(
+            r"Author\Cached.epub",
+            json!({
+                "lpath": r"Author\Cached.epub",
+                "title": "From Cache",
+                "authors": ["Cached Author"],
+                "uuid": "u-cached",
+                "last_modified": "2026-04-01T12:00:00+00:00"
+            }),
+        );
+
+        let reader_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let (op, body) = read_frame(&mut reader);
+            assert_eq!(op, 6);
+            assert_eq!(body["willUseCachedMetadata"], true);
+            // Omit willUseCachedMetadata -> defaults to true when self.use_cache is true.
+            Peer::write_frame(&mut server, 0, json!({"count": 3})).unwrap();
+            // 1. Backslash lpath must hit normalized cache entry (no priKey requested).
+            Peer::write_frame(
+                &mut server,
+                0,
+                json!({
+                    "lpath": r"Author\Cached.epub",
+                    "uuid": "u-cached",
+                    "last_modified": "2026-04-01T12:00:00Z",
+                    "priKey": 1
+                }),
+            )
+            .unwrap();
+            // 2. Full metadata record without priKey must be accepted directly.
+            Peer::write_frame(
+                &mut server,
+                0,
+                json!({
+                    "lpath": r"Inline\Book.epub",
+                    "title": "Inline Full",
+                    "authors": ["Inline Author"],
+                    "uuid": "u-inline"
+                }),
+            )
+            .unwrap();
+            // 3. Genuine cache miss with priKey must be fetched via NOOP.
+            Peer::write_frame(
+                &mut server,
+                0,
+                json!({
+                    "lpath": "Fetched.epub",
+                    "uuid": "u-fetched",
+                    "last_modified": "2026-04-02T00:00:00Z",
+                    "priKey": 9
+                }),
+            )
+            .unwrap();
+
+            let (op, count_msg) = read_frame(&mut reader);
+            assert_eq!(op, 12);
+            assert_eq!(count_msg["count"], 1);
+            let (op, key_msg) = read_frame(&mut reader);
+            assert_eq!(op, 12);
+            assert_eq!(key_msg["priKey"], 9);
+            Peer::write_frame(
+                &mut server,
+                0,
+                json!({
+                    "lpath": "Fetched.epub",
+                    "title": "Fetched Book",
+                    "authors": ["Fetched Author"],
+                    "uuid": "u-fetched",
+                    "last_modified": "2026-04-02T00:00:00Z"
+                }),
+            )
+            .unwrap();
+        });
+
+        let books = peer.books(&mut cache).unwrap();
+        reader_thread.join().unwrap();
+        assert_eq!(books.len(), 3);
+        assert_eq!(books[0].title, "From Cache");
+        assert_eq!(books[0].path, "Author/Cached.epub");
+        assert_eq!(books[1].title, "Inline Full");
+        assert_eq!(books[1].path, "Inline/Book.epub");
+        assert_eq!(books[2].title, "Fetched Book");
+
+        // Incomplete index record omitting both priKey and title still fails.
+        let (mut bad_peer, mut bad_server) = spawn_peer_pair();
+        bad_peer.use_cache = true;
+        let bad_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(bad_server.try_clone().unwrap());
+            assert_eq!(read_frame(&mut reader).0, 6);
+            Peer::write_frame(&mut bad_server, 0, json!({"count": 1})).unwrap();
+            Peer::write_frame(
+                &mut bad_server,
+                0,
+                json!({"lpath": "NoKey.epub", "uuid": "u-missing"}),
+            )
+            .unwrap();
+        });
+        let mut empty_cache = BookCache::default();
+        empty_cache.select_in_memory(&bad_peer.device_id, &bad_peer.library);
+        let err = bad_peer.books(&mut empty_cache).unwrap_err();
+        bad_thread.join().unwrap();
+        assert!(err.to_string().contains("cache key"), "{err}");
+    }
+
+    #[test]
+    fn download_at_streams_raw_binary_and_rejects_non_streaming_or_non_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Streaming binary succeeds when willStream/willStreamBinary are omitted or true.
+        for (idx, reply_body) in [
+            json!({"fileLength": 5}),
+            json!({"fileLength": 5, "willStream": true, "willStreamBinary": true}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut peer, mut server) = spawn_peer_pair();
+            let t = std::thread::spawn(move || {
+                let mut reader = BufReader::new(server.try_clone().unwrap());
+                let (op, req) = read_frame(&mut reader);
+                assert_eq!(op, 14);
+                assert_eq!(req["canStream"], true);
+                assert_eq!(req["canStreamBinary"], true);
+                Peer::write_frame(&mut server, 0, reply_body).unwrap();
+                server.write_all(b"EPUB!").unwrap();
+            });
+            let out = tmp.path().join(format!("ok_{idx}.epub"));
+            peer.download("Book.epub", &out).unwrap();
+            t.join().unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), b"EPUB!");
+        }
+
+        // 2. Explicit willStream: false or willStreamBinary: false must fail with Unsupported
+        //    and never copy protocol framing into the destination file.
+        for (idx, reply_body) in [
+            json!({"fileLength": 12, "willStream": false, "willStreamBinary": true}),
+            json!({"fileLength": 12, "willStream": true, "willStreamBinary": false}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut peer, mut server) = spawn_peer_pair();
+            let t = std::thread::spawn(move || {
+                let mut reader = BufReader::new(server.try_clone().unwrap());
+                assert_eq!(read_frame(&mut reader).0, 14);
+                Peer::write_frame(&mut server, 0, reply_body).unwrap();
+                // Simulate a client that would send framed JSON instead of raw binary.
+                let _ = Peer::write_frame(&mut server, 0, json!({"fileData": "QUJD"}));
+            });
+            let out = tmp.path().join(format!("rejected_{idx}.epub"));
+            let err = peer.download("Book.epub", &out).unwrap_err();
+            t.join().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+            assert!(
+                !out.exists(),
+                "unsupported download mode must not write or corrupt destination file"
+            );
+        }
+    }
+
+    #[test]
+    fn storage_treats_rejected_or_missing_total_space_as_zero_when_free_space_succeeds() {
+        let (mut peer, mut server) = spawn_peer_pair();
+        let reader_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            // Case 1: TOTAL_SPACE rejected (opcode 20), FREE_SPACE succeeds -> (0, 4096)
+            assert_eq!(read_frame(&mut reader).0, 4);
+            Peer::write_frame(&mut server, 20, json!({"message": "Unsupported"})).unwrap();
+            assert_eq!(read_frame(&mut reader).0, 5);
+            Peer::write_frame(&mut server, 0, json!({"free_space_on_device": 4096})).unwrap();
+
+            // Case 2: TOTAL_SPACE omits field, FREE_SPACE succeeds -> (0, 8192)
+            assert_eq!(read_frame(&mut reader).0, 4);
+            Peer::write_frame(&mut server, 0, json!({})).unwrap();
+            assert_eq!(read_frame(&mut reader).0, 5);
+            Peer::write_frame(&mut server, 0, json!({"free_space_on_device": 8192})).unwrap();
+
+            // Case 3: Both TOTAL_SPACE and FREE_SPACE rejected -> Unsupported + stream alive
+            assert_eq!(read_frame(&mut reader).0, 4);
+            Peer::write_frame(&mut server, 20, json!({"message": "No total"})).unwrap();
+            assert_eq!(read_frame(&mut reader).0, 5);
+            Peer::write_frame(&mut server, 20, json!({"message": "No free"})).unwrap();
+
+            // Case 4: Both succeed -> (65536, 12345)
+            assert_eq!(read_frame(&mut reader).0, 4);
+            Peer::write_frame(&mut server, 0, json!({"total_space_on_device": 65536})).unwrap();
+            assert_eq!(read_frame(&mut reader).0, 5);
+            Peer::write_frame(&mut server, 0, json!({"free_space_on_device": 12345})).unwrap();
+        });
+
+        assert_eq!(peer.storage().unwrap(), (0, 4096));
+        assert_eq!(peer.storage().unwrap(), (0, 8192));
+        let err = peer.storage().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            err.get_ref()
+                .is_some_and(|inner| inner.is::<TransferRefused>())
+        );
+        assert_eq!(peer.storage().unwrap(), (65536, 12345));
+        reader_thread.join().unwrap();
+    }
+
+    #[test]
+    fn open_strips_leading_dots_from_accepted_extensions_and_path_lengths() {
+        let (client, mut server) = loopback_pair();
+        let reader_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            assert_eq!(read_frame(&mut reader).0, 9);
+            Peer::write_frame(
+                &mut server,
+                0,
+                json!({
+                    "versionOK": true,
+                    "canStreamBooks": true,
+                    "canStreamMetadata": true,
+                    "canReceiveBookBinary": true,
+                    "maxBookContentPacketLen": 4096,
+                    "deviceName": "DotExt",
+                    "acceptedExtensions": [".epub", " .TXT ", "epub", "."],
+                    "extensionPathLengths": {".epub": 32, ".TXT": 24, ".": 10}
+                }),
+            )
+            .unwrap();
+            assert_eq!(read_frame(&mut reader).0, 3);
+            Peer::write_frame(&mut server, 0, json!({"device_info": {}})).unwrap();
+            assert_eq!(read_frame(&mut reader).0, 1);
+            Peer::write_frame(&mut server, 0, json!({})).unwrap();
+        });
+
+        let peer = Peer::open(client, &LibraryIdentity::default(), "").unwrap();
+        reader_thread.join().unwrap();
+        assert_eq!(peer.formats, vec!["epub", "txt"]);
+        assert_eq!(peer.path_lengths.get("epub"), Some(&32));
+        assert_eq!(peer.path_lengths.get("txt"), Some(&24));
+        assert_eq!(peer.path_lengths.len(), 2);
     }
 
     #[test]
@@ -1555,75 +1904,77 @@ mod tests {
                 "input={bad:?}"
             );
         }
+
+        let inventory = [
+            json!({"lpath": r"Books\Dune.epub", "uuid": "u1"}),
+            json!({"lpath": "/Shelf/Foundation.epub", "uuid": "u2"}),
+            json!({"lpath": r"Mix\Dup.epub", "uuid": "u3"}),
+            json!({"lpath": "/Mix/dup.epub", "uuid": "u4"}),
+        ];
+        let mut targets = UploadTargets::from_inventory(inventory.iter());
+        assert_eq!(
+            targets
+                .reserve("Books/Dune.epub", Some("other"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            targets
+                .reserve("Shelf/Foundation.epub", Some("other"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            targets
+                .reserve("Mix/Dup.epub", Some("u3"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        targets.reserve("Books/Dune.epub", Some("u1")).unwrap();
+        assert_eq!(
+            targets.acknowledge("Shelf/Foundation.epub").as_deref(),
+            Some("/Shelf/Foundation.epub")
+        );
     }
 
     #[test]
-    fn update_metadata_ignores_empty_uuid_and_uses_device_path_extension_for_plugboards() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = TcpStream::connect(addr).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
+    fn update_metadata_ignores_empty_uuid_and_sends_unmodified_library_metadata() {
+        let (mut peer, mut server) = spawn_peer_pair();
+        peer.formats = vec!["epub".into(), "pdf".into()];
         let reader_thread = std::thread::spawn(move || {
             let mut reader = BufReader::new(server.try_clone().unwrap());
-            let mut read_frame = || -> (u8, Value) {
-                let mut len_buf = Vec::new();
-                reader.read_until(b'[', &mut len_buf).unwrap();
-                let n: usize = std::str::from_utf8(&len_buf[..len_buf.len() - 1])
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                let mut body = vec![0u8; n];
-                body[0] = b'[';
-                reader.read_exact(&mut body[1..]).unwrap();
-                serde_json::from_slice(&body).unwrap()
-            };
             // SEND_BOOKLISTS header (7), two book records (16), then keepalive (12).
-            let (op, header) = read_frame();
+            let (op, header) = read_frame(&mut reader);
             assert_eq!(op, 7);
             assert_eq!(header["count"], 2);
             let mut titles = std::collections::BTreeMap::new();
             for _ in 0..2 {
-                let (op, msg) = read_frame();
+                let (op, msg) = read_frame(&mut reader);
                 assert_eq!(op, 16);
                 let lpath = msg["data"]["lpath"].as_str().unwrap().to_owned();
                 let title = msg["data"]["title"].as_str().unwrap().to_owned();
                 titles.insert(lpath, title);
             }
-            let (op, _) = read_frame();
+            let (op, _) = read_frame(&mut reader);
             assert_eq!(op, 12);
             Peer::write_frame(&mut server, 0, json!({})).unwrap();
             titles
         });
 
-        let mut peer = Peer {
-            input: BufReader::new(client),
-            sync: Default::default(),
-            name: String::new(),
-            formats: vec!["epub".into(), "pdf".into()],
-            ack: false,
-            can_delete: false,
-            uuid_filenames: false,
-            path_lengths: Default::default(),
-            cover_width: None,
-            cover_height: 160,
-            packet_size: 4096,
-            cover_quality: 75,
-            auto_disconnect_secs: None,
-            use_cache: false,
-            device_id: String::new(),
-            library: String::new(),
-        };
         let mut cache = BookCache::default();
-        cache.books.insert(
-            "Empty.epub".into(),
+        cache.insert(
+            "Empty.epub",
             json!({"lpath": "Empty.epub", "title": "Untouched", "authors": ["A"], "uuid": ""}),
         );
-        cache.books.insert(
-            "Dune.epub".into(),
+        cache.insert(
+            "Dune.epub",
             json!({"lpath": "Dune.epub", "title": "Old", "authors": ["Frank"], "uuid": "u-dune"}),
         );
-        cache.books.insert(
-            "Dune.pdf".into(),
+        cache.insert(
+            "Dune.pdf",
             json!({"lpath": "Dune.pdf", "title": "Old", "authors": ["Frank"], "uuid": "u-dune"}),
         );
 
@@ -1654,125 +2005,143 @@ mod tests {
         };
         peer.update_metadata(&dune, &mut cache).unwrap().unwrap();
         let sent = reader_thread.join().unwrap();
-        assert_eq!(
-            sent.get("Dune.epub").map(String::as_str),
-            Some("EPUB: Dune")
-        );
-        assert_eq!(sent.get("Dune.pdf").map(String::as_str), Some("PDF: Dune"));
+        assert_eq!(sent.get("Dune.epub").map(String::as_str), Some("Dune"));
+        assert_eq!(sent.get("Dune.pdf").map(String::as_str), Some("Dune"));
         assert_eq!(cache.books["Empty.epub"]["title"], "Untouched");
     }
 
     #[test]
-    fn update_metadata_excludes_stale_padded_uuid_from_collections() {
-        const CHILD: &str = "BINDERY_PEER_PADDED_UUID_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let cfg = tempfile::tempdir().unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "wireless::peer::tests::update_metadata_excludes_stale_padded_uuid_from_collections",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
-        }
-        let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
+    fn upload_batch_embeds_plugboard_in_streamed_file_while_wire_metadata_stays_unmodified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("harbour.epub");
         std::fs::write(
-            cfg.join("global.py.json"),
-            r#"{"manage_device_metadata":"on_connect"}"#,
-        )
-        .unwrap();
-        let mut extras = vec![Value::Null; 18];
-        extras[8] = json!("tags");
-        std::fs::write(
-            cfg.join(super::super::preferences::FILE),
-            serde_json::to_vec(&json!({"extra_customization": extras})).unwrap(),
+            &src,
+            include_bytes!("../../../formats/tests/fixtures/harbour.epub"),
         )
         .unwrap();
 
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = TcpStream::connect(addr).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
+        let (mut peer, mut server) = spawn_peer_pair();
+        peer.uuid_filenames = true;
+        let recv_dir = tmp.path().to_path_buf();
         let reader_thread = std::thread::spawn(move || {
             let mut reader = BufReader::new(server.try_clone().unwrap());
-            let mut read_frame = || -> (u8, Value) {
-                let mut len_buf = Vec::new();
-                reader.read_until(b'[', &mut len_buf).unwrap();
-                let n: usize = std::str::from_utf8(&len_buf[..len_buf.len() - 1])
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                let mut body = vec![0u8; n];
-                body[0] = b'[';
-                reader.read_exact(&mut body[1..]).unwrap();
-                serde_json::from_slice(&body).unwrap()
-            };
-            let (op, header) = read_frame();
+            // FREE_SPACE (5)
+            let (op, _) = read_frame(&mut reader);
+            assert_eq!(op, 5);
+            Peer::write_frame(&mut server, 0, json!({"free_space_on_device": 100_000_000}))
+                .unwrap();
+            // SEND_BOOK (8) + raw binary bytes
+            let (op, send_book) = read_frame(&mut reader);
+            assert_eq!(op, 8);
+            let wire_title = send_book["metadata"]["title"].as_str().unwrap().to_owned();
+            let len = send_book["length"].as_u64().unwrap() as usize;
+            let mut bytes = vec![0u8; len];
+            reader.read_exact(&mut bytes).unwrap();
+            let received = recv_dir.join("received.epub");
+            std::fs::write(&received, &bytes).unwrap();
+            // SEND_BOOKLISTS (7), SEND_BOOK_METADATA (16), NOOP (12)
+            let (op, _) = read_frame(&mut reader);
             assert_eq!(op, 7);
-            assert_eq!(header["count"], 1);
-            let (op, _) = read_frame();
+            let (op, list_msg) = read_frame(&mut reader);
             assert_eq!(op, 16);
-            let (op, _) = read_frame();
+            let list_title = list_msg["data"]["title"].as_str().unwrap().to_owned();
+            let (op, _) = read_frame(&mut reader);
             assert_eq!(op, 12);
             Peer::write_frame(&mut server, 0, json!({})).unwrap();
-            header["collections"].clone()
+            (wire_title, list_title, received)
         });
 
-        let mut peer = Peer {
-            input: BufReader::new(client),
-            sync: Default::default(),
-            name: String::new(),
-            formats: vec!["epub".into()],
-            ack: false,
-            can_delete: false,
-            uuid_filenames: false,
-            path_lengths: Default::default(),
-            cover_width: None,
-            cover_height: 160,
-            packet_size: 4096,
-            cover_quality: 75,
-            auto_disconnect_secs: None,
-            use_cache: false,
-            device_id: String::new(),
-            library: String::new(),
-        };
         let mut cache = BookCache::default();
-        cache.books.insert(
-            "Dune.epub".into(),
-            json!({
-                "lpath": "Dune.epub",
-                "title": "Dune",
-                "authors": ["Frank"],
-                "uuid": " u-dune ",
-                "tags": ["OldTag"],
-                "device_collections": ["OldTag"]
-            }),
-        );
-        let updated = TransferBook {
-            file: std::path::PathBuf::new(),
+        let book = TransferBook {
+            file: src,
             format: "epub".into(),
             metadata: json!({
-                "title": "Dune",
-                "authors": ["Frank"],
-                "uuid": "u-dune",
-                "tags": ["NewTag"]
+                "title": "Harbour Ledger",
+                "authors": ["Ada"],
+                "uuid": "wireless-pb-uuid"
             }),
-            plugboards: Value::Null,
+            plugboards: json!({
+                "epub": {"SMART_DEVICE_APP": [["WIRE_PB: {title}", "title"]]}
+            }),
             stored: Default::default(),
             template_fields: Default::default(),
         };
-        peer.update_metadata(&updated, &mut cache).unwrap().unwrap();
-        let collections = reader_thread.join().unwrap();
-        assert_eq!(collections["NewTag"], json!(["Dune.epub"]));
-        assert!(collections.get("OldTag").is_none());
-        assert_eq!(
-            cache.books["Dune.epub"]["device_collections"],
-            json!(["NewTag"])
+        let books = peer.upload_batch(vec![book], &mut cache).unwrap();
+        let (wire_title, list_title, received) = reader_thread.join().unwrap();
+        assert_eq!(wire_title, "Harbour Ledger");
+        assert_eq!(list_title, "Harbour Ledger");
+        assert_eq!(books[0].title, "Harbour Ledger");
+        let embedded = bindery_formats::read_metadata(&received).unwrap();
+        assert_eq!(embedded.title, "WIRE_PB: Harbour Ledger");
+    }
+
+    #[test]
+    fn update_metadata_excludes_stale_padded_uuid_from_collections() {
+        folder::run_in_isolated_config(
+            "wireless::peer::tests::update_metadata_excludes_stale_padded_uuid_from_collections",
+            "BINDERY_PEER_PADDED_UUID_CHILD",
+            |cfg| {
+                std::fs::write(
+                    cfg.join("global.py.json"),
+                    r#"{"manage_device_metadata":"on_connect"}"#,
+                )
+                .unwrap();
+                let mut extras = vec![Value::Null; 18];
+                extras[8] = json!("tags");
+                std::fs::write(
+                    cfg.join(super::super::preferences::FILE),
+                    serde_json::to_vec(&json!({"extra_customization": extras})).unwrap(),
+                )
+                .unwrap();
+
+                let (mut peer, mut server) = spawn_peer_pair();
+                let reader_thread = std::thread::spawn(move || {
+                    let mut reader = BufReader::new(server.try_clone().unwrap());
+                    let (op, header) = read_frame(&mut reader);
+                    assert_eq!(op, 7);
+                    assert_eq!(header["count"], 1);
+                    let (op, _) = read_frame(&mut reader);
+                    assert_eq!(op, 16);
+                    let (op, _) = read_frame(&mut reader);
+                    assert_eq!(op, 12);
+                    Peer::write_frame(&mut server, 0, json!({})).unwrap();
+                    header["collections"].clone()
+                });
+
+                let mut cache = BookCache::default();
+                cache.insert(
+                    "Dune.epub",
+                    json!({
+                        "lpath": "Dune.epub",
+                        "title": "Dune",
+                        "authors": ["Frank"],
+                        "uuid": " u-dune ",
+                        "tags": ["OldTag"],
+                        "device_collections": ["OldTag"]
+                    }),
+                );
+                let updated = TransferBook {
+                    file: std::path::PathBuf::new(),
+                    format: "epub".into(),
+                    metadata: json!({
+                        "title": "Dune",
+                        "authors": ["Frank"],
+                        "uuid": "u-dune",
+                        "tags": ["NewTag"]
+                    }),
+                    plugboards: Value::Null,
+                    stored: Default::default(),
+                    template_fields: Default::default(),
+                };
+                peer.update_metadata(&updated, &mut cache).unwrap().unwrap();
+                let collections = reader_thread.join().unwrap();
+                assert_eq!(collections["NewTag"], json!(["Dune.epub"]));
+                assert!(collections.get("OldTag").is_none());
+                assert_eq!(
+                    cache.books["Dune.epub"]["device_collections"],
+                    json!(["NewTag"])
+                );
+            },
         );
     }
 }

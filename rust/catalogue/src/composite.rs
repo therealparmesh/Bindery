@@ -3,10 +3,38 @@ use crate::{Result, custom::Column, template::Context};
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::BTreeMap};
 
+#[derive(Clone, Debug)]
+struct DateFormats {
+    pubdate: String,
+    timestamp: String,
+    last_modified: String,
+}
+
+impl DateFormats {
+    fn load() -> Self {
+        let tweaks = crate::preferences::read_tweaks();
+        let read = |key: &str, default: &str| {
+            tweaks
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default)
+                .to_owned()
+        };
+        Self {
+            pubdate: read("gui_pubdate_display_format", "MMM yyyy"),
+            timestamp: read("gui_timestamp_display_format", "dd MMM yyyy"),
+            last_modified: read("gui_last_modified_display_format", "dd MMM yyyy"),
+        }
+    }
+}
+
 struct Evaluator<'a> {
     data: &'a Value,
     columns: &'a [Column],
     stored: Option<&'a crate::template::Stored>,
+    db: Option<&'a rusqlite::Connection>,
+    date_formats: &'a DateFormats,
     rendered: RefCell<BTreeMap<String, String>>,
 }
 
@@ -42,7 +70,10 @@ impl Evaluator<'_> {
                 stored: self.stored,
                 field: &lookup,
             }
-            .render(c.display["composite_template"].as_str().unwrap_or_default())
+            .render_with_db(
+                c.display["composite_template"].as_str().unwrap_or_default(),
+                self.db,
+            )
             .unwrap_or_else(|e| format!("TEMPLATE ERROR {e}"))
             .trim()
             .to_owned();
@@ -78,9 +109,16 @@ impl Evaluator<'_> {
             {
                 parse_calibre_datetime(s)
                     .map(|(dt, offset)| {
+                        let default_pattern = match key {
+                            "pubdate" => self.date_formats.pubdate.as_str(),
+                            "timestamp" => self.date_formats.timestamp.as_str(),
+                            "last_modified" => self.date_formats.last_modified.as_str(),
+                            _ => "dd MMM yyyy",
+                        };
                         let pattern = column
                             .and_then(|c| c.display["date_format"].as_str())
-                            .unwrap_or("dd MMM yyyy");
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(default_pattern);
                         format_qt_datetime(dt, offset, pattern)
                     })
                     .unwrap_or_default()
@@ -144,15 +182,33 @@ impl Evaluator<'_> {
 }
 
 /// Rendering is deferred until every stored field is available. Each composite is evaluated once.
-pub(crate) fn evaluate(data: &mut Value, columns: &[Column], stored: &crate::template::Stored) {
+pub(crate) fn evaluate(
+    data: &mut Value,
+    columns: &[Column],
+    stored: &crate::template::Stored,
+    db: Option<&rusqlite::Connection>,
+) {
     if !columns.iter().any(|c| c.kind == "composite") {
         return;
     }
+    let date_formats = DateFormats::load();
+    evaluate_with_formats(data, columns, stored, db, &date_formats);
+}
+
+fn evaluate_with_formats(
+    data: &mut Value,
+    columns: &[Column],
+    stored: &crate::template::Stored,
+    db: Option<&rusqlite::Connection>,
+    date_formats: &DateFormats,
+) {
     let stored = stored.for_composite();
     let evaluator = Evaluator {
         stored: Some(&stored),
         data,
         columns,
+        db,
+        date_formats,
         rendered: Default::default(),
     };
     for c in columns.iter().filter(|c| c.kind == "composite") {
@@ -184,7 +240,11 @@ pub(crate) fn book_value(
         "languages": [],
         "has_cover": false,
         "identifiers": {},
-        "annotation_count": book.extra.get("annotations").map_or(0usize, Vec::len),
+        "annotation_count": book.extra
+            .get("annotation_count")
+            .and_then(|v| v.first())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or_else(|| book.extra.get("annotations").map_or(0, |v| v.len() as i64)),
     });
     for key in [
         "publisher",
@@ -214,7 +274,13 @@ pub(crate) fn book_value(
             }
             "date" => data["timestamp"] = first.into(),
             "languages" | "annotations" => data[key] = json!(values),
-            "size" | "pages" => data[key] = json!(first.parse::<i64>().ok()),
+            "annotation_count" => {
+                if let Ok(n) = first.parse::<i64>() {
+                    data[key] = json!(n);
+                }
+            }
+            "size" => data[key] = json!(first.parse::<i64>().ok()),
+            "pages" => data[key] = json!(first.parse::<i64>().ok().filter(|&p| p > 0)),
             "rating" | "series_index" => data[key] = json!(first.parse::<f64>().ok()),
             "cover" => data["has_cover"] = json!(true),
             k if !k.starts_with('#') => data[key] = first.into(),
@@ -257,8 +323,33 @@ pub(crate) fn book_value(
                     .and_then(|v| v.parse::<f64>().ok())
             );
         }
+        data["user_metadata"][&c.key] = json!({
+            "datatype": c.kind,
+            "display": c.display,
+        });
     }
     data
+}
+
+/// Format a single metadata field from an already-loaded book metadata JSON snapshot
+/// (used by GPM `with <book_id>: ... htiw` when switching active books).
+pub(crate) fn format_metadata_field(
+    data: &Value,
+    columns: &[Column],
+    stored: Option<&crate::template::Stored>,
+    db: Option<&rusqlite::Connection>,
+    key: &str,
+) -> Result<String> {
+    let date_formats = DateFormats::load();
+    let evaluator = Evaluator {
+        stored,
+        data,
+        columns,
+        db,
+        date_formats: &date_formats,
+        rendered: Default::default(),
+    };
+    evaluator.field(key, 0)
 }
 
 /// Evaluate an arbitrary Calibre template (simple or GPM `program:...`) against a book's metadata.
@@ -268,10 +359,13 @@ pub(crate) fn render_book_template(
     stored: Option<&crate::template::Stored>,
     template: &str,
 ) -> Result<String> {
+    let date_formats = DateFormats::load();
     let evaluator = Evaluator {
         stored,
         data,
         columns,
+        db: None,
+        date_formats: &date_formats,
         rendered: Default::default(),
     };
     let lookup = |field: &str| evaluator.field(field, 0);
@@ -284,34 +378,37 @@ pub(crate) fn render_book_template(
 }
 
 /// Build the renderer input from the bulk-loaded snapshot, without querying SQLite once per book.
-pub(crate) fn book_fields(
-    book: &mut crate::library::Book,
+pub(crate) fn book_fields_batch(
+    books: &mut [crate::library::Book],
     columns: &[Column],
     stored: &crate::template::Stored,
 ) {
     if !columns.iter().any(|c| c.kind == "composite") {
         return;
     }
-    let mut data = book_value(book, columns, false);
-    evaluate(&mut data, columns, stored);
-    for c in columns.iter().filter(|c| c.kind == "composite") {
-        let text = data[&c.key].as_str().unwrap_or_default();
-        let values = if c.multiple {
-            if c.display["is_names"] == true {
-                crate::split_authors(text)
+    let date_formats = DateFormats::load();
+    for book in books {
+        let mut data = book_value(book, columns, false);
+        evaluate_with_formats(&mut data, columns, stored, None, &date_formats);
+        for c in columns.iter().filter(|c| c.kind == "composite") {
+            let text = data[&c.key].as_str().unwrap_or_default();
+            let values = if c.multiple {
+                if c.display["is_names"] == true {
+                    crate::split_authors(text)
+                } else {
+                    text.split(c.cache_separator())
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                }
+            } else if text.is_empty() {
+                vec![]
             } else {
-                text.split(c.cache_separator())
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            }
-        } else if text.is_empty() {
-            vec![]
-        } else {
-            vec![text.to_string()]
-        };
-        book.extra.insert(c.key.clone(), values);
+                vec![text.to_string()]
+            };
+            book.extra.insert(c.key.clone(), values);
+        }
     }
 }
 
@@ -338,14 +435,31 @@ pub(crate) fn parse_calibre_datetime(
         }
     }
     for fmt in [
+        "%d %b %Y %H:%M:%S",
+        "%d %B %Y %H:%M:%S",
+        "%d %b %Y %H:%M",
+        "%d %B %Y %H:%M",
+    ] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {
+            return (dt.year() > 101).then_some((dt, None));
+        }
+    }
+    for fmt in [
         "%Y-%m-%d",
         "%Y/%m/%d",
+        "%m/%d/%Y",
         "%d %b %Y",
         "%d %B %Y",
         "%b %d, %Y",
         "%B %d, %Y",
     ] {
         if let Ok(d) = NaiveDate::parse_from_str(s, fmt) {
+            return (d.year() > 101).then(|| (d.and_hms_opt(0, 0, 0).expect("midnight"), None));
+        }
+    }
+    let with_day = format!("1 {s}");
+    for fmt in ["%d %b %Y", "%d %B %Y"] {
+        if let Ok(d) = NaiveDate::parse_from_str(&with_day, fmt) {
             return (d.year() > 101).then(|| (d.and_hms_opt(0, 0, 0).expect("midnight"), None));
         }
     }
@@ -377,7 +491,11 @@ fn pattern_uses_ampm(pattern: &str) -> bool {
                 chars.next();
                 continue;
             }
-            if pattern[i..].starts_with("ap") || pattern[i..].starts_with("AP") {
+            if pattern[i..].starts_with("ap")
+                || pattern[i..].starts_with("AP")
+                || pattern[i..].starts_with("aP")
+                || pattern[i..].starts_with("Ap")
+            {
                 return true;
             }
         }
@@ -397,7 +515,11 @@ pub(crate) fn format_qt_datetime(
         pattern
     };
     if pattern.eq_ignore_ascii_case("iso") {
-        let base = dt.format("%Y-%m-%dT%H:%M:%S");
+        let base = dt.format(if dt.nanosecond() / 1000 == 0 {
+            "%Y-%m-%dT%H:%M:%S"
+        } else {
+            "%Y-%m-%dT%H:%M:%S%.6f"
+        });
         return match offset {
             Some(off) => format!("{base}{off}"),
             None => format!("{base}+00:00"),
@@ -499,12 +621,6 @@ pub(crate) fn format_qt_datetime(
         } else if let Some(r) = rest.strip_prefix('d') {
             out.push_str(&dt.day().to_string());
             Some(r)
-        } else if let Some(r) = rest.strip_prefix("HH") {
-            out.push_str(&format!("{hour24:02}"));
-            Some(r)
-        } else if let Some(r) = rest.strip_prefix('H') {
-            out.push_str(&hour24.to_string());
-            Some(r)
         } else if let Some(r) = rest.strip_prefix("hh") {
             let h = if use_12h { hour12 } else { hour24 };
             out.push_str(&format!("{h:02}"));
@@ -525,7 +641,11 @@ pub(crate) fn format_qt_datetime(
         } else if let Some(r) = rest.strip_prefix('s') {
             out.push_str(&dt.second().to_string());
             Some(r)
-        } else if let Some(r) = rest.strip_prefix("AP") {
+        } else if let Some(r) = rest
+            .strip_prefix("AP")
+            .or_else(|| rest.strip_prefix("aP"))
+            .or_else(|| rest.strip_prefix("Ap"))
+        {
             out.push_str(if is_pm { "PM" } else { "AM" });
             Some(r)
         } else if let Some(r) = rest.strip_prefix("ap") {
@@ -569,10 +689,20 @@ mod tests {
         assert_eq!(format_qt_datetime(dt, off, "yy/M/d"), "24/3/5");
         assert_eq!(
             format_qt_datetime(dt, off, "yyyy-MM-dd HH:mm:ss"),
+            "2024-03-05 HH:07:09"
+        );
+        assert_eq!(
+            format_qt_datetime(dt, off, "yyyy-MM-dd H:m:s"),
+            "2024-03-05 H:7:9"
+        );
+        assert_eq!(
+            format_qt_datetime(dt, off, "yyyy-MM-dd hh:mm:ss"),
             "2024-03-05 14:07:09"
         );
         assert_eq!(format_qt_datetime(dt, off, "hh:mm:ss ap"), "02:07:09 pm");
         assert_eq!(format_qt_datetime(dt, off, "hh:mm AP"), "02:07 PM");
+        assert_eq!(format_qt_datetime(dt, off, "hh:mm aP"), "02:07 PM");
+        assert_eq!(format_qt_datetime(dt, off, "hh:mm Ap"), "02:07 PM");
         assert_eq!(format_qt_datetime(dt, off, "hh:mm"), "14:07");
         assert_eq!(
             format_qt_datetime(dt, off, "iso"),
@@ -580,6 +710,24 @@ mod tests {
         );
         let (midnight, off0) = parse_calibre_datetime("2024-03-05 00:05:00+00:00").unwrap();
         assert_eq!(format_qt_datetime(midnight, off0, "hh:mm AP"), "12:05 AM");
+        // Loose formats shared with Calibre format_date and search template_date
+        let (d_us, _) = parse_calibre_datetime("03/05/2024").unwrap();
+        assert_eq!(format_qt_datetime(d_us, None, "yyyy-MM-dd"), "2024-03-05");
+        let (d_dmy_hms, _) = parse_calibre_datetime("05 Mar 2024 14:07:09").unwrap();
+        assert_eq!(
+            format_qt_datetime(d_dmy_hms, None, "yyyy-MM-dd hh:mm:ss"),
+            "2024-03-05 14:07:09"
+        );
+        let (d_dmy_hm, _) = parse_calibre_datetime("05 Mar 2024 14:07").unwrap();
+        assert_eq!(
+            format_qt_datetime(d_dmy_hm, None, "yyyy-MM-dd hh:mm"),
+            "2024-03-05 14:07"
+        );
+        let (d_iso_hm, _) = parse_calibre_datetime("2024-03-05 14:07").unwrap();
+        assert_eq!(
+            format_qt_datetime(d_iso_hm, None, "yyyy-MM-dd hh:mm"),
+            "2024-03-05 14:07"
+        );
     }
 
     #[test]

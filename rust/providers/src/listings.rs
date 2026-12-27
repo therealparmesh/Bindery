@@ -75,6 +75,27 @@ pub(crate) fn dp_asin(link: &str) -> Option<&str> {
     asin(id)
 }
 
+pub(crate) fn strip_amazon_series_suffix(title: &mut String, series: &str, idx: &str) {
+    if series.is_empty() || idx.is_empty() {
+        return;
+    }
+    let suffixes = [
+        format!(" ({series} Book {idx})").to_lowercase(),
+        format!(" ({series}, Book {idx})").to_lowercase(),
+        format!(" ({series} series Book {idx})").to_lowercase(),
+        format!(" ({series} #{idx})").to_lowercase(),
+    ];
+    if let Some((pos, _)) = title
+        .char_indices()
+        .rev()
+        .find(|&(i, _)| suffixes.contains(&title[i..].to_lowercase()))
+    {
+        title.truncate(pos);
+        let trimmed_len = title.trim_end().len();
+        title.truncate(trimmed_len);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

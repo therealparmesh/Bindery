@@ -12,7 +12,7 @@ use crate::{
 use rune::{El, ScrollSpec, TextEdit, col, el, row};
 use rune_kit::{
     Callout, Collapsible, DateFieldState, Divider, Field, NumberField, NumberFieldState, ScrollBar,
-    Select, SelectAppearance, Toolbar,
+    Toolbar,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -60,13 +60,40 @@ fn numeric_eq(a: &str, b: &str) -> bool {
         false
     }
 }
-pub(crate) const COMMON_LANGUAGES: [&str; 12] = [
+const COMMON_LANGUAGES: [&str; 12] = [
     "eng", "fra", "deu", "spa", "ita", "jpn", "zho", "por", "rus", "nld", "kor", "ara",
 ];
 type Values = BTreeMap<String, String>;
 
+pub(crate) fn categories_completion_values(
+    cats: &bindery_catalogue::library::Categories,
+    field: &str,
+) -> Vec<String> {
+    match field {
+        "authors" => cats.authors.iter().map(|(k, _)| k.clone()).collect(),
+        "series" => cats.series.iter().map(|(k, _)| k.clone()).collect(),
+        "tags" => cats.tags.iter().map(|(k, _)| k.clone()).collect(),
+        "publisher" => cats.publishers.iter().map(|(k, _)| k.clone()).collect(),
+        "languages" => {
+            let mut langs: Vec<String> = cats.languages.iter().map(|(k, _)| k.clone()).collect();
+            for code in COMMON_LANGUAGES {
+                if !langs.iter().any(|l| l.eq_ignore_ascii_case(code)) {
+                    langs.push(code.to_owned());
+                }
+            }
+            langs
+        }
+        k if k.starts_with('#') => cats
+            .custom
+            .get(k)
+            .map(|v| v.iter().map(|(name, _)| name.clone()).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct CompletionCatalog {
+struct CompletionCatalog {
     authors: Vec<String>,
     series: Vec<String>,
     tags: Vec<(String, usize)>,
@@ -79,12 +106,6 @@ pub(crate) struct CompletionCatalog {
 
 impl CompletionCatalog {
     fn from_library(lib: &Library, cats: &bindery_catalogue::library::Categories) -> Self {
-        let mut languages: Vec<String> = cats.languages.iter().map(|(v, _)| v.clone()).collect();
-        for code in COMMON_LANGUAGES {
-            if !languages.iter().any(|l| l.eq_ignore_ascii_case(code)) {
-                languages.push(code.to_owned());
-            }
-        }
         let custom = cats
             .custom
             .iter()
@@ -101,11 +122,11 @@ impl CompletionCatalog {
             .map(|c| (c.key.clone(), c.separator == " & "))
             .collect();
         Self {
-            authors: cats.authors.iter().map(|(v, _)| v.clone()).collect(),
-            series: cats.series.iter().map(|(v, _)| v.clone()).collect(),
+            authors: categories_completion_values(cats, "authors"),
+            series: categories_completion_values(cats, "series"),
             tags: cats.tags.clone(),
-            publishers: cats.publishers.iter().map(|(v, _)| v.clone()).collect(),
-            languages,
+            publishers: categories_completion_values(cats, "publisher"),
+            languages: categories_completion_values(cats, "languages"),
             custom,
             custom_multiple,
             custom_is_names,
@@ -125,18 +146,18 @@ impl CompletionCatalog {
     }
 }
 
-pub(crate) struct CustomField {
-    pub(crate) key: String,
-    pub(crate) name: String,
-    pub(crate) kind: String,
-    pub(crate) is_series_index: bool,
-    pub(crate) enum_values: Vec<String>,
-    pub(crate) original: String,
-    pub(crate) draft: TextEdit,
-    pub(crate) date: Option<DateFieldState>,
-    pub(crate) number: Option<NumberFieldState>,
+struct CustomField {
+    key: String,
+    name: String,
+    kind: String,
+    is_series_index: bool,
+    enum_values: Vec<String>,
+    original: String,
+    draft: TextEdit,
+    date: Option<DateFieldState>,
+    number: Option<NumberFieldState>,
     number_synced: String,
-    pub(crate) select_state: rune_kit::SelectState,
+    select_state: rune_kit::SelectState,
 }
 
 impl CustomField {
@@ -182,7 +203,7 @@ impl CustomField {
         }
     }
 
-    pub(crate) fn live_text(&self) -> &str {
+    fn live_text(&self) -> &str {
         if let Some(nf) = &self.number
             && nf.text() != self.number_synced
         {
@@ -191,7 +212,7 @@ impl CustomField {
         self.draft.text.as_str()
     }
 
-    pub(crate) fn is_dirty(&self) -> bool {
+    fn is_dirty(&self) -> bool {
         let current = self.live_text();
         if matches!(self.kind.as_str(), "int" | "float") {
             !numeric_eq(&self.original, current)
@@ -238,7 +259,7 @@ pub(crate) struct Editor {
     pub(crate) book_id: i64,
     original: Values,
     editions: Option<(LookupQuery, Vec<bindery_providers::BookMetadata>)>,
-    pub(crate) custom: Vec<CustomField>,
+    custom: Vec<CustomField>,
     fields: Vec<TextEdit>,
     series_index_field: NumberFieldState,
     series_index_synced: String,
@@ -285,10 +306,10 @@ pub(crate) struct LookupQuery {
 }
 
 #[derive(Clone)]
-pub(super) struct KindleEditionCover {
-    pub(super) asin: String,
-    pub(super) dimensions: (u32, u32),
-    pub(super) path: PathBuf,
+struct KindleEditionCover {
+    asin: String,
+    dimensions: (u32, u32),
+    path: PathBuf,
 }
 
 #[derive(Clone, Default)]
@@ -407,11 +428,7 @@ fn active_token_with_sep(
     }
 }
 
-fn active_token(key: &str, text: &str, multi_comma: bool) -> (Vec<String>, String) {
-    active_token_with_sep(key, text, multi_comma, false)
-}
-
-pub(crate) fn rank_completions(
+fn rank_completions(
     candidates: &[String],
     existing: &[String],
     query: &str,
@@ -445,33 +462,36 @@ pub(crate) fn completion_suggestions(
     current: &str,
     candidates: &[String],
     multi_comma: bool,
+    is_names: bool,
     limit: usize,
 ) -> Vec<String> {
     if candidates.is_empty() {
         return Vec::new();
     }
-    let (existing, tail) = active_token(key, current, multi_comma);
+    let (existing, tail) = active_token_with_sep(key, current, multi_comma, is_names);
     rank_completions(candidates, &existing, &tail, limit)
 }
 
-pub(crate) fn apply_completion_value(
-    key: &str,
-    current: &str,
-    chosen: &str,
-    multi_comma: bool,
-) -> String {
-    apply_completion_value_with_sep(key, current, chosen, multi_comma, false)
-}
-
-pub(crate) fn apply_completion_value_with_sep(
+/// Merge `chosen` into a single- or multi-value metadata field.
+/// When `replace_tail` is `true`, replaces the in-progress last token (autocomplete);
+/// when `false`, appends onto existing items without replacing the last complete item.
+pub(crate) fn merge_field_value(
     key: &str,
     current: &str,
     chosen: &str,
     multi_comma: bool,
     is_names: bool,
+    replace_tail: bool,
 ) -> String {
     if key == "authors" || (multi_comma && is_names) {
-        let (mut existing, _) = active_token_with_sep(key, current, multi_comma, is_names);
+        let mut existing = if replace_tail {
+            active_token_with_sep(key, current, multi_comma, is_names).0
+        } else {
+            split_authors_raw(current)
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
         if !existing.iter().any(|e| e.eq_ignore_ascii_case(chosen)) {
             existing.push(chosen.to_owned());
         }
@@ -481,7 +501,16 @@ pub(crate) fn apply_completion_value_with_sep(
             .collect::<Vec<_>>()
             .join(" & ")
     } else if key == "tags" || key == "languages" || multi_comma {
-        let (mut existing, _) = active_token(key, current, multi_comma);
+        let mut existing = if replace_tail {
+            active_token_with_sep(key, current, multi_comma, false).0
+        } else {
+            current
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
         if !existing.iter().any(|e| e.eq_ignore_ascii_case(chosen)) {
             existing.push(chosen.to_owned());
         }
@@ -494,6 +523,22 @@ pub(crate) fn apply_completion_value_with_sep(
 impl Editor {
     pub(crate) fn value(&self, key: &str) -> &str {
         self.field_text(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn custom_number_mut(&mut self, key: &str) -> Option<&mut NumberFieldState> {
+        self.custom
+            .iter_mut()
+            .find(|c| c.key == key)
+            .and_then(|c| c.number.as_mut())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn custom_select_is_open(&self, key: &str) -> bool {
+        self.custom
+            .iter()
+            .find(|c| c.key == key)
+            .is_some_and(|c| c.select_state.is_open())
     }
 
     pub(crate) fn set_field_text(&mut self, key: &str, value: String) {
@@ -565,20 +610,21 @@ impl Editor {
 
     pub(crate) fn suggestions_for(&self, key: &str, limit: usize) -> Vec<String> {
         let candidates = self.catalog.values_for(key);
-        let multi = self.is_multi_custom(key);
-        if multi && self.is_names_custom(key) {
-            let (existing, tail) = active_token_with_sep(key, self.field_text(key), true, true);
-            return rank_completions(&candidates, &existing, &tail, limit);
-        }
-        completion_suggestions(key, self.field_text(key), &candidates, multi, limit)
+        completion_suggestions(
+            key,
+            self.field_text(key),
+            &candidates,
+            self.is_multi_custom(key),
+            self.is_names_custom(key),
+            limit,
+        )
     }
 
-    pub(crate) fn apply_suggestion(&mut self, key: &str, chosen: &str, next_series: Option<f64>) {
+    fn apply_choice(&mut self, key: &str, chosen: &str, next_series: Option<f64>, append: bool) {
         let current = self.field_text(key).to_owned();
         let multi_custom = self.is_multi_custom(key);
         let is_names = self.is_names_custom(key);
-        let next_value =
-            apply_completion_value_with_sep(key, &current, chosen, multi_custom, is_names);
+        let next_value = merge_field_value(key, &current, chosen, multi_custom, is_names, !append);
         self.set_field_text(key, next_value);
         if key == "series"
             && let Some(idx) = next_series
@@ -596,7 +642,7 @@ impl Editor {
         }
     }
 
-    pub(crate) fn toggle_tag(&mut self, tag: &str) {
+    fn toggle_tag(&mut self, tag: &str) {
         let mut tags: Vec<String> = self
             .value("tags")
             .split(',')
@@ -633,7 +679,7 @@ impl Editor {
         }
     }
 
-    pub(crate) fn compute_title_sort(&mut self) {
+    fn compute_title_sort(&mut self) {
         let lang = self
             .value("languages")
             .split(',')
@@ -990,9 +1036,8 @@ fn lookup(query: &LookupQuery, dir: PathBuf) -> Result<Downloaded> {
 
 fn stage_download(result: bindery_providers::BookMetadata, dir: &Path) -> Result<Downloaded> {
     let stage_image = |data: &[u8], path: PathBuf| -> Result<PathBuf> {
-        let decoded =
-            image::load_from_memory(data).map_err(|e| format!("Invalid retailer cover: {e}"))?;
-        decoded.to_rgb8().save(&path).map_err(|e| e.to_string())?;
+        cover::save_bytes_as_jpeg(data, &path)
+            .map_err(|e| format!("Invalid retailer cover: {e}"))?;
         Ok(path)
     };
     let cover = result
@@ -1052,6 +1097,9 @@ impl State {
     }
 
     pub(crate) fn step_edit(&mut self, delta: isize) {
+        if self.busy {
+            return;
+        }
         let Some(editor) = self.editor.as_ref() else {
             return;
         };
@@ -1105,7 +1153,7 @@ impl State {
         });
     }
 
-    pub(crate) fn pick_metadata_suggestion(&mut self, key: &str, value: &str) {
+    pub(crate) fn pick_metadata_choice(&mut self, key: &str, value: &str, append: bool) {
         let next_series = if key == "series" {
             self.library
                 .as_ref()
@@ -1114,11 +1162,14 @@ impl State {
             None
         };
         if let Some(editor) = self.editor.as_mut() {
-            editor.apply_suggestion(key, value, next_series);
+            editor.apply_choice(key, value, next_series, append);
         }
     }
 
-    fn save_metadata(&mut self) {
+    pub(crate) fn save_metadata(&mut self) {
+        if self.busy {
+            return;
+        }
         let (Some(root), Some(editor)) = (self.root(), self.editor.as_ref()) else {
             return;
         };
@@ -1133,6 +1184,7 @@ impl State {
         if changes.is_empty() {
             self.editor = None;
             self.focused_inputs.clear();
+            self.flush_pending_external_files();
             return;
         }
         self.pending_edit_book = None;
@@ -1184,7 +1236,7 @@ impl State {
         });
     }
 
-    pub(crate) fn compute_author_sort(&mut self) {
+    fn compute_author_sort(&mut self) {
         let Some(ed) = self.editor.as_ref() else {
             return;
         };
@@ -1271,11 +1323,8 @@ impl State {
                 let bytes = meta
                     .cover
                     .ok_or_else(|| format!("No embedded cover found inside {fmt_name}."))?;
-                image::load_from_memory(&bytes)
-                    .map_err(|e| format!("Invalid embedded cover: {e}"))?
-                    .to_rgb8()
-                    .save(&to)
-                    .map_err(|e| e.to_string())?;
+                cover::save_bytes_as_jpeg(&bytes, &to)
+                    .map_err(|e| format!("Invalid embedded cover: {e}"))?;
                 Ok(Update::CoverDraftReady(
                     book_id,
                     to,
@@ -1385,6 +1434,7 @@ impl State {
         self.pending_edit_book = None;
         self.focused_inputs.clear();
         self.clear_message();
+        self.flush_pending_external_files();
     }
 
     fn select_edition(&mut self, index: usize) {
@@ -1457,8 +1507,9 @@ impl State {
         let prev_cover = e.cover_path.clone();
         let live_series_index = e.series_index_live_text().to_owned();
         for ((key, label), field) in FIELDS.iter().zip(&mut e.fields) {
-            if result.preferences.ignored.contains(*key)
-                || (*key == "series_index" && result.preferences.ignored.contains("series"))
+            if is_field_ignored(&result.preferences.ignored, key)
+                || (*key == "series_index"
+                    && is_field_ignored(&result.preferences.ignored, "series"))
             {
                 continue;
             }
@@ -1469,11 +1520,20 @@ impl State {
                     field.text.clone()
                 };
                 if *key == "identifiers" {
+                    let incoming: Vec<(String, String)> =
+                        bindery_formats::split_identifier_pairs(value)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|(k, _)| !is_identifier_ignored(&result.preferences.ignored, k))
+                            .collect();
+                    if incoming.is_empty() {
+                        continue;
+                    }
                     let mut ids = BTreeMap::new();
                     for (k, v) in bindery_formats::split_identifier_pairs(&field.text)
                         .unwrap_or_default()
                         .into_iter()
-                        .chain(bindery_formats::split_identifier_pairs(value).unwrap_or_default())
+                        .chain(incoming)
                     {
                         ids.insert(k.to_lowercase(), v);
                     }
@@ -1536,10 +1596,13 @@ impl State {
                 }
             }
         }
-        e.kindle_editions = result.kindle_editions;
-        if !result.preferences.ignored.contains("cover")
-            && let Some(image) = result.cover
-        {
+        let ignore_cover = is_field_ignored(&result.preferences.ignored, "cover");
+        e.kindle_editions = if ignore_cover {
+            Vec::new()
+        } else {
+            result.kindle_editions
+        };
+        if !ignore_cover && let Some(image) = result.cover {
             e.lookup_prev_cover = Some(prev_cover);
             e.lookup_downloaded_cover = Some(image.clone());
             self.set_cover_draft(Some(image));
@@ -1558,6 +1621,22 @@ impl State {
     }
 }
 
+fn is_field_ignored(ignored: &std::collections::HashSet<String>, key: &str) -> bool {
+    ignored.iter().any(|f| f.trim().eq_ignore_ascii_case(key))
+}
+
+fn is_identifier_ignored(ignored: &std::collections::HashSet<String>, scheme: &str) -> bool {
+    let scheme_lower = scheme.trim().to_ascii_lowercase();
+    ignored.iter().any(|raw| {
+        let entry = raw.trim().to_ascii_lowercase();
+        entry == "identifiers"
+            || entry == "identifier:*"
+            || entry
+                .strip_prefix("identifier:")
+                .is_some_and(|s| s.trim() == scheme_lower)
+    })
+}
+
 fn field_supports_picker(key: &str) -> bool {
     matches!(
         key,
@@ -1570,36 +1649,20 @@ fn suggestion_tray(editor: &Editor, key: &str, p: Palette, ready: bool) -> Optio
         return None;
     }
     let suggestions = editor.suggestions_for(key, 8);
-    if suggestions.is_empty() {
-        return None;
-    }
-    let mut chips = row().w_full().gap(8.).flex_wrap();
-    for (idx, val) in suggestions.into_iter().enumerate() {
-        let key_owned = key.to_owned();
-        let val_owned = val.clone();
-        chips = chips.child(
-            crate::theme::value_button(&val)
-                .variant(rune_kit::ButtonVariant::Outline)
-                .disabled(!ready)
-                .on_press(move |s: &mut State| s.pick_metadata_suggestion(&key_owned, &val_owned))
-                .build(theme::kit_ref(p))
-                .max_w_full()
-                .key(format!("pick-{key}-{idx}")),
-        );
-    }
-    Some(
-        theme::inset_panel(p)
-            .key(format!("suggest-{key}"))
-            .padding(8.)
-            .child(muted(
-                if key == "series" {
-                    "From your library (choosing sets next number)"
-                } else {
-                    "From your library"
-                },
-                p,
-            ))
-            .child(chips),
+    let key_owned = key.to_owned();
+    let note = if key == "series" {
+        "From your library (choosing sets next number)"
+    } else {
+        "From your library"
+    };
+    theme::suggestion_chips_panel(
+        format!("suggest-{key}"),
+        &format!("pick-{key}"),
+        Some(note),
+        suggestions,
+        p,
+        ready,
+        move |s, picked| s.pick_metadata_choice(&key_owned, picked, false),
     )
 }
 
@@ -1612,48 +1675,34 @@ fn value_picker_combobox(
     overlays: &mut Vec<El>,
 ) -> Option<El> {
     let values = editor.catalog.values_for(key);
-    if values.is_empty() {
-        return None;
-    }
-    let kit = theme::kit_ref(p);
-    let options: Vec<rune_kit::ComboboxOption> = values
-        .into_iter()
-        .map(|v| rune_kit::ComboboxOption::new(v.clone(), v))
-        .collect();
     let default_state = rune_kit::ComboboxState::default();
     let state = editor.pick_combos.get(key).unwrap_or(&default_state);
     let k_state = key.to_owned();
     let k_choose = key.to_owned();
     let current_val = editor.field_text(key).trim().to_owned();
-    let trigger = rune_kit::Button::new("Pick…")
-        .variant(rune_kit::ButtonVariant::Outline)
-        .control_size(rune_kit::ControlSize::Large)
-        .disabled(!ready)
-        .build(kit)
-        .key(format!("toggle-pick-{key}"));
-    Some(
-        rune_kit::Combobox::new(
-            format!("combo-pick-{key}"),
-            state,
-            &options,
-            move |s: &mut State| {
-                if let Some(ed) = s.editor.as_mut() {
-                    ed.pick_combos.entry(k_state.clone()).or_default()
-                } else {
-                    &mut s.scratch_combo
-                }
-            },
-        )
-        .label(format!("Pick existing {label}"))
-        .current((!current_val.is_empty()).then_some(current_val.as_str()))
-        .search_placeholder(format!("Filter {label}…"))
-        .width(240.)
-        .trigger(trigger)
-        .disabled(!ready)
-        .on_choose(move |s: &mut State, picked: &str, _| {
-            s.pick_metadata_suggestion(&k_choose, picked);
-        })
-        .build(kit, overlays),
+    theme::pick_value_combobox(
+        theme::PickComboboxSpec {
+            combo_key: format!("combo-pick-{key}"),
+            trigger_key: format!("toggle-pick-{key}"),
+            label: format!("Pick existing {label}"),
+            search_placeholder: format!("Filter {label}…"),
+            current: (!current_val.is_empty()).then_some(current_val.as_str()),
+            disabled: !ready,
+            p,
+        },
+        &values,
+        state,
+        move |s: &mut State| {
+            if let Some(ed) = s.editor.as_mut() {
+                ed.pick_combos.entry(k_state.clone()).or_default()
+            } else {
+                &mut s.scratch_combo
+            }
+        },
+        move |s: &mut State, picked: &str, _| {
+            s.pick_metadata_choice(&k_choose, picked, true);
+        },
+        overlays,
     )
 }
 
@@ -1872,8 +1921,6 @@ fn tag_manager(editor: &Editor, p: Palette, ready: bool) -> El {
         .key("toggle-tag-manager")
 }
 
-const RATING_LABELS: &[&str] = &["Off", "1 ★", "2 ★", "3 ★", "4 ★", "5 ★"];
-
 fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
     let current = editor.value("rating").trim().parse::<f64>().unwrap_or(0.0);
     let selected = if current <= 0.0 {
@@ -1881,10 +1928,10 @@ fn rating_picker(editor: &Editor, p: Palette, ready: bool) -> El {
     } else {
         (current.round() as usize).clamp(1, 5)
     };
-    let stars = segmented_control(
+    let stars = theme::rating_segmented(
         "rating-picker",
         "Book rating",
-        RATING_LABELS,
+        false,
         selected,
         p,
         ready,
@@ -2261,10 +2308,10 @@ fn custom_field_row(
                 .ok()
                 .map(|n| ((n / 2.0).round() as usize).clamp(0, 5))
                 .unwrap_or(0);
-            row().child(segmented_control(
+            row().child(theme::rating_segmented(
                 field_key(),
                 name.clone(),
-                RATING_LABELS,
+                false,
                 sel,
                 p,
                 ready,
@@ -2348,45 +2395,31 @@ fn custom_choice(
     ready: bool,
     overlays: &mut Vec<El>,
 ) -> El {
-    let kit = theme::kit_ref(p);
-    let field_key = format!("custom-{}", cf.key);
-    let none_label = if cf.enum_values.iter().any(|v| v == "None") {
-        "(None)"
-    } else {
-        "None"
-    };
-    let mut options = Vec::with_capacity(cf.enum_values.len() + 2);
-    options.push(rune_kit::SelectOption::new("", none_label));
-    options.extend(
-        cf.enum_values
-            .iter()
-            .map(|v| rune_kit::SelectOption::new(v.as_str(), v.as_str())),
-    );
-    if !cf.draft.text.is_empty() && !cf.enum_values.iter().any(|v| v == &cf.draft.text) {
-        options.push(rune_kit::SelectOption::new(
-            cf.draft.text.as_str(),
-            cf.draft.text.as_str(),
-        ));
-    }
-    Select::options(field_key, options)
-        .appearance(SelectAppearance::Field)
-        .control_size(rune_kit::ControlSize::Large)
-        .fill()
-        .label(cf.name.clone())
-        .current(Some(cf.draft.text.as_str()))
-        .open_state(&cf.select_state, move |s: &mut State| {
+    let options = theme::enum_select_options(&cf.enum_values, &cf.draft.text, "None");
+    theme::field_select(
+        theme::FieldSelectSpec {
+            key: format!("custom-{}", cf.key),
+            label: cf.name.clone(),
+            current: Some(cf.draft.text.as_str()),
+            width: None,
+            disabled: !ready,
+            p,
+        },
+        options,
+        cf.select_state,
+        move |s: &mut State| {
             s.editor
                 .as_mut()
                 .and_then(|ed| ed.custom.get_mut(i))
                 .map_or(&mut s.scratch_select, |row| &mut row.select_state)
-        })
-        .disabled(!ready)
-        .on_choose(move |s: &mut State, val: &str, _| {
+        },
+        move |s: &mut State, val: &str, _| {
             if let Some(row) = s.custom_field_mut(i) {
                 row.draft = TextEdit::new(val);
             }
-        })
-        .build(kit, overlays)
+        },
+        overlays,
+    )
 }
 
 fn custom_number(cf: &CustomField, i: usize, p: Palette, ready: bool) -> El {
@@ -2483,6 +2516,10 @@ fn metadata_top_bar(s: &State, editor: &Editor, p: Palette, ready: bool) -> Tool
     }
     if editor.is_dirty() {
         bar = bar.trailing(button("revert-metadata", "Revert", p, ready, |s, _| {
+            let was_confirming = s.editor.as_ref().is_some_and(|ed| ed.confirm_discard);
+            if was_confirming {
+                s.clear_pending_calibre_urls();
+            }
             if let Some(ed) = s.editor.as_mut() {
                 ed.revert_draft(s.images.as_ref());
             }
@@ -2531,6 +2568,7 @@ pub(crate) fn view(
                     && editor.confirm_discard
                 {
                     editor.confirm_discard = false;
+                    s.clear_pending_calibre_urls();
                 } else {
                     s.cancel_metadata();
                 }
@@ -2562,6 +2600,7 @@ pub(crate) fn view(
                                 if let Some(ed) = s.editor.as_mut() {
                                     ed.confirm_discard = false;
                                 }
+                                s.clear_pending_calibre_urls();
                             },
                         ))
                         .action(danger_button(

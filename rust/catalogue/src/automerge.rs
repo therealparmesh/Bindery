@@ -77,7 +77,7 @@ impl AutoMerge {
             }
         }
         let db = connect(root)?;
-        let mut candidates = db.prepare("SELECT DISTINCT b.id,b.title,b.uuid FROM books b JOIN books_authors_link l ON l.book=b.id JOIN authors a ON a.id=l.author WHERE rune_lower(replace(a.name,'|',','))=? AND b.uuid IS NOT NULL ORDER BY b.id")?;
+        let mut candidates = db.prepare("SELECT DISTINCT b.id,b.title,coalesce(b.uuid,'') FROM books b JOIN books_authors_link l ON l.book=b.id JOIN authors a ON a.id=l.author WHERE rune_lower(replace(a.name,'|',','))=? ORDER BY b.id")?;
         let mut editions = Vec::new();
         let mut existing_format = false;
         for row in candidates.query_map([&authors[0]], |r| {
@@ -130,7 +130,7 @@ impl AutoMerge {
                     src: file,
                     uuid,
                     replace: self.mode == Mode::Overwrite,
-                    archive: false,
+                    archive: self.mode == Mode::Overwrite,
                     cover: mi.cover.as_deref(),
                 },
             )? {
@@ -277,5 +277,42 @@ mod tests {
             crate::metadata(&lib, id).unwrap()["formats"],
             serde_json::json!(["EPUB", "TXT"])
         );
+    }
+
+    #[test]
+    fn overwrite_mode_archives_replaced_format_to_caltrash() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+
+        let v1 = dir.path().join("v1.txt");
+        let v2 = dir.path().join("v2.txt");
+        std::fs::write(&v1, b"first edition").unwrap();
+        std::fs::write(&v2, b"second edition").unwrap();
+
+        let mi = Import {
+            title: "Overwrite Test".into(),
+            authors: vec!["Author".into()],
+            ..Default::default()
+        };
+        let id = add(&lib, &v1, &mi).unwrap();
+        let merger = AutoMerge {
+            mode: Mode::Overwrite,
+            articles: None,
+        };
+        assert_eq!(merger.import(&lib, &v2, &mi).unwrap(), (0, 1));
+
+        let opened = crate::library::Library::open(&lib).unwrap();
+        let live = opened.books[0]
+            .file(&lib, &opened.books[0].formats[0])
+            .unwrap();
+        assert_eq!(std::fs::read(&live).unwrap(), b"second edition");
+        assert!(
+            crate::removed_formats(&lib)
+                .unwrap()
+                .contains(&(id, "TXT".into()))
+        );
+        crate::restore_format(&lib, id, "TXT").unwrap();
+        assert_eq!(std::fs::read(&live).unwrap(), b"first edition");
     }
 }

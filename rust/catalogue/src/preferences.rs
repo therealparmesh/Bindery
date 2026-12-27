@@ -39,10 +39,49 @@ pub fn detected_calibre_config_dir() -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
+fn strip_utf8_bom_bytes(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
+struct ParsedPyConfig {
+    values: serde_json::Map<String, serde_json::Value>,
+    had_unparsed_assignments: bool,
+}
+
+fn read_py_config_file(path: &Path) -> Option<ParsedPyConfig> {
+    let bytes = fs::read(path).ok()?;
+    let src = String::from_utf8_lossy(&bytes);
+    Some(parse_tweaks_py(&src))
+}
+
+fn read_config_in(dir: &Path, name: &str) -> serde_json::Value {
+    match fs::read(dir.join(name)) {
+        Ok(bytes) => {
+            let trimmed = strip_utf8_bom_bytes(&bytes);
+            if trimmed.iter().all(u8::is_ascii_whitespace) {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_slice(trimmed).unwrap_or_default()
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(py_name) = name.strip_suffix(".json").filter(|p| p.ends_with(".py")) {
+                return read_py_config_file(&dir.join(py_name))
+                    .map(|p| serde_json::Value::Object(p.values))
+                    .unwrap_or_default();
+            }
+            if name == "gui.json" {
+                return read_config_in(dir, "gui.py.json");
+            }
+            serde_json::Value::Null
+        }
+        Err(_) => serde_json::Value::Null,
+    }
+}
+
 pub(crate) fn read_json(name: &str) -> serde_json::Value {
     config_dir()
-        .and_then(|dir| fs::read(dir.join(name)).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .map(|dir| read_config_in(&dir, name))
         .unwrap_or_default()
 }
 
@@ -55,14 +94,17 @@ pub fn read_tweaks() -> serde_json::Map<String, serde_json::Value> {
 fn read_tweaks_in(dir: &Path) -> serde_json::Map<String, serde_json::Value> {
     match fs::read(dir.join("tweaks.json")) {
         Ok(bytes) => {
-            if bytes.iter().all(u8::is_ascii_whitespace) {
+            let trimmed = strip_utf8_bom_bytes(&bytes);
+            if trimmed.iter().all(u8::is_ascii_whitespace) {
                 return serde_json::Map::new();
             }
-            serde_json::from_slice(&bytes).unwrap_or_default()
+            serde_json::from_slice(trimmed).unwrap_or_default()
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::read_to_string(dir.join("tweaks.py"))
-            .map(|src| parse_tweaks_py(&src))
-            .unwrap_or_default(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            read_py_config_file(&dir.join("tweaks.py"))
+                .map(|p| p.values)
+                .unwrap_or_default()
+        }
         Err(_) => serde_json::Map::new(),
     }
 }
@@ -94,95 +136,377 @@ fn push_py_escaped_char(out: &mut String, c: char) {
     }
 }
 
-fn normalize_py_strings(src: &str) -> Option<String> {
-    let mut out = String::with_capacity(src.len() + 8);
-    let mut rest = src;
+fn is_py_token_boundary(ch: Option<char>) -> bool {
+    ch.is_none_or(|c| {
+        c.is_whitespace() || matches!(c, '#' | ',' | ')' | ']' | '}' | ':' | ';' | '+')
+    })
+}
 
-    while let Some(c) = rest.chars().next() {
-        let (is_raw, after_prefix) = if c.is_ascii_alphabetic() || c == '_' {
-            let ident_end = rest
-                .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-                .unwrap_or(rest.len());
-            let ident = &rest[..ident_end];
-            let after = &rest[ident_end..];
-            if after.starts_with(['\'', '"']) {
-                (parse_py_string_prefix(ident)?, after)
-            } else {
-                out.push_str(ident);
-                rest = after;
-                continue;
-            }
-        } else if matches!(c, '\'' | '"') {
-            (false, rest)
-        } else {
-            out.push(c);
-            rest = &rest[c.len_utf8()..];
+fn skip_py_ws_and_comments(mut rest: &str) -> &str {
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+        if rest.starts_with('#') {
+            rest = rest.find('\n').map_or("", |idx| &rest[idx + 1..]);
             continue;
-        };
+        }
+        if let Some(after_slash) = rest.strip_prefix('\\')
+            && let Some(after_nl) = after_slash
+                .strip_prefix("\r\n")
+                .or_else(|| after_slash.strip_prefix('\n'))
+        {
+            rest = after_nl;
+            continue;
+        }
+        return rest;
+    }
+}
 
-        let quote = char::from(after_prefix.as_bytes()[0]);
-        let delim = if quote == '\'' { "'''" } else { "\"\"\"" };
-        let (triple, mut body) = if let Some(after_triple) = after_prefix.strip_prefix(delim) {
-            (true, after_triple)
+fn try_start_py_string(rest: &str) -> Option<std::result::Result<(bool, &str), ()>> {
+    let c = rest.chars().next()?;
+    if matches!(c, '\'' | '"') {
+        Some(Ok((false, rest)))
+    } else if c.is_ascii_alphabetic() || c == '_' {
+        let ident_end = rest
+            .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+            .unwrap_or(rest.len());
+        let after = &rest[ident_end..];
+        if after.starts_with(['\'', '"']) {
+            match parse_py_string_prefix(&rest[..ident_end]) {
+                Some(is_raw) => Some(Ok((is_raw, after))),
+                None => Some(Err(())),
+            }
         } else {
-            (false, &after_prefix[1..])
-        };
+            None
+        }
+    } else {
+        None
+    }
+}
 
-        out.push('"');
-        let mut closed = false;
-        while let Some(ch) = body.chars().next() {
-            if triple {
-                if let Some(after_close) = body.strip_prefix(delim) {
-                    body = after_close;
-                    closed = true;
-                    break;
+fn consume_py_string_body<'a>(
+    after_prefix: &'a str,
+    is_raw: bool,
+    out: &mut String,
+) -> Option<&'a str> {
+    let quote = char::from(after_prefix.as_bytes()[0]);
+    let delim = if quote == '\'' { "'''" } else { "\"\"\"" };
+    let (triple, mut body) = if let Some(after_triple) = after_prefix.strip_prefix(delim) {
+        (true, after_triple)
+    } else {
+        (false, &after_prefix[1..])
+    };
+
+    let mut closed = false;
+    while let Some(ch) = body.chars().next() {
+        if triple && ch == quote {
+            let run_len = body.bytes().take_while(|&b| b == quote as u8).count();
+            if run_len >= 3 {
+                let after_run = body[run_len..].chars().next();
+                if matches!(run_len, 4 | 5) && is_py_token_boundary(after_run) {
+                    for _ in 0..(run_len - 3) {
+                        push_py_escaped_char(out, quote);
+                    }
+                    body = &body[run_len..];
+                } else {
+                    body = &body[3..];
                 }
-            } else if ch == quote {
-                body = &body[1..];
                 closed = true;
                 break;
-            } else if matches!(ch, '\n' | '\r') {
-                return None;
             }
-
-            if ch == '\\' {
-                body = &body[1..];
-                let next = body.chars().next()?;
-                body = &body[next.len_utf8()..];
-                if is_raw {
-                    push_py_escaped_char(&mut out, '\\');
-                    push_py_escaped_char(&mut out, next);
-                } else if next == '\n' {
-                    // Line continuation in a non-raw Python string literal.
-                } else if next == '\r' {
-                    body = body.strip_prefix('\n').unwrap_or(body);
-                } else {
-                    out.push('\\');
-                    out.push(next);
-                }
-            } else {
-                body = &body[ch.len_utf8()..];
-                push_py_escaped_char(&mut out, ch);
+            for _ in 0..run_len {
+                push_py_escaped_char(out, quote);
             }
-        }
-        if !closed {
+            body = &body[run_len..];
+            continue;
+        } else if !triple && ch == quote {
+            body = &body[1..];
+            closed = true;
+            break;
+        } else if !triple && matches!(ch, '\n' | '\r') {
             return None;
         }
-        out.push('"');
-        rest = body;
+
+        if ch == '\\' {
+            body = &body[1..];
+            let next = body.chars().next()?;
+            body = &body[next.len_utf8()..];
+            if is_raw {
+                if !triple && matches!(next, '\n' | '\r') {
+                    return None;
+                }
+                push_py_escaped_char(out, '\\');
+                push_py_escaped_char(out, next);
+            } else if next == '\n' {
+                // Line continuation in a non-raw Python string literal.
+            } else if next == '\r' {
+                body = body.strip_prefix('\n').unwrap_or(body);
+            } else {
+                out.push('\\');
+                out.push(next);
+            }
+        } else {
+            body = &body[ch.len_utf8()..];
+            push_py_escaped_char(out, ch);
+        }
+    }
+    closed.then_some(body)
+}
+
+fn normalize_py_tokens(src: &str) -> Option<String> {
+    let mut rest = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let mut out = String::with_capacity(rest.len() + 8);
+
+    while let Some(c) = rest.chars().next() {
+        if let Some(start) = try_start_py_string(rest) {
+            let (mut is_raw, mut after_prefix) = start.ok()?;
+            out.push('"');
+            loop {
+                rest = consume_py_string_body(after_prefix, is_raw, &mut out)?;
+                let peek = skip_py_ws_and_comments(rest);
+                if let Some(next_start) = try_start_py_string(peek) {
+                    let (next_raw, next_after) = next_start.ok()?;
+                    is_raw = next_raw;
+                    after_prefix = next_after;
+                    continue;
+                }
+                break;
+            }
+            out.push('"');
+            continue;
+        }
+        match c {
+            '#' => {
+                rest = rest.find('\n').map_or("", |idx| &rest[idx + 1..]);
+                out.push(' ');
+            }
+            '\\' if rest[1..].starts_with('\n') || rest[1..].starts_with("\r\n") => {
+                rest = rest[1..]
+                    .strip_prefix("\r\n")
+                    .or_else(|| rest[1..].strip_prefix('\n'))
+                    .unwrap_or("");
+                out.push(' ');
+            }
+            '\n' | '\r' => {
+                rest = &rest[1..];
+                out.push(' ');
+            }
+            ch if ch.is_ascii_alphabetic() || ch == '_' => {
+                let ident_end = rest
+                    .find(|x: char| !x.is_ascii_alphanumeric() && x != '_')
+                    .unwrap_or(rest.len());
+                out.push_str(&rest[..ident_end]);
+                rest = &rest[ident_end..];
+            }
+            _ => {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
     }
 
     Some(out)
 }
 
-fn parse_py_literal_value(src: &str) -> Option<serde_json::Value> {
-    let normalized = normalize_py_strings(src)?;
-    let lit = normalized.parse::<py_literal::Value>().ok()?;
-    crate::conversion_preferences::json_value(lit).ok()
+fn find_matching_delim(bytes: &[u8], start: usize) -> Option<usize> {
+    let close = match bytes.get(start).copied()? {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        _ => return None,
+    };
+    let mut stack = vec![close];
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'(' => {
+                stack.push(b')');
+                i += 1;
+            }
+            b'[' => {
+                stack.push(b']');
+                i += 1;
+            }
+            b'{' => {
+                stack.push(b'}');
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                if stack.pop() != Some(bytes[i]) {
+                    return None;
+                }
+                if stack.is_empty() {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
-fn parse_tweaks_py(source: &str) -> serde_json::Map<String, serde_json::Value> {
+fn is_single_balanced_bracket(s: &str, open: u8) -> bool {
+    let bytes = s.as_bytes();
+    bytes.first() == Some(&open) && find_matching_delim(bytes, 0) == Some(bytes.len() - 1)
+}
+
+fn has_top_level_byte(s: &str, target: u8) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b if depth == 0 && b == target => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn normalize_py_structure(src: &str) -> Option<String> {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push_str(&src[start..i.min(bytes.len())]);
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let ident = &src[start..i];
+                if matches!(ident, "set" | "frozenset") {
+                    let mut look = i;
+                    while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+                        look += 1;
+                    }
+                    if bytes.get(look) == Some(&b'(') {
+                        let close = find_matching_delim(bytes, look)?;
+                        let inner_raw = src[look + 1..close].trim();
+                        if inner_raw.is_empty() {
+                            out.push_str("[]");
+                        } else {
+                            let inner = normalize_py_structure(inner_raw)?;
+                            let inner_t = inner.trim();
+                            if matches!(inner_t, "[]" | "()" | "{}") {
+                                out.push_str("[]");
+                            } else if is_single_balanced_bracket(inner_t, b'[')
+                                || is_single_balanced_bracket(inner_t, b'(')
+                                || (is_single_balanced_bracket(inner_t, b'{')
+                                    && !has_top_level_byte(&inner_t[1..inner_t.len() - 1], b':'))
+                            {
+                                out.push_str(inner_t);
+                            } else {
+                                out.push_str(ident);
+                                out.push('(');
+                                out.push_str(&inner);
+                                out.push(')');
+                            }
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                }
+                out.push_str(ident);
+            }
+            b'(' => {
+                let after_ident = out
+                    .trim_end()
+                    .as_bytes()
+                    .last()
+                    .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_');
+                let close = find_matching_delim(bytes, i)?;
+                let inner = normalize_py_structure(&src[i + 1..close])?;
+                let inner_t = inner.trim();
+                if !after_ident && !inner_t.is_empty() && !has_top_level_byte(inner_t, b',') {
+                    out.push_str(inner_t);
+                } else {
+                    out.push('(');
+                    out.push_str(&inner);
+                    out.push(')');
+                }
+                i = close + 1;
+            }
+            _ => {
+                let ch = src[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    Some(out)
+}
+
+/// Normalize and parse a legacy Python literal expression (including Python 2 `u`/`r`
+/// prefixes, `#` comments, multiline triple-quoted strings, implicit adjacent string
+/// concatenation, grouping parentheses, and `set(...)` / `{...}` literals) into JSON.
+pub(crate) fn parse_py_literal(src: &str) -> crate::Result<serde_json::Value> {
+    let normalized = normalize_py_tokens(src)
+        .and_then(|s| normalize_py_structure(&s))
+        .ok_or("Invalid Python literal syntax")?;
+    let lit = normalized.trim().parse::<py_literal::Value>()?;
+    crate::conversion_preferences::json_value(lit)
+}
+
+fn parse_py_literal_value(src: &str) -> Option<serde_json::Value> {
+    parse_py_literal(src).ok()
+}
+
+fn parse_tweaks_py(source: &str) -> ParsedPyConfig {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let mut out = serde_json::Map::new();
+    let mut had_unparsed_assignments = false;
     let mut current = String::new();
     let mut quote: Option<(char, bool)> = None;
     let mut depth = 0usize;
@@ -192,12 +516,14 @@ fn parse_tweaks_py(source: &str) -> serde_json::Map<String, serde_json::Value> {
         if let Some((lhs, rhs)) = stmt.split_once('=') {
             let key = lhs.trim();
             let val_src = rhs.trim();
-            if is_py_ident(key)
-                && !val_src.is_empty()
-                && !val_src.starts_with('=')
-                && let Some(val) = parse_py_literal_value(val_src)
-            {
-                out.insert(key.to_owned(), val);
+            if is_py_ident(key) && !val_src.is_empty() && !val_src.starts_with('=') {
+                if let Some(val) = parse_py_literal_value(val_src) {
+                    out.insert(key.to_owned(), val);
+                } else {
+                    had_unparsed_assignments = true;
+                }
+            } else if !val_src.starts_with('=') && !key.ends_with(['!', '<', '>']) {
+                had_unparsed_assignments = true;
             }
         }
         buf.clear();
@@ -210,21 +536,48 @@ fn parse_tweaks_py(source: &str) -> serde_json::Map<String, serde_json::Value> {
         while i < chars.len() {
             let c = chars[i];
             if let Some((q, triple)) = quote {
-                current.push(c);
                 if escaped {
+                    current.push(c);
                     escaped = false;
-                } else if c == '\\' {
+                    i += 1;
+                    continue;
+                }
+                if c == '\\' {
+                    current.push(c);
                     escaped = true;
-                } else if triple {
-                    if c == q && i + 2 < chars.len() && chars[i + 1] == q && chars[i + 2] == q {
-                        current.push(q);
-                        current.push(q);
-                        i += 2;
-                        quote = None;
+                    i += 1;
+                    continue;
+                }
+                if triple && c == q {
+                    let mut run_len = 1;
+                    while i + run_len < chars.len() && chars[i + run_len] == q {
+                        run_len += 1;
                     }
-                } else if c == q {
+                    if run_len >= 3 {
+                        let after = chars.get(i + run_len).copied();
+                        let consume = if matches!(run_len, 4 | 5) && is_py_token_boundary(after) {
+                            run_len
+                        } else {
+                            3
+                        };
+                        for _ in 0..consume {
+                            current.push(q);
+                        }
+                        i += consume;
+                        quote = None;
+                        continue;
+                    }
+                    for _ in 0..run_len {
+                        current.push(q);
+                    }
+                    i += run_len;
+                    continue;
+                }
+                current.push(c);
+                if !triple && c == q {
                     quote = None;
                 }
+                i += 1;
             } else {
                 match c {
                     '#' => break,
@@ -233,96 +586,123 @@ fn parse_tweaks_py(source: &str) -> serde_json::Map<String, serde_json::Value> {
                         if i + 2 < chars.len() && chars[i + 1] == c && chars[i + 2] == c {
                             current.push(c);
                             current.push(c);
-                            i += 2;
+                            i += 3;
                             quote = Some((c, true));
                         } else {
+                            i += 1;
                             quote = Some((c, false));
                         }
                     }
                     '(' | '[' | '{' => {
                         depth += 1;
                         current.push(c);
+                        i += 1;
                     }
                     ')' | ']' | '}' => {
                         depth = depth.saturating_sub(1);
                         current.push(c);
+                        i += 1;
                     }
-                    _ => current.push(c),
+                    _ => {
+                        current.push(c);
+                        i += 1;
+                    }
                 }
             }
-            i += 1;
         }
         if let Some((_, true)) = quote {
             current.push('\n');
             continue;
         }
-        if depth > 0 {
-            current.push(' ');
+        if let Some((_, false)) = quote {
+            if escaped {
+                current.push('\n');
+                continue;
+            }
+            quote = None;
+            depth = 0;
+            flush(&mut current);
             continue;
         }
         let trimmed_end = current.trim_end();
         if let Some(without_slash) = trimmed_end.strip_suffix('\\') {
             let new_len = without_slash.len();
             current.truncate(new_len);
+            current.push(' ');
             continue;
         }
-        quote = None;
+        if depth > 0 {
+            current.push(' ');
+            continue;
+        }
         flush(&mut current);
     }
     flush(&mut current);
-    out
+    ParsedPyConfig {
+        values: out,
+        had_unparsed_assignments,
+    }
 }
 
-pub fn last_library() -> Option<PathBuf> {
-    let config = config_dir()?;
+fn library_path_from(val: &serde_json::Value) -> Option<PathBuf> {
+    val.get("library_path")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.join("metadata.db").is_file())
+}
+
+fn last_library_in(config: &Path) -> Option<PathBuf> {
     for name in ["global.py.json", "bindery.json", "calibre-rune.json"] {
-        if let Some(path) = fs::read(config.join(name))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| {
-                v.get("library_path")?
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-            })
-            .filter(|path| path.join("metadata.db").is_file())
-        {
+        if let Some(path) = library_path_from(&read_config_in(config, name)) {
             return Some(path);
         }
     }
     None
 }
 
-/// Return recently opened calibre/Bindery libraries from `gui.json`'s `library_usage_stats`,
-/// ordered by usage count descending and filtered to existing libraries on disk.
-pub fn recent_libraries() -> Vec<PathBuf> {
-    let mut entries: Vec<(PathBuf, u64)> = read_json("gui.json")["library_usage_stats"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(path, count)| {
-            let pb = PathBuf::from(path);
-            pb.join("metadata.db")
-                .is_file()
-                .then(|| (pb, count.as_u64().unwrap_or(0)))
-        })
-        .collect();
-    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+pub fn last_library() -> Option<PathBuf> {
+    last_library_in(&config_dir()?)
+}
+
+fn libraries_in(dir: &Path, include_bindery_fallbacks: bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut push_unique = |p: PathBuf| {
-        let key = p.canonicalize().unwrap_or_else(|_| p.clone());
-        if seen.insert(key) {
-            out.push(p);
+        if p.join("metadata.db").is_file() {
+            let key = p.canonicalize().unwrap_or_else(|_| p.clone());
+            if seen.insert(key) {
+                out.push(p);
+            }
         }
     };
-    if let Some(last) = last_library() {
-        push_unique(last);
+    let primary = if include_bindery_fallbacks {
+        last_library_in(dir)
+    } else {
+        library_path_from(&read_config_in(dir, "global.py.json"))
+    };
+    if let Some(p) = primary {
+        push_unique(p);
     }
+    let mut entries: Vec<(PathBuf, u64)> = read_config_in(dir, "gui.json")["library_usage_stats"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(path, count)| (PathBuf::from(path), count.as_u64().unwrap_or(0)))
+        .collect();
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     for (p, _) in entries {
         push_unique(p);
     }
     out
+}
+
+/// Return recently opened calibre/Bindery libraries from `gui.json`'s `library_usage_stats`,
+/// ordered by usage count descending and filtered to existing libraries on disk.
+pub fn recent_libraries() -> Vec<PathBuf> {
+    config_dir()
+        .map(|dir| libraries_in(&dir, true))
+        .unwrap_or_default()
 }
 
 pub fn remember(path: &Path) -> io::Result<()> {
@@ -483,14 +863,44 @@ pub(crate) fn edit_config(
     fs::create_dir_all(dir)?;
     let _lock = config_lock(dir, lock_name)?;
     let path = dir.join(filename);
-    let mut prefs = read_json_map(&path)?.unwrap_or_default();
+    let mut prefs = match read_json_map(&path)? {
+        Some(map) => map,
+        None if !path.exists() => {
+            let py_fallback = filename
+                .strip_suffix(".json")
+                .filter(|p| p.ends_with(".py"))
+                .map(|py_name| dir.join(py_name))
+                .and_then(|py_path| read_py_config_file(&py_path).map(|parsed| (py_path, parsed)));
+            match py_fallback {
+                Some((py_path, parsed)) if parsed.had_unparsed_assignments => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Refusing to migrate {} to {}: legacy Python config contains unparsed assignments that would be lost",
+                            py_path.display(),
+                            path.display()
+                        ),
+                    ));
+                }
+                Some((_, parsed)) => parsed.values,
+                None => serde_json::Map::new(),
+            }
+        }
+        None => serde_json::Map::new(),
+    };
     change(&mut prefs)?;
     write_json_atomic(dir, &path, b"", &prefs)
 }
 
 fn settings_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match fs::read(path) {
-        Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Ok(None),
+        Ok(bytes)
+            if strip_utf8_bom_bytes(&bytes)
+                .iter()
+                .all(u8::is_ascii_whitespace) =>
+        {
+            Ok(None)
+        }
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -506,7 +916,10 @@ fn invalid_settings(path: &Path, error: impl std::fmt::Display) -> io::Error {
 
 fn read_json_map(path: &Path) -> io::Result<Option<serde_json::Map<String, serde_json::Value>>> {
     settings_bytes(path)?
-        .map(|bytes| serde_json::from_slice(&bytes).map_err(|e| invalid_settings(path, e)))
+        .map(|bytes| {
+            serde_json::from_slice(strip_utf8_bom_bytes(&bytes))
+                .map_err(|e| invalid_settings(path, e))
+        })
         .transpose()
 }
 
@@ -536,38 +949,9 @@ pub struct MigrationReport {
 }
 
 /// Discover existing Calibre libraries referenced by a Calibre configuration directory
-/// (`global.py.json` `library_path` + `gui.json` `library_usage_stats`).
+/// (`global.py.json`/`global.py` `library_path` + `gui.json`/`gui.py.json`/`gui.py` `library_usage_stats`).
 pub fn discover_calibre_libraries(calibre_config_dir: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    let mut push_if_valid = |p: PathBuf| {
-        if p.join("metadata.db").is_file() {
-            let key = p.canonicalize().unwrap_or_else(|_| p.clone());
-            if seen.insert(key) {
-                found.push(p);
-            }
-        }
-    };
-    if let Ok(bytes) = fs::read(calibre_config_dir.join("global.py.json"))
-        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
-        && let Some(path) = v["library_path"].as_str().filter(|s| !s.is_empty())
-    {
-        push_if_valid(PathBuf::from(path));
-    }
-    if let Ok(bytes) = fs::read(calibre_config_dir.join("gui.json"))
-        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
-        && let Some(stats) = v["library_usage_stats"].as_object()
-    {
-        let mut ranked: Vec<(PathBuf, u64)> = stats
-            .iter()
-            .map(|(p, c)| (PathBuf::from(p), c.as_u64().unwrap_or(0)))
-            .collect();
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        for (p, _) in ranked {
-            push_if_valid(p);
-        }
-    }
-    found
+    libraries_in(calibre_config_dir, false)
 }
 
 fn migration_lock(parent: &Path, dst: &Path) -> io::Result<fs::File> {
@@ -627,21 +1011,10 @@ fn merge_json_object_file(src: &Path, dst: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-fn merge_conversion_file(src: &Path, dst: &Path, convert_pdf_px: bool) -> io::Result<bool> {
-    let mut incoming = read_conversion_map(src)?;
+fn merge_conversion_file(src: &Path, dst: &Path) -> io::Result<bool> {
+    let incoming = read_conversion_map(src)?;
     if incoming.is_empty() {
         return Ok(false);
-    }
-    if convert_pdf_px
-        && let Some(px) = incoming
-            .get("pdf_default_font_size")
-            .and_then(serde_json::Value::as_f64)
-        && px > 0.0
-    {
-        // Calibre stores `pdf_default_font_size` in CSS px (default 20px = 15pt),
-        // while Bindery renders PDF text in typographic points (1pt = 4/3 px).
-        let pt = (px * 0.75 * 10.0).round() / 10.0;
-        incoming.insert("pdf_default_font_size".into(), serde_json::json!(pt));
     }
     let parent = dst
         .parent()
@@ -703,16 +1076,31 @@ pub fn migrate_calibre_preferences(
     fs::create_dir_all(dest_bindery_dir)?;
     let mut files_migrated = Vec::new();
 
-    // 1. Core top-level JSON preference files.
-    for name in [
-        "global.py.json",
-        "gui.json",
-        "save_to_disk.py.json",
-        "customize.py.json",
-        "mtp_devices.json",
+    // 1. Core top-level JSON preference files (with legacy `*.py` fallbacks).
+    for (json_name, py_fallback) in [
+        ("global.py.json", Some("global.py")),
+        ("gui.json", None),
+        ("gui.py.json", Some("gui.py")),
+        ("save_to_disk.py.json", Some("save_to_disk.py")),
+        ("customize.py.json", Some("customize.py")),
+        ("mtp_devices.json", None),
+        ("search_replace_queries.json", None),
     ] {
-        if merge_json_object_file(&source_calibre_dir.join(name), &dest_bindery_dir.join(name))? {
-            files_migrated.push(name.to_owned());
+        let src_json = source_calibre_dir.join(json_name);
+        let dst_json = dest_bindery_dir.join(json_name);
+        if src_json.exists() {
+            if merge_json_object_file(&src_json, &dst_json)? {
+                files_migrated.push(json_name.to_owned());
+            }
+        } else if let Some(py_name) = py_fallback {
+            let src_py = source_calibre_dir.join(py_name);
+            if src_py.is_file()
+                && let Some(parsed) = read_py_config_file(&src_py)
+                && !parsed.values.is_empty()
+            {
+                merge_json_map(&dst_json, parsed.values)?;
+                files_migrated.push(format!("{json_name} (from {py_name})"));
+            }
         }
     }
 
@@ -730,19 +1118,18 @@ pub fn migrate_calibre_preferences(
         }
     }
 
-    // 3. Active conversion preference files (supports modern `json:` and legacy Python literals).
-    for name in ["look_and_feel.py", "search_and_replace.py", "pdf_output.py"] {
+    // 3. All active conversion preference files (supports modern `json:` and legacy Python literals).
+    for name in settings_files(&source_calibre_dir.join("conversion"), "", ".py")? {
         let rel = format!("conversion/{name}");
         if merge_conversion_file(
-            &source_calibre_dir.join("conversion").join(name),
-            &dest_bindery_dir.join("conversion").join(name),
-            name == "pdf_output.py",
+            &source_calibre_dir.join("conversion").join(&name),
+            &dest_bindery_dir.join("conversion").join(&name),
         )? {
             files_migrated.push(rel);
         }
     }
 
-    // 4. Device drivers and metadata sources.
+    // 4. Device drivers (`*.py.json` plus legacy `*.py` fallbacks) and metadata sources.
     for (folder, prefix, suffix) in [
         ("", "device_drivers_", ".py.json"),
         ("metadata_sources", "", ".json"),
@@ -757,6 +1144,18 @@ pub fn migrate_calibre_preferences(
             {
                 files_migrated.push(rel);
             }
+        }
+    }
+    for py_name in settings_files(source_calibre_dir, "device_drivers_", ".py")? {
+        let json_name = format!("{py_name}.json");
+        if source_calibre_dir.join(&json_name).exists() {
+            continue;
+        }
+        if let Some(parsed) = read_py_config_file(&source_calibre_dir.join(&py_name))
+            && !parsed.values.is_empty()
+        {
+            merge_json_map(&dest_bindery_dir.join(&json_name), parsed.values)?;
+            files_migrated.push(format!("{json_name} (from {py_name})"));
         }
     }
 
@@ -1224,8 +1623,20 @@ save_template_title_series_sorting = "strictly_alphabetic"
         assert_eq!(conv.search_replace[0].0, "foo");
         assert_eq!(conv.search_replace[0].1, "bar");
         assert_eq!(conv.pdf_margin, Some(0.0));
-        // Calibre stores pdf_default_font_size in CSS px (32px -> 24pt).
+        // Calibre stores pdf_default_font_size in CSS px (32px -> 24pt), and migration
+        // keeps the original 32px on disk so re-migration is idempotent and Calibre-compatible.
         assert_eq!(conv.pdf_font_size, Some(24.0));
+        let migrated_pdf = crate::conversion_preferences::decode_recommendations(
+            &fs::read(dst.join("conversion/pdf_output.py")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(migrated_pdf["pdf_default_font_size"], 32.0);
+        migrate_calibre_preferences(&src, &dst).unwrap();
+        let conv2 = crate::conversion_preferences::Defaults::load()
+            .unwrap()
+            .convert_options()
+            .unwrap();
+        assert_eq!(conv2.pdf_font_size, Some(24.0));
     }
 
     #[test]
@@ -1404,5 +1815,299 @@ b''']}"#
             .unwrap()
             .join("sibling.json");
         assert_eq!(canonicalize_for_lock(&climb), expected_climb);
+    }
+
+    #[test]
+    fn migrate_calibre_preferences_copies_921_sr_queries_and_conversion_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("calibre_src");
+        let dst = dir.path().join("bindery_dst");
+        fs::create_dir_all(src.join("conversion")).unwrap();
+        fs::write(
+            src.join("search_replace_queries.json"),
+            r#"{"Fix": {"search_field": "title", "search_mode": "Character match", "search_for": "a", "replace_with": "b"}}"#,
+        )
+        .unwrap();
+        for (file, body) in [
+            (
+                "mobi_output.py",
+                r#"json:{"personal_doc": "[PDOC]", "share_not_sync": true}"#,
+            ),
+            ("azw3_output.py", r#"json:{"share_not_sync": false}"#),
+            (
+                "kepub_output.py",
+                r#"json:{"kepub_prefer_justification": true}"#,
+            ),
+            ("pdf_input.py", r#"json:{"pdf_engine": "images"}"#),
+            ("docx_output.py", r#"json:{"docx_page_size": "a4"}"#),
+        ] {
+            fs::write(src.join("conversion").join(file), body).unwrap();
+        }
+
+        let report = migrate_calibre_preferences(&src, &dst).unwrap();
+        for expected in [
+            "search_replace_queries.json",
+            "conversion/mobi_output.py",
+            "conversion/azw3_output.py",
+            "conversion/kepub_output.py",
+            "conversion/pdf_input.py",
+            "conversion/docx_output.py",
+        ] {
+            assert!(
+                report.files_migrated.iter().any(|f| f == expected),
+                "missing migrated file {expected} in {:?}",
+                report.files_migrated
+            );
+            assert!(dst.join(expected).is_file(), "not written: {expected}");
+        }
+    }
+
+    #[test]
+    fn parse_tweaks_py_handles_bom_trailing_triple_quotes_line_cont_concat_and_sets() {
+        let src = concat!(
+            "\u{feff}",
+            "bom_first = 'ok'\n",
+            "quoted = \"\"\"say \"hi\"\"\"\"\n",
+            "single_quoted = '''it's 'ok''''\n",
+            "cont_in_container = (\n",
+            "    'hello \\\n",
+            "world',\n",
+            ")\n",
+            "implicit_concat = (\n",
+            "    'alpha'\n",
+            "    # comment between adjacent strings\n",
+            "    'beta'\n",
+            ")\n",
+            "implicit_tuple = (\n",
+            "    'one'\n",
+            "    'two',\n",
+            ")\n",
+            "disabled_plugins = set([u'Google', u'ISBNdb'])\n",
+            "empty_set = set()\n",
+            "brace_set = {'x', 'y'}\n",
+            "nested_sets = {'a': set((1, 2)), 'b': frozenset(['z'])}\n",
+        );
+        let parsed = parse_tweaks_py(src);
+        assert!(!parsed.had_unparsed_assignments);
+        let parsed = parsed.values;
+        assert_eq!(parsed["bom_first"], "ok");
+        assert_eq!(parsed["quoted"], "say \"hi\"");
+        assert_eq!(parsed["single_quoted"], "it's 'ok'");
+        assert_eq!(
+            parsed["cont_in_container"],
+            serde_json::json!(["hello world"])
+        );
+        assert_eq!(parsed["implicit_concat"], "alphabeta");
+        assert_eq!(parsed["implicit_tuple"], serde_json::json!(["onetwo"]));
+        assert_eq!(
+            parsed["disabled_plugins"],
+            serde_json::json!(["Google", "ISBNdb"])
+        );
+        assert_eq!(parsed["empty_set"], serde_json::json!([]));
+        assert_eq!(parsed["brace_set"], serde_json::json!(["x", "y"]));
+        assert_eq!(
+            parsed["nested_sets"],
+            serde_json::json!({"a": [1, 2], "b": ["z"]})
+        );
+    }
+
+    #[test]
+    fn edit_config_refuses_lossy_py_to_json_migration_on_unparsed_assignments() {
+        let dir = tempfile::tempdir().unwrap();
+        let py_path = dir.path().join("global.py");
+        let json_path = dir.path().join("global.py.json");
+        fs::write(
+            &py_path,
+            concat!(
+                "# legacy Calibre config\n",
+                "import cPickle\n",
+                "output_format = 'EPUB'\n",
+                "plugins = cPickle.loads('...')\n",
+            ),
+        )
+        .unwrap();
+
+        // Read fallback stays tolerant and extracts parseable literal values.
+        let read = read_config_in(dir.path(), "global.py.json");
+        assert_eq!(read["output_format"], "EPUB");
+
+        // Write migration must fail and leave global.py.json absent so global.py is not shadowed.
+        let err = edit_config(dir.path(), "global.py.json", ".global.lock", |prefs| {
+            prefs.insert("output_format".into(), serde_json::json!("AZW3"));
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("unparsed assignments"), "{err}");
+        assert!(!json_path.exists());
+
+        // Subscript/augmented assignments also flag had_unparsed_assignments.
+        let sub = parse_tweaks_py("a = 1\ncfg['k'] = 2\n");
+        assert!(sub.had_unparsed_assignments);
+        assert_eq!(sub.values["a"], 1);
+
+        // Once a valid .py.json already exists, edits proceed normally.
+        fs::write(&json_path, r#"{"output_format": "EPUB"}"#).unwrap();
+        edit_config(dir.path(), "global.py.json", ".global.lock", |prefs| {
+            prefs.insert("output_format".into(), serde_json::json!("AZW3"));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            read_config_in(dir.path(), "global.py.json")["output_format"],
+            "AZW3"
+        );
+
+        // Clean legacy .py with only parseable literals migrates cleanly.
+        let clean_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            clean_dir.path().join("global.py"),
+            "# comment\noutput_format = 'MOBI'\nadd_formats_to_existing = True\n",
+        )
+        .unwrap();
+        edit_config(
+            clean_dir.path(),
+            "global.py.json",
+            ".global.lock",
+            |prefs| {
+                prefs.insert("output_format".into(), serde_json::json!("EPUB"));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let migrated = read_config_in(clean_dir.path(), "global.py.json");
+        assert_eq!(migrated["output_format"], "EPUB");
+        assert_eq!(migrated["add_formats_to_existing"], true);
+    }
+
+    #[test]
+    fn legacy_py_config_fallback_and_dynamic_conversion_migration() {
+        if !crate::run_with_isolated_config(
+            "preferences::tests::legacy_py_config_fallback_and_dynamic_conversion_migration",
+            "BINDERY_LEGACY_PY_FALLBACK_CHILD",
+        ) {
+            return;
+        }
+        let work = tempfile::tempdir().unwrap();
+        let lib_a = work.path().join("LibA");
+        let lib_b = work.path().join("LibB");
+        crate::create(&lib_a).unwrap();
+        crate::create(&lib_b).unwrap();
+
+        // 1. Legacy .py files in active config dir work transparently via read_json/last_library/recent_libraries.
+        let cfg = config_dir().unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(
+            cfg.join("global.py"),
+            format!(
+                "\u{feff}library_path = u'{}'\noutput_format = u'pdf'\nadd_formats_to_existing = True\nkeep_legacy = 99\n",
+                lib_a.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        fs::write(
+            cfg.join("gui.py"),
+            format!(
+                "automerge = u'overwrite'\nlibrary_usage_stats = {{u'{}': 7}}\n",
+                lib_b.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(last_library().as_deref(), Some(lib_a.as_path()));
+        assert_eq!(output_format(), "PDF");
+        assert_eq!(
+            AddingBooks::load(),
+            AddingBooks {
+                add_formats_to_existing: true,
+                automerge: "overwrite".into(),
+            }
+        );
+        assert_eq!(recent_libraries(), vec![lib_a.clone(), lib_b]);
+
+        // Editing global.py.json when only global.py existed preserves legacy keys.
+        set_output_format("EPUB").unwrap();
+        let written_global = read_json("global.py.json");
+        assert_eq!(written_global["output_format"], "EPUB");
+        assert_eq!(written_global["keep_legacy"], 99);
+
+        // 2. Migration migrates legacy *.py fallbacks, gui.py.json, and all conversion/*.py files.
+        let src = work.path().join("legacy_calibre");
+        let dst = work.path().join("migrated_bindery");
+        fs::create_dir_all(src.join("conversion")).unwrap();
+        fs::write(
+            src.join("global.py"),
+            format!(
+                "library_path = u'{}'\noutput_format = u'azw3'\n",
+                lib_a.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        fs::write(
+            src.join("save_to_disk.py"),
+            "template = u'{author}/{title}'\nsingle_dir = True\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("customize.py"),
+            "disabled_plugins = set([u'Google', u'Edelweiss'])\n",
+        )
+        .unwrap();
+        fs::write(src.join("gui.py.json"), r#"{"separate_cover_flow": true}"#).unwrap();
+        fs::write(
+            src.join("device_drivers_KINDLE2.py"),
+            "format_map = [u'azw3', u'mobi']\n",
+        )
+        .unwrap();
+        for extra_conv in [
+            "epub_output.py",
+            "structure_detection.py",
+            "toc.py",
+            "heuristics.py",
+            "txt_input.py",
+            "txt_output.py",
+            "fb2_output.py",
+            "comic_input.py",
+            "htmlz_output.py",
+        ] {
+            fs::write(
+                src.join("conversion").join(extra_conv),
+                format!("json:{{\"migrated\": \"{extra_conv}\"}}"),
+            )
+            .unwrap();
+        }
+
+        let report = migrate_calibre_preferences(&src, &dst).unwrap();
+        assert_eq!(report.libraries_found, vec![lib_a]);
+        assert!(dst.join("global.py.json").is_file());
+        assert!(dst.join("save_to_disk.py.json").is_file());
+        assert!(dst.join("customize.py.json").is_file());
+        assert!(dst.join("gui.py.json").is_file());
+        assert!(dst.join("device_drivers_KINDLE2.py.json").is_file());
+        let migrated_cust: serde_json::Value =
+            serde_json::from_slice(&fs::read(dst.join("customize.py.json")).unwrap()).unwrap();
+        assert_eq!(
+            migrated_cust["disabled_plugins"],
+            serde_json::json!(["Google", "Edelweiss"])
+        );
+        for extra_conv in [
+            "epub_output.py",
+            "structure_detection.py",
+            "toc.py",
+            "heuristics.py",
+            "txt_input.py",
+            "txt_output.py",
+            "fb2_output.py",
+            "comic_input.py",
+            "htmlz_output.py",
+        ] {
+            let rel = format!("conversion/{extra_conv}");
+            assert!(
+                report.files_migrated.contains(&rel),
+                "missing {rel} in {:?}",
+                report.files_migrated
+            );
+            assert!(dst.join(&rel).is_file());
+        }
     }
 }

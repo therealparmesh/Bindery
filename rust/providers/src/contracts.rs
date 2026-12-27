@@ -45,14 +45,6 @@ fn response(status: u16, data: &[u8], retry: Option<&str>) -> Reply {
 fn ok(data: &[u8]) -> Reply {
     response(200, data, None)
 }
-fn png_bytes(width: u32, height: u32) -> Vec<u8> {
-    let img = image::RgbImage::from_pixel(width, height, image::Rgb([12, 34, 56]));
-    let mut out = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgb8(img)
-        .write_to(&mut out, image::ImageFormat::Png)
-        .unwrap();
-    out.into_inner()
-}
 fn fixture(path: &str) -> Vec<u8> {
     fs::read(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -447,8 +439,8 @@ fn configured_workers_and_open_library() {
     q.sources.clear();
     let m = r.api.lookup(&q).unwrap();
     assert!(m.identifiers.contains_key("google") && m.identifiers.contains_key("amazon"));
-    // Amazon.com has default priority 1, beating Google and Open Library (priority 2).
-    assert_eq!(m.cover.as_deref(), Some(amazon_img.as_slice()));
+    // Amazon.com and Open Library both have Calibre default priority 1; larger Open Library image wins.
+    assert_eq!(m.cover.as_deref(), Some(open_img.as_slice()));
     assert_eq!(r.calls.lock().unwrap().len(), 6);
     let r = run(vec![
         ok(&fixture("google.xml")),
@@ -462,7 +454,7 @@ fn configured_workers_and_open_library() {
     )
     .unwrap();
     let m = r.api.lookup(&q).unwrap();
-    // Both Google and Open Library have default priority 2; larger Open Library image wins.
+    // Open Library (priority 1) beats Google (priority 2).
     assert_eq!(m.cover.as_deref(), Some(open_img.as_slice()));
     let calls = r.calls.lock().unwrap();
     assert_eq!(
@@ -527,11 +519,11 @@ fn recognized_verification_redirect_never_loads_another_page() {
 
 #[test]
 fn edelweiss_sku_uses_the_enabled_catalogue_record_and_cover() {
-    let html=br#"<section><div><div id="priority-SKU123" data-priority="1"></div></div><span id="title_SKU123">Found by SKU</span><span class="headerPublisher">Publisher A</span><span class="pev_shipDate">On Sale: 05/14/2024</span><span class="pev_sku">9780743273565</span><span class="pev_contributor" title="Jane Smith"></span><img src="https://images.example/9780743273565.jpg?small"></section>"#;
+    let html=br#"<section><div><div id="priority-SKU123" data-priority="1"></div></div><span id="title_SKU123">Found by SKU</span><span class="headerPublisher">Publisher A</span><span class="pev_shipDate">On Sale: 05/14/2024</span><span class="pev_sku">9780743273565</span><span class="pev_contributor" title="Jane Smith"></span><div class="bgdColorCommunity" style="width: 40px; max-width: 50px"></div><img src="https://images.example/9780743273565.jpg?small"></section>"#;
     let cover = png_bytes(110, 160);
     let r = run(vec![
         ok(html),
-        ok(br#"<div id="desc_SKU123summary-content">Description.</div>"#),
+        ok(br#"<div id="desc_summarySKU123-content">Description.</div>"#),
         ok(&cover),
     ]);
     std::fs::create_dir_all(&r.api.config).unwrap();
@@ -552,6 +544,7 @@ fn edelweiss_sku_uses_the_enabled_catalogue_record_and_cover() {
     assert_eq!(m.values["title"], "Found by SKU");
     assert_eq!(m.values["comments"], "Description.");
     assert_eq!(m.values["pubdate"], "2024-05-14");
+    assert_eq!(m.values["rating"], "1");
     assert_eq!(m.identifiers["isbn"], "9780743273565");
     assert_eq!(m.cover.as_deref(), Some(cover.as_slice()));
     let calls = r.calls.lock().unwrap();
@@ -563,6 +556,77 @@ fn edelweiss_sku_uses_the_enabled_catalogue_record_and_cover() {
 }
 
 #[test]
+fn edelweiss_extracts_calibre_order_comment_ids_and_ignores_relative_placeholder_covers() {
+    let html = br#"<section><div><div id="priority-SKU123" data-priority="1"></div></div><span id="title_SKU123">Placeholder Cover Book</span><span class="headerPublisher">Publisher A</span><span class="pev_shipDate">05/14/2024</span><span class="pev_sku">9780743273565</span><span class="pev_contributor" title="Jane Smith"></span><img src=" /images/no-cover.png?v=1 "></section>"#;
+    let detail = br#"
+        <div id="desc_SKU123summary-content">Wrong swapped order.</div>
+        <div id="desc_summarySKU123-content">Summary text.</div>
+        <div id="desc_contributorbioSKU123-content">Author bio.</div>
+        <div id="desc_quotes_reviewsSKU123-content">Praise quote.</div>
+    "#;
+    let r = run(vec![ok(html), ok(detail)]);
+    std::fs::create_dir_all(&r.api.config).unwrap();
+    std::fs::write(
+        r.api.config.join("customize.py.json"),
+        br#"{"enabled_plugins":["Edelweiss"],"disabled_plugins":["Amazon.com","Google","Open Library","Kindle hi-res covers"]}"#,
+    )
+    .unwrap();
+    let q = Lookup {
+        sources: vec!["Edelweiss".into()],
+        identifiers: BTreeMap::from([("edelweiss".into(), "SKU123".into())]),
+        ..Default::default()
+    };
+    let m = r.api.lookup(&q).unwrap();
+    assert_eq!(
+        m.values["comments"],
+        "Summary text.\nAuthor bio.\nPraise quote."
+    );
+    assert!(m.cover.is_none());
+    assert_eq!(
+        r.api.cached_cover("Edelweiss", &m.identifiers).unwrap(),
+        None
+    );
+    // Only the two Edelweiss metadata requests ran; no placeholder cover fetch occurred.
+    assert_eq!(r.calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn lookup_honors_legacy_customize_py_disabled_and_enabled_plugins() {
+    let html = br#"<section><div><div id="priority-SKU123" data-priority="1"></div></div><span id="title_SKU123">Legacy Config Book</span><span class="headerPublisher">Publisher A</span><span class="pev_shipDate">05/14/2024</span><span class="pev_sku">9780743273565</span><span class="pev_contributor" title="Jane Smith"></span><div class="bgdColorCommunity" style="width: 40px; max-width: 50px"></div></section>"#;
+    let r = run(vec![
+        ok(html),
+        ok(br#"<div id="desc_summarySKU123-content">Description.</div>"#),
+    ]);
+    std::fs::create_dir_all(&r.api.config).unwrap();
+    std::fs::write(
+        r.api.config.join("customize.py"),
+        "\u{feff}# legacy calibre config\n\
+         disabled_plugins = set([u'Google', u'Amazon.com'])\n\
+         enabled_plugins = set([u'Edelweiss'])\n",
+    )
+    .unwrap();
+    let q = Lookup {
+        title: "Legacy Config Book".into(),
+        identifiers: BTreeMap::from([
+            ("google".into(), "harbor123".into()),
+            ("edelweiss".into(), "SKU123".into()),
+        ]),
+        ..Default::default()
+    };
+    let m = r.api.lookup_with_cover(&q, false).unwrap();
+    assert_eq!(m.values["title"], "Legacy Config Book");
+    assert_eq!(m.values["rating"], "1");
+    // Only Edelweiss was queried; Google was skipped because customize.py disabled it.
+    let calls = r.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls
+            .iter()
+            .all(|u| u.domain() == Some("www.edelweiss.plus"))
+    );
+}
+
+#[test]
 fn edelweiss_sku_parses_rfc3339_ship_dates_with_and_without_label() {
     for raw_date in ["2024-05-14T00:00:00Z", "On Sale: 2024-05-14T00:00:00Z"] {
         let html = format!(
@@ -570,7 +634,7 @@ fn edelweiss_sku_parses_rfc3339_ship_dates_with_and_without_label() {
         );
         let r = run(vec![
             ok(html.as_bytes()),
-            ok(br#"<div id="desc_SKU123summary-content">Description.</div>"#),
+            ok(br#"<div id="desc_summarySKU123-content">Description.</div>"#),
         ]);
         std::fs::create_dir_all(&r.api.config).unwrap();
         std::fs::write(
@@ -1424,5 +1488,152 @@ fn first_entry_404_or_parse_error_in_google_and_amazon_does_not_discard_siblings
         m.notices.iter().any(|n| n.contains("404")),
         "{:?}",
         m.notices
+    );
+}
+
+#[test]
+fn calibre_cover_priorities_rank_open_library_and_edelweiss_above_google() {
+    let huge_google = png_bytes(400, 600);
+    let small_open_library = png_bytes(90, 140);
+    let small_edelweiss = png_bytes(80, 120);
+
+    // 1. Smaller Open Library (default priority 1) beats much larger Google (default priority 2).
+    let r = run(vec![
+        ok(&fixture("google.xml")),
+        ok(&huge_google),
+        ok(&small_open_library),
+    ]);
+    fs::create_dir_all(&r.api.config).unwrap();
+    fs::write(
+        r.api.config.join("customize.py.json"),
+        br#"{"disabled_plugins":{"__class__":"set","__value__":["Amazon.com","Kindle hi-res covers"]}}"#,
+    )
+    .unwrap();
+    let mut q = query("Google", &[("google", "harbor123")]);
+    q.sources.clear();
+    let m = r.api.lookup(&q).unwrap();
+    assert_eq!(m.cover.as_deref(), Some(small_open_library.as_slice()));
+
+    // 2. Smaller Edelweiss (default priority 1) beats much larger Google (default priority 2).
+    let edelweiss_html = br#"<section><div><div id="priority-SKU123" data-priority="1"></div></div><span id="title_SKU123">Night Harbor</span><span class="headerPublisher">Sail Press</span><span class="pev_shipDate">05/14/2024</span><span class="pev_sku">9780743273565</span><span class="pev_contributor" title="A. Reader"></span><img src="https://images.example/edelweiss.jpg?small"></section>"#;
+    let r = run(vec![
+        ok(&fixture("google.xml")),
+        ok(edelweiss_html),
+        ok(br#"<div id="desc_summarySKU123-content">Description.</div>"#),
+        ok(&huge_google),
+        ok(&small_edelweiss),
+    ]);
+    fs::create_dir_all(&r.api.config).unwrap();
+    fs::write(
+        r.api.config.join("customize.py.json"),
+        br#"{"enabled_plugins":["Edelweiss"],"disabled_plugins":["Amazon.com","Open Library","Kindle hi-res covers"]}"#,
+    )
+    .unwrap();
+    let mut q = query(
+        "Google",
+        &[("google", "harbor123"), ("edelweiss", "SKU123")],
+    );
+    q.sources.clear();
+    let m = r.api.lookup(&q).unwrap();
+    assert_eq!(m.cover.as_deref(), Some(small_edelweiss.as_slice()));
+}
+
+#[test]
+fn amazon_details_extracts_pubdate_rating_series_and_tags() {
+    let html = br#"<html><head><link rel="canonical" href="https://www.amazon.com/dp/B012345678" /></head><body>
+        <span id="productTitle">Night Harbor (Atlantic Chronicles Book 2)</span>
+        <div id="bylineInfo"><span class="author"><a class="a-link-normal">A. Reader</a></span></div>
+        <div id="seriesBulletWidget_feature_div">Book 2 of 4: Atlantic Chronicles</div>
+        <span id="acrPopover" title="4.5 out of 5 stars"><span class="a-icon-alt">4.5 out of 5 stars</span></span>
+        <div id="bookDescription_feature_div"><div class="a-expander-content">A harbor mystery.</div></div>
+        <div id="rpi-attribute-book_details-publisher"><span class="rpi-attribute-value">Sail Press</span></div>
+        <div id="rpi-attribute-book_details-publication_date"><span class="rpi-attribute-value">May 14, 2024</span></div>
+        <div id="rpi-attribute-language"><span class="rpi-attribute-value">English</span></div>
+        <div id="wayfinding-breadcrumbs_feature_div"><ul>
+            <li><a href="/books">Books</a></li>
+            <li><a href="/sf">Science Fiction &amp; Fantasy</a></li>
+            <li><a href="/space">Space Opera</a></li>
+        </ul></div>
+        <div id="SalesRank"><ul class="zg_hrsr"><li><span><a href="/hard-sf">Hard Science Fiction</a></span></li></ul></div>
+        <div id="detailBullets_feature_div"><ul><li>ISBN-13 : 978-0-7432-7356-5</li></ul></div>
+    </body></html>"#;
+    let r = run(vec![ok(html)]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[("asin", "B012345678")]), false)
+        .unwrap();
+    assert_eq!(m.values["title"], "Night Harbor");
+    assert_eq!(m.values["series"], "Atlantic Chronicles");
+    assert_eq!(m.values["series_index"], "2");
+    assert_eq!(m.values["pubdate"], "2024-05-14");
+    assert_eq!(m.values["rating"], "4"); // 4.5 rounds ties-to-even -> 4 in identify::grouped
+    assert_eq!(m.values["languages"], "eng");
+    assert_eq!(
+        m.values["tags"],
+        "Science Fiction & Fantasy, Space Opera, Hard Science Fiction"
+    );
+
+    // Fallback: parenthetical series in title, publisher-embedded pubdate, localized rating.
+    let fallback_html = r#"<html><head><link rel="canonical" href="https://www.amazon.co.jp/dp/B099999999" /></head><body>
+        <span id="productTitle">Starlight (Voyager, Book 3.5)</span>
+        <div id="bylineInfo"><span class="author"><a class="a-link-normal">B. Writer</a></span></div>
+        <span id="acrPopover" title="5つ星のうち4.7"></span>
+        <div id="detailBullets_feature_div"><ul>
+            <li>Publisher : Orbit; 1st edition (25 Aug. 2020)</li>
+            <li>Language : Japanese</li>
+        </ul></div>
+    </body></html>"#
+        .as_bytes();
+    let r = run(vec![ok(fallback_html)]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[("amazon_jp", "B099999999")]), false)
+        .unwrap();
+    assert_eq!(m.values["title"], "Starlight");
+    assert_eq!(m.values["series"], "Voyager");
+    assert_eq!(m.values["series_index"], "3.5");
+    assert_eq!(m.values["publisher"], "Orbit");
+    assert_eq!(m.values["pubdate"], "2020-08-25");
+    assert_eq!(m.values["rating"], "4.7");
+    assert_eq!(m.values["languages"], "jpn");
+}
+
+#[test]
+fn per_source_ignore_fields_skips_cover_and_identifiers() {
+    let amazon_cover = png_bytes(100, 150);
+    let google_cover = png_bytes(80, 120);
+    let r = run(vec![
+        ok(&fixture("google.xml")),
+        ok(&fixture("amazon.html")),
+        // Only Google's cover should be fetched because Amazon.com ignores "cover".
+        ok(&google_cover),
+    ]);
+    fs::create_dir_all(r.api.config.join("metadata_sources")).unwrap();
+    fs::write(
+        r.api.config.join("customize.py.json"),
+        br#"{"disabled_plugins":["Open Library","Kindle hi-res covers"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        r.api.config.join("metadata_sources/Amazon.com.json"),
+        br#"{"ignore_fields":["cover","identifier:amazon"]}"#,
+    )
+    .unwrap();
+    let mut q = query("Google", &[("google", "harbor123"), ("asin", "B012345678")]);
+    q.sources.clear();
+    let m = r.api.lookup(&q).unwrap();
+    assert_eq!(m.cover.as_deref(), Some(google_cover.as_slice()));
+    assert_ne!(m.cover.as_deref(), Some(amazon_cover.as_slice()));
+    assert!(!m.identifiers.contains_key("amazon"));
+    assert_eq!(
+        m.identifiers.get("google").map(String::as_str),
+        Some("harbor123")
+    );
+    let calls = r.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(
+        !calls
+            .iter()
+            .any(|u| u.as_str() == "https://images.example/cover.jpg")
     );
 }

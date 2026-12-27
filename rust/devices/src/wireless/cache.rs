@@ -68,6 +68,16 @@ pub(super) fn remember_collections_in_slice(
 }
 
 impl BookCache {
+    #[cfg(test)]
+    pub(super) fn select_in_memory(&mut self, device: &str, library: &str) {
+        self.device = format!(
+            "{:x}",
+            Sha1::digest(serde_json::to_vec(&(device, library)).unwrap_or_default())
+        );
+        self.books.clear();
+        self.file = None;
+    }
+
     pub(super) fn select(&mut self, device: &str, library: &str) {
         let key = format!(
             "{:x}",
@@ -79,20 +89,41 @@ impl BookCache {
         self.device = key;
         self.books.clear();
         self.file = directory().map(|d| d.join(format!("{}.json", self.device)));
-        let Some(file) = self.file.as_ref() else {
+        let Some(file) = self.file.clone() else {
             return;
         };
+        self.load_file(&file);
+    }
+    fn load_file(&mut self, file: &std::path::Path) {
         if let Ok(m) = fs::symlink_metadata(file)
             && m.file_type().is_file()
             && m.len() <= 128 * 1024 * 1024
             && m.modified()
                 .and_then(|t| t.elapsed().map_err(io::Error::other))
                 .is_ok_and(|age| age <= Duration::from_secs(30 * 86400))
-            && let Ok(f) = fs::File::open(file)
-            && let Ok(books) = serde_json::from_reader(f)
+            && let Ok(bytes) = fs::read(file)
+            && let Ok(books) = serde_json::from_slice::<HashMap<String, Value>>(
+                crate::folder::strip_utf8_bom(&bytes),
+            )
         {
-            self.books = books;
+            self.books = books
+                .into_iter()
+                .map(|(path, book)| (crate::normalize_lpath(&path), book))
+                .collect();
         }
+    }
+    pub(super) fn get(&self, path: &str) -> Option<&Value> {
+        let normalized = crate::normalize_lpath(path);
+        self.books.get(&normalized).or_else(|| self.books.get(path))
+    }
+    pub(super) fn insert(&mut self, path: &str, book: Value) -> Option<Value> {
+        self.books.insert(crate::normalize_lpath(path), book)
+    }
+    pub(super) fn remove(&mut self, path: &str) -> Option<Value> {
+        let normalized = crate::normalize_lpath(path);
+        self.books
+            .remove(&normalized)
+            .or_else(|| self.books.remove(path))
     }
     pub(super) fn device_books(&self) -> Vec<DeviceBook> {
         let mut books: Vec<DeviceBook> = self
@@ -118,5 +149,62 @@ impl BookCache {
         tmp.as_file().sync_all()?;
         tmp.persist(file)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn book_cache_normalizes_backslash_lpaths_on_insert_lookup_remove_and_load() {
+        let mut cache = BookCache::default();
+        cache.insert(
+            r"Author\Sub\Book.epub",
+            json!({"lpath": r"Author\Sub\Book.epub", "title": "Book", "uuid": "u1"}),
+        );
+        assert!(cache.books.contains_key("Author/Sub/Book.epub"));
+        assert_eq!(cache.get("Author/Sub/Book.epub").unwrap()["uuid"], "u1");
+        assert_eq!(cache.get(r"Author\Sub\Book.epub").unwrap()["uuid"], "u1");
+        assert!(cache.remove(r"Author\Sub\Book.epub").is_some());
+        assert!(cache.books.is_empty());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let wireless_dir = tmp.path().join("wireless");
+        fs::create_dir_all(&wireless_dir).unwrap();
+        let key = format!(
+            "{:x}",
+            Sha1::digest(serde_json::to_vec(&("dev-1", "lib-1")).unwrap())
+        );
+        let file = wireless_dir.join(format!("{key}.json"));
+        fs::write(
+            &file,
+            serde_json::to_vec(&json!({
+                r"Author\Legacy.epub": {"lpath": r"Author\Legacy.epub", "title": "Legacy", "uuid": "u-leg"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut loaded = BookCache::default();
+        loaded.load_file(&file);
+        assert!(loaded.books.contains_key("Author/Legacy.epub"));
+        assert_eq!(loaded.get("Author/Legacy.epub").unwrap()["uuid"], "u-leg");
+        assert_eq!(loaded.get(r"Author\Legacy.epub").unwrap()["uuid"], "u-leg");
+
+        // UTF-8 BOM-prefixed wireless cache file must load cleanly too.
+        let bom_file = wireless_dir.join("bom.json");
+        let mut bom_bytes = b"\xEF\xBB\xBF".to_vec();
+        bom_bytes.extend_from_slice(
+            &serde_json::to_vec(&json!({
+                "Author/Bom.epub": {"lpath": "Author/Bom.epub", "title": "Bom", "uuid": "u-bom"}
+            }))
+            .unwrap(),
+        );
+        fs::write(&bom_file, bom_bytes).unwrap();
+        let mut bom_cache = BookCache::default();
+        bom_cache.load_file(&bom_file);
+        assert_eq!(bom_cache.get("Author/Bom.epub").unwrap()["uuid"], "u-bom");
     }
 }

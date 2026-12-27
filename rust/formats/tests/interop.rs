@@ -144,7 +144,7 @@ fn embedded_edits_retain_unrelated_members_and_the_unique_identifier() {
             image::ImageFormat::Jpeg,
         )
         .unwrap();
-    bindery_formats::edit_epub(&path, &fields, Some(Some(&image))).unwrap();
+    bindery_formats::edit_metadata(&path, &fields, Some(Some(&image))).unwrap();
     let after = members(&path);
     assert_eq!(before.len(), after.len());
     for (member, bytes) in &before {
@@ -170,13 +170,14 @@ fn embedded_edits_retain_unrelated_members_and_the_unique_identifier() {
     let opf = std::str::from_utf8(&after["content.opf"]).unwrap();
     assert!(opf.contains("95b45439-e18b-41aa-8008-06b4b564bebb"));
     assert!(opf.contains("North, Ada"));
-    bindery_formats::edit_epub(&path, &BTreeMap::new(), Some(None)).unwrap();
+    bindery_formats::edit_metadata(&path, &BTreeMap::new(), Some(None)).unwrap();
     assert!(read_metadata(&path).unwrap().cover.is_none());
-    bindery_formats::edit_epub(&path, &BTreeMap::new(), Some(Some(&image))).unwrap();
+    bindery_formats::edit_metadata(&path, &BTreeMap::new(), Some(Some(&image))).unwrap();
     assert_eq!(read_metadata(&path).unwrap().cover.unwrap(), image);
     let previous = fs::read(&path).unwrap();
     assert!(
-        bindery_formats::edit_epub(&path, &BTreeMap::new(), Some(Some(b"not artwork"))).is_err()
+        bindery_formats::edit_metadata(&path, &BTreeMap::new(), Some(Some(b"not artwork")))
+            .is_err()
     );
     assert_eq!(fs::read(&path).unwrap(), previous);
 }
@@ -238,7 +239,7 @@ fn update_guide_only_cover_preserves_wrapper_and_utf16_package() {
             image::ImageFormat::Jpeg,
         )
         .unwrap();
-    bindery_formats::edit_epub(
+    bindery_formats::edit_metadata(
         &path,
         &BTreeMap::from([("title".into(), "潮汐".into())]),
         Some(Some(&jpeg)),

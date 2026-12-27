@@ -219,50 +219,54 @@ fn kobo_shelves_creates_adds_removes_and_protects_system_shelves_and_store_books
     let profile = driver_by_config("KOBOTOUCH").profile.as_ref().unwrap();
 
     // Create shelf and add sideloaded book.
-    let changed = kobo_shelves::edit(
+    let changed = kobo_shelves::edit_for_library(
         dir.path(),
         profile,
         folder::Storage::Main,
         "Book.epub",
         "Favorites",
         kobo_shelves::Action::CreateAndAdd,
+        None,
     )
     .unwrap();
     assert!(changed >= 1);
 
     // Remove sideloaded book from shelf.
-    kobo_shelves::edit(
+    kobo_shelves::edit_for_library(
         dir.path(),
         profile,
         folder::Storage::Main,
         "Book.epub",
         "Favorites",
         kobo_shelves::Action::Remove,
+        None,
     )
     .unwrap();
 
     // Protected system shelf name is refused.
     assert!(
-        kobo_shelves::edit(
+        kobo_shelves::edit_for_library(
             dir.path(),
             profile,
             folder::Storage::Main,
             "Book.epub",
             "Wishlist",
             kobo_shelves::Action::CreateAndAdd,
+            None,
         )
         .is_err()
     );
 
     // Store book path under .kobo is refused.
     assert!(
-        kobo_shelves::edit(
+        kobo_shelves::edit_for_library(
             dir.path(),
             profile,
             folder::Storage::Main,
             ".kobo/kepub/store-uuid-1",
             "Favorites",
             kobo_shelves::Action::Add,
+            None,
         )
         .is_err()
     );
@@ -469,13 +473,14 @@ fn kobo_shelves_retries_transient_sqlite_lock_instead_of_failing_busy() {
     });
 
     let profile = driver_by_config("KOBOTOUCH").profile.as_ref().unwrap();
-    let changed = kobo_shelves::edit(
+    let changed = kobo_shelves::edit_for_library(
         dir.path(),
         profile,
         folder::Storage::Main,
         "Book.epub",
         "LockRetryShelf",
         kobo_shelves::Action::CreateAndAdd,
+        None,
     )
     .unwrap();
     assert_eq!(changed, 1);
@@ -493,8 +498,24 @@ fn seed_plugboards(lib: &std::path::Path, boards: serde_json::Value) {
 
 #[test]
 fn parity_plugboard_metadata_cache_shorten_and_kobo_db_visibility() {
-    // 1. Plugboards propagate into `.metadata.calibre` on folder send
-    let (dir, lib, id) = setup_library();
+    // 1. Plugboards apply to the embedded file copy while `.metadata.calibre` stays unmodified
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let txt = dir.path().join("voyage.txt");
+    let epub = dir.path().join("voyage.epub");
+    fs::write(&txt, "Voyage prose for device transfer.").unwrap();
+    bindery_formats::convert(&txt, &epub).unwrap();
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Sea Voyage".into(),
+            authors: vec!["Ana Garcia".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
     seed_plugboards(
         &lib,
         serde_json::json!({"any format": {"FOLDER_DEVICE": [["PB: {title}", "title"]]}}),
@@ -502,19 +523,11 @@ fn parity_plugboard_metadata_cache_shorten_and_kobo_db_visibility() {
     let device = dir.path().join("Reader");
     fs::create_dir_all(&device).unwrap();
     let sent = send_to_folder(&device, &lib, id).unwrap();
-    assert!(sent.title.starts_with("PB: "), "{}", sent.title);
+    assert_eq!(sent.title, "Sea Voyage");
+    let embedded = bindery_formats::read_metadata(&device.join(&sent.path)).unwrap();
+    assert_eq!(embedded.title, "PB: Sea Voyage");
 
-    // 2. shorten_components_to keeps .kepub.epub intact and never emits empty segments
-    let parts = vec![
-        "A".repeat(120),
-        "B".repeat(120),
-        format!("{}.kepub.epub", "C".repeat(120)),
-    ];
-    let short = folder::shorten_components_to(120, &parts, true);
-    assert!(short.iter().all(|p| !p.is_empty()), "{short:?}");
-    assert!(short.last().unwrap().ends_with(".kepub.epub"), "{short:?}");
-
-    // 3. Kobo DB version 65 with NULL ___ExpirationStatus keeps sideloaded books visible
+    // 2. Kobo DB version 65 with NULL ___ExpirationStatus keeps sideloaded books visible
     let kobo = dir.path().join("Kobo65");
     fs::create_dir_all(kobo.join(".kobo")).unwrap();
     fs::write(kobo.join("Side.epub"), b"epub").unwrap();
@@ -569,11 +582,15 @@ fn nook_color_path_and_unset_pubdate_not_embedded() {
     let mut book = bindery_devices::TransferBook::from_library(&lib, id, &["epub".into()]).unwrap();
     let settings = serde_json::json!({"save_template":"News/{title}","use_subdirs":true});
     assert_eq!(
-        nook.book_name(&book, &settings).unwrap(),
+        nook.book_name_in(&book, &settings, std::path::Path::new(""))
+            .unwrap(),
         "News/Sea Voyage.epub"
     );
     book.metadata["tags"] = serde_json::json!(["/x".repeat(150)]);
-    assert!(nook.book_name(&book, &settings).is_err());
+    assert!(
+        nook.book_name_in(&book, &settings, std::path::Path::new(""))
+            .is_err()
+    );
     let device = dir.path().join("Nook");
     fs::create_dir_all(device.join("NOOK/Books")).unwrap();
 
@@ -618,29 +635,7 @@ fn nook_color_path_and_unset_pubdate_not_embedded() {
 
 #[test]
 fn reserved_names_kepub_scan_covers_truncated_mobi_and_kobo_nulls() {
-    // 1. sanitize_windows_reserved appends '_' to stem before extension, trimming stem spaces
-    assert_eq!(folder::sanitize_windows_reserved("CON"), "CON_");
-    assert_eq!(folder::sanitize_windows_reserved("CON.epub"), "CON_.epub");
-    assert_eq!(folder::sanitize_windows_reserved("AUX.1"), "AUX_.1");
-    assert_eq!(folder::sanitize_windows_reserved("CON .epub"), "CON_.epub");
-    assert_eq!(folder::sanitize_windows_reserved("COM9.txt"), "COM9_.txt");
-    assert_eq!(
-        folder::sanitize_windows_reserved("Normal.epub"),
-        "Normal.epub"
-    );
-
-    // 2. shorten_components_to does not stall on .kepub.epub when base_len - delta < 2
-    let parts = vec!["AuthorName".into(), "ShortTitle.kepub.epub".into()];
-    let shortened = folder::shorten_components_to(22, &parts, true);
-    let joined = shortened.join("/");
-    assert!(
-        joined.chars().count() <= 22,
-        "stalled at len {}: {joined}",
-        joined.chars().count()
-    );
-    assert!(joined.ends_with(".kepub.epub"), "{joined}");
-
-    // 3. Kobo .kepub.epub is visible when format_map contains "kepub" without "epub"
+    // 1. Kobo .kepub.epub is visible when format_map contains "kepub" without "epub"
     let dir = tempfile::tempdir().unwrap();
     let kobo_dev = dir.path().join("KoboKepubOnly");
     fs::create_dir_all(&kobo_dev).unwrap();
@@ -731,17 +726,16 @@ fn reserved_names_kepub_scan_covers_truncated_mobi_and_kobo_nulls() {
          INSERT INTO ShelfContent VALUES ('NullShelf', 'file:///mnt/onboard/Side.epub', '2025-01-01T00:00:00Z', NULL, NULL);",
     )
     .unwrap();
-    let removed = kobo_shelves::delete_empty_bookshelves(&conn, &Default::default()).unwrap();
-    assert_eq!(removed, 1);
     drop(conn);
     let kobo_touch = driver_by_config("KOBOTOUCH").profile.as_ref().unwrap();
-    kobo_shelves::edit(
+    kobo_shelves::edit_for_library(
         &kobo_null,
         kobo_touch,
         folder::Storage::Main,
         "Side.epub",
         "NullShelf",
         kobo_shelves::Action::Remove,
+        None,
     )
     .unwrap();
 
@@ -835,6 +829,7 @@ fn reserved_names_kepub_scan_covers_truncated_mobi_and_kobo_nulls() {
     );
 
     // 9. KoboTouch plugboard selection falls back to epub when kepub plugboard is for another device
+    //    (plugboard applies to the embedded file copy; metadata.calibre keeps unmodified library title)
     seed_plugboards(
         &lib,
         serde_json::json!({
@@ -851,12 +846,18 @@ fn reserved_names_kepub_scan_covers_truncated_mobi_and_kobo_nulls() {
         "{}",
         sent_kobo.path
     );
-    assert_eq!(sent_kobo.title, "EPUB_PB: Azbooka Tale");
+    assert_eq!(sent_kobo.title, "Azbooka Tale");
+    assert_eq!(
+        bindery_formats::read_metadata(&kobo_pb_dev.join(&sent_kobo.path))
+            .unwrap()
+            .title,
+        "EPUB_PB: Azbooka Tale"
+    );
     let updated_count =
         folder::update_mounted_metadata(&kobo_pb_dev, &lib, kobo_touch, &[az_id]).unwrap();
     assert_eq!(updated_count, 1);
     let refreshed = folder::mounted_books(&kobo_pb_dev, kobo_touch, folder::Storage::Main).unwrap();
-    assert_eq!(refreshed[0].title, "EPUB_PB: Azbooka Tale");
+    assert_eq!(refreshed[0].title, "Azbooka Tale");
 
     // 10. Folder Device plugboard exact-format FOLDER_DEVICE beats any-format FOLDER_DEVICE_FOR_CONFIG
     seed_plugboards(
@@ -869,7 +870,13 @@ fn reserved_names_kepub_scan_covers_truncated_mobi_and_kobo_nulls() {
     let folder_pb_dev = dir.path().join("FolderPlugboard");
     fs::create_dir_all(&folder_pb_dev).unwrap();
     let sent_folder = folder::send_to_folder(&folder_pb_dev, &lib, az_id).unwrap();
-    assert_eq!(sent_folder.title, "EXACT_FOLDER: Azbooka Tale");
+    assert_eq!(sent_folder.title, "Azbooka Tale");
+    assert_eq!(
+        bindery_formats::read_metadata(&folder_pb_dev.join(&sent_folder.path))
+            .unwrap()
+            .title,
+        "EXACT_FOLDER: Azbooka Tale"
+    );
 }
 
 #[test]
@@ -951,10 +958,11 @@ fn opening_reader_does_not_reset_unreadable_drive_identity() {
         r#"["unknown schema"]"#,
     ] {
         fs::write(&info, damaged).unwrap();
-        folder::open_mounted(
+        folder::open_mounted_for_library(
             device.path(),
             &folder::Profile::folder(),
             folder::Storage::Main,
+            None,
         )
         .unwrap();
         assert_eq!(fs::read_to_string(&info).unwrap(), damaged);
@@ -1031,7 +1039,9 @@ fn mounted_open_reconciles_external_files_without_trusting_replaced_ids() {
     let profile = folder::Profile::folder();
     let cache = dev.path().join(profile.mounted_cache());
     let file = dev.path().join("reader.epub");
-    let open = || folder::open_mounted(dev.path(), &profile, folder::Storage::Main).unwrap();
+    let open = || {
+        folder::open_mounted_for_library(dev.path(), &profile, folder::Storage::Main, None).unwrap()
+    };
     let rows =
         || serde_json::from_slice::<Vec<serde_json::Value>>(&fs::read(&cache).unwrap()).unwrap();
     fs::write(

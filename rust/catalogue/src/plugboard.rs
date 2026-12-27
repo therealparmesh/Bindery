@@ -111,8 +111,8 @@ pub fn apply_with_stored<'a>(
                 "rating" => v
                     .as_f64()
                     .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-                    .filter(|n| *n > 0.)
-                    .map(|n| n.to_string())
+                    .filter(|n| n.is_finite() && *n > 0.)
+                    .map(|n| n.clamp(0.0, 5.0).to_string())
                     .unwrap_or_default(),
                 "pubdate" | "timestamp" | "last_modified" => format_datetime(v),
                 "authors" | "author" => {
@@ -156,8 +156,8 @@ pub fn apply_with_stored<'a>(
                 _ if custom_def.is_some_and(|d| d["datatype"] == "datetime") => format_datetime(v),
                 _ if custom_def.is_some_and(|d| d["datatype"] == "rating") => v
                     .as_f64()
-                    .filter(|n| *n > 0.)
-                    .map(|n| (n / 2.0).to_string())
+                    .filter(|n| n.is_finite() && *n > 0.)
+                    .map(|n| (n / 2.0).clamp(0.0, 5.0).to_string())
                     .unwrap_or_default(),
                 _ => match v {
                     Value::String(s) => s.clone(),
@@ -183,7 +183,9 @@ pub fn apply_with_stored<'a>(
             stored,
             field: &lookup,
         };
-        let value = ctx.render(template)?;
+        let value = ctx
+            .render(template)
+            .unwrap_or_else(|_| "PLUGBOARD TEMPLATE ERROR".to_owned());
         if matches!(field, "language" | "languages") {
             let langs: Vec<_> = value
                 .split(',')
@@ -240,7 +242,18 @@ pub fn apply_with_stored<'a>(
             continue;
         }
         output[field] = match field {
-            "series_index" => value.parse::<f64>().ok().map_or(Value::Null, |n| json!(n)),
+            "series_index" => value
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .map_or(Value::Null, |n| json!(n)),
+            "rating" => value
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .map_or(Value::Null, |n| json!(n.clamp(0.0, 5.0))),
             "authors" => json!(bindery_formats::split_authors(&value)),
             "tags" => json!(
                 value

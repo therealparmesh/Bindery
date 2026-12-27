@@ -1,3 +1,5 @@
+mod common;
+
 use bindery_devices::{
     DRIVERS, DeviceBook, eject_mounted, folder, is_mtp_usb_device, kobo_catalogue, kobo_metadata,
     kobo_shelves,
@@ -15,19 +17,9 @@ use std::{
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 fn run_in_isolated_config(test_name: &str, env_guard: &str, body: impl FnOnce(&Path)) {
-    if std::env::var_os(env_guard).is_none() {
-        let cfg = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test_name, "--nocapture"])
-            .env(env_guard, "1")
-            .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-            .status()
-            .unwrap();
-        assert!(status.success(), "child test {test_name} failed");
-        return;
+    if let Some(cfg) = common::isolated_config_dir(test_name, env_guard) {
+        body(&cfg);
     }
-    let cfg = PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
-    body(&cfg);
 }
 
 fn kobo_profile(product: u16) -> folder::Profile {
@@ -246,7 +238,8 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
             fs::create_dir_all(&dev).unwrap();
 
             // Missing DB returns Ok(default)
-            let empty_report = kobo_metadata::sync(&dev, &lib, &[]).unwrap();
+            let empty_report =
+                kobo_metadata::sync_for_device(&dev, &lib, &[], "KOBOTOUCH", None).unwrap();
             assert_eq!(empty_report, kobo_metadata::SyncReport::default());
 
             let src = dir.path().join("book.txt");
@@ -332,7 +325,8 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
                 },
             ];
 
-            let report = kobo_metadata::sync(&dev, &lib, &books).unwrap();
+            let report =
+                kobo_metadata::sync_for_device(&dev, &lib, &books, "KOBOTOUCH", None).unwrap();
             assert_eq!(report.matched, 2);
             assert_eq!(report.updated, 1);
 
@@ -415,7 +409,8 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
                 serde_json::from_slice(&fs::read(&prefs_path).unwrap()).unwrap();
             prefs["update_series"] = json!(true);
             fs::write(&prefs_path, serde_json::to_vec(&prefs).unwrap()).unwrap();
-            let series_report = kobo_metadata::sync(&dev, &lib, &books).unwrap();
+            let series_report =
+                kobo_metadata::sync_for_device(&dev, &lib, &books, "KOBOTOUCH", None).unwrap();
             assert_eq!(series_report.matched, 2);
             assert_eq!(series_report.updated, 1);
             let conn = Connection::open(&db_path).unwrap();
@@ -431,7 +426,8 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
             drop(conn);
 
             // Second sync with unchanged library metadata is a no-op (report.updated == 0)
-            let noop_report = kobo_metadata::sync(&dev, &lib, &books).unwrap();
+            let noop_report =
+                kobo_metadata::sync_for_device(&dev, &lib, &books, "KOBOTOUCH", None).unwrap();
             assert_eq!(noop_report.matched, 2);
             assert_eq!(noop_report.updated, 0);
 
@@ -449,7 +445,8 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
             prefs["subtitle_template"] = json!("{title}");
             prefs["bookstats_pagecount_template"] = json!("");
             fs::write(&prefs_path, prefs.to_string()).unwrap();
-            let pb_report = kobo_metadata::sync(&dev, &lib, &books).unwrap();
+            let pb_report =
+                kobo_metadata::sync_for_device(&dev, &lib, &books, "KOBOTOUCH", None).unwrap();
             assert_eq!(pb_report.updated, 1);
             let conn = Connection::open(&db_path).unwrap();
             let pb_title: String = conn
@@ -477,7 +474,7 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
             )
             .unwrap();
             drop(db);
-            kobo_metadata::sync(&dev, &lib, &books).unwrap();
+            kobo_metadata::sync_for_device(&dev, &lib, &books, "KOBOTOUCH", None).unwrap();
             let conn = Connection::open(&db_path).unwrap();
             let row: (Option<String>, Option<String>,String) = conn.query_row(
                 "SELECT Subtitle, DateCreated, Description FROM content WHERE ContentID='file:///mnt/onboard/Herbert/Dune Messiah.epub'",
@@ -498,7 +495,9 @@ fn kobo_metadata_sync_updates_series_subtitle_stats_core_and_handles_old_schema(
                 .unwrap();
             drop(old_conn);
 
-            let old_report = kobo_metadata::sync(&old_dev, &lib, &books[..1]).unwrap();
+            let old_report =
+                kobo_metadata::sync_for_device(&old_dev, &lib, &books[..1], "KOBOTOUCH", None)
+                    .unwrap();
             assert_eq!(old_report.updated, 1);
             let old_conn = Connection::open(&old_db).unwrap();
             let (series, num): (String, String) = old_conn
@@ -594,7 +593,11 @@ fn kobo_shelves_template_sync_all_and_delete_empty_bookshelves() {
             };
             for prefs in [json!({}), json!({"manage_device_metadata":"manual"})] {
                 fs::write(cfg.join("global.py.json"), prefs.to_string()).unwrap();
-                assert_eq!(kobo_shelves::sync_all(&dev, &lib, &[]).unwrap(), 0);
+                assert_eq!(
+                    kobo_shelves::sync_all_for_device(&dev, 0, &lib, &[], "KOBOTOUCH", None)
+                        .unwrap(),
+                    0
+                );
                 assert!(ordinary_shelf_exists());
             }
             fs::write(
@@ -603,7 +606,9 @@ fn kobo_shelves_template_sync_all_and_delete_empty_bookshelves() {
             )
             .unwrap();
 
-            let changes = kobo_shelves::sync_all(&dev, &lib, &books).unwrap();
+            let changes =
+                kobo_shelves::sync_all_for_device(&dev, 0, &lib, &books, "KOBOTOUCH", None)
+                    .unwrap();
             assert!(changes > 0);
             assert!(!ordinary_shelf_exists());
 
@@ -663,23 +668,23 @@ fn kobo_shelves_template_sync_all_and_delete_empty_bookshelves() {
                 assert_eq!(deleted, "false", "shelf {preserved} must be preserved");
             }
 
-            // Direct call to delete_empty_bookshelves on a fresh empty shelf works standalone
+            // A fresh empty shelf is removed on the next sync_all_for_device pass while KeepEmpty stays
             conn.execute(
                 "INSERT INTO Shelf (CreationDate, Id, InternalName, LastModified, Name, Type, _IsDeleted, _IsVisible, _IsSynced) \
                  VALUES ('2025-01-01T00:00:00Z', 'ExtraEmpty', 'ExtraEmpty', '2025-01-01T00:00:00Z', 'ExtraEmpty', 'UserTag', 'false', 'true', 'false')",
                 [],
             )
             .unwrap();
-            let removed = kobo_shelves::delete_empty_bookshelves(
-                &conn,
-                &BTreeSet::from(["KeepEmpty".into()]),
-            )
-            .unwrap();
+            drop(stmt);
+            drop(conn);
+            let removed =
+                kobo_shelves::sync_all_for_device(&dev, 0, &lib, &books, "KOBOTOUCH", None)
+                    .unwrap();
             assert_eq!(removed, 1);
 
             // Omitted manage_collections defaults to true consistently with configured()
+            let conn = Connection::open(&db_path).unwrap();
             conn.execute("DELETE FROM ShelfContent", []).unwrap();
-            drop(stmt);
             drop(conn);
             fs::write(
                 cfg.join("device_drivers_KOBOTOUCH.py.json"),
@@ -691,7 +696,9 @@ fn kobo_shelves_template_sync_all_and_delete_empty_bookshelves() {
                 .unwrap(),
             )
             .unwrap();
-            let omitted_changes = kobo_shelves::sync_all(&dev, &lib, &books).unwrap();
+            let omitted_changes =
+                kobo_shelves::sync_all_for_device(&dev, 0, &lib, &books, "KOBOTOUCH", None)
+                    .unwrap();
             assert!(omitted_changes > 0);
             fs::write(
                 cfg.join("global.py.json"),
@@ -805,7 +812,9 @@ fn kobo_shelves_skips_localized_protected_internal_name_without_rollback() {
                 },
             ];
 
-            let changes = kobo_shelves::sync_all(&dev, &lib, &books).unwrap();
+            let changes =
+                kobo_shelves::sync_all_for_device(&dev, 0, &lib, &books, "KOBOTOUCH", None)
+                    .unwrap();
             assert_eq!(changes, 3, "SciFi added, StaleUser removed, Classics added");
 
             let conn = Connection::open(&db_path).unwrap();
@@ -1527,7 +1536,10 @@ fn kobo_calibre_compat_connect_mode_null_configs_extended_fallback_css_firmware_
             let cover_p = bindery_devices::kobo_covers::Preferences::load(false).unwrap();
             assert!(cover_p.upload_covers);
             assert_eq!(cover_p.letterbox_fs_covers_color, "#000000");
-            let meta_s = kobo_metadata::Settings::load().unwrap();
+            let meta_s = kobo_metadata::Settings::from_raw(
+                folder::config_file("device_drivers_KOBOTOUCH.py.json").unwrap(),
+            )
+            .unwrap();
             assert!(meta_s.update_device_metadata);
             assert!(meta_s.update_series);
             assert!(meta_s.update_core_metadata);
@@ -1736,7 +1748,8 @@ fn kindle_fresh_sdr_apnx_and_cover_restore_filters_non_thumbnails() {
                 b"thumbnail_B00FRESH01_EBOK_portrait.jpg",
             )
             .unwrap();
-            folder::open_mounted(&fresh_pw, &pw_profile, folder::Storage::Main).unwrap();
+            folder::open_mounted_for_library(&fresh_pw, &pw_profile, folder::Storage::Main, None)
+                .unwrap();
             assert!(
                 fresh_pw
                     .join("system/thumbnails/thumbnail_B00FRESH01_EBOK_portrait.jpg")
@@ -2024,7 +2037,12 @@ fn kobo_sync_keeps_store_series_language_and_numeric_order_with_format_rules() {
             };
             save_rule("device_db");
             save_rule("epub");
-            assert_eq!(kobo_metadata::sync(&dev, &lib, &books).unwrap().updated, 1);
+            assert_eq!(
+                kobo_metadata::sync_for_device(&dev, &lib, &books, "KOBOTOUCH", None)
+                    .unwrap()
+                    .updated,
+                1
+            );
             assert_eq!(
                 read(),
                 (
@@ -2035,14 +2053,24 @@ fn kobo_sync_keeps_store_series_language_and_numeric_order_with_format_rules() {
                     "en-GB".into()
                 )
             );
-            assert_eq!(kobo_metadata::sync(&dev, &lib, &books).unwrap().updated, 0);
+            assert_eq!(
+                kobo_metadata::sync_for_device(&dev, &lib, &books, "KOBOTOUCH", None)
+                    .unwrap()
+                    .updated,
+                0
+            );
             save_rule("kepub");
             fs::write(
                 &config,
                 json!({"update_core_metadata":true,"force_series_id":true}).to_string(),
             )
             .unwrap();
-            assert_eq!(kobo_metadata::sync(&dev, &lib, &books).unwrap().updated, 1);
+            assert_eq!(
+                kobo_metadata::sync_for_device(&dev, &lib, &books, "KOBOTOUCH", None)
+                    .unwrap()
+                    .updated,
+                1
+            );
             assert_eq!(
                 read(),
                 (
@@ -2053,7 +2081,12 @@ fn kobo_sync_keeps_store_series_language_and_numeric_order_with_format_rules() {
                     "en-GB".into()
                 )
             );
-            assert_eq!(kobo_metadata::sync(&dev, &lib, &books).unwrap().updated, 0);
+            assert_eq!(
+                kobo_metadata::sync_for_device(&dev, &lib, &books, "KOBOTOUCH", None)
+                    .unwrap()
+                    .updated,
+                0
+            );
         },
     );
 }
@@ -2159,7 +2192,14 @@ fn kobo_writes_match_calibre_920() {
                     settings.to_string(),
                 )
                 .unwrap();
-                let report = kobo_metadata::sync(&dev, &lib, std::slice::from_ref(&book)).unwrap();
+                let report = kobo_metadata::sync_for_device(
+                    &dev,
+                    &lib,
+                    std::slice::from_ref(&book),
+                    "KOBOTOUCH",
+                    None,
+                )
+                .unwrap();
                 assert_eq!(report.updated, 1);
                 let (display, sid, language, number): (String, String, String, f64) = db
                     .query_row(
@@ -2671,7 +2711,9 @@ fn kindle_card_uses_main_collection_index() {
                 )
                 .unwrap();
             }
-            let books = folder::open_mounted(&card, &profile, folder::Storage::CardA).unwrap();
+            let books =
+                folder::open_mounted_for_library(&card, &profile, folder::Storage::CardA, None)
+                    .unwrap();
             assert_eq!(books.len(), 1);
             assert_eq!(books[0].collections, ["Stories"]);
         },
@@ -2705,7 +2747,7 @@ fn kobotouch_migrates_three_legacy_layouts_without_rewriting_on_read() {
                 assert_eq!(opts["support_newer_firmware"], true);
                 assert_eq!(opts["collections_columns"], "tags");
                 assert_eq!(opts["delete_empty_collections"], false);
-                let prefs = kobo_metadata::Settings::load().unwrap();
+                let prefs = kobo_metadata::Settings::from_raw(opts).unwrap();
                 assert_eq!(prefs.update_device_metadata, series);
                 assert_eq!(prefs.update_series, series);
                 assert_eq!(
@@ -2955,8 +2997,15 @@ fn kobo_pre_import_cover_cleanup_short_hex_composite_shelves_and_sony_manual_plu
                 )
                 .unwrap();
             }
-            let shelf_changes =
-                kobo_shelves::sync_all(&kobo, &lib, std::slice::from_ref(&sent_kobo)).unwrap();
+            let shelf_changes = kobo_shelves::sync_all_for_device(
+                &kobo,
+                0,
+                &lib,
+                std::slice::from_ref(&sent_kobo),
+                "KOBOTOUCH",
+                None,
+            )
+            .unwrap();
             assert!(shelf_changes >= 2);
             assert_eq!(read_shelves(&kobo_db), vec!["Alpha", "Beta"]);
             {
@@ -3179,10 +3228,17 @@ def check(cls, base, location, fmt, book_id, uuid, path, identity, sent, removed
     device.delete_books([str(dest)])
     device.remove_books_from_metadata([str(dest)], [lists[slot]])
     device.sync_booklists(lists)
-    equal('deleted', dest.exists(), False)
+    # Stock Kobo accepts uploads to B but its deletion guard only recognizes
+    # main and A. Bindery has already verified deletion on all three volumes.
+    kobo_b = location == 'B' and cls.__name__ in ('KOBO', 'KOBOTOUCH')
+    if kobo_b:
+        equal('stock path guard', device.is_path_on_device(str(dest)), False)
+    equal('file after deletion', dest.exists(), kobo_b)
     for key in ('device_name', 'location_code', 'calibre_version', 'last_library_uuid'):
         equal(key, drive[key], identity[key])
     remaining = files()
+    if kobo_b:
+        remaining.remove(path)
     if cls.__name__ == 'PRST1':
         # Stock leaves orphan thumbnails and uses ID 1 before repairing card IDs.
         # Bindery uses the card range immediately and cleans up on removal.

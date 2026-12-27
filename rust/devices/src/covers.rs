@@ -1,5 +1,5 @@
 //! Thumbnail supplied by calibre's device manager before the driver writes a book.
-use image::{DynamicImage, ImageReader, codecs::jpeg::JpegEncoder, imageops::FilterType};
+use image::{DynamicImage, imageops::FilterType};
 use std::{fs, io, path::Path};
 
 pub(crate) struct Thumbnail {
@@ -49,9 +49,8 @@ fn open_cover(dir: &Path) -> io::Result<Option<DynamicImage>> {
     if !attr.file_type().is_file() {
         return Ok(None);
     }
-    ImageReader::open(cover)?
-        .with_guessed_format()?
-        .decode()
+    let bytes = fs::read(cover)?;
+    bindery_formats::cover::decode_oriented(&bytes)
         .map(Some)
         .map_err(io::Error::other)
 }
@@ -99,10 +98,7 @@ fn resize_image(img: DynamicImage, width: Option<u32>, height: u32) -> DynamicIm
 
 fn encode_jpeg(img: DynamicImage, quality: u8) -> io::Result<Thumbnail> {
     let (width, height) = (img.width(), img.height());
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, quality)
-        .encode_image(&DynamicImage::ImageRgb8(img.to_rgb8()))
-        .map_err(io::Error::other)?;
+    let jpeg = bindery_formats::cover::encode_jpeg(&img, quality).map_err(io::Error::other)?;
     Ok(Thumbnail {
         width,
         height,
@@ -120,7 +116,7 @@ fn encode_thumbnail(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use image::{ImageBuffer, Rgb};
 
@@ -146,5 +142,61 @@ mod tests {
         let thumb = thumbnail(&book, None, 400, 80).unwrap().unwrap();
         assert_eq!((thumb.width, thumb.height), (200, 400));
         assert!(!thumb.jpeg.is_empty());
+    }
+
+    /// Build a minimal JPEG with EXIF Orientation tag 274 set to `orientation`.
+    pub(crate) fn jpeg_with_exif_orientation(w: u32, h: u32, orientation: u16) -> Vec<u8> {
+        let img = ImageBuffer::<Rgb<u8>, _>::from_pixel(w, h, Rgb([10, 80, 200]));
+        let mut raw = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut raw)
+            .encode_image(&img)
+            .unwrap();
+        assert_eq!(&raw[..2], &[0xFF, 0xD8]);
+        // Little-endian TIFF header + 1 IFD0 entry for Orientation (0x0112, SHORT, count=1).
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"Exif\0\0");
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&orientation.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        let app1_len = (tiff.len() + 2) as u16;
+        let mut out = Vec::with_capacity(raw.len() + tiff.len() + 4);
+        out.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+        out.extend_from_slice(&app1_len.to_be_bytes());
+        out.extend_from_slice(&tiff);
+        out.extend_from_slice(&raw[2..]);
+        out
+    }
+
+    #[test]
+    fn transparent_rgba_cover_composites_over_white_and_exif_orientation_is_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let cover = dir.path().join("cover.jpg");
+        let book = dir.path().join("book.epub");
+
+        // Transparent RGBA PNG saved as cover.jpg must composite over white, not black.
+        let rgba = image::RgbaImage::from_pixel(40, 60, image::Rgba([0, 0, 0, 0]));
+        rgba.save_with_format(&cover, image::ImageFormat::Png)
+            .unwrap();
+        let thumb = thumbnail(&book, None, 60, 90).unwrap().unwrap();
+        let decoded = image::load_from_memory(&thumb.jpeg).unwrap().to_rgb8();
+        let px = decoded.get_pixel(20, 30);
+        assert!(
+            px[0] >= 245 && px[1] >= 245 && px[2] >= 245,
+            "expected white background, got {px:?}"
+        );
+
+        // Landscape 80x40 JPEG with EXIF Orientation 6 (90° CW) must decode upright as 40x80.
+        fs::write(&cover, jpeg_with_exif_orientation(80, 40, 6)).unwrap();
+        let thumb = thumbnail(&book, None, 80, 90).unwrap().unwrap();
+        assert_eq!((thumb.width, thumb.height), (40, 80));
+        let decoded = image::load_from_memory(&thumb.jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (40, 80));
     }
 }

@@ -13,12 +13,12 @@ This directory holds Bindery's standalone Linux runtime verification harness ([`
 
 | Area | Coverage |
 | --- | --- |
-| **Library & SQLite schema** | Creates schema 26 (legacy Calibre 8.16.2) and schema 28 (Calibre 9.20.0) libraries with multi-format books, multiple authors, tags, ISBN, language, fractional series, and custom columns. Verifies in-place schema upgrade, OPF rebuild in Calibre 9.20.0, byte-exact format preservation, and round-trip edits back from Calibre. |
-| **Device transfers** | Exercises folder transfers, Calibre 9.20.0 metadata cache decoding/rewriting, mounted storage, virtual MTP (`mtp-rs --features virtual-device`), and loopback Wireless SmartDevice transfers (UUID-checked replacements, partial batches, case-only renames, damaged caches, unreadable drive info, and Unicode paths). |
-| **Templates & drivers** | Compares 54 template expressions ([`calibre-templates.txt`](../devices/tests/fixtures/calibre-templates.txt)) against Calibre 9.20.0, 15 recorded `KOBOTOUCH.set_core_metadata` cases, all 106 driver registrations, 103 USB mass-storage profiles, 1,519 MTP vendor/product IDs, and 2,430 MTP/wireless upload paths. |
-| **Full storage round-trip** | Runs Bindery and Calibre 9.20.0 side by side across all 104 storage profiles (103 USBMS + Folder, 3 destinations each), comparing paths, metadata, drive records, and file lists after send, sync, and delete. |
+| **Library & SQLite schema** | Creates schema 26 (legacy Calibre 8.16.2) and schema 28 (Calibre 9.21.0) libraries with multi-format books, multiple authors, tags, ISBN, language, fractional series, and custom columns. Verifies in-place schema upgrade, OPF rebuild in Calibre 9.21.0, byte-exact format preservation, and round-trip edits back from Calibre. Rebuilds category notes from backup files and checks the restored text, search results, and attachment bytes. |
+| **Device transfers** | Exercises folder transfers, Calibre 9.21.0 metadata cache decoding/rewriting, mounted storage, virtual MTP (`mtp-rs --features virtual-device`), and loopback Wireless SmartDevice transfers (UUID-checked replacements, partial batches, case-only renames, damaged caches, unreadable drive info, and Unicode paths). |
+| **Templates & drivers** | Compares 73 template expressions ([`calibre-templates.txt`](../devices/tests/fixtures/calibre-templates.txt)) against Calibre 9.21.0, 15 recorded `KOBOTOUCH.set_core_metadata` cases, all 106 driver registrations, 103 USB mass-storage profiles, 1,519 MTP vendor/product IDs, and 2,430 MTP/wireless upload paths. |
+| **Full storage round-trip** | Runs Bindery and Calibre 9.21.0 side by side across all 104 storage profiles (103 USBMS + Folder, 3 destinations each), comparing paths, metadata, drive records, and file lists after send, sync, and delete. |
 
-*Intentional divergence:* Bindery rewrites `NUL.txt` to `NUL_.txt` to prevent reserved Windows filenames.
+Bindery avoids the reserved Windows filename `NUL.txt` by writing `NUL_.txt`. The storage tests also check two deliberate fixes. Bindery removes orphan Sony PRS-T1 thumbnails and deletes books on the simulated Kobo card B volume, which Calibre accepts for uploads but skips during deletion.
 
 ### 2. Standalone Linux Runtime Verification (`rust/parity/linux_standalone.sh`)
 
@@ -34,13 +34,13 @@ Runs the packaged Linux `.tar.gz` archive inside a clean Debian Bookworm contain
 
 ### Stock Calibre Compatibility Suite
 
-Close any running Calibre processes first (the Calibre CLI holds a global process lock). Point `CALIBRE_LEGACY_BIN` and `CALIBRE_CURRENT_BIN` at official Calibre 8.16.2 and 9.20.0 directories, then run from the repository root:
+Close any running Calibre processes first (the Calibre CLI holds a global process lock). Point `CALIBRE_LEGACY_BIN` and `CALIBRE_CURRENT_BIN` at official Calibre 8.16.2 and 9.21.0 directories, then run from the repository root:
 
 ```sh
 (
   set -eu
   export CALIBRE_LEGACY_BIN=/opt/calibre-8.16.2
-  export CALIBRE_CURRENT_BIN=/opt/calibre-9.20.0
+  export CALIBRE_CURRENT_BIN=/opt/calibre-9.21.0
   config=$(mktemp -d)
   trap 'rm -rf "$config"' EXIT
   export BINDERY_CONFIG_DIRECTORY="$config"

@@ -5,7 +5,9 @@
 
 mod kindle;
 
-use bindery_catalogue::annotations::{NewAnnotation, add_many, parse_timestamp_str};
+use bindery_catalogue::annotations::{
+    AnnotationBooks, NewAnnotation, add_many, parse_timestamp_str,
+};
 use bindery_formats::annotations::{
     AnnotationKind, ExtractedAnnotation, parse_kindle_clippings, parse_koreader_lua,
 };
@@ -62,29 +64,18 @@ fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
         return Ok(Vec::new());
     }
     let db = &crate::kobo_db::read(&root)?.db;
-    let (has_color, has_type, has_date_created, has_date_modified) = db
-        .prepare("PRAGMA table_info(Bookmark)")
-        .and_then(|mut s| {
-            let mut rows = s.query([])?;
-            let mut color = false;
-            let mut kind = false;
-            let mut date_created = false;
-            let mut date_modified = false;
-            while let Some(r) = rows.next()? {
-                let col: String = r.get(1)?;
-                if col.eq_ignore_ascii_case("Color") {
-                    color = true;
-                } else if col.eq_ignore_ascii_case("Type") {
-                    kind = true;
-                } else if col.eq_ignore_ascii_case("DateCreated") {
-                    date_created = true;
-                } else if col.eq_ignore_ascii_case("DateModified") {
-                    date_modified = true;
-                }
-            }
-            Ok((color, kind, date_created, date_modified))
-        })
-        .unwrap_or((false, false, false, false));
+    let has_col = |column: &str| -> io::Result<bool> {
+        match crate::device_db::has(db, "Bookmark", column) {
+            Ok(v) => Ok(v),
+            Err(e) if crate::kobo_db::is_corruption_error(&e) => Err(crate::kobo_db::map_error(e)),
+            Err(_) => Ok(false),
+        }
+    };
+    let has_color = has_col("Color")?;
+    let has_type = has_col("Type")?;
+    let has_date_created = has_col("DateCreated")?;
+    let has_date_modified = has_col("DateModified")?;
+    let has_hidden = has_col("Hidden")?;
     let type_expr = if has_type {
         "COALESCE(b.Type, '')"
     } else {
@@ -105,16 +96,25 @@ fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
     } else {
         "c.ContentType IN (6, 16)"
     };
+    let hidden_clause = if has_hidden {
+        "WHERE lower(CAST(COALESCE(b.Hidden, 'false') AS TEXT)) NOT IN ('true', '1')"
+    } else {
+        ""
+    };
     let sql = format!(
         "SELECT b.BookmarkID, b.VolumeID, COALESCE(c.Title, ''), c.Attribution,
                 COALESCE(b.Text, ''), COALESCE(b.Annotation, ''), {type_expr},
                 COALESCE(b.StartContainerPath, ''), {color_expr}, {date_expr}
          FROM Bookmark b
          LEFT JOIN content c ON c.ContentID = b.VolumeID AND {content_filter}
-         WHERE lower(CAST(COALESCE(b.Hidden, 'false') AS TEXT)) NOT IN ('true', '1')"
+         {hidden_clause}"
     );
-    let Ok(mut stmt) = db.prepare(&sql) else {
-        return Ok(Vec::new());
+    let mut stmt = match db.prepare(&sql) {
+        Ok(stmt) => stmt,
+        Err(e) if crate::kobo_db::is_corruption_error(&e) => {
+            return Err(crate::kobo_db::map_error(e));
+        }
+        Err(_) => return Ok(Vec::new()),
     };
     struct KoboRow {
         bookmark_id: String,
@@ -125,11 +125,25 @@ fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
         note: String,
         kind_str: String,
         loc: String,
-        color: Option<i64>,
+        color: Option<String>,
         date_str: String,
     }
     let rows = stmt
         .query_map([], |r| {
+            let color = match r.get_ref(8)? {
+                rusqlite::types::ValueRef::Integer(n) => kobo_color_name(Some(n)),
+                rusqlite::types::ValueRef::Text(bytes) => {
+                    let s = String::from_utf8_lossy(bytes).trim().to_ascii_lowercase();
+                    if s.is_empty() {
+                        None
+                    } else if let Ok(n) = s.parse::<i64>() {
+                        kobo_color_name(Some(n))
+                    } else {
+                        Some(s)
+                    }
+                }
+                _ => None,
+            };
             Ok(KoboRow {
                 bookmark_id: r.get(0)?,
                 volume_id: r.get(1)?,
@@ -139,11 +153,11 @@ fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
                 note: r.get(5)?,
                 kind_str: r.get(6)?,
                 loc: r.get(7)?,
-                color: r.get(8)?,
+                color,
                 date_str: r.get(9)?,
             })
         })
-        .map_err(io::Error::other)?;
+        .map_err(crate::kobo_db::map_error)?;
     let mut out = Vec::new();
     for row in rows {
         let KoboRow {
@@ -157,7 +171,7 @@ fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
             loc,
             color,
             date_str,
-        } = row.map_err(io::Error::other)?;
+        } = row.map_err(crate::kobo_db::map_error)?;
         let mut text = text.trim().to_owned();
         let note = note.trim().to_owned();
         let kind = match kind_str.to_ascii_lowercase().as_str() {
@@ -204,7 +218,7 @@ fn read_kobo(device_root: &Path) -> io::Result<Vec<DeviceAnnotation>> {
             kind,
             text,
             note,
-            color: kobo_color_name(color),
+            color,
             location: loc,
             annot_id: Some(format!("kobo:{bookmark_id}")),
             timestamp: parse_timestamp_str(&date_str),
@@ -360,53 +374,6 @@ fn read_sidecars(
     (out, reports)
 }
 
-fn normalize_match(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-fn author_variants(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut push = |s: &str| {
-        let norm = normalize_match(s);
-        if !norm.is_empty() && !out.contains(&norm) {
-            out.push(norm);
-        }
-    };
-    push(raw);
-    let multi = raw.contains([';', '&']);
-    if !multi {
-        if let Some((last, first)) = raw.split_once(',') {
-            push(&format!("{first} {last}"));
-        }
-    } else {
-        for part in raw.split([';', '&']) {
-            let part = part.trim();
-            if normalize_match(part).len() < 3 {
-                continue;
-            }
-            push(part);
-            if let Some((last, first)) = part.split_once(',') {
-                push(&format!("{first} {last}"));
-            }
-        }
-    }
-    out
-}
-
-fn author_tokens(raw: &str) -> Vec<String> {
-    let mut tokens: Vec<String> = raw
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    tokens.sort();
-    tokens.dedup();
-    tokens
-}
-
 /// Import annotations from a mounted reader (Kobo, Kindle, or KOReader) into Bindery's library,
 /// matching each entry to a library book by normalized title (and author when ambiguous).
 pub fn import_from_mounted(
@@ -424,6 +391,7 @@ pub fn import_from_mounted(
         return Ok((0, 0));
     }
     let lib = bindery_catalogue::library::Library::open(library_root)?;
+    let books = AnnotationBooks::new(&lib.books);
     let mut matched_items = Vec::with_capacity(all.len());
     let mut unmatched = 0usize;
     for ann in all {
@@ -435,69 +403,11 @@ pub fn import_from_mounted(
         if text.trim().is_empty() && ann.note.trim().is_empty() && title.trim().is_empty() {
             continue;
         }
-        let needle = normalize_match(&ann.book_title);
-        if needle.is_empty() {
-            unmatched += 1;
-            continue;
-        }
-        let raw_author = ann
-            .book_author
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let author_variants_needle = raw_author.map(author_variants).unwrap_or_default();
-        let author_tokens_needle = raw_author.map(author_tokens).unwrap_or_default();
-        let author_matches = |b: &bindery_catalogue::library::Book| {
-            if author_variants_needle.is_empty() {
-                return true;
-            }
-            let candidates = b
-                .authors
-                .iter()
-                .chain(b.extra.get("author_sort").into_iter().flatten());
-            let mut any_candidate = false;
-            for candidate in candidates {
-                let cand_variants = author_variants(candidate);
-                if cand_variants.is_empty() {
-                    continue;
-                }
-                any_candidate = true;
-                if cand_variants.iter().any(|cv| {
-                    author_variants_needle
-                        .iter()
-                        .any(|nv| cv.contains(nv) || nv.contains(cv))
-                }) {
-                    return true;
-                }
-                if !author_tokens_needle.is_empty()
-                    && author_tokens(candidate) == author_tokens_needle
-                {
-                    return true;
-                }
-            }
-            !any_candidate
-        };
-        let matched = if let Some(uuid) = &ann.book_uuid {
-            lib.books.iter().find(|b| {
-                b.extra
-                    .get("uuid")
-                    .is_some_and(|ids| ids.iter().any(|id| id.eq_ignore_ascii_case(uuid)))
-            })
-        } else {
-            lib.books
-                .iter()
-                .find(|b| normalize_match(&b.title) == needle && author_matches(b))
-                .or_else(|| {
-                    lib.books
-                        .iter()
-                        .filter(|b| {
-                            let bt = normalize_match(&b.title);
-                            bt.len() >= 4 && needle.contains(&bt) && author_matches(b)
-                        })
-                        .max_by_key(|b| normalize_match(&b.title).len())
-                })
-        };
-        let Some(book) = matched else {
+        let Some(book) = books.for_device(
+            ann.book_uuid.as_deref(),
+            &ann.book_title,
+            ann.book_author.as_deref(),
+        ) else {
             unmatched += 1;
             continue;
         };
@@ -568,7 +478,6 @@ pub fn import_from_mounted(
             annot_id,
             timestamp: ann.timestamp,
             user: Some(ann.source_user),
-            ..Default::default()
         });
     }
     let imported = add_many(library_root, &batch)?;
@@ -1232,5 +1141,205 @@ mod tests {
         let stored = bindery_catalogue::annotations::list(&lib, Some(book_id), None, None).unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].highlighted_text, "Active highlight");
+    }
+
+    #[test]
+    fn mounted_import_rejects_sequel_and_substring_false_matches_and_preserves_edited_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lib, dune_id) = dune_library(dir.path());
+        let emma_src = dir.path().join("emma.epub");
+        fs::write(&emma_src, b"dummy").unwrap();
+        let emma_id = bindery_catalogue::add(
+            &lib,
+            &emma_src,
+            &bindery_catalogue::Import {
+                title: "Emma".into(),
+                authors: vec!["Jane Austen".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dev = dir.path().join("Reader");
+        fs::create_dir_all(dev.join("documents")).unwrap();
+        fs::write(
+            dev.join("documents/My Clippings.txt"),
+            "Dune (Frank Herbert)\n- Your Highlight on Location 10 | Added on Monday, January 1, 2024\n\nSpice quote\n==========\n\
+             Dune Messiah (Frank Herbert)\n- Your Highlight on Location 20 | Added on Monday, January 1, 2024\n\nSequel quote\n==========\n\
+             Dune: Special Edition (Frank Herbert)\n- Your Highlight on Location 30 | Added on Monday, January 1, 2024\n\nEdition quote\n==========\n\
+             The Dilemma\n- Your Highlight on Location 40 | Added on Monday, January 1, 2024\n\nUnrelated quote\n==========\n",
+        )
+        .unwrap();
+
+        let (imported, unmatched) = import_from_mounted(&dev, &lib).unwrap();
+        assert_eq!(imported, 2);
+        assert_eq!(unmatched, 2);
+        let dune_anns =
+            bindery_catalogue::annotations::list(&lib, Some(dune_id), None, None).unwrap();
+        assert_eq!(dune_anns.len(), 2);
+        assert!(
+            !dune_anns
+                .iter()
+                .any(|a| a.highlighted_text.contains("Sequel"))
+        );
+        assert!(
+            bindery_catalogue::annotations::list(&lib, Some(emma_id), None, None)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Editing a note in Bindery survives reimporting the exact same mounted Kindle clippings.
+        let spice = dune_anns
+            .iter()
+            .find(|a| a.highlighted_text == "Spice quote")
+            .unwrap();
+        bindery_catalogue::annotations::update_note(&lib, spice.id, "Preserved edit", None)
+            .unwrap();
+        import_from_mounted(&dev, &lib).unwrap();
+        let after = bindery_catalogue::annotations::list(&lib, Some(dune_id), None, None).unwrap();
+        let spice_after = after
+            .iter()
+            .find(|a| a.highlighted_text == "Spice quote")
+            .unwrap();
+        assert_eq!(spice_after.notes, "Preserved edit");
+
+        // Multi-delimiter titles (e.g. "Dune: Book 1: Special Edition") generate every
+        // delimiter prefix so longest-prefix disambiguation attaches to "Dune: Book 1".
+        let book1_src = dir.path().join("dune_book1.epub");
+        fs::write(&book1_src, b"dummy").unwrap();
+        let book1_id = bindery_catalogue::add(
+            &lib,
+            &book1_src,
+            &bindery_catalogue::Import {
+                title: "Dune: Book 1".into(),
+                authors: vec!["Frank Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dev2 = dir.path().join("ReaderMultiDelim");
+        fs::create_dir_all(dev2.join("documents")).unwrap();
+        fs::write(
+            dev2.join("documents/My Clippings.txt"),
+            "Dune: Book 1: Special Edition (Frank Herbert)\n- Your Highlight on Location 55 | Added on Monday, January 2, 2024\n\nBook one quote\n==========\n",
+        )
+        .unwrap();
+        let (imp2, unm2) = import_from_mounted(&dev2, &lib).unwrap();
+        assert_eq!((imp2, unm2), (1, 0));
+        let book1_anns =
+            bindery_catalogue::annotations::list(&lib, Some(book1_id), None, None).unwrap();
+        assert_eq!(book1_anns.len(), 1);
+        assert_eq!(book1_anns[0].highlighted_text, "Book one quote");
+    }
+
+    #[test]
+    fn short_substring_author_does_not_false_match_and_kobo_handles_missing_hidden_and_text_color()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (lib, dune_id) = dune_library(dir.path());
+        // Add a second book with a short author name "Li"
+        let short_src = dir.path().join("short.epub");
+        fs::write(&short_src, b"dummy").unwrap();
+        let li_id = bindery_catalogue::add(
+            &lib,
+            &short_src,
+            &bindery_catalogue::Import {
+                title: "Wonderland".into(),
+                authors: vec!["Li".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dev = dir.path().join("ShortAuthorDev");
+        fs::create_dir_all(dev.join("documents")).unwrap();
+        fs::write(
+            dev.join("documents/My Clippings.txt"),
+            "Dune (An)\n- Your Highlight on Location 10 | Added on Monday, January 1, 2024\n\nWrong short author\n==========\n\
+             Dune (He)\n- Your Highlight on Location 12 | Added on Monday, January 1, 2024\n\nAnother wrong short author\n==========\n\
+             Wonderland (Alice Smith)\n- Your Highlight on Location 20 | Added on Monday, January 1, 2024\n\nAlice is not Li\n==========\n\
+             Dune (Herbert)\n- Your Highlight on Location 30 | Added on Monday, January 1, 2024\n\nToken subset matches\n==========\n",
+        )
+        .unwrap();
+        let (imported, unmatched) = import_from_mounted(&dev, &lib).unwrap();
+        assert_eq!(imported, 1);
+        assert_eq!(unmatched, 3);
+        let dune_anns =
+            bindery_catalogue::annotations::list(&lib, Some(dune_id), None, None).unwrap();
+        assert_eq!(dune_anns.len(), 1);
+        assert_eq!(dune_anns[0].highlighted_text, "Token subset matches");
+        assert!(
+            bindery_catalogue::annotations::list(&lib, Some(li_id), None, None)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Legacy Kobo DB without Bookmark.Hidden and with TEXT Bookmark.Color values.
+        let kobo = dir.path().join("LegacyKobo");
+        fs::create_dir_all(kobo.join(".kobo")).unwrap();
+        let db = rusqlite::Connection::open(kobo.join(".kobo/KoboReader.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE content(ContentID TEXT, BookID TEXT, Title TEXT, Attribution TEXT);
+             CREATE TABLE Bookmark(BookmarkID TEXT, VolumeID TEXT, Text TEXT, Annotation TEXT, Type TEXT, StartContainerPath TEXT, Color TEXT, DateModified TEXT);
+             INSERT INTO content VALUES ('file:///mnt/onboard/Dune.epub', NULL, 'Dune', 'Frank Herbert');
+             INSERT INTO Bookmark VALUES ('bm1', 'file:///mnt/onboard/Dune.epub', 'Legacy highlight', 'Note', 'highlight', 'loc1', 'yellow', '2024-01-01T00:00:00Z');
+             INSERT INTO Bookmark VALUES ('bm2', 'file:///mnt/onboard/Dune.epub', 'Empty color', '', 'highlight', 'loc2', '', '2024-01-01T00:00:00Z');
+             INSERT INTO Bookmark VALUES ('bm3', 'file:///mnt/onboard/Dune.epub', 'Numeric text color', '', 'highlight', 'loc3', '2', '2024-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        drop(db);
+        let anns = read_kobo(&kobo).unwrap();
+        assert_eq!(anns.len(), 3);
+        assert_eq!(anns[0].color.as_deref(), Some("yellow"));
+        assert_eq!(anns[1].color, None);
+        assert_eq!(anns[2].color.as_deref(), Some("blue"));
+    }
+
+    #[test]
+    fn nfd_macos_diacritics_match_nfc_library_titles_and_authors() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
+        let src = dir.path().join("les_miserables.epub");
+        fs::write(&src, b"dummy").unwrap();
+        let book_id = bindery_catalogue::add(
+            &lib,
+            &src,
+            &bindery_catalogue::Import {
+                title: "Les Misérables".into(),
+                authors: vec!["Molière".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dev = dir.path().join("MacReader");
+        fs::create_dir_all(dev.join("Les Mise\u{0301}rables.sdr")).unwrap();
+        fs::write(
+            dev.join("Les Mise\u{0301}rables.sdr/metadata.epub.lua"),
+            "return {\n    [\"doc_props\"] = {\n        [\"authors\"] = \"Molie\u{0300}re\",\n    },\n    [\"annotations\"] = {\n        [1] = {\n            [\"datetime\"] = \"2026-04-03 10:00:00\",\n            [\"drawer\"] = \"lighten\",\n            [\"text\"] = \"NFD sidecar quote\",\n            [\"page\"] = 7,\n        },\n    },\n}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dev.join("documents")).unwrap();
+        fs::write(
+            dev.join("documents/My Clippings.txt"),
+            "Les Mise\u{0301}rables (Molie\u{0300}re)\n- Your Highlight on Location 15 | Added on Monday, January 1, 2024\n\nNFD clipping quote\n==========\n",
+        )
+        .unwrap();
+
+        let (imported, unmatched) = import_from_mounted(&dev, &lib).unwrap();
+        assert_eq!((imported, unmatched), (2, 0));
+        let stored = bindery_catalogue::annotations::list(&lib, Some(book_id), None, None).unwrap();
+        assert_eq!(stored.len(), 2);
+        assert!(
+            stored
+                .iter()
+                .any(|a| a.highlighted_text == "NFD sidecar quote")
+        );
+        assert!(
+            stored
+                .iter()
+                .any(|a| a.highlighted_text == "NFD clipping quote")
+        );
     }
 }

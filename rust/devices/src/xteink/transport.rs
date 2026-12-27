@@ -394,26 +394,9 @@ impl Reader {
         }
         Ok(None)
     }
-    /// A raw file has no book identity and can only create a new destination.
-    pub fn upload(&self, directory: &str, name: &str, source: &Path) -> io::Result<u64> {
-        Ok(self.upload_book(directory, name, source, None, None)?.1)
-    }
-
     /// X4 firmware exposes names and sizes but no UUIDs. Only a matching
     /// entry in this reader's catalogue can authorize an update.
-    pub fn upload_book(
-        &self,
-        directory: &str,
-        name: &str,
-        source: &Path,
-        incoming: Option<&str>,
-        cached: Option<&Value>,
-    ) -> io::Result<(String, u64)> {
-        self.upload_checked(directory, name, source, incoming, cached)
-            .map(|(_, name, size, _)| (name, size))
-    }
-
-    pub(super) fn upload_checked(
+    pub fn upload_checked(
         &self,
         directory: &str,
         name: &str,
@@ -473,8 +456,8 @@ impl Reader {
         // Older catalogues have only the size. For new sends we can also
         // recognize a different file of the same length without another GET.
         if let Some(original) = &original
-            && let Some(saved) = cached.and_then(|row| row.get("sha256"))
-            && saved != &super::hex(original)
+            && let Some(saved) = cached.and_then(|row| row.get("sha256").and_then(Value::as_str))
+            && !saved.eq_ignore_ascii_case(&super::hex(original))
         {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,

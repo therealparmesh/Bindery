@@ -18,7 +18,7 @@ use std::{
 };
 
 #[derive(Clone)]
-pub struct Incoming {
+pub(crate) struct Incoming {
     file: PathBuf,
     title: String,
     authors: Vec<String>,
@@ -28,8 +28,8 @@ pub struct Incoming {
 }
 
 #[derive(Clone, Default)]
-pub struct Batch {
-    pub pending: VecDeque<Incoming>,
+pub(crate) struct Batch {
+    pub(crate) pending: VecDeque<Incoming>,
     added: usize,
     updated: usize,
     skipped: usize,
@@ -38,7 +38,7 @@ pub struct Batch {
     pub(crate) replace: bool,
 }
 
-pub enum Choice {
+enum Choice {
     New,
     Update(i64, String),
     Skip,
@@ -52,8 +52,24 @@ fn external_file(file: &Path, canonical_root: &Path) -> bindery_catalogue::Resul
     Ok(path)
 }
 
+fn verified_incoming(
+    input: &Incoming,
+    root: &Path,
+) -> bindery_catalogue::Result<(PathBuf, bindery_catalogue::Import)> {
+    let path = external_file(&input.file, &root.canonicalize()?)?;
+    let stat = fs::metadata(&path)?;
+    if !stat.is_file() || stat.len() != input.size || stat.modified().ok() != input.modified {
+        return Err(
+            "The incoming file changed during review. Add it again to review the new version."
+                .into(),
+        );
+    }
+    let (mi, _) = read_import(&path);
+    Ok((path, mi))
+}
+
 impl Batch {
-    pub fn read(root: &Path, files: Vec<PathBuf>) -> Self {
+    pub(crate) fn read(root: &Path, files: Vec<PathBuf>) -> Self {
         let mut batch = Self {
             replace: bindery_catalogue::preferences::replace_duplicate_formats(),
             ..Default::default()
@@ -135,7 +151,7 @@ impl Batch {
         }
         Ok(())
     }
-    pub fn status_level(&self) -> crate::theme::StatusLevel {
+    pub(crate) fn status_level(&self) -> crate::theme::StatusLevel {
         if self.had_errors {
             crate::theme::StatusLevel::Error
         } else if self.added == 0 && self.updated == 0 {
@@ -144,7 +160,7 @@ impl Batch {
             crate::theme::StatusLevel::Success
         }
     }
-    pub fn summary(&self) -> String {
+    pub(crate) fn summary(&self) -> String {
         let mut msg = if self.added == 0
             && self.updated == 0
             && self.skipped == 0
@@ -180,39 +196,34 @@ impl Batch {
     }
     fn apply(&mut self, root: &Path, choice: Choice) -> bindery_catalogue::Result<()> {
         let input = self.pending.front().ok_or("No duplicate selected.")?;
-        if matches!(choice, Choice::Skip) {
-            self.skipped += 1;
-        } else {
-            let path = external_file(&input.file, &root.canonicalize()?)?;
-            let stat = fs::metadata(&path)?;
-            if !stat.is_file() || stat.len() != input.size || stat.modified().ok() != input.modified
-            {
-                return Err("The incoming file changed during review. Add it again to review the new version.".into());
+        match choice {
+            Choice::Skip => self.skipped += 1,
+            Choice::New => {
+                let (path, mi) = verified_incoming(input, root)?;
+                add(root, &path, &mi)?;
+                self.added += 1;
             }
-            let (mi, _) = read_import(&path);
-            match choice {
-                Choice::New => {
-                    add(root, &path, &mi)?;
-                    self.added += 1;
+            Choice::Update(id, uuid) => {
+                let (path, mi) = verified_incoming(input, root)?;
+                if !input
+                    .candidates
+                    .iter()
+                    .any(|(cid, cuuid)| *cid == id && *cuuid == uuid)
+                {
+                    return Err("Choose a matching edition.".into());
                 }
-                Choice::Update(id, uuid) => {
-                    if !input.candidates.contains(&(id, uuid.clone())) {
-                        return Err("Choose a matching edition.".into());
-                    }
-                    if update_duplicate_with_status(
-                        root,
-                        id,
-                        &uuid,
-                        &path,
-                        self.replace,
-                        mi.cover.as_deref(),
-                    )? {
-                        self.updated += 1;
-                    } else {
-                        self.skipped += 1;
-                    }
+                if update_duplicate_with_status(
+                    root,
+                    id,
+                    &uuid,
+                    &path,
+                    self.replace,
+                    mi.cover.as_deref(),
+                )? {
+                    self.updated += 1;
+                } else {
+                    self.skipped += 1;
                 }
-                Choice::Skip => unreachable!(),
             }
         }
         self.pending.pop_front();
@@ -226,6 +237,7 @@ impl State {
         }
         if self.busy || self.duplicate_review.is_some() {
             self.pending_external_files.extend(files);
+            self.pending_external_needs_prompt = true;
             return;
         }
         let Some(root) = self.root() else {
@@ -233,6 +245,8 @@ impl State {
             return;
         };
         if !self.can_leave_editor() {
+            self.pending_external_files.extend(files);
+            self.pending_external_needs_prompt = false;
             return;
         }
         self.leave_transient_screens();
@@ -274,7 +288,7 @@ impl State {
     }
 }
 
-pub fn view(s: &State, batch: &Batch, insets: rune::ChromeInsets, p: Palette) -> El {
+pub(crate) fn view(s: &State, batch: &Batch, insets: rune::ChromeInsets, p: Palette) -> El {
     let ready = !s.busy;
     let Some(input) = batch.pending.front() else {
         return col()
@@ -514,12 +528,7 @@ mod tests {
         batch.had_errors = true;
         batch.notes.push("broken.epub: corrupt archive".into());
 
-        let mut rt = rune::Runtime::new(
-            State::default(),
-            crate::ui::view,
-            (1100., 760.),
-            rune::Env::new(false, 1.),
-        );
+        let mut rt = crate::tests::test_runtime((1100., 760.));
         rt.state.set_library(Library::open(&root).unwrap());
         rt.state.duplicate_review = Some(batch);
         rt.invalidate();

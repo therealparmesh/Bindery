@@ -320,6 +320,9 @@ mod tests {
             ..Default::default()
         };
         opts.save_book(&root, &lib.books[0], &out).unwrap();
-        assert_eq!(fs::read(out.join("data/notes.txt")).unwrap(), b"hello");
+        assert_eq!(
+            fs::read(out.join("ReadOnly/data/notes.txt")).unwrap(),
+            b"hello"
+        );
     }
 }

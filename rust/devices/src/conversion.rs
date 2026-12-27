@@ -195,7 +195,6 @@ pub fn set_auto_confirm(enabled: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
 
     #[test]
     fn decode_pickle_payload_supports_protocols_2_4_and_5() {
@@ -226,36 +225,25 @@ mod tests {
 
     #[test]
     fn set_auto_confirm_uses_gui_lock_and_preserves_other_keys() {
-        let child = "BINDERY_AUTO_CONFIRM_LOCK_CHILD";
-        if std::env::var_os(child).is_none() {
-            let cfg = tempfile::tempdir().unwrap();
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "conversion::tests::set_auto_confirm_uses_gui_lock_and_preserves_other_keys",
-                    "--nocapture",
-                ])
-                .env(child, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
-        }
-        let dir = bindery_catalogue::preferences::config_dir().unwrap();
-        std::fs::write(dir.join("gui.json"), r#"{"other_key": 42}"#).unwrap();
-        set_auto_confirm(true).unwrap();
-        assert!(!dir.join(".bindery-gui-prefs.lock").exists());
-        assert!(auto_confirm().unwrap());
-        let raw: Value =
-            serde_json::from_slice(&std::fs::read(dir.join("gui.json")).unwrap()).unwrap();
-        assert_eq!(raw["other_key"], 42);
-        assert!(
-            raw["disabled_confirmation_descriptions"]["question:auto_convert_before_send"]
-                .is_object()
+        folder::run_in_isolated_config(
+            "conversion::tests::set_auto_confirm_uses_gui_lock_and_preserves_other_keys",
+            "BINDERY_AUTO_CONFIRM_LOCK_CHILD",
+            |dir| {
+                std::fs::write(dir.join("gui.json"), r#"{"other_key": 42}"#).unwrap();
+                set_auto_confirm(true).unwrap();
+                assert!(!dir.join(".bindery-gui-prefs.lock").exists());
+                assert!(auto_confirm().unwrap());
+                let raw: Value =
+                    serde_json::from_slice(&std::fs::read(dir.join("gui.json")).unwrap()).unwrap();
+                assert_eq!(raw["other_key"], 42);
+                assert!(
+                    raw["disabled_confirmation_descriptions"]["question:auto_convert_before_send"]
+                        .is_object()
+                );
+                set_auto_confirm(false).unwrap();
+                assert!(!auto_confirm().unwrap());
+            },
         );
-        set_auto_confirm(false).unwrap();
-        assert!(!auto_confirm().unwrap());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use crate::{
     State, Update,
     theme::{self, Palette},
-    ui::{card, filled_button, heading, muted, section, segmented_control, tonal_button},
+    ui::{filled_button, heading, muted, section, segmented_control, tonal_button},
 };
 use bindery_catalogue::{
     conversion_preferences::{Defaults as ConversionDefaults, PdfPageSize},
@@ -14,7 +14,18 @@ use bindery_catalogue::{
 use bindery_providers::preferences::{AMAZON_DOMAINS, MetadataSourcePrefs, SOURCES};
 use rune::{El, TextEdit, col, row};
 use rune_kit::{Divider, Field};
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrefsSection {
+    Adding,
+    Conversion,
+    Metadata,
+    Export,
+}
 
 const EXPORT_LAYOUT_PRESETS: [&str; 3] = [
     "{author_sort}/{title}/{title} - {authors}",
@@ -126,14 +137,14 @@ pub(crate) struct PrefsState {
     pub(crate) export_layout_dirty: bool,
     pub(crate) export_original_template: String,
     pub(crate) export_single_dir: bool,
-    pub(crate) export_template: TextEdit,
+    export_template: TextEdit,
     pub(crate) export_all_formats: bool,
-    pub(crate) export_available_formats: Vec<String>,
+    export_available_formats: Vec<String>,
     pub(crate) export_formats: BTreeSet<String>,
-    pub(crate) export_update_metadata: bool,
-    pub(crate) export_save_cover: bool,
+    export_update_metadata: bool,
+    export_save_cover: bool,
     pub(crate) calibre_dir: Option<PathBuf>,
-    pub(crate) bindery_dir: Option<PathBuf>,
+    bindery_dir: Option<PathBuf>,
     pub(crate) migrated_libraries: Vec<PathBuf>,
     pub(crate) loaded: bool,
     pub(crate) adding_dirty: bool,
@@ -231,27 +242,31 @@ impl PrefsState {
 
 impl Default for PrefsState {
     fn default() -> Self {
-        let export = ExportOptions::default();
-        let (export_layout, export_tpl) = ExportLayout::from_options(&export);
-        Self {
-            adding: default_adding(),
+        let mut state = Self {
+            adding: cat_prefs::AddingBooks {
+                add_formats_to_existing: false,
+                automerge: String::new(),
+            },
             auto_convert: false,
-            output_format: cat_prefs::DEFAULT_OUTPUT_FORMAT.into(),
+            output_format: String::new(),
             output_format_combo: rune_kit::ComboboxState::default(),
             smarten_punctuation: false,
-            pdf_page_size: PdfPageSize::Letter,
-            metadata: default_metadata(),
+            pdf_page_size: PdfPageSize::default(),
+            metadata: MetadataSourcePrefs {
+                sources: BTreeMap::new(),
+                amazon_domain: String::new(),
+            },
             amazon_domain_select: rune_kit::SelectState::new(),
-            export_layout,
+            export_layout: ExportLayout::default(),
             export_layout_dirty: false,
-            export_original_template: export.template,
-            export_single_dir: export.single_dir,
-            export_template: TextEdit::new(&export_tpl),
-            export_all_formats: true,
-            export_available_formats: build_available_export_formats(&BTreeSet::new()),
+            export_original_template: String::new(),
+            export_single_dir: false,
+            export_template: TextEdit::new(""),
+            export_all_formats: false,
+            export_available_formats: Vec::new(),
             export_formats: BTreeSet::new(),
-            export_update_metadata: export.update,
-            export_save_cover: export.cover,
+            export_update_metadata: false,
+            export_save_cover: false,
             calibre_dir: None,
             bindery_dir: None,
             migrated_libraries: Vec::new(),
@@ -260,7 +275,12 @@ impl Default for PrefsState {
             conversion_dirty: false,
             metadata_dirty: false,
             export_dirty: false,
-        }
+        };
+        state.reset_adding_defaults();
+        state.reset_conversion_defaults();
+        state.reset_metadata_defaults();
+        state.reset_export_defaults();
+        state
     }
 }
 
@@ -321,6 +341,16 @@ impl LoadedPrefs {
 }
 
 impl State {
+    pub(crate) fn mark_prefs_dirty(&mut self, section: PrefsSection) {
+        match section {
+            PrefsSection::Adding => self.tools.prefs.adding_dirty = true,
+            PrefsSection::Conversion => self.tools.prefs.conversion_dirty = true,
+            PrefsSection::Metadata => self.tools.prefs.metadata_dirty = true,
+            PrefsSection::Export => self.tools.prefs.export_dirty = true,
+        }
+        self.prefs_loader.cancel();
+    }
+
     fn import_calibre_settings(&mut self, src: PathBuf, dst: PathBuf) {
         self.run("Importing Calibre settings…", move || {
             cat_prefs::migrate_calibre_preferences(&src, &dst)
@@ -534,10 +564,8 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         .position(|&v| v == st.adding.automerge)
         .unwrap_or(0);
 
-    let card_el = card(p)
+    let card_el = theme::page_card(p)
         .key("prefs-adding-card")
-        .padding(20.)
-        .gap(12.)
         .child(heading("Adding books", 18., p))
         .child(muted(
             "Choose how Bindery handles duplicate books when importing into your library.",
@@ -551,7 +579,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
             p,
             ready,
             |s| {
-                s.mark_adding_prefs_dirty();
+                s.mark_prefs_dirty(PrefsSection::Adding);
                 s.tools.prefs.adding.add_formats_to_existing =
                     !s.tools.prefs.adding.add_formats_to_existing
             },
@@ -568,7 +596,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
                 if let Some(&val) = automerge_values.get(idx)
                     && s.tools.prefs.adding.automerge != val
                 {
-                    s.mark_adding_prefs_dirty();
+                    s.mark_prefs_dirty(PrefsSection::Adding);
                     s.tools.prefs.adding.automerge = val.to_owned();
                 }
             },
@@ -590,7 +618,7 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         p,
         |s| s.save_adding_prefs(false),
         |s| {
-            s.mark_adding_prefs_dirty();
+            s.mark_prefs_dirty(PrefsSection::Adding);
             s.tools.prefs.reset_adding_defaults();
             s.save_adding_prefs(true);
         },
@@ -643,10 +671,8 @@ pub(crate) fn adding_view(s: &State, p: Palette) -> El {
         ),
         None => "Copy settings into Bindery without changing the original files, or open existing Calibre libraries directly.".to_owned(),
     };
-    let mut migrate_card = card(p)
+    let mut migrate_card = theme::page_card(p)
         .key("prefs-migrate-calibre-card")
-        .padding(20.)
-        .gap(12.)
         .child(heading("Migrate from Calibre", 18., p))
         .child(muted(&migrate_desc, p).w_full().min_w(0.).wrap_anywhere())
         .child(migrate_actions);
@@ -724,35 +750,30 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
         .collect();
     let current_fmt = st.output_format.to_ascii_lowercase();
     let current_fmt_label = current_fmt.to_uppercase();
-    let output_picker = rune_kit::Combobox::new(
-        "pref-output-format",
-        &st.output_format_combo,
+    let output_picker = theme::field_combobox(
+        theme::FieldComboboxSpec {
+            key: "pref-output-format",
+            label: "Preferred output format",
+            current_id: Some(current_fmt.as_str()),
+            current_label: Some(current_fmt_label.as_str()),
+            placeholder: "Choose output format…",
+            search_placeholder: format!("Search {} output formats…", output_options.len()),
+            width: Some(240.),
+            disabled: !ready,
+            p,
+        },
         &output_options,
+        &st.output_format_combo,
         |s: &mut State| &mut s.tools.prefs.output_format_combo,
-    )
-    .label("Preferred output format")
-    .current(Some(current_fmt.as_str()))
-    .search_placeholder(format!("Search {} output formats…", output_options.len()))
-    .width(240.)
-    .trigger(theme::combobox_trigger(theme::ComboboxTriggerSpec {
-        key: "pref-output-format",
-        current: Some(current_fmt_label.as_str()),
-        placeholder: "Choose output format…",
-        label: "Preferred output format",
-        width: Some(240.),
-        fill: false,
-        disabled: !ready,
-        p,
-    }))
-    .disabled(!ready)
-    .on_choose(|s: &mut State, picked: &str, _| {
-        let next = picked.to_ascii_uppercase();
-        if s.tools.prefs.output_format != next {
-            s.mark_conversion_prefs_dirty();
-            s.tools.prefs.output_format = next;
-        }
-    })
-    .build(kit, overlays);
+        |s: &mut State, picked: &str, _| {
+            let next = picked.to_ascii_uppercase();
+            if s.tools.prefs.output_format != next {
+                s.mark_prefs_dirty(PrefsSection::Conversion);
+                s.tools.prefs.output_format = next;
+            }
+        },
+        overlays,
+    );
 
     let pdf_selected = match st.pdf_page_size {
         PdfPageSize::Letter => Some(0),
@@ -774,16 +795,14 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
                 _ => PdfPageSize::Letter,
             };
             if s.tools.prefs.pdf_page_size != next {
-                s.mark_conversion_prefs_dirty();
+                s.mark_prefs_dirty(PrefsSection::Conversion);
                 s.tools.prefs.pdf_page_size = next;
             }
         },
     );
 
-    card(p)
+    theme::page_card(p)
         .key("prefs-conversion-panel")
-        .padding(20.)
-        .gap(12.)
         .child(heading("Conversion", 18., p))
         .child(muted(
             "Default format, typography, and PDF layout applied to future conversions.",
@@ -803,7 +822,7 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
             p,
             ready,
             |s| {
-                s.mark_conversion_prefs_dirty();
+                s.mark_prefs_dirty(PrefsSection::Conversion);
                 s.tools.prefs.auto_convert = !s.tools.prefs.auto_convert;
             },
         )))
@@ -820,7 +839,7 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
                     p,
                     ready,
                     |s| {
-                        s.mark_conversion_prefs_dirty();
+                        s.mark_prefs_dirty(PrefsSection::Conversion);
                         s.tools.prefs.smarten_punctuation = !s.tools.prefs.smarten_punctuation;
                     },
                 )))
@@ -843,7 +862,7 @@ pub(crate) fn conversion_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> 
             p,
             |s| s.save_conversion_prefs(false),
             |s| {
-                s.mark_conversion_prefs_dirty();
+                s.mark_prefs_dirty(PrefsSection::Conversion);
                 s.tools.prefs.reset_conversion_defaults();
                 s.save_conversion_prefs(true);
             },
@@ -865,7 +884,7 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
             p,
             ready,
             move |s| {
-                s.mark_metadata_prefs_dirty();
+                s.mark_prefs_dirty(PrefsSection::Metadata);
                 let entry = s
                     .tools
                     .prefs
@@ -878,27 +897,29 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
         ));
     }
 
-    let domain_options: Vec<rune_kit::SelectOption> = AMAZON_DOMAINS
+    let domain_options = AMAZON_DOMAINS
         .iter()
-        .map(|&dom| rune_kit::SelectOption::new(dom, format!("amazon.{dom}")))
-        .collect();
-    let region_select = rune_kit::Select::options("pref-amazon-domain", domain_options)
-        .label("Amazon store region")
-        .current(Some(m.amazon_domain.as_str()))
-        .appearance(rune_kit::SelectAppearance::Field)
-        .control_size(rune_kit::ControlSize::Large)
-        .width(200.)
-        .open_state(&s.tools.prefs.amazon_domain_select, |s: &mut State| {
-            &mut s.tools.prefs.amazon_domain_select
-        })
-        .disabled(!ready)
-        .on_choose(|s: &mut State, dom: &str, _| {
+        .map(|&dom| rune_kit::SelectOption::new(dom, format!("amazon.{dom}")));
+    let region_select = theme::field_select(
+        theme::FieldSelectSpec {
+            key: "pref-amazon-domain".into(),
+            label: "Amazon store region".into(),
+            current: Some(m.amazon_domain.as_str()),
+            width: Some(200.),
+            disabled: !ready,
+            p,
+        },
+        domain_options,
+        s.tools.prefs.amazon_domain_select,
+        |s: &mut State| &mut s.tools.prefs.amazon_domain_select,
+        |s: &mut State, dom: &str, _| {
             if s.tools.prefs.metadata.amazon_domain != dom {
-                s.mark_metadata_prefs_dirty();
+                s.mark_prefs_dirty(PrefsSection::Metadata);
                 s.tools.prefs.metadata.amazon_domain = dom.to_owned();
             }
-        })
-        .build(kit, overlays);
+        },
+        overlays,
+    );
 
     theme::page_card(p)
         .key("prefs-metadata-card")
@@ -923,7 +944,7 @@ pub(crate) fn metadata_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El
             p,
             |s| s.save_metadata_prefs(false),
             |s| {
-                s.mark_metadata_prefs_dirty();
+                s.mark_prefs_dirty(PrefsSection::Metadata);
                 s.tools.prefs.reset_metadata_defaults();
                 s.save_metadata_prefs(true);
             },
@@ -952,7 +973,7 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
             if s.tools.prefs.export_layout == layout {
                 return;
             }
-            s.mark_export_prefs_dirty();
+            s.mark_prefs_dirty(PrefsSection::Export);
             s.tools.prefs.export_layout = layout;
             s.tools.prefs.export_layout_dirty = true;
             if let Some(tpl) = layout.preset_template() {
@@ -973,7 +994,7 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
             if s.tools.prefs.export_all_formats == all {
                 return;
             }
-            s.mark_export_prefs_dirty();
+            s.mark_prefs_dirty(PrefsSection::Export);
             s.tools.prefs.export_all_formats = all;
             if !all && s.tools.prefs.export_formats.is_empty() {
                 let default_ext = s.tools.prefs.output_format.to_ascii_lowercase();
@@ -993,10 +1014,8 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
         },
     );
 
-    let mut card_el = card(p)
+    let mut card_el = theme::page_card(p)
         .key("prefs-export-card")
-        .padding(20.)
-        .gap(12.)
         .child(heading("Export to folder", 18., p))
         .child(muted(
             "Control folder structure, exported formats, and embedded metadata when exporting books.",
@@ -1024,7 +1043,7 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
                         |s: &mut State| &mut s.tools.prefs.export_template,
                     )
                     .on_change(|s: &mut State, _| {
-                        s.mark_export_prefs_dirty();
+                        s.mark_prefs_dirty(PrefsSection::Export);
                         s.tools.prefs.export_layout_dirty = true;
                     })
                     .build(kit)
@@ -1056,7 +1075,7 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
             let ext_owned = ext.clone();
             fmt_switches =
                 fmt_switches.child(theme::switch_control(key, label, on, p, ready, move |s| {
-                    s.mark_export_prefs_dirty();
+                    s.mark_prefs_dirty(PrefsSection::Export);
                     if !s.tools.prefs.export_formats.remove(&ext_owned) {
                         s.tools.prefs.export_formats.insert(ext_owned.clone());
                     }
@@ -1086,7 +1105,7 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
                     p,
                     ready,
                     |s| {
-                        s.mark_export_prefs_dirty();
+                        s.mark_prefs_dirty(PrefsSection::Export);
                         s.tools.prefs.export_update_metadata =
                             !s.tools.prefs.export_update_metadata;
                     },
@@ -1098,7 +1117,7 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
                     p,
                     ready,
                     |s| {
-                        s.mark_export_prefs_dirty();
+                        s.mark_prefs_dirty(PrefsSection::Export);
                         s.tools.prefs.export_save_cover = !s.tools.prefs.export_save_cover;
                     },
                 )),
@@ -1110,7 +1129,7 @@ pub(crate) fn export_view(s: &State, p: Palette) -> El {
             p,
             |s| s.save_export_prefs(false),
             |s| {
-                s.mark_export_prefs_dirty();
+                s.mark_prefs_dirty(PrefsSection::Export);
                 s.tools.prefs.reset_export_defaults();
                 s.save_export_prefs(true);
             },
@@ -1122,10 +1141,11 @@ mod tests {
     use super::*;
     use crate::{
         Library,
-        tests::{click, drain_job, run_isolated_config},
-        ui,
+        tests::{
+            click, drain_job, find_element, run_isolated_config, test_runtime, test_runtime_with,
+        },
     };
-    use rune::{Env, Runtime};
+    use rune::Runtime;
 
     #[test]
     fn restore_defaults_resets_and_persists_all_prefs_sections() {
@@ -1140,25 +1160,13 @@ mod tests {
         let mut state = State::default();
         state.set_library(Library::open(&root).unwrap());
         state.apply_loaded_prefs(LoadedPrefs::load(true));
-        let mut rt = Runtime::new(
-            state,
-            ui::view,
-            (1100., 780.),
-            Env {
-                system_dark: false,
-                scale: 1.,
-            },
-        );
+        let mut rt = test_runtime_with(state, (1100., 780.));
         click(&mut rt, "primary-nav/segments/#0/segment2");
 
         let is_focusable = |rt: &mut Runtime<State>, key: &str| {
             rt.invalidate();
             rt.frame(1. / 60.);
-            rt.elements()
-                .into_iter()
-                .find(|e| e.key.as_deref() == Some(key))
-                .expect(key)
-                .focusable
+            find_element(rt, key).expect(key).focusable
         };
 
         // 1. Adding books: disabled at default -> modify -> save -> restore defaults -> verify state & disk.
@@ -1311,15 +1319,7 @@ mod tests {
 
     #[test]
     fn export_formats_toggle_selected_then_all_restores_default_state() {
-        let mut rt = Runtime::new(
-            State::default(),
-            ui::view,
-            (1100., 780.),
-            Env {
-                system_dark: false,
-                scale: 1.,
-            },
-        );
+        let mut rt = test_runtime((1100., 780.));
         rt.state.tools.prefs.loaded = true;
         rt.state.open_tools();
         click(&mut rt, "prefs-export");
@@ -1336,10 +1336,7 @@ mod tests {
         click(&mut rt, "pref-export-formats-mode/segment0");
         assert!(rt.state.tools.prefs.export_all_formats);
         assert!(rt.state.tools.prefs.is_export_default());
-        let reset_focusable = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("pref-reset-export"))
+        let reset_focusable = find_element(&rt, "pref-reset-export")
             .expect("pref-reset-export")
             .focusable;
         assert!(

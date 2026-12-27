@@ -19,7 +19,7 @@
 </picture>
 
 > [!IMPORTANT]
-> **Back up your library before opening it in Bindery.** Legacy Calibre databases (schema 1–27) are upgraded in place to schema 28 (Calibre 9.20.0). Close Calibre before editing a shared library. OPF backups alone cannot restore saved searches or per-book conversion settings.
+> **Back up your library before opening it in Bindery.** Legacy Calibre databases (schema 1–27) are upgraded in place to schema 28 (Calibre 9.21.0). Close Calibre before editing a shared library. OPF backups alone cannot restore saved searches or per-book conversion settings.
 
 ---
 
@@ -27,7 +27,7 @@
 
 Bindery opens your existing Calibre `metadata.db` library directly and manages books, metadata, covers, annotations, format conversions, bibliographic repair, and e-reader transfers in a single standalone native binary—no Python runtime, no Qt, no Electron, and no Calibre installation required.
 
-- **Drop-in Calibre compatibility:** Reads, writes, and creates [Calibre 9.20.0 SQLite libraries](rust/catalogue/assets/metadata_sqlite.sql) (schema 28) so Bindery and Calibre can share the same library folder.
+- **Drop-in Calibre compatibility:** Reads, writes, and creates [Calibre 9.21.0 SQLite libraries](rust/catalogue/assets/metadata_sqlite.sql) (schema 28) so Bindery and Calibre can share the same library folder.
 - **Native Rust architecture:** Built on the [Rune](https://github.com/anomalyco/rune) native desktop UI toolkit with `#![forbid(unsafe_code)]` enforced across all 7 workspace crates (minimal OS FFI for USB volume discovery is isolated to tiny macOS and Windows mount helpers).
 - **Local-first & zero DRM removal:** No accounts, no telemetry, and **zero DRM-removal code**. DRM-protected or encrypted EPUB, KFX, and Kindle files are cleanly refused for conversion and indexing and left untouched on disk.
 
@@ -38,7 +38,7 @@ Bindery opens your existing Calibre `metadata.db` library directly and manages b
 | Area | Highlights |
 | --- | --- |
 | **Library Management** | Custom columns, virtual libraries, saved searches, category management, bulk metadata editing, duplicate detection & merging, library integrity checks, OPF database recovery, trash restore, Calibre template expressions, plugboards, and portable catalogue export (`CSV`, `XML`, `BIB`, `EPUB`, `KEPUB`, `AZW3`, `MOBI`, `PDF`). |
-| **Formats & Conversion** | In-process ebook engine (`ebook-rs`) supporting **47 input** and **29 canonical output** formats, in-place embedded metadata editing across **20 extensions**, smart typography, regex search-and-replace, custom CSS, and 1200 × 1600 Unicode cover generation. [Details →](rust/formats/README.md) |
+| **Formats & Conversion** | In-process ebook engine (`ebook-rs`) supporting **48 input** and **29 canonical output** formats, in-place embedded metadata editing across **21 extensions**, smart typography, regex search-and-replace, custom CSS, and 1200 × 1600 Unicode cover generation. [Details →](rust/formats/README.md) |
 | **Full-Text Search & Annotations** | Incremental local SQLite FTS5 full-text search across book contents (including PDFs); browse, search, edit, import (PDF, Kobo, Kindle, KOReader), and export annotations as Markdown or W3C Web Annotations (`.jsonld`). |
 | **Online Metadata & Covers** | Native HTTPS lookups across Amazon (15 regional markets), Google Books, Open Library, and Kindle hi-res covers (plus optional Google Images, Edelweiss, and direct Barnes & Noble NOOK URLs), with Calibre-compatible multi-edition merging and rate-limit handling. [Details →](rust/providers/README.md) |
 | **Edition-Verified Repair** | 4-store bibliographic cleanup (**Apple Books**, **Google Books**, **Amazon Kindle**, **Barnes & Noble**) with **Merge** vs. **Wipe and rebuild** modes, per-book skip/review, cover comparison, deterministic per-field rules, and an optional downloadable **OnePass Qwen3 0.6B** (~408 MB, SHA-256 verified) local decision model. [Details →](rust/repair/README.md) |
@@ -57,7 +57,7 @@ Download the standalone archive for your platform from [GitHub Releases](https:/
 
 | Platform | Release Archive | Install & Launch |
 | --- | --- | --- |
-| **macOS** *(Apple Silicon / Intel)* | `bindery-macos-arm64.zip` · `bindery-macos-x86_64.zip` | Unzip and drag `Bindery.app` to `/Applications` *(requires macOS 11.0+ on Apple Silicon or macOS 10.14.4+ on Intel)*. |
+| **macOS** *(Apple Silicon / Intel)* | `bindery-macos-arm64.zip` · `bindery-macos-x86_64.zip` | Unzip and drag `Bindery.app` to `/Applications` *(requires macOS 14.0+)*. |
 | **Windows** *(x64 / ARM64)* | `bindery-windows-x64.zip` · `bindery-windows-arm64.zip` | Extract the archive and run `bindery.exe`. |
 | **Linux** *(x86_64 / ARM64)* | `bindery-linux-x86_64.tar.gz` · `bindery-linux-aarch64.tar.gz` | Extract the archive and run `./bindery` *(requires X11 or Wayland, a graphics driver, D-Bus, and standard desktop runtime libraries)*. |
 
@@ -84,7 +84,7 @@ cargo run --locked --manifest-path rust/desktop/Cargo.toml
 - **Copy vs. move across libraries:** Copying assigns a new UUID. Moving preserves the UUID and moves the original to the trash after saving to the destination. Create matching custom columns in the destination library first.
 - **Merging books:** Merging preserves the target book's existing formats. Review different editions before removing duplicates. When supplementary files share a filename, check the `merge conflict` folder beside the original file.
 - **Interrupted exports:** If a Save-to-Disk export stops mid-run, leave the hidden staging folder intact and retry with the same profile and destination. Bindery restores the interrupted book and preserves completed ones; if it detects an external edit, move that file aside and retry.
-- **HTML archives and `.kfx-zip`:** Choose `HTMLZ` when Calibre needs to read title and author from an HTML archive. Stock Calibre 9.20.0 can skip hyphenated extensions such as `.kfx-zip` during database rebuilds.
+- **HTML archives and `.kfx-zip`:** Choose `HTMLZ` when Calibre needs to read title and author from an HTML archive. Stock Calibre 9.21.0 can skip hyphenated extensions such as `.kfx-zip` during database rebuilds.
 
 ---
 
@@ -128,7 +128,7 @@ cargo test --locked --manifest-path rust/devices/src/mounts/mac/Cargo.toml
 cargo test --locked --manifest-path rust/devices/src/mounts/win32/Cargo.toml
 ```
 
-See [Calibre Compatibility & Verification](rust/parity/README.md) for the additional round-trip tests against stock Calibre 8.16.2 / 9.20.0 and the disposable Linux container verification harness.
+See [Calibre Compatibility & Verification](rust/parity/README.md) for the additional round-trip tests against stock Calibre 8.16.2 / 9.21.0 and the disposable Linux container verification harness.
 
 ### Package Standalone Builds
 
@@ -166,4 +166,4 @@ Bindery is self-contained and never installs background daemons or modifies your
 
 ## License
 
-Licensed under [GPL-3.0-only](LICENSE). New libraries use [Calibre 9.20.0's SQLite schema](rust/catalogue/assets/metadata_sqlite.sql) so both applications can open the same library. See [COPYRIGHT](COPYRIGHT) for Bindery and upstream credits.
+Licensed under [GPL-3.0-only](LICENSE). New libraries use [Calibre 9.21.0's SQLite schema](rust/catalogue/assets/metadata_sqlite.sql) so both applications can open the same library. See [COPYRIGHT](COPYRIGHT) for Bindery and upstream credits.

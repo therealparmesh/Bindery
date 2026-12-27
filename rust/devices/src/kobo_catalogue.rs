@@ -6,6 +6,42 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path};
 
+pub(crate) fn json_bool(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) if n.as_i64() == Some(0) => Some(false),
+        Value::Number(n) if n.as_i64() == Some(1) => Some(true),
+        _ => None,
+    }
+}
+
+/// Map legacy `KOBOTOUCHEXTENDED` driver keys onto their modern `KOBOTOUCH`
+/// equivalents in-memory without modifying the on-disk file.
+pub(crate) fn migrate_kte_options(settings: &mut Value) {
+    let Some(map) = settings.as_object_mut() else {
+        return;
+    };
+    if map.get("kepubify").is_none_or(Value::is_null)
+        && let Some(val) = map.get("extra_features").cloned()
+        && !val.is_null()
+    {
+        map.insert("kepubify".into(), val);
+    }
+    if map.get("affect_hyphenation").is_none_or(Value::is_null) {
+        if map
+            .get("disable_hyphenation")
+            .and_then(json_bool)
+            .unwrap_or(false)
+        {
+            map.insert("affect_hyphenation".into(), Value::Bool(true));
+        } else if let Some(val) = map.get("hyphenate").cloned()
+            && !val.is_null()
+        {
+            map.insert("affect_hyphenation".into(), val);
+        }
+    }
+}
+
 // KoboTouch used three positional layouts before switching to named options.
 // Leave the original file alone until the user actually saves their settings.
 pub(crate) fn migrate_options(settings: &mut Value) {
@@ -20,27 +56,39 @@ pub(crate) fn migrate_options(settings: &mut Value) {
         "show_previews",
         "show_recommendations",
     ];
+    migrate_kte_options(settings);
     let Some(old) = settings["extra_customization"].as_array() else {
         return;
     };
-    if old.len() < 11 || !old[0].is_string() || !old[1..9].iter().all(Value::is_boolean) {
+    if old.len() < 11
+        || !matches!(old[0], Value::Null | Value::String(_))
+        || !old[1..9].iter().all(Value::is_boolean)
+    {
         return;
     }
     let (series, css, newer, title, rest) = match &old[9..] {
-        [Value::Bool(fw), Value::String(title), rest @ ..] => {
-            (true, false, *fw, title.as_str(), rest)
-        }
+        [
+            Value::Bool(fw),
+            title @ (Value::Null | Value::String(_)),
+            rest @ ..,
+        ] => (true, false, *fw, title.as_str().unwrap_or_default(), rest),
         [
             Value::Bool(series),
             Value::Bool(fw),
-            Value::String(title),
+            title @ (Value::Null | Value::String(_)),
             rest @ ..,
-        ] => (*series, false, *fw, title.as_str(), rest),
+        ] => (
+            *series,
+            false,
+            *fw,
+            title.as_str().unwrap_or_default(),
+            rest,
+        ),
         [
             Value::Bool(series),
             Value::Bool(css),
             Value::Bool(fw),
-            title,
+            title @ (Value::Null | Value::String(_)),
             rest @ ..,
         ] => (*series, *css, *fw, title.as_str().unwrap_or_default(), rest),
         _ => return,
@@ -53,8 +101,9 @@ pub(crate) fn migrate_options(settings: &mut Value) {
         "support_newer_firmware": newer,
         "debugging_title": title,
     });
-    for (key, value) in FIELDS.into_iter().zip(old) {
-        migrated[key] = value.clone();
+    migrated[FIELDS[0]] = Value::String(old[0].as_str().unwrap_or_default().to_owned());
+    for (key, value) in FIELDS[1..].iter().zip(&old[1..9]) {
+        migrated[*key] = value.clone();
     }
     settings["extra_customization"] = Value::Array(rest.to_vec());
     for (key, value) in migrated.as_object().unwrap() {
@@ -85,13 +134,31 @@ struct Visibility {
     show_recommendations: bool,
 }
 
-fn field(r: &Row<'_>, name: &str) -> Option<String> {
-    match r.get_ref(name).ok()? {
-        ValueRef::Text(v) => Some(String::from_utf8_lossy(v).into_owned()),
-        ValueRef::Integer(n) => Some(n.to_string()),
-        ValueRef::Real(n) => Some(n.to_string()),
-        _ => None,
+fn field(r: &Row<'_>, name: &str) -> rusqlite::Result<Option<String>> {
+    let idx = match r.as_ref().column_index(name) {
+        Ok(idx) => idx,
+        Err(rusqlite::Error::InvalidColumnName(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match r.get_ref(idx)? {
+        ValueRef::Text(v) => Ok(Some(
+            std::str::from_utf8(v)
+                .map_err(|e| rusqlite::Error::Utf8Error(idx, e))?
+                .to_owned(),
+        )),
+        ValueRef::Integer(n) => Ok(Some(n.to_string())),
+        ValueRef::Real(n) => Ok(Some(n.to_string())),
+        ValueRef::Null | ValueRef::Blob(_) => Ok(None),
     }
+}
+
+fn validate_row_utf8(r: &Row<'_>) -> rusqlite::Result<()> {
+    for i in 0..r.as_ref().column_count() {
+        if let ValueRef::Text(v) = r.get_ref(i)? {
+            std::str::from_utf8(v).map_err(|e| rusqlite::Error::Utf8Error(i, e))?;
+        }
+    }
+    Ok(())
 }
 
 struct Reader {
@@ -105,39 +172,45 @@ struct Reader {
 }
 
 impl Reader {
-    fn visible(&self, r: &Row<'_>, downloaded: bool, access: i64, userid: Option<&str>) -> bool {
+    fn visible(
+        &self,
+        r: &Row<'_>,
+        downloaded: bool,
+        access: i64,
+        userid: Option<&str>,
+    ) -> rusqlite::Result<bool> {
         let opt = &self.options;
-        let expiry = field(r, "___ExpirationStatus");
+        let expiry = field(r, "___ExpirationStatus")?;
         // Touch selects FavouritesIndex together with expiration from v16.
         // On reduced schemas calibre falls back to a query without expiry.
         let expired = expiry.as_deref() == Some("3")
             || (self.legacy || r.as_ref().column_index("FavouritesIndex").is_ok())
                 && matches!(r.get_ref("___ExpirationStatus"), Ok(ValueRef::Null));
-        let type6 = field(r, "ContentType").as_deref() == Some("6");
+        let type6 = field(r, "ContentType")?.as_deref() == Some("6");
         if !self.legacy && (self.version >= 71 || self.overdrive) {
             let store = matches!(access, 1 | 2) || (self.overdrive && matches!(access, 8 | 9));
-            return access == -1 && downloaded
+            return Ok(access == -1 && downloaded
                 || store && (downloaded || opt.show_archived_books)
                 || opt.show_previews && access == 6 && userid.is_some_and(|s| !s.is_empty())
-                || opt.show_recommendations && matches!(access, -1 | 4 | 6) && userid == Some("");
+                || opt.show_recommendations && matches!(access, -1 | 4 | 6) && userid == Some(""));
         }
         if !self.legacy && self.version >= 65 {
-            return (!expired || opt.show_archived_books && !type6)
+            return Ok((!expired || opt.show_archived_books && !type6)
                 && (access == -1 && downloaded
                     || matches!(access, 1 | 2)
                     || opt.show_previews && access == 6 && userid.is_some_and(|s| !s.is_empty())
                     || opt.show_recommendations
                         && matches!(access, -1 | 4 | 6)
-                        && userid == Some(""));
+                        && userid == Some("")));
         }
         if self.version >= if self.legacy { 8 } else { 16 }
             && expired
             && (!opt.show_archived_books || type6)
         {
-            return false;
+            return Ok(false);
         }
-        self.version < 33
-            || (access != 6 || opt.show_previews) && (downloaded || opt.show_recommendations)
+        Ok(self.version < 33
+            || (access != 6 || opt.show_previews) && (downloaded || opt.show_recommendations))
     }
 
     fn path(&self, id: &str, kind: &str, mime: &str, external: bool, card: bool) -> Option<String> {
@@ -169,10 +242,6 @@ impl Reader {
     }
 }
 
-pub(super) fn firmware(main: &Path) -> Vec<u32> {
-    kobo_covers::KoboVersion::read(main).firmware
-}
-
 /// Pre-shelf KOBO readers support targeted content edits, but not Touch
 /// metadata or shelf writes. Never infer support from a missing version.
 pub(super) fn pre_shelf(legacy: bool, version: i64) -> bool {
@@ -189,12 +258,11 @@ pub(crate) fn check_database(
 ) -> Result<(), String> {
     let max = if legacy { 170 } else { 222 };
     let allow_newer = if legacy {
-        prefs["extra_customization"][6]
-            .as_bool()
-            .or_else(|| prefs["support_newer_firmware"].as_bool())
+        json_bool(&prefs["extra_customization"][6])
+            .or_else(|| json_bool(&prefs["support_newer_firmware"]))
             .unwrap_or(false)
     } else {
-        prefs["support_newer_firmware"].as_bool().unwrap_or(false)
+        json_bool(&prefs["support_newer_firmware"]).unwrap_or(false)
     };
     if ver < 1 || (!allow_newer && ver > max) {
         return Err(format!(
@@ -227,19 +295,15 @@ pub(crate) fn books(
     let conf = &settings["extra_customization"];
     let options = if legacy {
         Visibility {
-            show_archived_books: conf[3].as_bool().unwrap_or(true),
-            show_previews: !conf[4].as_bool().unwrap_or(false),
-            show_recommendations: conf[5].as_bool().unwrap_or(false),
+            show_archived_books: json_bool(&conf[3]).unwrap_or(true),
+            show_previews: !json_bool(&conf[4]).unwrap_or(false),
+            show_recommendations: json_bool(&conf[5]).unwrap_or(false),
         }
     } else {
         serde_json::from_value(settings.clone()).unwrap_or_default()
     };
-    let fw = firmware(main);
-    let version = if device_db::has(db, "dbversion", "version")? {
-        db.query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))?
-    } else {
-        0
-    };
+    let fw = kobo_covers::KoboVersion::read(main).firmware;
+    let version = crate::kobo_db::db_version(db)?;
     let reader = Reader {
         legacy,
         version,
@@ -268,24 +332,29 @@ pub(crate) fn books(
     let mut rows = stmt.query([])?;
     let mut books = Vec::new();
     while let Some(r) = rows.next()? {
-        let Ok(id) = r.get::<_, String>("ContentID") else {
-            continue;
+        validate_row_utf8(r)?;
+        let content_id_idx = r.as_ref().column_index("ContentID")?;
+        let id = match r.get_ref(content_id_idx)? {
+            ValueRef::Text(v) => std::str::from_utf8(v)
+                .map_err(|e| rusqlite::Error::Utf8Error(content_id_idx, e))?
+                .to_owned(),
+            _ => continue,
         };
-        let mime = field(r, "MimeType").unwrap_or_default();
-        let access = field(r, "Accessibility")
+        let mime = field(r, "MimeType")?.unwrap_or_default();
+        let access = field(r, "Accessibility")?
             .and_then(|a| a.parse::<i64>().ok())
             .unwrap_or(-1);
-        let downloaded = field(r, "IsDownloaded")
+        let downloaded = field(r, "IsDownloaded")?
             .map(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true"))
             .unwrap_or(true);
-        let userid = field(r, "___UserID");
-        if !reader.visible(r, downloaded, access, userid.as_deref()) {
+        let userid = field(r, "___UserID")?;
+        if !reader.visible(r, downloaded, access, userid.as_deref())? {
             continue;
         }
-        let external = version >= 65 && field(r, "ExternalId").is_some_and(|s| !s.is_empty());
+        let external = version >= 65 && field(r, "ExternalId")?.is_some_and(|s| !s.is_empty());
         let Some(path) = reader.path(
             &id,
-            &field(r, "ContentType").unwrap_or_else(|| "6".into()),
+            &field(r, "ContentType")?.unwrap_or_else(|| "6".into()),
             &mime,
             external,
             card,
@@ -305,17 +374,17 @@ pub(crate) fn books(
         let mut groups = Vec::new();
         let mut allow = true;
         let mut add = |text: &str| groups.push(text.to_string());
-        match field(r, "ReadStatus").as_deref() {
+        match field(r, "ReadStatus")?.as_deref() {
             Some("1") => add("Im_Reading"),
             Some("2") => add("Read"),
             Some("3") => add("Closed"),
             _ => (),
         }
-        if field(r, "___ExpirationStatus").as_deref() == Some("3") {
+        if field(r, "___ExpirationStatus")?.as_deref() == Some("3") {
             add("Expired");
             allow = false;
         }
-        if field(r, "FavouritesIndex").as_deref() == Some("1") {
+        if field(r, "FavouritesIndex")?.as_deref() == Some("1") {
             add("Shortlist");
         }
         if !legacy
@@ -382,7 +451,7 @@ pub(crate) fn books(
                 if enabled {
                     for &n in names {
                         if columns.contains(&n.to_ascii_lowercase())
-                            && let Some(s) = field(r, n)
+                            && let Some(s) = field(r, n)?
                         {
                             metadata.insert(n.into(), s);
                         }
@@ -390,14 +459,14 @@ pub(crate) fn books(
                 }
             }
         }
-        let mut title = field(r, "Title").unwrap_or_else(|| "Unknown".into());
+        let mut title = field(r, "Title")?.unwrap_or_else(|| "Unknown".into());
         if entry.is_none() && (downloaded || legacy) && !(legacy && mime == "Shortcover") {
             title = format!("FILE MISSING: {title}");
         }
         books.push(DeviceBook {
             title,
             authors: bindery_formats::split_authors(
-                field(r, "Attribution").as_deref().unwrap_or("Unknown"),
+                field(r, "Attribution")?.as_deref().unwrap_or("Unknown"),
             ),
             path,
             uuid: None,
@@ -445,7 +514,7 @@ mod tests {
         };
         let visible = |r: &Reader, fields: &str| {
             db.query_row(&format!("SELECT {fields}"), [], |row| {
-                Ok(r.visible(row, true, -1, None))
+                r.visible(row, true, -1, None)
             })
             .unwrap()
         };
@@ -467,5 +536,138 @@ mod tests {
         reader.legacy = true;
         reader.version = 8;
         assert!(!visible(&reader, null));
+    }
+
+    #[test]
+    fn invalid_utf8_in_kobo_content_or_shelves_surfaces_corrupted_db_error() {
+        let profiles: Vec<_> = ["KOBOTOUCH", "KOBO"]
+            .into_iter()
+            .map(|cfg| {
+                crate::DRIVERS
+                    .iter()
+                    .find_map(|d| d.profile.as_ref().filter(|p| p.config == cfg))
+                    .unwrap()
+                    .clone()
+            })
+            .collect();
+
+        for (label, setup) in [
+            (
+                "invalid UTF-8 Title",
+                "CREATE TABLE content(ContentID, BookID, Title, Attribution, MimeType, IsDownloaded);
+                 INSERT INTO content VALUES('file:///mnt/onboard/book.epub', NULL, CAST(X'41e3' AS TEXT), 'Author', 'application/epub+zip', 'true');",
+            ),
+            (
+                "invalid UTF-8 ContentID",
+                "CREATE TABLE content(ContentID, BookID, Title, Attribution, MimeType, IsDownloaded);
+                 INSERT INTO content VALUES(CAST(X'41e3' AS TEXT), NULL, 'Good Title', 'Author', 'application/epub+zip', 'true');",
+            ),
+            (
+                "invalid UTF-8 Attribution",
+                "CREATE TABLE content(ContentID, BookID, Title, Attribution, MimeType, IsDownloaded);
+                 INSERT INTO content VALUES('file:///mnt/onboard/book.epub', NULL, 'Good Title', CAST(X'41e3' AS TEXT), 'application/epub+zip', 'true');",
+            ),
+            (
+                "invalid UTF-8 ShelfName",
+                "CREATE TABLE content(ContentID, BookID, Title, Attribution, MimeType, IsDownloaded);
+                 CREATE TABLE ShelfContent(ContentId, ShelfName, _IsDeleted);
+                 INSERT INTO content VALUES('file:///mnt/onboard/book.epub', NULL, 'Good Title', 'Author', 'application/epub+zip', 'true');
+                 INSERT INTO ShelfContent VALUES('file:///mnt/onboard/book.epub', CAST(X'41e3' AS TEXT), 'false');",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            std::fs::create_dir_all(root.join(".kobo")).unwrap();
+            std::fs::write(root.join("book.epub"), b"epub").unwrap();
+            Connection::open(root.join(".kobo/KoboReader.sqlite"))
+                .unwrap()
+                .execute_batch(setup)
+                .unwrap();
+
+            for profile in &profiles {
+                let err = crate::device_db::kobo(&root, &root, profile, false, &Value::Null)
+                    .unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{label}");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("The Kobo database is corrupted"),
+                    "{label} ({}): {msg}",
+                    profile.config
+                );
+                assert!(
+                    msg.contains("sign back in"),
+                    "{label} ({}): {msg}",
+                    profile.config
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn migrate_options_accepts_null_columns_and_title_in_all_three_layouts() {
+        for (tail, expected_series, expected_css) in [
+            (serde_json::json!([true, null]), true, false),
+            (serde_json::json!([false, true, null]), false, false),
+            (serde_json::json!([false, true, true, null]), false, true),
+        ] {
+            let mut old =
+                serde_json::json!([null, true, false, true, false, true, true, false, true]);
+            old.as_array_mut()
+                .unwrap()
+                .extend_from_slice(tail.as_array().unwrap());
+            old.as_array_mut().unwrap().push(serde_json::json!("rest"));
+            let mut settings = serde_json::json!({"extra_customization": old});
+            migrate_options(&mut settings);
+            assert_eq!(settings["collections_columns"], "");
+            assert_eq!(settings["debugging_title"], "");
+            assert_eq!(settings["update_series"], expected_series);
+            assert_eq!(settings["update_device_metadata"], expected_series);
+            assert_eq!(settings["modify_css"], expected_css);
+            assert_eq!(settings["support_newer_firmware"], true);
+            assert_eq!(settings["upload_covers"], true);
+            assert_eq!(settings["extra_customization"], serde_json::json!(["rest"]));
+        }
+    }
+
+    #[test]
+    fn books_handles_zero_row_dbversion_and_integer_visibility_booleans() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".kobo")).unwrap();
+        std::fs::write(root.join("book.epub"), b"epub").unwrap();
+        let db = Connection::open(root.join(".kobo/KoboReader.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE dbversion (version INTEGER);
+             CREATE TABLE content (ContentID, BookID, Title, Attribution, MimeType, Accessibility, IsDownloaded);
+             INSERT INTO content VALUES ('file:///mnt/onboard/book.epub', NULL, 'Dune', 'Frank Herbert', 'application/epub+zip', -1, 'true');",
+        )
+        .unwrap();
+
+        let profile = crate::DRIVERS
+            .iter()
+            .find_map(|d| d.profile.as_ref().filter(|p| p.config == "KOBOTOUCH"))
+            .unwrap();
+        let list = books(&root, &root, &db, profile, false, &Value::Null).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "Dune");
+
+        // Integer 0/1 booleans must deserialize Visibility cleanly without resetting all fields.
+        db.execute("INSERT INTO dbversion VALUES (175)", [])
+            .unwrap();
+        db.execute(
+            "INSERT INTO content VALUES ('store-archived', NULL, 'Archived Book', 'Auth', 'application/x-kobo-epub+zip', 1, 'false')",
+            [],
+        )
+        .unwrap();
+        let settings = serde_json::json!({
+            "show_archived_books": 1,
+            "show_previews": 0,
+            "show_recommendations": 0
+        });
+        let list = books(&root, &root, &db, profile, false, &settings).unwrap();
+        assert!(
+            list.iter().any(|b| b.title == "Archived Book"),
+            "show_archived_books: 1 must include archived store book: {list:?}"
+        );
     }
 }

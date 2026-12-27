@@ -26,11 +26,11 @@ const LINUX_DESKTOP_ENTRY: &str = "\
 Type=Application
 Name=Bindery
 Comment=Ebook library manager
-Exec=bindery %F
+Exec=bindery %U
 Icon=bindery
 Terminal=false
 Categories=Office;Literature;
-MimeType=application/epub+zip;application/pdf;application/x-mobipocket-ebook;
+MimeType=application/epub+zip;application/pdf;application/x-mobipocket-ebook;application/vnd.amazon.mobi8-ebook;application/x-mobi8-ebook;application/x-mobi10-ebook;application/x-mobipocket-subscription;application/x-palm-database;application/vnd.palm;application/ereader;application/x-ms-reader;application/oebps-package+xml;application/x-fictionbook+xml;text/fb2+xml;application/vnd.comicbook+zip;application/x-cbz;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.ms-word.document.macroenabled.12;application/vnd.openxmlformats-officedocument.presentationml.presentation;application/vnd.oasis.opendocument.text;application/rtf;text/rtf;text/plain;text/html;application/xhtml+xml;text/markdown;text/x-markdown;text/x-rst;text/asciidoc;text/x-tex;application/x-latex;text/org;x-scheme-handler/calibre;
 ";
 
 fn windows_readme(arch: &str) -> String {
@@ -58,29 +58,30 @@ const MACOS_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 		<dict>
 			<key>CFBundleTypeExtensions</key>
 			<array>
-				<string>epub</string>
-				<string>kepub</string>
-				<string>kfx</string>
-				<string>kfx-zip</string>
 				<string>azw</string>
 				<string>azw3</string>
 				<string>azw4</string>
-				<string>mobi</string>
-				<string>prc</string>
+				<string>cbz</string>
+				<string>epub</string>
 				<string>fb2</string>
 				<string>fbz</string>
-				<string>cbz</string>
-				<string>lit</string>
-				<string>pdb</string>
-				<string>pmlz</string>
-				<string>pobi</string>
-				<string>rb</string>
-				<string>tcr</string>
 				<string>htmlz</string>
-				<string>txtz</string>
+				<string>kepub</string>
+				<string>kfx</string>
+				<string>kfx-zip</string>
+				<string>lit</string>
+				<string>mobi</string>
 				<string>oeb</string>
 				<string>oebzip</string>
 				<string>opf</string>
+				<string>pdb</string>
+				<string>pmlz</string>
+				<string>pobi</string>
+				<string>prc</string>
+				<string>rb</string>
+				<string>tcr</string>
+				<string>txtz</string>
+				<string>updb</string>
 			</array>
 			<key>CFBundleTypeName</key>
 			<string>Ebook</string>
@@ -92,25 +93,31 @@ const MACOS_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 		<dict>
 			<key>CFBundleTypeExtensions</key>
 			<array>
-				<string>pdf</string>
-				<string>docx</string>
-				<string>odt</string>
-				<string>rtf</string>
-				<string>pptx</string>
-				<string>txt</string>
-				<string>md</string>
-				<string>markdown</string>
-				<string>html</string>
-				<string>htm</string>
-				<string>xhtml</string>
 				<string>adoc</string>
 				<string>asciidoc</string>
-				<string>rst</string>
-				<string>org</string>
-				<string>tex</string>
+				<string>docm</string>
+				<string>docx</string>
+				<string>htm</string>
+				<string>html</string>
 				<string>latex</string>
+				<string>markdown</string>
+				<string>md</string>
+				<string>odt</string>
+				<string>org</string>
+				<string>pdf</string>
+				<string>pptx</string>
+				<string>rst</string>
+				<string>rtf</string>
+				<string>shtm</string>
+				<string>shtml</string>
+				<string>tex</string>
+				<string>text</string>
+				<string>txt</string>
 				<string>typ</string>
 				<string>typst</string>
+				<string>xhtm</string>
+				<string>xhtml</string>
+				<string>zip</string>
 			</array>
 			<key>CFBundleTypeName</key>
 			<string>Document</string>
@@ -132,8 +139,25 @@ const MACOS_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>0.0.1</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>com.calibre-ebook.calibre-url</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>calibre</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.productivity</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0.0</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_calibresmartdeviceapp._tcp</string>
@@ -142,6 +166,8 @@ const MACOS_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Discover and transfer books to your wireless ebook reader.</string>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
 </dict>
 </plist>
 "#;
@@ -1177,13 +1203,34 @@ mod tests {
             "MACOS_INFO_PLIST CFBundleShortVersionString must match desktop/Cargo.toml ({desktop_version})"
         );
         for ext in [
-            "epub", "kepub", "kfx", "kfx-zip", "azw3", "mobi", "pdf", "fb2", "cbz",
+            "adoc", "asciidoc", "azw", "azw3", "azw4", "cbz", "docm", "docx", "epub", "fb2", "fbz",
+            "htm", "html", "htmlz", "kepub", "kfx", "kfx-zip", "latex", "lit", "markdown", "md",
+            "mobi", "odt", "oeb", "oebzip", "opf", "org", "pdb", "pdf", "pmlz", "pobi", "pptx",
+            "prc", "rb", "rst", "rtf", "shtm", "shtml", "tcr", "tex", "text", "txt", "txtz", "typ",
+            "typst", "updb", "xhtm", "xhtml", "zip",
         ] {
-            assert!(
-                MACOS_INFO_PLIST.contains(&format!("<string>{ext}</string>")),
-                "missing CFBundleDocumentTypes extension {ext}"
+            let tag = format!("<string>{ext}</string>");
+            assert_eq!(
+                MACOS_INFO_PLIST.matches(&tag).count(),
+                1,
+                "CFBundleDocumentTypes must list extension {ext} exactly once"
             );
         }
+        assert!(
+            MACOS_INFO_PLIST
+                .contains("<key>LSMinimumSystemVersion</key>\n\t<string>14.0.0</string>")
+        );
+        assert!(MACOS_INFO_PLIST.contains(
+            "<key>LSApplicationCategoryType</key>\n\t<string>public.app-category.productivity</string>"
+        ));
+        assert!(
+            MACOS_INFO_PLIST.contains("<key>NSSupportsAutomaticGraphicsSwitching</key>\n\t<true/>")
+        );
+        assert!(MACOS_INFO_PLIST.contains("<key>CFBundleURLTypes</key>"));
+        assert!(MACOS_INFO_PLIST.contains(
+            "<key>CFBundleURLName</key>\n\t\t\t<string>com.calibre-ebook.calibre-url</string>"
+        ));
+        assert!(MACOS_INFO_PLIST.contains("<string>calibre</string>"));
         #[cfg(target_os = "macos")]
         {
             let dir = tempfile::tempdir().unwrap();
@@ -1196,5 +1243,85 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "plutil -lint failed on MACOS_INFO_PLIST");
         }
+    }
+
+    #[test]
+    fn linux_desktop_entry_lists_supported_ebook_mime_types() {
+        let mime_line = LINUX_DESKTOP_ENTRY
+            .lines()
+            .find_map(|line| line.strip_prefix("MimeType="))
+            .expect("MimeType line in LINUX_DESKTOP_ENTRY");
+        assert!(
+            mime_line.ends_with(';'),
+            "FreeDesktop MimeType list must end with a semicolon"
+        );
+        let types: Vec<&str> = mime_line.split(';').filter(|s| !s.is_empty()).collect();
+        let unique: std::collections::BTreeSet<&str> = types.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            types.len(),
+            "LINUX_DESKTOP_ENTRY MimeType list must not contain duplicates"
+        );
+        for mime in &types {
+            let Some((kind, sub)) = mime.split_once('/') else {
+                panic!("invalid MIME type entry: {mime}");
+            };
+            assert!(
+                !kind.is_empty() && !sub.is_empty() && !sub.contains('/'),
+                "malformed MIME type entry: {mime}"
+            );
+        }
+        for required in [
+            "application/epub+zip",
+            "application/pdf",
+            "application/x-mobipocket-ebook",
+            "application/vnd.amazon.mobi8-ebook",
+            "application/x-mobi8-ebook",
+            "application/x-mobi10-ebook",
+            "application/x-mobipocket-subscription",
+            "application/x-palm-database",
+            "application/vnd.palm",
+            "application/ereader",
+            "application/x-ms-reader",
+            "application/oebps-package+xml",
+            "application/x-fictionbook+xml",
+            "text/fb2+xml",
+            "application/vnd.comicbook+zip",
+            "application/x-cbz",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.ms-word.document.macroenabled.12",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "application/vnd.oasis.opendocument.text",
+            "application/rtf",
+            "text/rtf",
+            "text/plain",
+            "text/html",
+            "application/xhtml+xml",
+            "text/markdown",
+            "text/x-markdown",
+            "text/x-rst",
+            "text/asciidoc",
+            "text/x-tex",
+            "application/x-latex",
+            "text/org",
+            "x-scheme-handler/calibre",
+        ] {
+            assert!(
+                types.contains(&required),
+                "missing MIME type {required} in LINUX_DESKTOP_ENTRY"
+            );
+        }
+    }
+
+    #[test]
+    fn linux_desktop_entry_uses_uri_exec_for_calibre_scheme_handler() {
+        let exec_line = LINUX_DESKTOP_ENTRY
+            .lines()
+            .find(|line| line.starts_with("Exec="))
+            .expect("Exec line in LINUX_DESKTOP_ENTRY");
+        assert_eq!(
+            exec_line, "Exec=bindery %U",
+            "x-scheme-handler/calibre requires %U in Exec so launchers pass calibre:// URIs"
+        );
     }
 }

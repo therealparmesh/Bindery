@@ -3,8 +3,8 @@ use crate::{
     BulkPanel, State, Update,
     theme::{self, Palette},
     ui::{
-        BadgeTone, badge, button, card, danger_button, filled_button, heading, headline, muted,
-        section, segmented_control, text_field, title_sm, tonal_button,
+        BadgeTone, badge, button, danger_button, filled_button, heading, headline, muted, section,
+        segmented_control, text_field, title_sm, tonal_button,
     },
 };
 use rune::{El, ScrollSpec, TextEdit, col, row};
@@ -12,7 +12,7 @@ use rune_kit::{Field, ScrollBar, Sidebar, SidebarRow, SidebarSection};
 
 #[path = "repair_ui.rs"]
 mod repair_ui;
-pub struct Tools {
+pub(crate) struct Tools {
     repair: repair_ui::RepairTools,
     catalog_title: TextEdit,
     catalog_fields: TextEdit,
@@ -44,7 +44,7 @@ pub struct Tools {
     confirm_empty_trash: bool,
 }
 #[derive(Debug, PartialEq)]
-pub(super) enum Tab {
+pub(crate) enum Tab {
     Library,
     Columns,
     Categories,
@@ -115,7 +115,7 @@ impl Tools {
         self.prefs.output_format_combo.close();
         self.bulk.close_popovers();
     }
-    pub(super) fn clear_confirmations(&mut self) {
+    fn clear_confirmations(&mut self) {
         self.confirm_empty_trash = false;
         self.confirm_delete_column = None;
         self.confirm_delete_category = None;
@@ -130,9 +130,6 @@ impl Tools {
             self.repair.reset(false);
         }
         self.tab = tab;
-    }
-    pub(crate) fn open_bulk_tab(&mut self) {
-        self.set_tab(Tab::Bulk);
     }
     pub(crate) fn open_columns_tab(&mut self) {
         self.set_tab(Tab::Columns);
@@ -180,18 +177,21 @@ impl State {
         self.tools.set_tab(Tab::ConversionPrefs);
     }
 
-    fn set_tools_tab(&mut self, tab: Tab) {
+    pub(crate) fn set_tools_tab(&mut self, tab: Tab) {
         if self.tools.tab == Tab::Repair && tab != Tab::Repair {
             self.reset_repair();
         }
         if is_global_pref_tab(&tab) && !self.tools.prefs.loaded {
             self.reload_prefs();
         }
-        if tab == Tab::Bulk
-            && let Some(lib) = &self.library
-        {
-            let cols = lib.custom_columns.clone();
-            self.tools.bulk.sync_custom_columns(&cols);
+        if tab == Tab::Bulk {
+            if let Some(lib) = &self.library {
+                let cols = lib.custom_columns.clone();
+                self.tools.bulk.sync_custom_columns(&cols);
+            }
+            if !self.tools.bulk.sr_saved_loaded {
+                self.tools.bulk.reload_sr_presets();
+            }
         }
         self.tools.set_tab(tab);
     }
@@ -209,7 +209,7 @@ impl State {
         self.tools.clear_confirmations();
         self.tools.check_report = None;
         self.tools.duplicate_groups = None;
-        self.tools.bulk.sr_preview.clear();
+        self.tools.bulk.clear_sr_preview();
         self.tools.close_popovers();
         if self.tools.tab == Tab::Repair {
             self.reset_repair();
@@ -233,23 +233,6 @@ impl State {
             ));
         }
         self.tools.check_report = Some(report);
-    }
-
-    pub(crate) fn mark_adding_prefs_dirty(&mut self) {
-        self.tools.prefs.adding_dirty = true;
-        self.prefs_loader.cancel();
-    }
-    pub(crate) fn mark_conversion_prefs_dirty(&mut self) {
-        self.tools.prefs.conversion_dirty = true;
-        self.prefs_loader.cancel();
-    }
-    pub(crate) fn mark_metadata_prefs_dirty(&mut self) {
-        self.tools.prefs.metadata_dirty = true;
-        self.prefs_loader.cancel();
-    }
-    pub(crate) fn mark_export_prefs_dirty(&mut self) {
-        self.tools.prefs.export_dirty = true;
-        self.prefs_loader.cancel();
     }
 
     pub(crate) fn calibre_migrated(
@@ -289,7 +272,7 @@ impl State {
         }
     }
 
-    pub(crate) fn reload_prefs(&mut self) {
+    fn reload_prefs(&mut self) {
         let has_migrated = !self.tools.prefs.migrated_libraries.is_empty();
         self.prefs_loader.request(has_migrated, |has_migrated| {
             Box::new(crate::prefs_ui::LoadedPrefs::load(has_migrated))
@@ -390,6 +373,9 @@ impl State {
         });
     }
     fn create_column(&mut self) {
+        if self.busy {
+            return;
+        }
         let Some(root) = self.root() else {
             return;
         };
@@ -402,15 +388,31 @@ impl State {
         );
         let display = match kind.as_str() {
             "enumeration" => {
+                let mut seen = std::collections::BTreeSet::new();
                 let vals: Vec<String> = extra
                     .split(',')
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && seen.insert(s.to_lowercase()))
                     .map(str::to_owned)
                     .collect();
+                if vals.is_empty() {
+                    self.set_error("Enter at least one allowed value for a fixed-choices column.");
+                    return;
+                }
                 serde_json::json!({ "enum_values": vals })
             }
-            "composite" => serde_json::json!({ "composite_template": extra.trim() }),
+            "composite" => {
+                let tmpl = extra.trim();
+                if tmpl.is_empty() {
+                    self.set_error("Enter a template for a computed column.");
+                    return;
+                }
+                if let Err(e) = bindery_catalogue::template::validate(tmpl) {
+                    self.set_error(format!("Invalid template: {e}"));
+                    return;
+                }
+                serde_json::json!({ "composite_template": tmpl })
+            }
             _ => serde_json::json!({}),
         };
         let is_composite = kind == "composite";
@@ -730,24 +732,25 @@ fn catalogue_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Vec<El>
     let kit = theme::kit_ref(p);
     let sort_options =
         CATALOG_SORT_OPTIONS.map(|(key, label)| rune_kit::SelectOption::new(key, label));
-    let sort_select = rune_kit::Select::options("tools-catalog-sort", sort_options)
-        .label("Sort by")
-        .current(Some(s.tools.catalog_sort.as_str()))
-        .appearance(rune_kit::SelectAppearance::Field)
-        .control_size(rune_kit::ControlSize::Large)
-        .width(180.)
-        .open_state(&s.tools.catalog_sort_select, |s: &mut State| {
-            &mut s.tools.catalog_sort_select
-        })
-        .disabled(!ready)
-        .on_choose(|s: &mut State, picked: &str, _| {
+    let sort_select = theme::field_select(
+        theme::FieldSelectSpec {
+            key: "tools-catalog-sort".into(),
+            label: "Sort by".into(),
+            current: Some(s.tools.catalog_sort.as_str()),
+            width: Some(180.),
+            disabled: !ready,
+            p,
+        },
+        sort_options,
+        s.tools.catalog_sort_select,
+        |s: &mut State| &mut s.tools.catalog_sort_select,
+        |s: &mut State, picked: &str, _| {
             s.tools.catalog_sort = picked.to_owned();
-        })
-        .build(kit, overlays);
+        },
+        overlays,
+    );
 
-    card(p)
-        .padding(20.)
-        .gap(12.)
+    theme::page_card(p)
         .child(
             row()
                 .w_full()
@@ -852,9 +855,7 @@ fn library_maintenance_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
 }
 
 fn maintenance_card(s: &State, ready: bool, p: Palette) -> El {
-    let mut maint = card(p)
-        .padding(20.)
-        .gap(12.)
+    let mut maint = theme::page_card(p)
         .child(heading("Maintenance & integrity", 18., p))
         .child(muted(
             "Check library files, back up book details, export a book list, or repair metadata online.",
@@ -1094,9 +1095,7 @@ fn check_report(report: &bindery_catalogue::check::Report, ready: bool, p: Palet
 }
 
 fn libraries_card(s: &State, ready: bool, p: Palette) -> El {
-    let mut libraries_card = card(p)
-        .padding(20.)
-        .gap(12.)
+    let mut libraries_card = theme::page_card(p)
         .child(heading("Create, clone, or recover libraries", 18., p))
         .child(muted(
             "Start an empty library, copy your custom columns and preferences to a new folder, or rebuild a database from book metadata backups.",
@@ -1496,19 +1495,16 @@ fn named_query_tab_view(s: &State, ready: bool, vl: bool, p: Palette) -> Vec<El>
                         })
                 } else {
                     let apply = query.clone();
-                    crate::theme::value_button(name)
-                        .variant(rune_kit::ButtonVariant::Neutral)
-                        .control_size(rune_kit::ControlSize::Large)
-                        .skin_with(move |skin| {
-                            skin.ink(p.on_secondary_container)
-                                .icon(p.on_secondary_container)
-                        })
-                        .disabled(!ready)
-                        .on_press(move |s: &mut State| {
-                            s.query = TextEdit::new(&apply);
-                            s.close_tools();
-                            s.filter();
-                        })
+                    crate::theme::tonal_skin(
+                        crate::theme::value_button(name).control_size(rune_kit::ControlSize::Large),
+                        p,
+                    )
+                    .disabled(!ready)
+                    .on_press(move |s: &mut State| {
+                        s.query = TextEdit::new(&apply);
+                        s.close_tools();
+                        s.filter();
+                    })
                 };
                 list = list.child(
                     row()
@@ -1577,17 +1573,19 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
     } else {
         s.tools.kind.trim()
     };
-    let type_select = rune_kit::Select::options("col-type", type_options)
-        .label("Column type")
-        .current(Some(current_kind))
-        .appearance(rune_kit::SelectAppearance::Field)
-        .control_size(rune_kit::ControlSize::Large)
-        .width(180.)
-        .open_state(&s.tools.kind_select, |s: &mut State| {
-            &mut s.tools.kind_select
-        })
-        .disabled(!ready)
-        .on_choose(|s: &mut State, kind: &str, _| {
+    let type_select = theme::field_select(
+        theme::FieldSelectSpec {
+            key: "col-type".into(),
+            label: "Column type".into(),
+            current: Some(current_kind),
+            width: Some(180.),
+            disabled: !ready,
+            p,
+        },
+        type_options,
+        s.tools.kind_select,
+        |s: &mut State| &mut s.tools.kind_select,
+        |s: &mut State, kind: &str, _| {
             if s.tools.kind != kind {
                 s.tools.kind = kind.to_owned();
                 s.tools.col_extra = TextEdit::new("");
@@ -1595,11 +1593,10 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
             if kind != "text" {
                 s.tools.multiple = false;
             }
-        })
-        .build(kit, overlays);
-    let mut create_card = card(p)
-        .padding(20.)
-        .gap(12.)
+        },
+        overlays,
+    );
+    let mut create_card = theme::page_card(p)
         .child(heading("Create a custom metadata column", 18., p))
         .child(muted(
             "Pick a short lowercase lookup name (like shelf or status) to use in searches and templates.",
@@ -1678,11 +1675,24 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
             |s| s.tools.multiple = !s.tools.multiple,
         ));
     }
+    let extra_valid = match current_kind {
+        "enumeration" => s
+            .tools
+            .col_extra
+            .text
+            .split(',')
+            .any(|v| !v.trim().is_empty()),
+        "composite" => !s.tools.col_extra.text.trim().is_empty(),
+        _ => true,
+    };
     create_actions = create_actions.child(filled_button(
         "save-column",
         "Create column",
         p,
-        ready && !s.tools.name.text.trim().is_empty() && !s.tools.label.text.trim().is_empty(),
+        ready
+            && !s.tools.name.text.trim().is_empty()
+            && !s.tools.label.text.trim().is_empty()
+            && extra_valid,
         |s, _| s.create_column(),
     ));
     cards.push(create_card.child(create_actions));
@@ -1788,10 +1798,8 @@ fn manage_categories_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
             }
         },
     ));
-    let form = card(p)
+    let form = theme::page_card(p)
         .key("manage-categories-form")
-        .padding(20.)
-        .gap(12.)
         .child(heading("Manage categories", 18., p))
         .child(muted(
             "Rename or remove an author, series, tag, or publisher globally across your library.",
@@ -2009,7 +2017,7 @@ fn is_global_pref_tab(tab: &Tab) -> bool {
     )
 }
 
-pub fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
+pub(crate) fn view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let kit = theme::kit_ref(p);
     let ready = !s.busy;
 
@@ -2126,5 +2134,60 @@ mod tests {
             s.tools.bulk.custom_values.contains_key("#mood"),
             "open_bulk_editor must sync custom columns for bulk editing"
         );
+    }
+
+    #[test]
+    fn create_column_rejects_empty_enumeration_and_invalid_composite_templates() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_path = dir.path().join("Library");
+        actions::create(&lib_path).unwrap();
+
+        let mut s = State::default();
+        s.set_library(Library::open(&lib_path).unwrap());
+        s.tools.name = TextEdit::new("Status");
+        s.tools.label = TextEdit::new("status");
+        s.tools.kind = "enumeration".into();
+        s.tools.col_extra = TextEdit::new(" , ");
+        s.create_column();
+        assert!(!s.busy);
+        assert_eq!(s.message_level, theme::StatusLevel::Error);
+        assert!(s.message.contains("allowed value"), "{}", s.message);
+
+        s.tools.kind = "composite".into();
+        s.tools.col_extra = TextEdit::new("   ");
+        s.create_column();
+        assert!(!s.busy);
+        assert_eq!(s.message_level, theme::StatusLevel::Error);
+        assert!(s.message.contains("Enter a template"), "{}", s.message);
+
+        s.tools.col_extra = TextEdit::new("{unclosed");
+        s.create_column();
+        assert!(!s.busy);
+        assert_eq!(s.message_level, theme::StatusLevel::Error);
+        assert!(s.message.contains("Invalid template"), "{}", s.message);
+
+        // Busy guard returns immediately without overwriting status.
+        s.clear_message();
+        s.busy = true;
+        s.create_column();
+        assert!(s.message.is_empty());
+        s.busy = false;
+
+        // Enumeration creation deduplicates values case-insensitively while preserving first spelling.
+        s.tools.name = TextEdit::new("Priority");
+        s.tools.label = TextEdit::new("priority");
+        s.tools.kind = "enumeration".into();
+        s.tools.col_extra = TextEdit::new("High, medium, HIGH, , Medium, Low");
+        s.create_column();
+        crate::tests::drain_job(&mut s);
+        let created = s
+            .library
+            .as_ref()
+            .unwrap()
+            .custom_columns
+            .iter()
+            .find(|c| c.key == "#priority")
+            .expect("created #priority column");
+        assert_eq!(created.enum_values, vec!["High", "medium", "Low"]);
     }
 }

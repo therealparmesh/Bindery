@@ -10,7 +10,7 @@ fn identify(p: &Profile, path: &Path) -> Option<Storage> {
         let file = path.join(name);
         if file.symlink_metadata().is_ok_and(|m| m.is_file())
             && let Ok(bytes) = std::fs::read(file)
-            && let Ok(info) = serde_json::from_slice::<Value>(&bytes)
+            && let Ok(info) = serde_json::from_slice::<Value>(folder::strip_utf8_bom(&bytes))
             && let Some(slot) = match info["location_code"].as_str() {
                 Some("main") => Some(Storage::Main),
                 Some("A" | "carda") => Some(Storage::CardA),
@@ -346,5 +346,17 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn identify_strips_utf8_bom_from_driveinfo() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Profile::folder();
+        std::fs::write(
+            dir.path().join("driveinfo.calibre"),
+            b"\xEF\xBB\xBF{\"location_code\":\"A\"}",
+        )
+        .unwrap();
+        assert_eq!(identify(&p, dir.path()), Some(Storage::CardA));
     }
 }

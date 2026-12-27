@@ -1,7 +1,10 @@
 //! General Program Mode and field functions shared by filename and reader templates.
 use crate::Result;
 use serde_json::Value;
-use std::{cmp::Ordering, collections::HashMap};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, HashMap},
+};
 mod functions;
 pub(crate) use functions::format_number_template;
 mod stored;
@@ -114,7 +117,11 @@ fn parse_field_spec(spec: &str) -> Result<FieldSpec<'_>> {
     })
 }
 
-pub(crate) fn validate_template(template: &str) -> Result<()> {
+/// Validate template syntax without executing arbitrary program logic against a live book.
+pub fn validate(template: &str) -> Result<()> {
+    if template.trim().is_empty() {
+        return Err("Template cannot be empty".into());
+    }
     if template.trim_start().starts_with("python:") {
         return Err("Python templates are not supported".into());
     }
@@ -179,11 +186,17 @@ impl Context<'_> {
                     .unwrap_or_else(|| default.unwrap_or("None").into())
             }
             Value::Null => default.unwrap_or("None").into(),
-            Value::Array(items) => items
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(if key == "authors" { " & " } else { ", " }),
+            Value::Array(items) => {
+                let is_names = key == "authors"
+                    || self.metadata["user_metadata"]
+                        .get(key)
+                        .is_some_and(|d| d["display"]["is_names"] == true);
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(if is_names { " & " } else { ", " })
+            }
             Value::String(s) => s.clone(),
             Value::Bool(b) => if *b { "True" } else { "False" }.into(),
             Value::Object(map)
@@ -197,22 +210,50 @@ impl Context<'_> {
             v => v.to_string(),
         }
     }
-    pub fn program(&self, source: &str, current: &str) -> Result<String> {
+    pub(super) fn program_with_db(
+        &self,
+        source: &str,
+        current: &str,
+        db: Option<&rusqlite::Connection>,
+    ) -> Result<String> {
+        self.program_with_globals(source, current, None, db)
+    }
+    fn program_with_globals(
+        &self,
+        source: &str,
+        current: &str,
+        initial_globals: Option<&BTreeMap<String, String>>,
+        db: Option<&rusqlite::Connection>,
+    ) -> Result<String> {
         let _guard = TemplateDepthGuard::enter()?;
         let tree = syntax::parse(source)?;
+        let globals = initial_globals
+            .map(|g| g.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
         let mut state = State {
             ctx: self,
+            db,
             vars: HashMap::from([("$".to_owned(), current.to_owned())]),
             steps: 0,
             functions: HashMap::new(),
             call_depth: 0,
-            globals: HashMap::new(),
+            globals,
         };
         returned(state.eval(&tree))
     }
     /// Simple template mode supplies the current field as the first function parameter.
-    fn simple_call(&self, name: &str, key: &str, current: &str, args: &str) -> Result<String> {
-        let values = if name == "field" {
+    fn simple_call(
+        &self,
+        name: &str,
+        key: &str,
+        current: &str,
+        args: &str,
+        initial_globals: Option<&BTreeMap<String, String>>,
+        db: Option<&rusqlite::Connection>,
+    ) -> Result<String> {
+        let values = if functions::is_zero_arg(name) && args.is_empty() {
+            Vec::new()
+        } else if name == "field" {
             vec![args.trim().to_owned()]
         } else if name == "format_date_field" {
             let has_field = |candidate: &str| {
@@ -265,17 +306,21 @@ impl Context<'_> {
                 name.to_string(),
                 values.into_iter().map(Expr::Literal).collect(),
             );
+            let globals = initial_globals
+                .map(|g| g.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
             let mut state = State {
                 ctx: self,
+                db,
                 vars: HashMap::new(),
-                globals: HashMap::new(),
+                globals,
                 steps: 0,
                 functions: HashMap::new(),
                 call_depth: 0,
             };
             return returned(state.eval(&call));
         }
-        functions::apply(self, name, &values)
+        functions::apply(self, db, name, &values)
     }
 }
 
@@ -373,6 +418,54 @@ fn compare(a: &str, b: &str) -> Ordering {
     let c = collator();
     compare_with(c.as_deref(), a, b)
 }
+
+pub(super) fn compare_case(a: &str, b: &str) -> Ordering {
+    use icu_collator::{
+        Collator,
+        options::{CollatorOptions, Strength},
+    };
+    use std::sync::LazyLock;
+    static COLLATOR: LazyLock<Option<icu_collator::CollatorBorrowed<'static>>> =
+        LazyLock::new(|| {
+            let mut opts = CollatorOptions::default();
+            opts.strength = Some(Strength::Tertiary);
+            Collator::try_new(Default::default(), opts).ok()
+        });
+    COLLATOR
+        .as_ref()
+        .map(|c| c.compare(a, b))
+        .unwrap_or_else(|| a.cmp(b))
+}
+
+fn unknown_book_metadata(book_id: i64) -> Value {
+    serde_json::json!({
+        "id": book_id,
+        "title": "Unknown",
+        "title_sort": "Unknown",
+        "authors": [],
+        "author_sort": "",
+        "tags": [],
+        "series": "",
+        "series_index": 1.0,
+        "series_sort": "",
+        "publisher": "",
+        "comments": "",
+        "rating": 0.0,
+        "languages": [],
+        "formats": [],
+        "identifiers": {},
+        "has_cover": false,
+        "size": 0,
+        "pages": Value::Null,
+        "timestamp": Value::Null,
+        "pubdate": Value::Null,
+        "last_modified": Value::Null,
+        "uuid": Value::Null,
+        "path": "",
+        "annotation_count": 0,
+        "user_metadata": {},
+    })
+}
 fn test_order(op: &str, order: Option<Ordering>) -> bool {
     match op {
         "==" => order == Some(Ordering::Equal),
@@ -414,6 +507,7 @@ fn returned(result: Result<String>) -> Result<String> {
 }
 struct State<'a, 'b> {
     ctx: &'a Context<'b>,
+    db: Option<&'a rusqlite::Connection>,
     vars: HashMap<String, String>,
     steps: usize,
     functions: HashMap<String, std::sync::Arc<syntax::Function>>,
@@ -487,45 +581,13 @@ impl State<'_, '_> {
                 if let Expr::Call(name, args) = source.as_ref()
                     && name == "range"
                 {
-                    let args = args
+                    let evaluated = args
                         .iter()
-                        .map(|e| {
-                            let s = self.eval(e)?;
-                            Ok(number(&s)? as i64)
-                        })
+                        .map(|e| self.eval(e))
                         .collect::<Result<Vec<_>>>()?;
-                    let (mut i, end, step, limit) = match args.as_slice() {
-                        [end] => (0, *end, 1, 1000),
-                        [start, end] => (*start, *end, 1, 1000),
-                        [start, end, step] => (*start, *end, *step, 1000),
-                        [start, end, step, limit] => (*start, *end, *step, *limit),
-                        _ => return Err("range expects 1 to 4 numbers".into()),
-                    };
-                    if step == 0 {
-                        return Err("Zero range step".into());
-                    }
-                    let distance = if step > 0 {
-                        i128::from(end) - i128::from(i)
-                    } else {
-                        i128::from(i) - i128::from(end)
-                    };
-                    let size = if distance <= 0 {
-                        0
-                    } else {
-                        (distance - 1) / i128::from(step.unsigned_abs()) + 1
-                    };
-                    if size > i128::from(limit) {
-                        return Err("Template range exceeds its limit".into());
-                    }
-                    return self.iterate(
-                        var,
-                        (0..size).map(|_| {
-                            let v = i;
-                            i = i.saturating_add(step);
-                            v.to_string()
-                        }),
-                        body,
-                    );
+                    let refs: Vec<&str> = evaluated.iter().map(String::as_str).collect();
+                    let values = functions::eval_range_values(&refs)?;
+                    return self.iterate(var, values.into_iter().map(|v| v.to_string()), body);
                 }
                 let sep = match separator {
                     Some(s) => self.eval(s)?,
@@ -563,6 +625,67 @@ impl State<'_, '_> {
                         .collect()
                 };
                 self.iterate(var, items.into_iter(), body)?
+            }
+            Expr::With { book_id, body } => {
+                let _guard = TemplateDepthGuard::enter()?;
+                let raw_id = self.eval(book_id)?;
+                let id: i64 = raw_id
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid literal for int() with base 10: '{raw_id}'"))?;
+                let owned_db;
+                let conn = if let Some(c) = self.db {
+                    c
+                } else if let Some(root) = self.ctx.stored.and_then(|s| s.root()) {
+                    owned_db = crate::connect_read(root)?;
+                    &owned_db
+                } else {
+                    return Err("The function with statement can be used only in the GUI".into());
+                };
+                let target_meta = match crate::read_metadata_fields(conn, id, true) {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        let is_missing = e
+                            .downcast_ref::<rusqlite::Error>()
+                            .is_some_and(|re| matches!(re, rusqlite::Error::QueryReturnedNoRows));
+                        if is_missing {
+                            unknown_book_metadata(id)
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                };
+                let columns = crate::custom::columns(conn)?;
+                let stored = self.ctx.stored;
+                let lookup = |k: &str| {
+                    crate::composite::format_metadata_field(
+                        &target_meta,
+                        &columns,
+                        stored,
+                        Some(conn),
+                        k,
+                    )
+                };
+                let child_ctx = Context {
+                    metadata: &target_meta,
+                    stored,
+                    field: &lookup,
+                };
+                let mut child = State {
+                    ctx: &child_ctx,
+                    db: Some(conn),
+                    vars: std::mem::take(&mut self.vars),
+                    steps: self.steps,
+                    functions: std::mem::take(&mut self.functions),
+                    call_depth: self.call_depth,
+                    globals: std::mem::take(&mut self.globals),
+                };
+                let res = child.eval(body);
+                self.vars = child.vars;
+                self.steps = child.steps;
+                self.functions = child.functions;
+                self.globals = child.globals;
+                res?
             }
             Expr::Unary(op, expr) => {
                 let v = self.eval(expr)?;
@@ -731,24 +854,28 @@ impl State<'_, '_> {
                         Expr::Block(items) if items.len() == 1 => &items[0],
                         other => other,
                     };
-                    let (key, explicit) = match arg {
+                    let (key, default_expr) = match arg {
                         Expr::Variable(k) => (k, None),
-                        Expr::Assign(k, expr) => (k, Some(self.eval(expr)?)),
+                        Expr::Assign(k, expr) => (k, Some(expr.as_ref())),
                         _ => return Err(format!("Expected a variable in {name}").into()),
                     };
                     last = match name {
-                        "arguments" => self
-                            .vars
-                            .get(&format!("*arg_{i}"))
-                            .cloned()
-                            .unwrap_or_else(|| explicit.unwrap_or_default()),
-                        "globals" => self
-                            .globals
-                            .get(key)
-                            .cloned()
-                            .unwrap_or_else(|| explicit.unwrap_or_default()),
-                        _ => match explicit {
-                            Some(val) => val,
+                        "arguments" => match self.vars.get(&format!("*arg_{i}")).cloned() {
+                            Some(existing) => existing,
+                            None => match default_expr {
+                                Some(expr) => self.eval(expr)?,
+                                None => String::new(),
+                            },
+                        },
+                        "globals" => match self.globals.get(key).cloned() {
+                            Some(existing) => existing,
+                            None => match default_expr {
+                                Some(expr) => self.eval(expr)?,
+                                None => String::new(),
+                            },
+                        },
+                        _ => match default_expr {
+                            Some(expr) => self.eval(expr)?,
                             None => self.vars.get(key).cloned().unwrap_or_default(),
                         },
                     };
@@ -798,7 +925,98 @@ impl State<'_, '_> {
                 }
                 self.eval(default)
             }
-            ("list_split", [list_expr, sep_expr, prefix_expr]) => {
+            ("assign", args) => {
+                let [target_expr, value_expr] = args else {
+                    return Err("Incorrect number of arguments for function assign".into());
+                };
+                let target_expr = match target_expr {
+                    Expr::Block(items) if items.len() == 1 => &items[0],
+                    other => other,
+                };
+                let target = match target_expr {
+                    Expr::Variable(k) => k.clone(),
+                    other => self.eval(other)?,
+                };
+                if self.vars.len() >= 10_000 && !self.vars.contains_key(&target) {
+                    return Err("Too many template variables".into());
+                }
+                let value = self.eval(value_expr)?;
+                self.vars.insert(target, value.clone());
+                Ok(value)
+            }
+            ("f_string", args) => {
+                let [str_expr] = args else {
+                    return Err("Incorrect number of arguments for function f_string".into());
+                };
+                let _guard = TemplateDepthGuard::enter()?;
+                let text = self.eval(str_expr)?;
+                let mut out = String::with_capacity(text.len());
+                let mut rest = text.as_str();
+                while let Some(open) = rest.find('{') {
+                    out.push_str(&rest[..open]);
+                    let after_open = &rest[open + 1..];
+                    let line_end = after_open.find('\n').unwrap_or(after_open.len());
+                    if let Some(close) = after_open[..line_end].find('}') {
+                        let inner = &after_open[..close];
+                        let parsed = syntax::parse(inner)?;
+                        let val = self.eval(&parsed)?;
+                        if out.len().saturating_add(val.len()) > 1024 * 1024 {
+                            return Err("Template result is too long".into());
+                        }
+                        out.push_str(&val);
+                        rest = &after_open[close + 1..];
+                    } else {
+                        out.push('{');
+                        rest = after_open;
+                    }
+                }
+                if out.len().saturating_add(rest.len()) > 1024 * 1024 {
+                    return Err("Template result is too long".into());
+                }
+                out.push_str(rest);
+                Ok(out)
+            }
+            ("eval", args) => {
+                let [tmpl_expr] = args else {
+                    return Err("Incorrect number of arguments for function eval".into());
+                };
+                let raw = self.eval(tmpl_expr)?;
+                let expanded = raw.replace("[[", "{").replace("]]", "}");
+                let mut map = serde_json::Map::with_capacity(self.vars.len());
+                for (k, v) in &self.vars {
+                    map.insert(k.clone(), Value::String(v.clone()));
+                }
+                let eval_meta = Value::Object(map);
+                let vars = &self.vars;
+                let lookup = |k: &str| {
+                    if k.is_empty() {
+                        return Ok(String::new());
+                    }
+                    Ok(vars
+                        .get(k)
+                        .or_else(|| vars.get(&k.to_lowercase()))
+                        .cloned()
+                        .unwrap_or_else(|| format!("No such variable {k}")))
+                };
+                let sub_ctx = Context {
+                    metadata: &eval_meta,
+                    stored: self.ctx.stored,
+                    field: &lookup,
+                };
+                sub_ctx.render_with_db(&expanded, self.db)
+            }
+            ("template", args) => {
+                let [tmpl_expr] = args else {
+                    return Err("Incorrect number of arguments for function template".into());
+                };
+                let raw = self.eval(tmpl_expr)?;
+                let expanded = raw.replace("[[", "{").replace("]]", "}");
+                self.ctx.render_with_db(&expanded, self.db)
+            }
+            ("list_split", args) => {
+                let [list_expr, sep_expr, prefix_expr] = args else {
+                    return Err("Incorrect number of arguments for function list_split".into());
+                };
                 let list_val = self.eval(list_expr)?;
                 let sep = self.eval(sep_expr)?;
                 if sep.is_empty() {
@@ -808,11 +1026,7 @@ impl State<'_, '_> {
                 if prefix.len() > 256 {
                     return Err("Template variable prefix is too long".into());
                 }
-                let parts: Vec<&str> = if list_val.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    list_val.split(&sep).map(str::trim).collect()
-                };
+                let parts: Vec<&str> = list_val.split(&sep).map(str::trim).collect();
                 self.steps = self.steps.saturating_add(parts.len());
                 if self.steps > 100_000 {
                     return Err("Template evaluation exceeded the operation limit".into());
@@ -823,13 +1037,13 @@ impl State<'_, '_> {
                 if parts.len().saturating_mul(prefix.len().saturating_add(16)) > 1024 * 1024 {
                     return Err("Template variables are too large".into());
                 }
+                let mut last = String::new();
                 for (idx, item) in parts.iter().enumerate() {
-                    self.vars
-                        .insert(format!("{prefix}_{idx}"), (*item).to_owned());
+                    let v = (*item).to_owned();
+                    self.vars.insert(format!("{prefix}_{idx}"), v.clone());
+                    last = v;
                 }
-                let count = parts.len().to_string();
-                self.vars.insert(format!("{prefix}_count"), count.clone());
-                Ok(count)
+                Ok(last)
             }
             ("switch", [value, rest @ ..]) if rest.len() % 2 == 1 => {
                 let value = self.eval(value)?;
@@ -847,7 +1061,7 @@ impl State<'_, '_> {
                 for e in args {
                     evaluated.push(self.eval_bounded_arg(e, &mut arg_bytes)?);
                 }
-                functions::apply(self.ctx, name, &evaluated)
+                functions::apply(self.ctx, self.db, name, &evaluated)
             }
         }
     }
@@ -1044,12 +1258,21 @@ fn find_closing_brace(s: &str) -> Option<usize> {
 }
 
 impl Context<'_> {
-    fn formatted(&self, key: &str, spec: &str, current: &str) -> Result<String> {
+    fn formatted(
+        &self,
+        key: &str,
+        spec: &str,
+        current: &str,
+        globals: Option<&BTreeMap<String, String>>,
+        db: Option<&rusqlite::Connection>,
+    ) -> Result<String> {
         let parsed = parse_field_spec(spec)?;
         let value = match parsed.action {
-            FieldAction::Program(program) => self.program(program, current)?,
+            FieldAction::Program(program) => {
+                self.program_with_globals(program, current, globals, db)?
+            }
             FieldAction::SimpleCall { name, args } => self
-                .simple_call(name, key, current, args)?
+                .simple_call(name, key, current, args, globals, db)?
                 .trim()
                 .to_owned(),
             FieldAction::Plain => current.to_owned(),
@@ -1065,13 +1288,36 @@ impl Context<'_> {
         ))
     }
     pub fn render(&self, template: &str) -> Result<String> {
+        self.render_inner(template, None, None)
+    }
+    pub(crate) fn render_with_db(
+        &self,
+        template: &str,
+        db: Option<&rusqlite::Connection>,
+    ) -> Result<String> {
+        self.render_inner(template, None, db)
+    }
+    /// Render a template with pre-populated GPM globals (accessible via `globals(...)`).
+    pub fn render_with_globals(
+        &self,
+        template: &str,
+        globals: &BTreeMap<String, String>,
+    ) -> Result<String> {
+        self.render_inner(template, Some(globals), None)
+    }
+    fn render_inner(
+        &self,
+        template: &str,
+        globals: Option<&BTreeMap<String, String>>,
+        db: Option<&rusqlite::Connection>,
+    ) -> Result<String> {
         let _guard = TemplateDepthGuard::enter()?;
         if template.trim_start().starts_with("python:") {
             return Err("Python templates are not supported".into());
         }
         if let Some(program) = template.trim_start().strip_prefix("program:") {
             return self
-                .program(program, "")
+                .program_with_globals(program, "", globals, db)
                 .map(|v| v.trim_matches(' ').to_owned());
         }
         let mut rest = template;
@@ -1092,7 +1338,7 @@ impl Context<'_> {
             let remaining = &rest[1 + close + 1..];
             let (key, fmt) = spec.split_once(':').unwrap_or((spec, ""));
             let current = (self.field)(key)?;
-            output.push_str(&self.formatted(key, fmt, &current)?);
+            output.push_str(&self.formatted(key, fmt, &current, globals, db)?);
             rest = remaining;
         }
         output.push_str(rest);
@@ -1120,9 +1366,9 @@ mod tests {
     #[test]
     fn calibre_list_order_and_spelling() {
         for (expr, expected) in [
-            ("list_union('a,A,b','C,B',',')", "C, b, A"),
+            ("list_union('a,A,b','C,B',',')", "C, b, a"),
             ("merge_lists('A|b|c','C|d','|')", "c|d|A|b"),
-            ("list_union('Z:: É ::é','z::b::B','::')", "Z::B::é"),
+            ("list_union('Z:: É ::é','z::b::B','::')", "Z::b::É"),
             ("list_remove_duplicates('a,A,b',',')", "A, b"),
             ("list_remove_duplicates(' É | B |é|b | ','|')", "é|b"),
             ("list_difference('a,A,a,B,C,c','b',',')", "a, A, C, c"),
@@ -1135,7 +1381,7 @@ mod tests {
             );
         }
         assert_eq!(render("{tags:list_remove_duplicates(,)}").unwrap(), "A, b");
-        assert_eq!(render(r"{tags:list_union(b,\,)}").unwrap(), "b, A");
+        assert_eq!(render(r"{tags:list_union(b,\,)}").unwrap(), "b, a");
         assert!(render("program: list_remove_duplicates('a','')").is_err());
     }
 
@@ -1180,8 +1426,9 @@ mod tests {
             ("divide('-0',2)", "-0.0"),
             ("add('0.1','0.2')", "0.30000000000000004"),
             ("add(2,4) + 1", "7"),
-            ("round(1.5, 400)", "1.5"),
-            ("round(1.5, -400)", "0"),
+            ("round(1.5)", "2"),
+            ("round(2.5)", "2"),
+            ("round(3.5)", "4"),
             ("format_number(12.5, 'prefix } {:.1f}')", "prefix } 12.5"),
         ] {
             assert_eq!(
@@ -1190,6 +1437,7 @@ mod tests {
                 "{expr}"
             );
         }
+        assert!(render("program: round(1.5, 2)").is_err());
         assert_eq!(render("{size:add(2)}").unwrap(), "6.0");
         assert_eq!(render("{size:multiply()}").unwrap(), "0.0");
         assert!(render("program: divide(10,0)").is_err());
@@ -1216,24 +1464,27 @@ mod tests {
             field: &lookup,
         };
         assert_eq!(
-            ctx.program("def f(v): v='inner'; return v fed; v='outer'; f(v) & v", "")
+            ctx.render("program: def f(v): v='inner'; return v fed; v='outer'; f(v) & v")
                 .unwrap(),
             "innerouter"
         );
         assert_eq!(
-            ctx.program(
-                "for i in range(5): if i ==# 3 then return i fi rof; 'wrong'",
-                ""
-            )
-            .unwrap(),
+            ctx.render("program: for i in range(5): if i ==# 3 then return i fi rof; 'wrong'")
+                .unwrap(),
             "3"
         );
-        assert!(ctx.program("for i in range(0, 10, 0): i rof", "").is_err());
-        assert!(ctx.program("for i in range(1001): i rof", "").is_err());
-        assert!(ctx.program("if 1 then 'missing end'", "").is_err());
-        assert!(ctx.program("continue", "").is_err());
-        assert!(ctx.program("1/0", "").is_err());
-        assert!(ctx.program(&"(".repeat(1000), "").is_err());
+        assert!(
+            ctx.render("program: for i in range(0, 10, 0): i rof")
+                .is_err()
+        );
+        assert!(ctx.render("program: for i in range(1001): i rof").is_err());
+        assert!(ctx.render("program: if 1 then 'missing end'").is_err());
+        assert!(ctx.render("program: continue").is_err());
+        assert!(ctx.render("program: 1/0").is_err());
+        assert!(
+            ctx.render(&format!("program: {}", "(".repeat(1000)))
+                .is_err()
+        );
     }
 
     #[test]
@@ -1483,30 +1734,26 @@ mod tests {
 
         // (#18) Nested Flow::Break / Flow::Continue values survive enclosing blocks.
         assert_eq!(
-            ctx.program(
-                "for i in range(5): if i ==# 2 then 'found'; break fi rof",
-                ""
-            )
-            .unwrap(),
+            ctx.render("program: for i in range(5): if i ==# 2 then 'found'; break fi rof")
+                .unwrap(),
             "found"
         );
         assert_eq!(
-            ctx.program(
-                "for i in range(5): 'before'; if i ==# 2 then break fi rof",
-                ""
-            )
-            .unwrap(),
+            ctx.render("program: for i in range(5): 'before'; if i ==# 2 then break fi rof")
+                .unwrap(),
             "before"
         );
         assert_eq!(
-            ctx.program(
-                "for i in range(3): if i ==# 2 then 'last'; continue fi; 'other' rof",
-                ""
+            ctx.render(
+                "program: for i in range(3): if i ==# 2 then 'last'; continue fi; 'other' rof"
             )
             .unwrap(),
             "last"
         );
-        assert_eq!(ctx.program("for i in range(2): break rof", "").unwrap(), "");
+        assert_eq!(
+            ctx.render("program: for i in range(2): break rof").unwrap(),
+            ""
+        );
 
         // (#36) Comments with `'` or `}` inside `{:program:...}` don't break brace matching,
         // while `#` in custom column names and numeric ops (`==#`) remain intact.
@@ -1523,7 +1770,7 @@ mod tests {
         // (#3) list_split variable/step caps and map_matching_items 1 MiB cap prevent OOM/DoS.
         let big_list = "a,".repeat(10_005);
         let split_err = ctx
-            .program(&format!("list_split('{big_list}', ',', 'p')"), "")
+            .render(&format!("program: list_split('{big_list}', ',', 'p')"))
             .unwrap_err();
         assert!(
             split_err
@@ -1533,10 +1780,9 @@ mod tests {
         );
         let medium_list = "a,".repeat(4_000);
         let step_err = ctx
-            .program(
-                &format!("for i in range(30): list_split('{medium_list}', ',', 'p') rof"),
-                "",
-            )
+            .render(&format!(
+                "program: for i in range(30): list_split('{medium_list}', ',', 'p') rof"
+            ))
             .unwrap_err();
         assert!(
             step_err.to_string().contains("operation limit"),
@@ -1545,7 +1791,9 @@ mod tests {
         let pad = "x".repeat(4096);
         let many_items = "a,".repeat(300);
         let map_err = ctx
-            .program(&format!("list_re('{many_items}', ',', 'a', '{pad}')"), "")
+            .render(&format!(
+                "program: list_re('{many_items}', ',', 'a', '{pad}')"
+            ))
             .unwrap_err();
         assert!(
             map_err
@@ -1574,18 +1822,20 @@ mod tests {
         // (#2) list_split prefix/key-size cap, State::call cumulative arg byte cap, and strcat cap.
         let long_prefix = "p".repeat(257);
         assert!(
-            ctx.program(&format!("list_split('a,b', ',', '{long_prefix}')"), "")
+            ctx.render(&format!("program: list_split('a,b', ',', '{long_prefix}')"))
                 .is_err()
         );
         let p200 = "p".repeat(200);
         let many_parts = "a,".repeat(5_000);
         assert!(
-            ctx.program(&format!("list_split('{many_parts}', ',', '{p200}')"), "")
-                .is_err()
+            ctx.render(&format!(
+                "program: list_split('{many_parts}', ',', '{p200}')"
+            ))
+            .is_err()
         );
         let chunk = "x".repeat(600 * 1024);
         let strcat_err = ctx
-            .program(&format!("x='{chunk}'; strcat(x, x)"), "")
+            .render(&format!("program: x='{chunk}'; strcat(x, x)"))
             .unwrap_err();
         assert!(
             strcat_err
@@ -1594,10 +1844,9 @@ mod tests {
             "{strcat_err}"
         );
         let arg_err = ctx
-            .program(
-                &format!("x='{chunk}'; def f(a,b,c,d,e,g,h,i): 'ok' fed; f(x,x,x,x,x,x,x,x)"),
-                "",
-            )
+            .render(&format!(
+                "program: x='{chunk}'; def f(a,b,c,d,e,g,h,i): 'ok' fed; f(x,x,x,x,x,x,x,x)"
+            ))
             .unwrap_err();
         assert!(
             arg_err
@@ -1606,7 +1855,7 @@ mod tests {
             "{arg_err}"
         );
         let builtin_arg_err = ctx
-            .program(&format!("x='{chunk}'; and(x,x,x,x,x,x,x,x)"), "")
+            .render(&format!("program: x='{chunk}'; and(x,x,x,x,x,x,x,x)"))
             .unwrap_err();
         assert!(
             builtin_arg_err
@@ -1617,17 +1866,17 @@ mod tests {
 
         // (#5) Valueless break/continue preserves the previous iteration's result.
         assert_eq!(
-            ctx.program("for i in range(3): if i ==# 2 then break fi; i rof", "")
+            ctx.render("program: for i in range(3): if i ==# 2 then break fi; i rof")
                 .unwrap(),
             "1"
         );
         assert_eq!(
-            ctx.program("for i in range(3): if i ==# 2 then continue fi; i rof", "")
+            ctx.render("program: for i in range(3): if i ==# 2 then continue fi; i rof")
                 .unwrap(),
             "1"
         );
 
-        // (#6) validate_template shares parse_field_spec and display validation with Context::formatted.
+        // (#6) validate shares parse_field_spec and display validation with Context::formatted.
         for bad in [
             "{title:python: 1}",
             "{title:'unclosed}",
@@ -1636,7 +1885,7 @@ mod tests {
             "{title:0>9999s}",
             "{title:0>9999s:uppercase()}",
         ] {
-            assert!(validate_template(bad).is_err(), "{bad}");
+            assert!(validate(bad).is_err(), "{bad}");
         }
         for good in [
             "{title:uppercase()}",
@@ -1647,40 +1896,43 @@ mod tests {
             "{title:'>5s}",
             "{title:re(:',x)}",
         ] {
-            assert!(validate_template(good).is_ok(), "{good}");
+            assert!(validate(good).is_ok(), "{good}");
         }
 
         // (#7) Key normalization handles case, whitespace, and date -> timestamp aliasing.
         assert_eq!(
-            ctx.program("$$date", "").unwrap(),
+            ctx.render("program: $$date").unwrap(),
             "2024-06-15T10:00:00+00:00"
         );
         assert_eq!(
-            ctx.program("raw_field('date')", "").unwrap(),
+            ctx.render("program: raw_field('date')").unwrap(),
             "2024-06-15T10:00:00+00:00"
         );
-        assert_eq!(ctx.program("$$Title", "").unwrap(), "Dune");
+        assert_eq!(ctx.render("program: $$Title").unwrap(), "Dune");
         assert_eq!(
-            ctx.program("raw_field('PubDate')", "").unwrap(),
+            ctx.render("program: raw_field('PubDate')").unwrap(),
             "1965-08-01T12:00:00+00:00"
         );
         assert_eq!(
-            ctx.program("raw_field('Authors')", "").unwrap(),
+            ctx.render("program: raw_field('Authors')").unwrap(),
             "Frank Herbert & Brian Herbert"
         );
         assert_eq!(
-            ctx.program("raw_list('Tags', ',')", "").unwrap(),
+            ctx.render("program: raw_list('Tags', ',')").unwrap(),
             "SciFi,Classic"
         );
         assert_eq!(
-            ctx.program("format_date_field(' Date ', 'yyyy-MM-dd')", "")
+            ctx.render("program: format_date_field(' Date ', 'yyyy-MM-dd')")
                 .unwrap(),
             "2024-06-15"
         );
-        assert_eq!(ctx.program("field_exists('Date')", "").unwrap(), "1");
-        assert_eq!(ctx.program("'scifi' inlist_field 'Tags'", "").unwrap(), "1");
+        assert_eq!(ctx.render("program: field_exists('Date')").unwrap(), "1");
         assert_eq!(
-            ctx.program("'Brian Herbert' inlist_field ' Authors '", "")
+            ctx.render("program: 'scifi' inlist_field 'Tags'").unwrap(),
+            "1"
+        );
+        assert_eq!(
+            ctx.render("program: 'Brian Herbert' inlist_field ' Authors '")
                 .unwrap(),
             "1"
         );
@@ -1723,32 +1975,27 @@ mod tests {
         };
         assert_eq!(
             lib_ctx
-                .program(
-                    "book_values('series_index', 'title:Standalone', ',', 0)",
-                    ""
-                )
+                .render("program: book_values('series_index', 'title:Standalone', ',', 0)")
                 .unwrap(),
             ""
         );
         assert_eq!(
             lib_ctx
-                .program("book_values('series_index', 'authors:Ada', ',', 0)", "")
+                .render("program: book_values('series_index', 'authors:Ada', ',', 0)")
                 .unwrap(),
             "2.5"
         );
 
         // Single-match regex substitution amplification is bounded inside the inner loops.
         let err_re = ctx
-            .program(
-                r"a='aaaaaaaaaa'; for i in range(16): a=a&a rof; r='\0\0\0\0'; for i in range(12): r=r&r rof; re(a, '.+', r)",
-                "",
+            .render(
+                r"program: a='aaaaaaaaaa'; for i in range(16): a=a&a rof; r='\0\0\0\0'; for i in range(12): r=r&r rof; re(a, '.+', r)",
             )
             .unwrap_err();
         assert!(err_re.to_string().contains("too long"), "{err_re}");
         let err_re_named = ctx
-            .program(
-                r"a='aaaaaaaaaa'; for i in range(16): a=a&a rof; r='\g<0>\g<0>'; for i in range(12): r=r&r rof; re(a, '.+', r)",
-                "",
+            .render(
+                r"program: a='aaaaaaaaaa'; for i in range(16): a=a&a rof; r='\g<0>\g<0>'; for i in range(12): r=r&r rof; re(a, '.+', r)",
             )
             .unwrap_err();
         assert!(
@@ -1756,14 +2003,1218 @@ mod tests {
             "{err_re_named}"
         );
         let err_re_group = ctx
-            .program(
-                r"a='aaaaaaaaaa'; for i in range(16): a=a&a rof; re_group(a, '(((.+)))', '', '', '')",
-                "",
+            .render(
+                r"program: a='aaaaaaaaaa'; for i in range(16): a=a&a rof; re_group(a, '(((.+)))', '$', '$', '$')",
             )
             .unwrap_err();
         assert!(
             err_re_group.to_string().contains("too long"),
             "{err_re_group}"
         );
+    }
+
+    #[test]
+    fn gpm_with_htiw_builtins_reading_progress_and_behavioral_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        crate::create(&root).unwrap();
+
+        crate::custom::create(&root, "mybool", "MyBool", "bool", false, json!({})).unwrap();
+        crate::custom::create(&root, "mytags", "MyTags", "text", true, json!({})).unwrap();
+        crate::custom::create(&root, "myint", "MyInt", "int", false, json!({})).unwrap();
+
+        let txt_path = dir.path().join("alpha.txt");
+        std::fs::write(&txt_path, "hello world ".repeat(50)).unwrap();
+        let mut fields1 = BTreeMap::new();
+        fields1.insert("tags".into(), "SciFi, Classic".into());
+        fields1.insert("series".into(), "The Saga".into());
+        fields1.insert("series_index".into(), "2".into());
+        fields1.insert("publisher".into(), "Ace".into());
+        fields1.insert("languages".into(), "eng, fra".into());
+        fields1.insert("rating".into(), "4".into());
+        fields1.insert("#mybool".into(), "true".into());
+        fields1.insert("#mytags".into(), "x, y, z".into());
+        fields1.insert("#myint".into(), "42".into());
+        let id1 = crate::add(
+            &root,
+            &txt_path,
+            &crate::Import {
+                title: "Alpha Book".into(),
+                authors: vec!["Frank Herbert".into(), "Jane Doe".into()],
+                fields: fields1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let md_path = dir.path().join("alpha.md");
+        std::fs::write(&md_path, "# Alpha\n").unwrap();
+        crate::attach_format(&root, id1, &md_path, false).unwrap();
+
+        let mut fields2 = BTreeMap::new();
+        fields2.insert("tags".into(), "History".into());
+        fields2.insert("series".into(), "The Saga".into());
+        fields2.insert("series_index".into(), "1".into());
+        fields2.insert("rating".into(), "2".into());
+        fields2.insert("#myint".into(), "7".into());
+        let id2 = crate::add_checked(
+            &root,
+            None,
+            &crate::Import {
+                title: "Beta Empty Book".into(),
+                authors: vec!["Bob Smith".into()],
+                fields: fields2,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut fields3 = BTreeMap::new();
+        fields3.insert("tags".into(), "SciFi.Space".into());
+        fields3.insert("rating".into(), "5".into());
+        fields3.insert("#mybool".into(), "false".into());
+        let id3 = crate::add_checked(
+            &root,
+            None,
+            &crate::Import {
+                title: "The Gamma".into(),
+                authors: vec!["Alice Able".into()],
+                fields: fields3,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap()
+        .unwrap();
+
+        // Links, custom author sort, notes, user_categories (with lenient tuples),
+        // last_read_positions, and page counts.
+        crate::links::set(
+            &root,
+            "authors",
+            "Frank Herbert",
+            "https://example.org/frank",
+        )
+        .unwrap();
+        crate::links::set(&root, "authors", "Jane Doe", "https://example.org/jane").unwrap();
+        crate::links::set(&root, "tags", "SciFi", "https://example.org/scifi").unwrap();
+        crate::notes::set(&root, "authors", "Frank Herbert", "<p>Frank bio</p>", None).unwrap();
+        crate::notes::set(&root, "authors", "Jane Doe", "<p>Jane bio</p>", None).unwrap();
+        crate::notes::set(
+            &root,
+            "tags",
+            "SciFi",
+            "<p>SciFi <b>note</b></p>",
+            Some("SciFi note"),
+        )
+        .unwrap();
+        {
+            let db = crate::connect(&root).unwrap();
+            db.execute(
+                "UPDATE authors SET sort='Herbert, F. Custom' WHERE name='Frank Herbert'",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO preferences(key, val) VALUES ('user_categories', ?)",
+                [json!({
+                    "CatA": [["SciFi", "tags", 0.0]],
+                    "CatA.Sub": [["Classic", "tags", null]],
+                    "CatB": [["SciFi.Space", "tags"]],
+                    "CatRef": [["CatA", "user_categories", 0]],
+                    "CatEmpty": []
+                })
+                .to_string()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO last_read_positions(book, format, user, device, cfi, epoch, pos_frac) VALUES (?1, 'TXT', 'local', 'dev1', '/2/4', 100.0, 0.4567)",
+                [id1],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO last_read_positions(book, format, user, device, cfi, epoch, pos_frac) VALUES (?1, 'MD', 'bob', 'dev2', '/2/8', 200.0, 0.25)",
+                [id1],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO last_read_positions(book, format, user, device, cfi, epoch, pos_frac) VALUES (?1, 'TXT', '_', 'dev3', '/2/9', 50.0, 0.80)",
+                [id1],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO books_pages_link(book, pages, algorithm, format, format_size, needs_scan) VALUES (?1, 200, 4, 'TXT', 600, 0)",
+                [id1],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO books_pages_link(book, pages, algorithm, format, format_size, needs_scan) VALUES (?1, 0, 4, '', 0, 0)",
+                [id2],
+            )
+            .unwrap();
+        }
+
+        let meta1 = crate::metadata_with_definitions(&root, id1, true).unwrap();
+        let meta2 = crate::metadata_with_definitions(&root, id2, true).unwrap();
+        let meta3 = crate::metadata_with_definitions(&root, id3, true).unwrap();
+        let stored = Stored::for_library(&root).unwrap();
+        let db = crate::connect_read(&root).unwrap();
+        let cols = crate::custom::columns(&db).unwrap();
+
+        let lookup1 = |k: &str| {
+            crate::composite::format_metadata_field(&meta1, &cols, Some(&stored), Some(&db), k)
+        };
+        let ctx1 = Context {
+            metadata: &meta1,
+            stored: Some(&stored),
+            field: &lookup1,
+        };
+        let lookup2 = |k: &str| {
+            crate::composite::format_metadata_field(&meta2, &cols, Some(&stored), Some(&db), k)
+        };
+        let ctx2 = Context {
+            metadata: &meta2,
+            stored: Some(&stored),
+            field: &lookup2,
+        };
+        let lookup3 = |k: &str| {
+            crate::composite::format_metadata_field(&meta3, &cols, Some(&stored), Some(&db), k)
+        };
+        let ctx3 = Context {
+            metadata: &meta3,
+            stored: Some(&stored),
+            field: &lookup3,
+        };
+        let eval1 = |p: &str| ctx1.program_with_db(p, "", Some(&db)).unwrap();
+        let eval2 = |p: &str| ctx2.program_with_db(p, "", Some(&db)).unwrap();
+        let eval3 = |p: &str| ctx3.program_with_db(p, "", Some(&db)).unwrap();
+
+        // 1. `with <book_id>: ... htiw` statement
+        assert!(validate("program: with 2: $title htiw").is_ok());
+        assert!(validate("program: with 2 $title htiw").is_err());
+        assert!(validate("program: with 2: $title").is_err());
+        assert_eq!(
+            eval1(&format!("with {id2}: $title htiw")),
+            "Beta Empty Book"
+        );
+        assert_eq!(
+            eval1(&format!(
+                "a = $title; b = with {id2}: $title htiw; c = $title; strcat(a, '|', b, '|', c)"
+            )),
+            "Alpha Book|Beta Empty Book|Alpha Book"
+        );
+        assert_eq!(
+            eval1(&format!(
+                "with {id2}: a = $title; b = with {id1}: $title htiw; strcat(a, '|', b, '|', $title) htiw"
+            )),
+            "Beta Empty Book|Alpha Book|Beta Empty Book"
+        );
+        assert_eq!(
+            eval1(&format!(
+                "x = 'before'; with {id2}: x = strcat(x, ':', $title) htiw; x"
+            )),
+            "before:Beta Empty Book"
+        );
+        assert_eq!(
+            eval1(&format!(
+                "bid = ' {id2} '; with bid: field('title') & '|' & $#myint htiw"
+            )),
+            "Beta Empty Book|7"
+        );
+        assert_eq!(
+            eval1(&format!(
+                "def f(): with {id2}: return $title htiw fed; a = f(); strcat(a, '|', $title)"
+            )),
+            "Beta Empty Book|Alpha Book"
+        );
+        assert_eq!(
+            eval1(&format!(
+                "for i in '1,2': with {id2}: x = $title; break htiw rof; strcat(x, '|', $title)"
+            )),
+            "Beta Empty Book|Alpha Book"
+        );
+        assert_eq!(
+            eval1(&format!(
+                "x = ''; for i in '1,2': with {id2}: x = $title; continue htiw; x = 'bad' rof; strcat(x, '|', $title)"
+            )),
+            "Beta Empty Book|Alpha Book"
+        );
+        assert_eq!(
+            eval1(
+                "with 999999: $title & '|' & $authors & '|' & $id & '|' & booksize() & '|' & has_cover() & '|' & approximate_formats() htiw"
+            ),
+            "Unknown||999999|0||"
+        );
+        assert_eq!(
+            eval1(&format!("with {id2}: template('[[title]]') htiw")),
+            "Beta Empty Book"
+        );
+        assert!(
+            ctx1.program_with_db("with 'abc': $title htiw", "", Some(&db))
+                .is_err()
+        );
+        assert!(
+            ctx1.program_with_db("with '2.0': $title htiw", "", Some(&db))
+                .is_err()
+        );
+        let missing_colon = ctx1
+            .program_with_db("with 2 $title htiw", "", Some(&db))
+            .unwrap_err()
+            .to_string();
+        assert!(missing_colon.contains("expected ':'"), "{missing_colon}");
+        let missing_htiw = ctx1
+            .program_with_db("with 2: $title", "", Some(&db))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing_htiw.contains("missing the closing 'htiw'"),
+            "{missing_htiw}"
+        );
+        let no_db_ctx = Context {
+            metadata: &meta1,
+            stored: None,
+            field: &lookup1,
+        };
+        let no_db_err = no_db_ctx
+            .render("program: with 2: $title htiw")
+            .unwrap_err()
+            .to_string();
+        assert!(no_db_err.contains("only in the GUI"), "{no_db_err}");
+
+        // 2. Pure built-ins: assign, f_string, eval, template, list_count_field,
+        //    author_sorts, check_yes_no, first_matching_cmp, formats_*
+        assert_eq!(eval1("assign(x, 'hello'); x"), "hello");
+        assert_eq!(eval1("assign('x', 'world'); x"), "world");
+        assert_eq!(eval1("assign(strcat('f', 'oo'), 'bar'); foo"), "bar");
+        assert_eq!(eval1("assign('', 'bar')"), "bar");
+        assert_eq!(eval1("x = 'y'; assign(x, 'val'); x"), "val");
+        assert!(
+            ctx1.render("program: x = 'y'; assign(x, 'val'); y")
+                .is_err()
+        );
+        assert!(ctx1.render("program: assign(x)").is_err());
+        assert!(ctx1.render("program: assign(x, 1, 2)").is_err());
+
+        assert_eq!(eval1("f_string('Title: {$title}')"), "Title: Alpha Book");
+        assert_eq!(eval1("f_string('a={x=5; x+1} b={x}')"), "a=6 b=5");
+        assert_eq!(eval1("x = '{$title}'; f_string(x)"), "Alpha Book");
+        assert_eq!(
+            eval1("def fn(z): z & '!' fed; f_string('{fn($title)}')"),
+            "Alpha Book!"
+        );
+        assert_eq!(eval1("f_string('a{}b')"), "ab");
+        assert_eq!(eval1("f_string('a {1} b } c')"), "a 1 b } c");
+        assert_eq!(eval1("f_string('a {1} b { c')"), "a 1 b { c");
+        assert_eq!(eval1("f_string('a{1\n}b')"), "a{1\n}b");
+        assert!(ctx1.render("program: f_string('{{literal}}')").is_err());
+        assert!(ctx1.render("program: f_string()").is_err());
+
+        assert_eq!(eval1("x = 4; eval('program: add($x, 2)')"), "6.0");
+        assert_eq!(
+            eval1("x = 'hi'; eval('[[x:uppercase()]] world')"),
+            "HI world"
+        );
+        assert_eq!(eval1("eval('add(4, 2)')"), "add(4, 2)");
+        assert_eq!(
+            eval1("set_globals(g='gv'); eval('program: globals(g); g')"),
+            ""
+        );
+        assert_eq!(eval1("eval('program: $title')"), "No such variable title");
+        assert_eq!(
+            eval1("eval('prefix [[missing]] suffix')"),
+            "prefix No such variable missing suffix"
+        );
+        assert_eq!(eval1("a = 'hello'; eval('[[A]]')"), "hello");
+        assert_eq!(eval1("a = 'hello'; eval('program: $A')"), "hello");
+        assert_eq!(eval1("eval(\"program: field('')\")"), "");
+        assert!(
+            ctx1.render("program: x = 'program: eval($x)'; eval($x)")
+                .is_err()
+        );
+
+        assert_eq!(
+            eval1("x = 'outer'; template('program: $title')"),
+            "Alpha Book"
+        );
+        assert_eq!(eval1("template('[[title]]')"), "Alpha Book");
+        assert_eq!(eval1("template('{title}')"), "Alpha Book");
+        assert_eq!(
+            eval1("set_globals(g='gv'); template('program: globals(g); g')"),
+            ""
+        );
+        assert!(
+            ctx1.render("program: x = 'outer'; template('program: x')")
+                .is_err()
+        );
+
+        assert_eq!(eval1("list_count_field('tags')"), "2");
+        assert_eq!(eval1("list_count_field('authors')"), "2");
+        assert_eq!(eval1("list_count_field('#mytags')"), "3");
+        assert_eq!(eval1("list_count_field('formats')"), "2");
+        assert_eq!(eval1("f = 'tags'; list_count_field(f)"), "2");
+        assert_eq!(eval2("list_count_field('formats')"), "0");
+        assert!(ctx1.render("program: list_count_field('title')").is_err());
+        assert!(ctx1.render("program: list_count_field()").is_err());
+
+        assert_eq!(
+            eval1("author_sorts(' & ')"),
+            "Herbert, F. Custom & Doe, Jane"
+        );
+        assert_eq!(eval1("author_sorts('|')"), "Herbert, F. Custom|Doe, Jane");
+
+        assert_eq!(eval1("check_yes_no('#mybool', 0, 0, 1)"), "Yes");
+        assert_eq!(eval2("check_yes_no('#mybool', 1, 0, 0)"), "Yes");
+        assert_eq!(eval2("check_yes_no('#mybool', 0, 1, 0)"), "");
+        assert_eq!(eval3("check_yes_no('#mybool', 0, 1, 0)"), "Yes");
+        assert_eq!(eval1("check_yes_no('#nonexistent', 1, 0, 0)"), "Yes");
+        assert!(
+            ctx1.render("program: check_yes_no('title', 1, 1, 1)")
+                .is_err()
+        );
+
+        assert_eq!(
+            eval1("first_matching_cmp(10, 5, 'small', 10, 'middle', 15, 'large', 'giant')"),
+            "large"
+        );
+        assert_eq!(
+            eval1("first_matching_cmp(16, 5, 'small', 10, 'middle', 15, 'large', 'giant')"),
+            "giant"
+        );
+        assert_eq!(eval1("first_matching_cmp(10, 'else')"), "else");
+        assert_eq!(
+            eval1("first_matching_cmp('', 0, 'neg', 1, 'zero', 'big')"),
+            "zero"
+        );
+        assert!(ctx1.render("program: first_matching_cmp(10)").is_err());
+
+        assert_eq!(eval1("approximate_formats()"), "MD,TXT");
+        assert_eq!(eval2("approximate_formats()"), "");
+        assert_eq!(eval1("formats_sizes()"), "TXT:600,MD:8");
+        assert_eq!(eval2("formats_sizes()"), "");
+        let mtimes = eval1("formats_modtimes('yyyy')");
+        assert!(
+            mtimes.contains("TXT:") && mtimes.contains("MD:") && mtimes.contains(','),
+            "{mtimes}"
+        );
+        assert_eq!(eval2("formats_modtimes('yyyy')"), "");
+        let paths = eval1("formats_paths('|')");
+        assert!(paths.contains("TXT:") && paths.contains("|MD:"), "{paths}");
+        assert_eq!(eval2("formats_paths()"), "");
+        let seg_full = eval1("formats_path_segments(1, 1, 1, 1, '/')");
+        assert!(
+            seg_full.ends_with(".txt") && seg_full.matches('/').count() == 2,
+            "{seg_full}"
+        );
+        let seg_stem = eval1("formats_path_segments(0, 0, 1, 0, '/')");
+        assert!(
+            !seg_stem.contains('/') && !seg_stem.ends_with(".txt"),
+            "{seg_stem}"
+        );
+        assert_eq!(
+            eval2("formats_path_segments(1, 1, 1, 1, '/')"),
+            "No book formats found so the path can't be generated"
+        );
+
+        // 3. DB-backed built-ins: get_link, author_links, user_categories, sort_book_ids
+        assert_eq!(
+            eval1("get_link('tags', 'SciFi')"),
+            "https://example.org/scifi"
+        );
+        assert_eq!(
+            eval1("get_link('authors', 'Frank Herbert')"),
+            "https://example.org/frank"
+        );
+        assert_eq!(eval1("get_link('tags', 'Missing')"), "");
+        assert_eq!(
+            eval1("author_links(':', ', ')"),
+            "Frank Herbert:https://example.org/frank, Jane Doe:https://example.org/jane"
+        );
+        assert_eq!(eval2("author_links(':', ', ')"), "");
+        assert_eq!(eval1("user_categories()"), "CatA, CatA.Sub");
+        assert_eq!(eval2("user_categories()"), "");
+        assert_eq!(eval3("user_categories()"), "CatB");
+
+        let all_ids = format!("{id1}, {id2}, {id3}");
+        assert_eq!(
+            eval1(&format!("sort_book_ids('{all_ids}', 'title', '1')")),
+            format!("{id1}, {id2}, {id3}")
+        );
+        assert_eq!(
+            eval1(&format!("sort_book_ids('{all_ids}', 'title', '0')")),
+            format!("{id3}, {id2}, {id1}")
+        );
+        assert_eq!(
+            eval1(&format!("sort_book_ids('{all_ids}', 'authors', '1')")),
+            format!("{id3}, {id1}, {id2}")
+        );
+        assert_eq!(
+            eval1(&format!(
+                "sort_book_ids('{all_ids}', 'series', '1', 'series_index', '1')"
+            )),
+            format!("{id3}, {id2}, {id1}")
+        );
+        assert_eq!(
+            eval1(&format!("sort_book_ids('{all_ids}', '#myint', '1')")),
+            format!("{id3}, {id2}, {id1}")
+        );
+        assert_eq!(
+            eval1(&format!("sort_book_ids('{all_ids}', '#mybool', '1')")),
+            format!("{id1}, {id3}, {id2}")
+        );
+        assert_eq!(
+            eval1(&format!(
+                "sort_book_ids('{all_ids}', 'rating', '0', 'title', '1')"
+            )),
+            format!("{id3}, {id1}, {id2}")
+        );
+        assert_eq!(eval1("sort_book_ids('', 'title', '1')"), "");
+        assert!(
+            ctx1.render("program: sort_book_ids('1,2', 'title')")
+                .is_err()
+        );
+        assert!(
+            ctx1.render(&format!(
+                "program: sort_book_ids('{all_ids}', 'nonexistent', '1')"
+            ))
+            .is_err()
+        );
+
+        // 4. reading_progress(book_id [, user, output_fmt, which, fmt])
+        assert_eq!(eval1(&format!("reading_progress({id1})")), "50 / 200");
+        assert_eq!(
+            eval1(&format!("reading_progress({id1}, '', 'percent')")),
+            "25%"
+        );
+        assert_eq!(
+            eval1(&format!("reading_progress({id1}, '', 'percent_number')")),
+            "25"
+        );
+        assert_eq!(
+            eval1(&format!("reading_progress({id1}, '', 'pos_frac')")),
+            "0.25"
+        );
+        assert_eq!(
+            eval1(&format!(
+                "reading_progress({id1}, '', 'pos_frac', 'furthest')"
+            )),
+            "0.8"
+        );
+        assert_eq!(
+            eval1(&format!("reading_progress({id1}, 'local', 'page_count')")),
+            "91 / 200"
+        );
+        assert_eq!(
+            eval1(&format!("reading_progress({id1}, 'bob', 'percent')")),
+            "25%"
+        );
+        assert_eq!(
+            eval1(&format!("reading_progress({id1}, '_', 'percent')")),
+            "80%"
+        );
+        assert_eq!(
+            eval1(&format!(
+                "reading_progress({id1}, '', 'percent', 'most_recent', 'txt')"
+            )),
+            "46%"
+        );
+        assert_eq!(
+            eval1(&format!("reading_progress({id1}, 'nobody', 'percent')")),
+            "0%"
+        );
+        assert_eq!(
+            eval1(&format!("reading_progress({id1}, 'nobody', 'pos_frac')")),
+            "0"
+        );
+        assert_eq!(
+            eval1(&format!("reading_progress({id1}, 'nobody', 'page_count')")),
+            "0 / 200"
+        );
+        assert_eq!(eval2(&format!("reading_progress({id2})")), "0%");
+        assert_eq!(eval1(&format!("reading_progress({id1}, '', '')")), "0.25");
+        assert_eq!(
+            ctx1.render_with_db("{id:reading_progress()}", Some(&db))
+                .unwrap(),
+            "50 / 200"
+        );
+        assert_eq!(
+            ctx1.render_with_db("{id:reading_progress(,percent)}", Some(&db))
+                .unwrap(),
+            "25%"
+        );
+        assert!(ctx1.render("program: reading_progress()").is_err());
+        assert!(
+            ctx1.render(
+                "program: reading_progress(1, '', 'percent', 'most_recent', 'TXT', 'extra')"
+            )
+            .is_err()
+        );
+
+        // 5. All 10 behavioral fixes + strict arities + SFM 0-arg/empty-arg compatibility
+        let now_str = eval1("today()");
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&now_str).is_ok(),
+            "expected ISO-8601 datetime with offset from today(), got {now_str}"
+        );
+        assert_eq!(eval1("list_split('a, b, c', ',', 'p')"), "c");
+        assert_eq!(eval1("list_split('', ',', 'p')"), "");
+        assert_eq!(
+            eval1("list_split('a, b', ',', 'p'); p_0 & '|' & p_1"),
+            "a|b"
+        );
+        assert!(
+            ctx1.render("program: list_split('a, b', ',', 'p'); p_count")
+                .is_err()
+        );
+        assert_eq!(
+            eval1("in_list('alpha, beta', ',', 'alp', 'YES', 'NO')"),
+            "YES"
+        );
+        assert_eq!(eval1("has_note('authors', 'Frank Herbert')"), "1");
+        assert_eq!(eval1("has_note('authors', 'frank herbert')"), "");
+        assert_eq!(eval1("has_note('authors', '')"), "Frank Herbert & Jane Doe");
+        assert_eq!(eval1("has_note('tags', '')"), "SciFi");
+        assert_eq!(eval2("has_note('authors', '')"), "");
+        assert!(ctx1.render("program: has_note('authors')").is_err());
+        assert!(
+            ctx1.render("program: has_note('notafield', 'SciFi')")
+                .is_err()
+        );
+        assert!(ctx1.render("program: has_note('notafield', '')").is_err());
+        assert_eq!(eval1("get_link('tags', 'scifi')"), "");
+        assert!(
+            ctx1.render("program: get_link('notafield', 'SciFi')")
+                .is_err()
+        );
+        assert_eq!(
+            eval1("get_note('authors', 'Frank Herbert', '')"),
+            "<div><p>Frank bio</p></div>"
+        );
+        assert_eq!(
+            eval1("get_note('authors', 'Frank Herbert', '0')"),
+            "<div><p>Frank bio</p></div>"
+        );
+        assert_eq!(
+            eval1("get_note('authors', 'Frank Herbert', '1')"),
+            "Frank bio"
+        );
+        assert_eq!(eval1("get_note('authors', 'frank herbert', '1')"), "");
+        assert_eq!(
+            eval1("get_note('tags', 'SciFi', '')"),
+            "<div><p>SciFi <b>note</b></p></div>"
+        );
+        assert_eq!(eval1("get_note('tags', 'SciFi', '1')"), "SciFi note");
+        assert!(ctx1.render("program: get_note('tags', 'SciFi')").is_err());
+        assert!(
+            ctx1.render("program: get_note('notafield', 'SciFi', '1')")
+                .is_err()
+        );
+        assert_eq!(eval1("query_string('q', '  a b  ', '0')"), "q=a+b");
+        assert_eq!(eval1("query_string('q', '  a b  ', '2')"), "q=a b");
+        assert_eq!(
+            eval1("make_url('https://ex.com', 'q', ' a b ')"),
+            "https://ex.com?q=a+b"
+        );
+        assert!(ctx1.render("program: make_url('https://ex.com')").is_err());
+        assert_eq!(
+            eval1("swap_around_articles('The Book, A Tale', ',')"),
+            "Book; The,Tale; A"
+        );
+        assert_eq!(eval1("booksize()"), "600");
+        assert_eq!(eval2("booksize()"), "0");
+        assert_eq!(
+            eval1("format_date('1970-01-02T00:00:00+00:00', 'to_number')"),
+            "86400.0"
+        );
+        assert_eq!(
+            eval1("format_date(format_date('2024-03-05', 'to_number'), 'from_number:yyyy-MM-dd')"),
+            "2024-03-05"
+        );
+        assert_eq!(
+            eval1("format_date('2024-03-05 14:07:09', 'yyyy-MM-dd HH:mm:ss')"),
+            "2024-03-05 HH:07:09"
+        );
+        assert_eq!(
+            eval1("format_date('2024-03-05 14:07:09', 'yyyy-MM-dd hh:mm:ss')"),
+            "2024-03-05 14:07:09"
+        );
+        // Strict GPM arities
+        for bad in [
+            "round(3.14, 1)",
+            "rating_to_stars('4')",
+            "series_sort('The Saga')",
+            "format_date('2024-03-05')",
+            "format_date_field('timestamp')",
+            "language_strings('eng')",
+            "extra_file_modtime('a.txt')",
+        ] {
+            assert!(ctx1.program_with_db(bad, "", Some(&db)).is_err(), "{bad}");
+        }
+        // SFM zero-arg and default empty-arg compatibility
+        assert_eq!(ctx1.render("{series:series_sort()}").unwrap(), "Saga, The");
+        assert_eq!(ctx1.render("{:series_sort()}").unwrap(), "Saga, The");
+        assert_eq!(
+            ctx1.render("{languages:language_strings()}").unwrap(),
+            "English, French"
+        );
+        assert_eq!(ctx1.render("{rating:rating_to_stars()}").unwrap(), "★★★★");
+        assert_eq!(
+            ctx1.render("{title:swap_around_articles()}").unwrap(),
+            "Alpha Book"
+        );
+    }
+
+    #[test]
+    fn gpm_urls_from_identifiers_matches_calibre_and_id_link_rules() {
+        if !crate::run_with_isolated_config(
+            "template::tests::gpm_urls_from_identifiers_matches_calibre_and_id_link_rules",
+            "BINDERY_GPM_URLS_FROM_IDS_CHILD",
+        ) {
+            return;
+        }
+        let meta = json!({"title": "Dune"});
+        let lookup = |k: &str| Ok(meta[k].as_str().unwrap_or_default().to_owned());
+        let ctx = Context {
+            metadata: &meta,
+            stored: None,
+            field: &lookup,
+        };
+        let eval = |p: &str| ctx.render(&format!("program: {p}")).unwrap();
+
+        let sorted = eval(
+            "urls_from_identifiers('isbn:9780441172719, doi:10.1000/182, edelweiss:0123456789, amazon:B001, amazon_uk:B002, issn:0317-8471, issn:0000-0000', 1)",
+        );
+        assert_eq!(
+            sorted,
+            concat!(
+                r#"<a href="https://www.worldcat.org/isbn/9780441172719" title="isbn:9780441172719">9780441172719</a>, "#,
+                r#"<a href="https://www.amazon.com/dp/B001" title="amazon:B001">Amazon.com</a>, "#,
+                r#"<a href="https://dx.doi.org/10.1000/182" title="doi:10.1000/182">DOI</a>, "#,
+                r#"<a href="https://www.edelweiss.plus/#sku=0123456789&amp;page=1" title="edelweiss:0123456789">Edelweiss</a>"#
+            )
+        );
+        // Amazon order respects first matching regional key (at most one Amazon URL per book).
+        assert_eq!(
+            eval("urls_from_identifiers('amazon_uk:B002, amazon:B001', 1)"),
+            r#"<a href="https://www.amazon.co.uk/dp/B002" title="amazon_uk:B002">Amazon.uk</a>"#
+        );
+        // asin and amazon_com emit id_type = "amazon".
+        assert_eq!(
+            eval("urls_from_identifiers('asin:B00ASIN123', 1)"),
+            r#"<a href="https://www.amazon.com/dp/B00ASIN123" title="amazon:B00ASIN123">Amazon.com</a>"#
+        );
+        assert_eq!(
+            eval("urls_from_identifiers('amazon_com:B00COM123', 1)"),
+            r#"<a href="https://www.amazon.com/dp/B00COM123" title="amazon:B00COM123">Amazon.com</a>"#
+        );
+        // DOI keeps ():;, unencoded in href while preserving raw val in title.
+        assert_eq!(
+            eval("urls_from_identifiers('doi:10.1002/(SICI)1097:foo|bar;baz/123', 1)"),
+            r#"<a href="https://dx.doi.org/10.1002/(SICI)1097:foo,bar;baz/123" title="doi:10.1002/(SICI)1097:foo|bar;baz/123">DOI</a>"#
+        );
+        // Stock Calibre 9.21 omits mobi-asin (by default), amazon_mx, and goodreads.
+        assert_eq!(
+            eval(
+                "urls_from_identifiers('mobi-asin:B001234567, amazon_mx:B00MX123, goodreads:12345', 1)"
+            ),
+            ""
+        );
+
+        let with_issn =
+            eval("urls_from_identifiers('issn:0317-8471, uri:https://example.com/a|b?x=1&y=2', 0)");
+        assert_eq!(
+            with_issn,
+            concat!(
+                r#"<a href="https://www.worldcat.org/issn/03178471" title="issn:03178471">03178471</a>, "#,
+                r#"<a href="https://example.com/a,b?x=1&amp;y=2" title="uri:https://example.com/a,b?x=1&amp;y=2">example.com</a>"#
+            )
+        );
+        assert_eq!(eval("urls_from_identifiers('', 0)"), "");
+        assert_eq!(eval("urls_from_identifiers('unknown:12345', 0)"), "");
+        assert_eq!(
+            eval("urls_from_identifiers('unknown:https://example.com/foo', 0)"),
+            r#"<a href="https://example.com/foo" title="unknown:https://example.com/foo">example.com</a>"#
+        );
+
+        // User id_link_rules in metadata_sources/global.json & Amazon.com.json use_mobi_asin
+        let cfg = crate::preferences::config_dir().unwrap();
+        let ms_dir = cfg.join("metadata_sources");
+        std::fs::create_dir_all(&ms_dir).unwrap();
+        std::fs::write(
+            ms_dir.join("Amazon.com.json"),
+            json!({
+                "use_mobi_asin": true,
+                "domain": "uk"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Valid 10-char ASIN links using configured Amazon domain; 36-char UUID is rejected.
+        assert_eq!(
+            eval("urls_from_identifiers('mobi-asin:B001234567', 1)"),
+            r#"<a href="https://www.amazon.co.uk/dp/B001234567" title="amazon_uk:B001234567">Amazon.uk</a>"#
+        );
+        assert_eq!(
+            eval("urls_from_identifiers('mobi-asin:41e5f701-92f4-4c6e-8782-7320714a5f25', 1)"),
+            ""
+        );
+        std::fs::write(
+            ms_dir.join("global.json"),
+            json!({
+                "id_link_rules": {
+                    "storygraph": [["StoryGraph", "https://app.thestorygraph.com/books/{id}"]],
+                    "*": [["Fallback", "https://search.example.org/?q={id}"]]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            eval("urls_from_identifiers('storygraph:abc-123', 1)"),
+            concat!(
+                r#"<a href="https://search.example.org/?q=abc-123" title="storygraph:abc-123">Fallback</a>, "#,
+                r#"<a href="https://app.thestorygraph.com/books/abc-123" title="storygraph:abc-123">StoryGraph</a>"#
+            )
+        );
+    }
+
+    #[test]
+    fn gpm_sort_book_ids_composite_list_count_and_renamed_note_plain_text_match_calibre() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        crate::custom::create(&root, "score", "Score", "int", false, json!({})).unwrap();
+        crate::custom::create(&root, "flt", "Float", "float", false, json!({})).unwrap();
+        crate::custom::create(
+            &root,
+            "comp",
+            "Comp",
+            "composite",
+            true,
+            json!({"composite_template": "{tags}"}),
+        )
+        .unwrap();
+
+        let mut cover_buf = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(2, 2)
+            .write_to(&mut cover_buf, image::ImageFormat::Jpeg)
+            .unwrap();
+
+        let id1 = crate::add_checked(
+            &root,
+            None,
+            &crate::Import {
+                title: "Alpha".into(),
+                authors: vec!["Zoe".into()],
+                fields: BTreeMap::from([
+                    ("tags".into(), "SciFi, Classic, A.B.C".into()),
+                    ("#score".into(), "10".into()),
+                    ("#flt".into(), "1.5".into()),
+                ]),
+                cover: Some(cover_buf.into_inner()),
+            },
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let id2 = crate::add_checked(
+            &root,
+            None,
+            &crate::Import {
+                title: "Beta".into(),
+                authors: vec!["Ada".into()],
+                fields: BTreeMap::from([
+                    ("tags".into(), "Fantasy".into()),
+                    ("#score".into(), "-5".into()),
+                    ("#flt".into(), "-2.5".into()),
+                ]),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let id3 = crate::add_checked(
+            &root,
+            None,
+            &crate::Import {
+                title: "Gamma".into(),
+                authors: vec!["Mid".into()],
+                fields: BTreeMap::from([("tags".into(), "SciFi".into())]),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap()
+        .unwrap();
+
+        let meta1 = crate::metadata_with_definitions(&root, id1, true).unwrap();
+        let stored = Stored::for_library(&root).unwrap();
+        {
+            let db = crate::connect_read(&root).unwrap();
+            let cols = crate::custom::columns(&db).unwrap();
+            let lookup1 = |k: &str| {
+                crate::composite::format_metadata_field(&meta1, &cols, Some(&stored), Some(&db), k)
+            };
+            let ctx = Context {
+                metadata: &meta1,
+                stored: Some(&stored),
+                field: &lookup1,
+            };
+            let eval = |p: &str| {
+                ctx.render_with_db(&format!("program: {p}"), Some(&db))
+                    .unwrap()
+            };
+            let ids = format!("{id1}, {id2}, {id3}");
+
+            // #4: cover/has_cover false(0) < true(1); missing #int/#float -> 0.0; tags sorted before join; unknown field errors.
+            assert_eq!(
+                eval(&format!("sort_book_ids('{ids}', 'cover', '1')")),
+                format!("{id2}, {id3}, {id1}")
+            );
+            assert_eq!(
+                eval(&format!("sort_book_ids('{ids}', 'has_cover', '1')")),
+                format!("{id2}, {id3}, {id1}")
+            );
+            assert_eq!(
+                eval(&format!("sort_book_ids('{ids}', '#score', '1')")),
+                format!("{id2}, {id3}, {id1}")
+            );
+            assert_eq!(
+                eval(&format!("sort_book_ids('{ids}', '#flt', '1')")),
+                format!("{id2}, {id3}, {id1}")
+            );
+            assert_eq!(
+                eval(&format!("sort_book_ids('{ids}', 'tags', '1')")),
+                format!("{id1}, {id2}, {id3}")
+            );
+            assert!(
+                ctx.render_with_db(
+                    &format!("program: sort_book_ids('{ids}', 'nonexistent', '1')"),
+                    Some(&db)
+                )
+                .is_err()
+            );
+            assert!(
+                ctx.render_with_db(
+                    &format!("program: sort_book_ids('{ids}', '#nonexistent', '1')"),
+                    Some(&db)
+                )
+                .is_err()
+            );
+
+            // #9: list_count_field rejects multi-value composite columns.
+            assert!(
+                ctx.render_with_db("program: list_count_field('#comp')", Some(&db))
+                    .is_err()
+            );
+
+            // #7: has_note/get_note error on invalid fields even when .calnotes/notes.db does not exist yet.
+            assert!(
+                ctx.render_with_db("program: has_note('notafield', 'SciFi')", Some(&db))
+                    .is_err()
+            );
+            assert!(
+                ctx.render_with_db("program: has_note('notafield', '')", Some(&db))
+                    .is_err()
+            );
+            assert!(
+                ctx.render_with_db("program: get_note('notafield', 'SciFi', '1')", Some(&db))
+                    .is_err()
+            );
+        }
+
+        // #2: get_note(..., '1') strips first header line unconditionally even after rename_category.
+        crate::notes::set(
+            &root,
+            "tags",
+            "SciFi",
+            "<p>Great genre</p>",
+            Some("Great genre"),
+        )
+        .unwrap();
+        crate::bulk::rename_category(&root, "tags", "SciFi", Some("Speculative")).unwrap();
+        let db2 = crate::connect_read(&root).unwrap();
+        let cols2 = crate::custom::columns(&db2).unwrap();
+        let lookup2 = |k: &str| {
+            crate::composite::format_metadata_field(&meta1, &cols2, Some(&stored), Some(&db2), k)
+        };
+        let ctx2 = Context {
+            metadata: &meta1,
+            stored: Some(&stored),
+            field: &lookup2,
+        };
+        assert_eq!(
+            ctx2.render_with_db("program: get_note('tags', 'Speculative', '1')", Some(&db2))
+                .unwrap(),
+            "Great genre"
+        );
+        assert_eq!(
+            ctx2.render_with_db("program: get_note('tags', 'speculative', '1')", Some(&db2))
+                .unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn gpm_links_and_notes_exact_field_resolution_matches_calibre() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+
+        // Normalized (category) custom columns.
+        crate::custom::create(&root, "shelf", "Shelf", "text", false, json!({})).unwrap();
+        crate::custom::create(&root, "arc", "Arc", "series", false, json!({})).unwrap();
+        // Non-category custom columns.
+        crate::custom::create(&root, "myint", "MyInt", "int", false, json!({})).unwrap();
+        crate::custom::create(&root, "myfloat", "MyFloat", "float", false, json!({})).unwrap();
+        crate::custom::create(&root, "mybool", "MyBool", "bool", false, json!({})).unwrap();
+        crate::custom::create(&root, "mydate", "MyDate", "datetime", false, json!({})).unwrap();
+        crate::custom::create(&root, "mycmt", "MyCmt", "comments", false, json!({})).unwrap();
+        crate::custom::create(
+            &root,
+            "mycomp",
+            "MyComp",
+            "composite",
+            false,
+            json!({"composite_template": "{title}"}),
+        )
+        .unwrap();
+
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let book_id = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                fields: BTreeMap::from([
+                    ("tags".into(), "SciFi".into()),
+                    ("publisher".into(), "Chilton".into()),
+                    ("series".into(), "Dune Chronicles".into()),
+                    ("languages".into(), "eng".into()),
+                    ("rating".into(), "4".into()),
+                    ("#shelf".into(), "Favorites".into()),
+                    ("#arc".into(), "Arrakis".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let non_category_fields = [
+            "title",
+            "comments",
+            "pubdate",
+            "timestamp",
+            "last_modified",
+            "uuid",
+            "pages",
+            "size",
+            "formats",
+            "identifiers",
+            "path",
+            "sort",
+            "author_sort",
+            "series_index",
+            "cover",
+            "id",
+            "ondevice",
+            "#myint",
+            "#myfloat",
+            "#mybool",
+            "#mydate",
+            "#mycmt",
+            "#mycomp",
+            "#arc_index",
+        ];
+        let invalid_fields = [
+            "tag",
+            "author",
+            "publishers",
+            "language",
+            "ratings",
+            "Tags",
+            "TAGS",
+            " tags ",
+            "Authors",
+            "#Shelf",
+            "#MYINT",
+            "#shelf_index",
+            "#missing",
+            "notafield",
+            "has_cover",
+            "date",
+            "",
+        ];
+
+        // 1. Before `.calnotes/notes.db` exists: non-category fields return `""`, invalid aliases error.
+        let meta = crate::metadata_with_definitions(&root, book_id, true).unwrap();
+        let stored = Stored::for_library(&root).unwrap();
+        {
+            let db = crate::connect_read(&root).unwrap();
+            let cols = crate::custom::columns(&db).unwrap();
+            let lookup = |k: &str| {
+                crate::composite::format_metadata_field(&meta, &cols, Some(&stored), Some(&db), k)
+            };
+            let ctx = Context {
+                metadata: &meta,
+                stored: Some(&stored),
+                field: &lookup,
+            };
+            for field in non_category_fields {
+                for expr in [
+                    format!("program: get_link('{field}', 'SciFi')"),
+                    format!("program: has_note('{field}', 'SciFi')"),
+                    format!("program: has_note('{field}', '')"),
+                    format!("program: get_note('{field}', 'SciFi', '1')"),
+                ] {
+                    assert_eq!(
+                        ctx.render_with_db(&expr, Some(&db)).unwrap(),
+                        "",
+                        "expected empty string before notes.db for {expr}"
+                    );
+                }
+            }
+            for field in invalid_fields {
+                for expr in [
+                    format!("program: get_link('{field}', 'SciFi')"),
+                    format!("program: has_note('{field}', 'SciFi')"),
+                    format!("program: has_note('{field}', '')"),
+                    format!("program: get_note('{field}', 'SciFi', '1')"),
+                ] {
+                    assert!(
+                        ctx.render_with_db(&expr, Some(&db)).is_err(),
+                        "expected Err before notes.db for {expr}"
+                    );
+                }
+            }
+        }
+
+        // 2. Populate links and notes on canonical standard + custom category fields.
+        assert!(crate::links::set(&root, "tags", "SciFi", "https://example.org/scifi").unwrap());
+        assert!(
+            crate::links::set(&root, "authors", "Frank Herbert", "https://example.org/fh").unwrap()
+        );
+        assert!(
+            crate::links::set(&root, "publisher", "Chilton", "https://example.org/chilton")
+                .unwrap()
+        );
+        assert!(
+            crate::links::set(&root, "#shelf", "Favorites", "https://example.org/fav").unwrap()
+        );
+        assert!(
+            crate::notes::set(
+                &root,
+                "tags",
+                "SciFi",
+                "<p>SciFi note</p>",
+                Some("SciFi note")
+            )
+            .unwrap()
+        );
+        assert!(
+            crate::notes::set(
+                &root,
+                "authors",
+                "Frank Herbert",
+                "<p>Author bio</p>",
+                Some("Author bio")
+            )
+            .unwrap()
+        );
+        assert!(
+            crate::notes::set(
+                &root,
+                "#shelf",
+                "Favorites",
+                "<p>Top shelf</p>",
+                Some("Top shelf")
+            )
+            .unwrap()
+        );
+
+        let meta2 = crate::metadata_with_definitions(&root, book_id, true).unwrap();
+        let db2 = crate::connect_read(&root).unwrap();
+        let cols2 = crate::custom::columns(&db2).unwrap();
+        let lookup2 = |k: &str| {
+            crate::composite::format_metadata_field(&meta2, &cols2, Some(&stored), Some(&db2), k)
+        };
+        let ctx2 = Context {
+            metadata: &meta2,
+            stored: Some(&stored),
+            field: &lookup2,
+        };
+        let eval = |p: &str| {
+            ctx2.render_with_db(&format!("program: {p}"), Some(&db2))
+                .unwrap()
+        };
+
+        // Canonical category fields succeed and return data (or "" when unlinked/unnoted).
+        assert_eq!(
+            eval("get_link('tags', 'SciFi')"),
+            "https://example.org/scifi"
+        );
+        assert_eq!(
+            eval("get_link('authors', 'Frank Herbert')"),
+            "https://example.org/fh"
+        );
+        assert_eq!(
+            eval("get_link('publisher', 'Chilton')"),
+            "https://example.org/chilton"
+        );
+        assert_eq!(
+            eval("get_link('#shelf', 'Favorites')"),
+            "https://example.org/fav"
+        );
+        assert_eq!(eval("get_link('languages', 'eng')"), "");
+        assert_eq!(eval("get_link('rating', '8')"), "");
+        assert_eq!(eval("get_link('series', 'Dune Chronicles')"), "");
+        assert_eq!(eval("has_note('tags', 'SciFi')"), "1");
+        assert_eq!(eval("has_note('tags', '')"), "SciFi");
+        assert_eq!(eval("get_note('tags', 'SciFi', '1')"), "SciFi note");
+        assert_eq!(eval("has_note('authors', 'Frank Herbert')"), "1");
+        assert_eq!(eval("has_note('authors', '')"), "Frank Herbert");
+        assert_eq!(
+            eval("get_note('authors', 'Frank Herbert', '1')"),
+            "Author bio"
+        );
+        assert_eq!(eval("has_note('#shelf', 'Favorites')"), "1");
+        assert_eq!(eval("has_note('#shelf', '')"), "Favorites");
+        assert_eq!(eval("get_note('#shelf', 'Favorites', '1')"), "Top shelf");
+        assert_eq!(eval("has_note('languages', '')"), "");
+        assert_eq!(eval("has_note('rating', '')"), "");
+
+        // Known non-category standard & custom fields return "" (never Err).
+        for field in non_category_fields {
+            for expr in [
+                format!("program: get_link('{field}', 'SciFi')"),
+                format!("program: has_note('{field}', 'SciFi')"),
+                format!("program: has_note('{field}', '')"),
+                format!("program: get_note('{field}', 'SciFi', '1')"),
+            ] {
+                assert_eq!(
+                    ctx2.render_with_db(&expr, Some(&db2)).unwrap(),
+                    "",
+                    "expected empty string for {expr}"
+                );
+            }
+        }
+
+        // Singular/plural aliases, wrong-case, whitespace, and unknown fields all error.
+        for field in invalid_fields {
+            for expr in [
+                format!("program: get_link('{field}', 'SciFi')"),
+                format!("program: has_note('{field}', 'SciFi')"),
+                format!("program: has_note('{field}', '')"),
+                format!("program: get_note('{field}', 'SciFi', '1')"),
+            ] {
+                assert!(
+                    ctx2.render_with_db(&expr, Some(&db2)).is_err(),
+                    "expected Err for {expr}"
+                );
+            }
+        }
     }
 }

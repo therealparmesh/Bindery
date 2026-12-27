@@ -39,7 +39,16 @@ pub(super) fn periodical(
     if !tags.iter().any(|tag| tag == "News") {
         return None;
     }
-    let date = chrono::DateTime::parse_from_rfc3339(metadata["pubdate"].as_str()?).ok()?;
+    let raw_date = folder::device_timestamp_str(&metadata["pubdate"])?.trim();
+    let date = chrono::DateTime::parse_from_rfc3339(raw_date)
+        .ok()
+        .or_else(|| folder::parse_device_timestamp(raw_date).map(|dt| dt.fixed_offset()))
+        .or_else(|| {
+            chrono::NaiveDate::parse_from_str(raw_date, "%Y-%m-%d")
+                .ok()
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+                .map(|dt| dt.and_utc().fixed_offset())
+        })?;
     if date.date_naive() < chrono::NaiveDate::from_ymd_opt(2010, 10, 17)? {
         return None;
     }
@@ -108,8 +117,9 @@ pub(crate) fn plan(
     };
     let new_path = incoming
         .as_ref()
-        .and_then(|inc| inc.cached["lpath"].as_str());
-    if let (Some(path), Some(inc)) = (new_path, incoming.as_ref())
+        .and_then(|inc| inc.cached["lpath"].as_str())
+        .map(crate::normalize_lpath);
+    if let (Some(path), Some(inc)) = (new_path.as_deref(), incoming.as_ref())
         && !actual.iter().any(|b| b.path == path)
     {
         actual.push(DeviceBook::from_metadata(inc.cached)?);
@@ -149,9 +159,9 @@ pub(crate) fn plan(
     let mut by_path: BTreeMap<String, usize> = cache
         .iter()
         .enumerate()
-        .filter_map(|(i, v)| Some((v["lpath"].as_str()?.into(), i)))
+        .filter_map(|(i, v)| Some((crate::normalize_lpath(v["lpath"].as_str()?), i)))
         .collect();
-    if let Some(path) = new_path
+    if let Some(path) = new_path.as_deref()
         && !by_path.contains_key(path)
     {
         by_path.insert(path.into(), cache.len());
@@ -185,7 +195,7 @@ pub(crate) fn plan(
         let mut refresh = false;
         let mut incoming_pb: Option<(&Value, &Value)> = None;
         if let Some(inc) = incoming.as_ref()
-            && new_path == Some(&b.path)
+            && new_path.as_deref() == Some(b.path.as_str())
         {
             m = inc.cached.clone();
             incoming_pb = Some((inc.library, inc.device_db));
@@ -280,7 +290,7 @@ pub(crate) fn plan(
             }
             let generated = rules.groups(&m, &[], true);
             m["_rune_sony_collections"] = json!(generated.keys().collect::<Vec<_>>());
-            if rules.auto && new_path != Some(b.path.as_str()) {
+            if rules.auto && new_path.as_deref() != Some(b.path.as_str()) {
                 let file = root.join(&b.path).metadata()?;
                 let pb = pb_meta.as_ref().unwrap_or(&m);
                 let title = pb["title"]
@@ -340,4 +350,43 @@ pub(crate) fn plan(
             .insert(name, items.into_iter().map(|r| r.0).collect());
     }
     Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn periodical_parses_calibre_jsoncodec_datetime_and_naive_dates() {
+        let codec = json!({
+            "title": "The Economist [Jan 2024]",
+            "tags": ["News"],
+            "pubdate": {
+                "__class__": "datetime.datetime",
+                "__value__": "2024-01-15T00:00:00+00:00"
+            }
+        });
+        let (name, dt) = periodical(&codec).expect("JSONCodec datetime must parse");
+        assert_eq!(name, "The Economist");
+        assert_eq!(dt.format("%Y-%m-%d").to_string(), "2024-01-15");
+
+        let naive_dt = json!({
+            "title": "Nature [Feb 2024]",
+            "tags": ["News"],
+            "pubdate": "2024-02-20 08:30:00"
+        });
+        let (name2, dt2) =
+            periodical(&naive_dt).expect("space-separated naive datetime must parse");
+        assert_eq!(name2, "Nature");
+        assert_eq!(dt2.format("%Y-%m-%d").to_string(), "2024-02-20");
+
+        let naive_date = json!({
+            "title": "New Yorker [Mar 2024]",
+            "tags": ["News"],
+            "pubdate": "2024-03-05"
+        });
+        let (name3, dt3) = periodical(&naive_date).expect("YYYY-MM-DD naive date must parse");
+        assert_eq!(name3, "New Yorker");
+        assert_eq!(dt3.format("%Y-%m-%d").to_string(), "2024-03-05");
+    }
 }

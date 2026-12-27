@@ -19,11 +19,11 @@ pub(crate) fn needs_upgrade(db: &Connection) -> Result<bool> {
         .into());
     }
     if current == CURRENT {
-        return Ok(
-            db.query_row("SELECT NOT EXISTS(SELECT 1 FROM library_id)", [], |r| {
-                r.get(0)
-            })?,
-        );
+        return Ok(db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM library_id) OR EXISTS(SELECT 1 FROM books WHERE uuid IS NULL)",
+            [],
+            |r| r.get(0),
+        )?);
     }
     Ok((FIRST..CURRENT).contains(&current))
 }
@@ -166,6 +166,8 @@ pub(crate) fn upgrade(db: &mut Connection) -> Result<()> {
         "INSERT INTO library_id(uuid) SELECT uuid4() WHERE NOT EXISTS(SELECT 1 FROM library_id)",
         [],
     )?;
+    // Backfill legacy rows missing a book UUID so duplicate detection and wireless sync work.
+    tx.execute("UPDATE books SET uuid = uuid4() WHERE uuid IS NULL", [])?;
     tx.commit()?;
     Ok(())
 }

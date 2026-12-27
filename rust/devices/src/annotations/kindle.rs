@@ -82,16 +82,45 @@ fn mobi(data: &[u8]) -> Option<(Entries, u32)> {
 }
 
 fn companion<'a>(path: &Path, formats: &[&'a str]) -> Option<(&'a str, PathBuf)> {
-    formats.iter().find_map(|&ext| {
-        [ext.to_owned(), ext.to_ascii_uppercase()]
-            .into_iter()
-            .find_map(|suffix| {
-                let file = path.with_extension(suffix);
-                file.symlink_metadata()
-                    .is_ok_and(|m| m.is_file())
-                    .then_some((ext, file))
-            })
-    })
+    let find_in = |dir: &Path, stem: &std::ffi::OsStr| -> Option<(&'a str, PathBuf)> {
+        formats.iter().find_map(|&ext| {
+            [ext.to_owned(), ext.to_ascii_uppercase()]
+                .into_iter()
+                .find_map(|suffix| {
+                    let mut name = stem.to_os_string();
+                    name.push(".");
+                    name.push(&suffix);
+                    let file = dir.join(name);
+                    file.symlink_metadata()
+                        .is_ok_and(|m| m.is_file())
+                        .then_some((ext, file))
+                })
+        })
+    };
+    if let (Some(parent), Some(stem)) = (path.parent(), path.file_stem())
+        && let Some(found) = find_in(parent, stem)
+    {
+        return Some(found);
+    }
+    let parent = path.parent()?;
+    if parent
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("sdr"))
+        && let Some(grandparent) = parent.parent()
+    {
+        if let Some(sdr_stem) = parent.file_stem()
+            && let Some(found) = find_in(grandparent, sdr_stem)
+        {
+            return Some(found);
+        }
+        if let Some(file_stem) = path.file_stem()
+            && parent.file_stem() != Some(file_stem)
+            && let Some(found) = find_in(grandparent, file_stem)
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 pub(super) fn read(
@@ -122,7 +151,7 @@ pub(super) fn read(
         } else if is_pdf {
             &["pdf"]
         } else {
-            &["azw", "mobi", "prc", "txt"]
+            &["azw3", "azw", "mobi", "prc", "txt"]
         };
         let Some((format, source)) = companion(&path, formats) else {
             continue;
@@ -491,5 +520,70 @@ mod tests {
         assert!(pdf(&pdr[..pdr.len() - 1]).is_none());
         mbp[78..82].fill(255);
         assert!(mobi(&mbp).is_none());
+    }
+
+    #[test]
+    fn sdr_nested_mbp_and_pdr_companions_resolve_azw3_and_windows_backslash_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("documents");
+        let azw_sdr = docs.join("Book.sdr");
+        let pdf_sdr = docs.join("Paper.sdr");
+        fs::create_dir_all(&azw_sdr).unwrap();
+        fs::create_dir_all(&pdf_sdr).unwrap();
+        fs::write(docs.join("Book.azw3"), b"azw3").unwrap();
+        fs::write(docs.join("Paper.pdf"), b"%PDF").unwrap();
+        fs::write(
+            dir.path().join("metadata.calibre"),
+            r#"[{"lpath":"documents\\Book.azw3","title":"Azw3 Book","authors":["Ada"]},{"lpath":"documents\\Paper.pdf","title":"Paper Book","authors":["Grace"]}]"#,
+        )
+        .unwrap();
+
+        let mut mbp = vec![0u8; 0x60];
+        mbp[0x24..0x28].copy_from_slice(&1_700_000_000u32.to_be_bytes());
+        mbp[0x4e..0x52].copy_from_slice(&0x52u32.to_be_bytes());
+        mbp[0x56..0x5a].copy_from_slice(&14u32.to_be_bytes());
+        mbp[0x5e..0x60].copy_from_slice(&0u16.to_be_bytes());
+        mbp.extend_from_slice(&[0u8; 8]);
+        let mut ebar = vec![0u8; 48];
+        ebar[..4].copy_from_slice(b"EBAR");
+        ebar[44..48].copy_from_slice(&300u32.to_be_bytes());
+        let block = |out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]| {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(body);
+        };
+        block(&mut mbp, b"DATA", &ebar);
+        block(
+            &mut mbp,
+            b"DATA",
+            &"SDR highlight"
+                .encode_utf16()
+                .flat_map(u16::to_be_bytes)
+                .collect::<Vec<_>>(),
+        );
+        fs::write(azw_sdr.join("Book_inner.mbp"), &mbp).unwrap();
+
+        let mut pdr = vec![0; 5];
+        pdr.extend(17u32.to_be_bytes());
+        pdr.extend(1u32.to_be_bytes());
+        pdr.push(0);
+        pdr.extend(20u32.to_be_bytes());
+        pdr.extend(b"\x00\x0212");
+        fs::write(pdf_sdr.join("Paper.pdr"), &pdr).unwrap();
+
+        let (entries, reports) = super::super::read_sidecars(dir.path(), &[]);
+        assert!(
+            entries.iter().any(|e| e.book_title == "Azw3 Book"
+                && e.format == "AZW3"
+                && e.text == "SDR highlight"),
+            "{entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.book_title == "Paper Book" && e.format == "PDF"),
+            "{entries:?}"
+        );
+        assert_eq!(reports.len(), 2);
     }
 }

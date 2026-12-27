@@ -129,7 +129,7 @@ impl Evidence {
             self.isbns.insert(num);
         }
     }
-    pub(crate) fn add_id(&mut self, scheme: Option<&str>, raw: &str) {
+    fn add_id(&mut self, scheme: Option<&str>, raw: &str) {
         let lower = scheme.map(|s| s.trim().to_ascii_lowercase());
         // The generic reader preserves untyped dc:identifier values as URI.
         if lower

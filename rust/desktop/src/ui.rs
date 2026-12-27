@@ -27,6 +27,9 @@ fn mount_overlays(
     if s.shortcuts_open {
         mount_shortcuts_dialog(p, kit, &mut overlays);
     }
+    if let Some(dlg) = &s.category_meta_dialog {
+        mount_category_meta_dialog(s, dlg, p, kit, &mut overlays);
+    }
     if allow_cover_preview
         && s.cover_lightbox
         && let (Some(cover), Some(book)) = (&s.cover, s.book())
@@ -60,7 +63,7 @@ fn effective_chrome_insets(cx: &Cx<State>) -> rune::ChromeInsets {
     insets
 }
 
-pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = theme::palette_with_contrast(
         s.theme_override.unwrap_or_else(|| cx.system_dark()),
         cx.system_increased_contrast(),
@@ -593,6 +596,7 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     // preserving Preview's two-stage Escape (zoom-to-fit, then close) and Menu cleanup.
     if s.popup_menu.is_some()
         || s.shortcuts_open
+        || s.category_meta_dialog.is_some()
         || (s.cover_lightbox && s.cover.is_some() && s.book().is_some())
         || (s.details_visible
             && s.conversion_visible
@@ -853,6 +857,142 @@ fn mount_shortcuts_dialog(p: Palette, kit: &rune_kit::Kit, overlays: &mut Vec<El
         .build(kit, overlays);
 }
 
+fn mount_category_meta_dialog(
+    s: &State,
+    dlg: &crate::CategoryMetaDialog,
+    p: Palette,
+    kit: &rune_kit::Kit,
+    overlays: &mut Vec<El>,
+) {
+    let ready = !s.busy && dlg.loaded;
+    let is_link = dlg.kind == crate::CategoryMetaKind::Link;
+    let title = if is_link {
+        format!("Manage link — {}", dlg.value)
+    } else {
+        format!("Note — {}", dlg.value)
+    };
+    let description = format!("Category: {}", dlg.field_label);
+    let mut body = col().key("category-meta-body").w_full().gap(12.);
+    if let Some(err) = &dlg.error {
+        body = body.child(
+            Callout::danger()
+                .description(err.clone())
+                .description_color(p.on_error_container)
+                .wrap_anywhere()
+                .build(kit)
+                .key("cat-meta-error")
+                .min_w(0.),
+        );
+    }
+    if is_link {
+        let input = text_field(
+            &dlg.input,
+            "cat-meta-input",
+            "Category link URL",
+            "https://example.com/…",
+            p,
+            ready,
+            |s: &mut State| {
+                s.category_meta_dialog
+                    .as_mut()
+                    .map_or(&mut s.scratch_edit, |d| &mut d.input)
+            },
+        );
+        body = body.child(
+            rune_kit::Field::new()
+                .label("URL")
+                .control(input)
+                .build(kit)
+                .key("cat-meta-field"),
+        );
+        let url_trimmed = dlg.input.text.trim();
+        let lower = url_trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            let open_url = url_trimmed.to_owned();
+            body = body.child(row().key("cat-link-open-row").child(button(
+                "cat-link-open",
+                "Open link in browser",
+                p,
+                ready,
+                move |s, tx| match crate::actions::open_external_url(&open_url, tx) {
+                    Ok(()) => {
+                        if let Some(dlg) = s.category_meta_dialog.as_mut() {
+                            dlg.error = None;
+                        }
+                        s.clear_message();
+                    }
+                    Err(e) => {
+                        if let Some(dlg) = s.category_meta_dialog.as_mut() {
+                            dlg.error = Some(e.clone());
+                        }
+                        s.set_error(e);
+                    }
+                },
+            )));
+        }
+    } else {
+        let input = theme::prose_field(
+            &dlg.input,
+            "cat-meta-input",
+            "Category note",
+            p,
+            ready,
+            |s: &mut State| {
+                s.category_meta_dialog
+                    .as_mut()
+                    .map_or(&mut s.scratch_edit, |d| &mut d.input)
+            },
+        );
+        body = body.child(
+            rune_kit::Field::new()
+                .label("Note (plain text or HTML)")
+                .control(input)
+                .build(kit)
+                .key("cat-meta-field"),
+        );
+    }
+
+    let mut footer = row()
+        .key("category-meta-footer")
+        .w_full()
+        .gap(8.)
+        .flex_wrap()
+        .justify_end()
+        .child(button("cat-meta-cancel", "Cancel", p, !s.busy, |s, _| {
+            s.category_meta_dialog = None;
+        }));
+    if !dlg.original.is_empty() {
+        footer = footer.child(danger_button(
+            "cat-meta-clear",
+            if is_link { "Clear link" } else { "Delete note" },
+            p,
+            ready,
+            false,
+            |s, _| s.save_category_meta_dialog(true),
+        ));
+    }
+    footer = footer.child(filled_button(
+        "cat-meta-save",
+        if is_link { "Save link" } else { "Save note" },
+        p,
+        ready,
+        |s, _| s.save_category_meta_dialog(false),
+    ));
+
+    rune_kit::Dialog::new("category-meta", title)
+        .description(description)
+        .open(true)
+        .width(if is_link { 480. } else { 540. })
+        .fit()
+        .close_disabled(s.busy)
+        .on_close(|s: &mut State| s.category_meta_dialog = None)
+        .body_padded(true)
+        .body_scrollable(true)
+        .child(body)
+        .footer(footer)
+        .build(kit, overlays);
+}
+
 fn mount_cover_preview(
     s: &State,
     cover: &rune::Image,
@@ -952,8 +1092,162 @@ pub(crate) fn format_file_size(bytes: u64) -> String {
     }
 }
 
+struct TbRow {
+    val: String,
+    display: String,
+    detail: String,
+    depth: u8,
+    has_children: bool,
+    can_manage: bool,
+    can_edit_link: bool,
+    can_edit_note: bool,
+}
+
+struct TbRowCtx<'a> {
+    field: &'a str,
+    title: &'a str,
+    depth_offset: u8,
+    filtering: bool,
+    p: Palette,
+}
+
+fn build_tb_item_row(s: &State, ctx: &TbRowCtx<'_>, idx: usize, item: &TbRow) -> El {
+    let TbRowCtx {
+        field,
+        title: field_title,
+        depth_offset,
+        filtering,
+        p,
+    } = *ctx;
+    let kit = theme::kit_ref(p);
+    let state = s
+        .tag_filters
+        .get(&(field.to_owned(), item.val.clone()))
+        .copied();
+    let prefix = match state {
+        Some(true) => "+ ",
+        Some(false) => "− ",
+        None => "",
+    };
+    let f_owned = field.to_owned();
+    let v_owned = item.val.clone();
+    let f_ctx = field.to_owned();
+    let t_ctx = field_title.to_owned();
+    let v_ctx = item.val.clone();
+    let can_manage = item.can_manage;
+    let can_edit_link = item.can_edit_link;
+    let can_edit_note = item.can_edit_note;
+    let mut sb_row = rune_kit::SidebarRow::new(format!("{prefix}{}", item.display))
+        .detail(item.detail.clone())
+        .depth(item.depth.saturating_add(depth_offset).min(6))
+        .selected(state.is_some())
+        .select_only()
+        .on_select(move |s: &mut State, _| {
+            if !s.busy {
+                s.toggle_tag_filter(&f_owned, &v_owned);
+            }
+        });
+    if item.has_children && !filtering {
+        let node_key = (field.to_owned(), item.val.clone());
+        let is_collapsed = s.tag_browser_collapsed_nodes.contains(&node_key);
+        let toggle_label = if is_collapsed {
+            format!("Expand {}", item.display)
+        } else {
+            format!("Collapse {}", item.display)
+        };
+        let glyph = if is_collapsed { "▸" } else { "▾" };
+        sb_row = sb_row.trailing(
+            row()
+                .key(format!("tb-toggle-{field}-{idx}"))
+                .size(20., 20.)
+                .center()
+                .radius(4.)
+                .label(toggle_label)
+                .focusable(false)
+                .preserve_focus_on_press(true)
+                .on_press(move |s: &mut State| {
+                    if !s.busy && !s.tag_browser_collapsed_nodes.remove(&node_key) {
+                        s.tag_browser_collapsed_nodes.insert(node_key.clone());
+                    }
+                })
+                .child(
+                    text(glyph)
+                        .font(TextStyle::new(11., 500.))
+                        .color(p.on_surface_variant),
+                ),
+        );
+    }
+    sb_row
+        .build(kit)
+        .key(format!("tb-item-{field}-{idx}"))
+        .on_secondary_press(move |s: &mut State, press, tx: &mut rune::Tx| {
+            if s.busy {
+                return;
+            }
+            let mut menu = rune::PopupMenu::new()
+                .item(rune::PopupItem::new("include", "Show only this"))
+                .item(rune::PopupItem::new("exclude", "Hide this"))
+                .item(rune::PopupItem::new("clear", "Clear filter"));
+            if can_manage || can_edit_link || can_edit_note {
+                menu = menu.separator();
+                if can_edit_link {
+                    menu = menu.item(rune::PopupItem::new("manage-link", "Manage link…"));
+                }
+                if can_edit_note {
+                    menu = menu.item(rune::PopupItem::new("edit-note", "View/edit note…"));
+                }
+                if can_manage {
+                    menu = menu.item(rune::PopupItem::new("manage", "Rename or delete…"));
+                }
+            }
+            let f_pick = f_ctx.clone();
+            let t_pick = t_ctx.clone();
+            let v_pick = v_ctx.clone();
+            tx.popup_menu(menu, press, move |s: &mut State, picked, _| {
+                if s.busy {
+                    return;
+                }
+                let Some(id) = picked else { return };
+                match id {
+                    "include" => {
+                        s.tag_filters.insert((f_pick, v_pick), true);
+                        s.filter();
+                    }
+                    "exclude" => {
+                        s.tag_filters.insert((f_pick, v_pick), false);
+                        s.filter();
+                    }
+                    "clear" => {
+                        s.tag_filters.remove(&(f_pick, v_pick));
+                        s.filter();
+                    }
+                    "manage-link" => s.open_category_link_dialog(&f_pick, &t_pick, &v_pick),
+                    "edit-note" => s.open_category_note_dialog(&f_pick, &t_pick, &v_pick),
+                    "manage" => {
+                        s.open_tools();
+                        s.tools.open_manage_category(&f_pick, &v_pick);
+                    }
+                    _ => {}
+                }
+            });
+        })
+}
+
+pub(crate) fn category_supports_notes(
+    field: &str,
+    custom_col: Option<&bindery_catalogue::library::CustomColumnSummary>,
+) -> bool {
+    matches!(
+        field,
+        "tags" | "authors" | "series" | "publisher" | "languages"
+    ) || custom_col
+        .is_some_and(|c| c.editable && matches!(c.kind.as_str(), "text" | "series" | "enumeration"))
+}
+
 fn tag_browser_section(
     s: &State,
+    lib: &crate::Library,
+    extra_cats: &crate::catalogue::ExtraCategories,
     field: &str,
     title: &str,
     items: &[(String, usize)],
@@ -962,38 +1256,98 @@ fn tag_browser_section(
     let needle = s.tag_browser_filter.text.trim().to_lowercase();
     let custom_col = field
         .starts_with('#')
-        .then(|| {
-            s.library
-                .as_ref()
-                .and_then(|l| l.custom_columns.iter().find(|c| c.key == field))
-        })
+        .then(|| lib.custom_columns.iter().find(|c| c.key == field))
         .flatten();
-    let mut filtered: Vec<(String, String, usize)> = items
-        .iter()
-        .filter_map(|(val, count)| {
-            let display = if field == "rating" {
-                val.parse::<usize>()
-                    .map(|n| "★".repeat(n))
-                    .unwrap_or_else(|_| val.clone())
-            } else if let Some(col_info) = custom_col {
-                format_custom_display_value(col_info, std::slice::from_ref(val), None)
-            } else {
-                val.clone()
-            };
-            let matched = needle.is_empty()
-                || val.to_lowercase().contains(&needle)
-                || display.to_lowercase().contains(&needle);
-            matched.then(|| (val.clone(), display, *count))
-        })
-        .collect();
-    if filtered.is_empty() {
+    let hierarchical = lib.is_hierarchical(field)
+        && !matches!(field, "rating" | "formats" | "identifiers")
+        && custom_col.is_none_or(|c| !matches!(c.kind.as_str(), "bool" | "rating" | "datetime"));
+
+    let manageable = matches!(field, "tags" | "authors" | "series" | "publisher");
+    let custom_normalized = custom_col.is_some_and(|c| {
+        c.editable
+            && matches!(
+                c.kind.as_str(),
+                "text" | "series" | "enumeration" | "rating"
+            )
+    });
+    let linkable = manageable || custom_normalized;
+    let notable = category_supports_notes(field, custom_col);
+
+    let (rows, section_count): (Vec<TbRow>, usize) = if hierarchical {
+        let sep = lib.hierarchy_separator(field);
+        let (hrows, item_count) = crate::catalogue::build_hierarchy_rows(
+            field,
+            items,
+            sep,
+            &extra_cats.hierarchical_counts,
+            &needle,
+            s.tag_browser_sort_count,
+            &s.tag_browser_collapsed_nodes,
+        );
+        let mapped = hrows
+            .into_iter()
+            .map(|r| {
+                let detail =
+                    if r.has_children && r.direct_count > 0 && r.direct_count < r.total_count {
+                        format!("{}/{}", r.direct_count, r.total_count)
+                    } else {
+                        format!("{}", r.total_count)
+                    };
+                let concrete = r.direct_count > 0;
+                TbRow {
+                    val: r.full_path,
+                    display: r.label,
+                    detail,
+                    depth: r.depth.min(6),
+                    has_children: r.has_children,
+                    can_manage: manageable && concrete,
+                    can_edit_link: linkable && concrete,
+                    can_edit_note: notable && concrete,
+                }
+            })
+            .collect();
+        (mapped, item_count)
+    } else {
+        let mut filtered: Vec<(String, String, usize)> = items
+            .iter()
+            .filter_map(|(val, count)| {
+                let display = if field == "rating" {
+                    val.parse::<usize>()
+                        .map(|n| "★".repeat(n))
+                        .unwrap_or_else(|_| val.clone())
+                } else if let Some(col_info) = custom_col {
+                    format_custom_display_value(col_info, std::slice::from_ref(val), None)
+                } else {
+                    val.clone()
+                };
+                let matched = needle.is_empty()
+                    || val.to_lowercase().contains(&needle)
+                    || display.to_lowercase().contains(&needle);
+                matched.then(|| (val.clone(), display, *count))
+            })
+            .collect();
+        if s.tag_browser_sort_count {
+            // Stable sort preserves Library::categories() tie-break order (e.g. author_sort).
+            filtered.sort_by_key(|a| std::cmp::Reverse(a.2));
+        }
+        let count = filtered.len();
+        let mapped = filtered
+            .into_iter()
+            .map(|(val, display, count)| TbRow {
+                val,
+                display,
+                detail: format!("{count}"),
+                depth: 0,
+                has_children: false,
+                can_manage: manageable,
+                can_edit_link: linkable,
+                can_edit_note: notable,
+            })
+            .collect();
+        (mapped, count)
+    };
+    if rows.is_empty() {
         return None;
-    }
-    if s.tag_browser_sort_count {
-        filtered.sort_by(|a, b| {
-            b.2.cmp(&a.2)
-                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
-        });
     }
     let expanded = !needle.is_empty() || s.tag_browser_expanded.contains(field);
     let field_toggle = field.to_owned();
@@ -1001,7 +1355,7 @@ fn tag_browser_section(
     let mut section_ctrl = rune_kit::SidebarSection::new(title)
         .key(format!("tb-sec-{field}"))
         .collapsed(!expanded)
-        .count(filtered.len())
+        .count(section_count)
         .on_toggle(move |s: &mut State, _| {
             if !s.tag_browser_expanded.remove(&field_toggle) {
                 s.tag_browser_expanded.insert(field_toggle.clone());
@@ -1009,100 +1363,92 @@ fn tag_browser_section(
         });
 
     if expanded {
-        let show_all = !needle.is_empty() || s.tag_browser_show_all.contains(field);
-        let limit = if show_all { filtered.len() } else { 40 };
-        let manageable = matches!(field, "tags" | "authors" | "series" | "publisher");
-        for (idx, (val, display, count)) in filtered.iter().take(limit).enumerate() {
-            let state = s.tag_filters.get(&(field.to_owned(), val.clone())).copied();
-            let prefix = match state {
-                Some(true) => "+ ",
-                Some(false) => "− ",
-                None => "",
+        let filtering = !needle.is_empty();
+        // Group top-level items (or all flat items) into collapsible Calibre partitions when above threshold.
+        let top_starts: Vec<usize> = if hierarchical {
+            rows.iter()
+                .enumerate()
+                .filter_map(|(i, r)| (r.depth == 0).then_some(i))
+                .collect()
+        } else {
+            (0..rows.len()).collect()
+        };
+        let cats = s.scoped_categories();
+        let top_labels: Vec<&str> = top_starts
+            .iter()
+            .map(|&i| {
+                crate::catalogue::partition_key(
+                    cats,
+                    field,
+                    &rows[i].val,
+                    &rows[i].display,
+                    s.tag_browser_sort_count,
+                )
+            })
+            .collect();
+        let partitions = (!filtering)
+            .then(|| {
+                crate::catalogue::partition_ranges(
+                    field,
+                    &top_labels,
+                    s.tag_browser_sort_count,
+                    &s.tag_browser_partition,
+                )
+            })
+            .flatten();
+
+        if let Some(buckets) = partitions {
+            let item_ctx = TbRowCtx {
+                field,
+                title,
+                depth_offset: 1,
+                filtering,
+                p,
             };
-            let f_owned = field.to_owned();
-            let v_owned = val.clone();
-            let f_ctx = field.to_owned();
-            let v_ctx = val.clone();
-            section_ctrl = section_ctrl.row(
-                rune_kit::SidebarRow::new(format!("{prefix}{display}"))
-                    .detail(format!("{count}"))
-                    .selected(state.is_some())
-                    .select_only()
-                    .on_select(move |s: &mut State, _| {
-                        if !s.busy {
-                            s.toggle_tag_filter(&f_owned, &v_owned);
-                        }
-                    })
-                    .build(kit)
-                    .key(format!("tb-item-{field}-{idx}"))
-                    .on_secondary_press(move |s: &mut State, press, tx: &mut rune::Tx| {
-                        if s.busy {
-                            return;
-                        }
-                        let mut menu = rune::PopupMenu::new()
-                            .item(rune::PopupItem::new("include", "Show only this"))
-                            .item(rune::PopupItem::new("exclude", "Hide this"))
-                            .item(rune::PopupItem::new("clear", "Clear filter"));
-                        if manageable {
-                            menu = menu
-                                .separator()
-                                .item(rune::PopupItem::new("manage", "Rename or delete…"));
-                        }
-                        let f_pick = f_ctx.clone();
-                        let v_pick = v_ctx.clone();
-                        tx.popup_menu(menu, press, move |s: &mut State, picked, _| {
-                            if s.busy {
-                                return;
+            for (b_idx, bucket) in buckets.into_iter().enumerate() {
+                let part_key = (field.to_owned(), bucket.id.clone());
+                let is_open = s.tag_browser_expanded_partitions.contains(&part_key);
+                let row_start = top_starts[bucket.range.start];
+                let row_end = top_starts
+                    .get(bucket.range.end)
+                    .copied()
+                    .unwrap_or(rows.len());
+                let item_count = bucket.range.len();
+                let chevron = if is_open { "▾" } else { "▸" };
+                section_ctrl = section_ctrl.row(
+                    rune_kit::SidebarRow::new(bucket.label)
+                        .detail(format!("{item_count}"))
+                        .select_only()
+                        .trailing(
+                            text(chevron)
+                                .font(TextStyle::new(11., 500.))
+                                .color(p.on_surface_variant),
+                        )
+                        .on_select(move |s: &mut State, _| {
+                            if !s.busy && !s.tag_browser_expanded_partitions.remove(&part_key) {
+                                s.tag_browser_expanded_partitions.insert(part_key.clone());
                             }
-                            let Some(id) = picked else { return };
-                            match id {
-                                "include" => {
-                                    s.tag_filters.insert((f_pick, v_pick), true);
-                                    s.filter();
-                                }
-                                "exclude" => {
-                                    s.tag_filters.insert((f_pick, v_pick), false);
-                                    s.filter();
-                                }
-                                "clear" => {
-                                    s.tag_filters.remove(&(f_pick, v_pick));
-                                    s.filter();
-                                }
-                                "manage" => {
-                                    s.open_tools();
-                                    s.tools.open_manage_category(&f_pick, &v_pick);
-                                }
-                                _ => {}
-                            }
-                        });
-                    }),
-            );
-        }
-        if filtered.len() > 40 && needle.is_empty() {
-            let f_more = field.to_owned();
-            let more_label = if show_all {
-                "Show fewer".to_owned()
-            } else {
-                format!("Show all ({})", filtered.len())
+                        })
+                        .build(kit)
+                        .key(format!("tb-part-{field}-{b_idx}")),
+                );
+                if is_open {
+                    for (idx, item) in rows.iter().enumerate().take(row_end).skip(row_start) {
+                        section_ctrl = section_ctrl.row(build_tb_item_row(s, &item_ctx, idx, item));
+                    }
+                }
+            }
+        } else {
+            let item_ctx = TbRowCtx {
+                field,
+                title,
+                depth_offset: 0,
+                filtering,
+                p,
             };
-            section_ctrl = section_ctrl.row(
-                row()
-                    .key(format!("tb-more-row-{field}"))
-                    .px(8.)
-                    .pt(2.)
-                    .child(
-                        rune_kit::Button::new(&more_label)
-                            .variant(rune_kit::ButtonVariant::Outline)
-                            .control_size(rune_kit::ControlSize::Small)
-                            .on_press(move |s: &mut State| {
-                                if !s.tag_browser_show_all.remove(&f_more) {
-                                    s.tag_browser_show_all.insert(f_more.clone());
-                                }
-                            })
-                            .build(kit)
-                            .key(format!("tb-more-{field}")),
-                    ),
-            );
+            for (idx, item) in rows.iter().enumerate() {
+                section_ctrl = section_ctrl.row(build_tb_item_row(s, &item_ctx, idx, item));
+            }
         }
     }
     Some(section_ctrl)
@@ -1110,6 +1456,7 @@ fn tag_browser_section(
 
 fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
     let cats = s.scoped_categories();
+    let extra_cats = s.scoped_extra_categories();
     let kit = theme::kit_ref(p);
 
     let mut header = row()
@@ -1192,17 +1539,31 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
         ("formats", "Formats", cats.formats.as_slice()),
         ("languages", "Languages", cats.languages.as_slice()),
         ("rating", "Rating", cats.ratings.as_slice()),
+        (
+            "identifiers",
+            "Identifiers",
+            extra_cats.identifiers.as_slice(),
+        ),
+        (
+            "user_categories",
+            "User categories",
+            extra_cats.user_categories.as_slice(),
+        ),
     ];
     let mut any = false;
     for (field, title, items) in sections {
-        if let Some(sec) = tag_browser_section(s, field, title, items, p) {
+        if let Some(sec) = tag_browser_section(s, lib, extra_cats, field, title, items, p) {
             sidebar = sidebar.section(sec);
             any = true;
         }
     }
     for col_info in &lib.custom_columns {
+        if !lib.is_category_column(&col_info.key) {
+            continue;
+        }
         if let Some(items) = cats.custom.get(&col_info.key)
-            && let Some(sec) = tag_browser_section(s, &col_info.key, &col_info.name, items, p)
+            && let Some(sec) =
+                tag_browser_section(s, lib, extra_cats, &col_info.key, &col_info.name, items, p)
         {
             sidebar = sidebar.section(sec);
             any = true;
@@ -1276,6 +1637,7 @@ fn open_columns_menu(s: &State, anchor: impl Into<rune::PopupAnchor>, tx: &mut r
         ("date", "Date added"),
         ("publisher", "Publisher"),
         ("tags", "Tags"),
+        ("pages", "Pages"),
         ("size", "Size"),
     ] {
         menu = menu.item(rune::PopupItem::new(id, title).checked(s.list_columns.contains(id)));
@@ -1429,6 +1791,9 @@ fn book_column_text(lib: &crate::Library, book: &crate::Book, col_key: &str) -> 
             .cloned()
             .unwrap_or_default(),
         "tags" => book.tags.join(", "),
+        "pages" => crate::catalogue::book_pages(book)
+            .map(|n| n.to_string())
+            .unwrap_or_default(),
         "size" => book
             .extra
             .get("size")
@@ -1466,6 +1831,7 @@ fn open_book_context_menu(id: i64, s: &mut State, press: rune::PointerPress, tx:
         .separator()
         .item(rune::PopupItem::new("convert", "Convert & add…").enabled(has_convertible_formats))
         .item(rune::PopupItem::new("embed", "Update metadata inside files").enabled(has_formats))
+        .item(rune::PopupItem::new("recount-pages", "Recount pages").enabled(has_formats))
         .item(rune::PopupItem::new("save", "Export book…").enabled(has_formats))
         .item(rune::PopupItem::new("copy", "Copy to another library…"))
         .item(rune::PopupItem::new("move", "Move to another library…"))
@@ -1494,6 +1860,7 @@ fn open_book_context_menu(id: i64, s: &mut State, press: rune::PointerPress, tx:
                     s.open_conversion_panel(false);
                 }
                 "embed" => s.embed_metadata_for(vec![id]),
+                "recount-pages" => s.recount_pages_for(vec![id]),
                 "save" => s.save_to_disk(tx),
                 "copy" => s.copy_books_to_library(tx, vec![id], false),
                 "move" => s.copy_books_to_library(tx, vec![id], true),
@@ -1780,7 +2147,7 @@ fn book_cell(s: &State, i: usize, col_id: &str, p: Palette) -> rune_kit::Cell {
             let val = book_column_text(lib, book, other);
             if val.is_empty() {
                 rune_kit::Cell::text("—").color(sub_color.alpha(0.4))
-            } else if other == "size" {
+            } else if matches!(other, "size" | "pages") {
                 rune_kit::Cell::text(val).mono().color(sub_color)
             } else {
                 rune_kit::Cell::text(val).color(sub_color)
@@ -1801,6 +2168,7 @@ fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
         ("date", "Added", 92.),
         ("publisher", "Publisher", 116.),
         ("tags", "Tags", 128.),
+        ("pages", "Pages", 72.),
         ("size", "Size", 76.),
     ]
     .into_iter()
@@ -1868,10 +2236,10 @@ fn catalogue_table(s: &State, lib: &crate::Library, p: Palette) -> El {
         let mut col_def = rune_kit::TableColumn::new(col_key.clone(), col_label.clone())
             .width(*col_w)
             .min(64.);
-        if col_key == "date" {
+        if matches!(col_key.as_str(), "date" | "pages") {
             col_def = col_def.sortable();
         }
-        if col_key == "size" {
+        if matches!(col_key.as_str(), "size" | "pages") {
             col_def = col_def.align(rune::Align::End);
         }
         table = table.column(col_def);
@@ -1972,20 +2340,25 @@ fn catalogue_search(s: &State, p: Palette) -> El {
 
 fn catalogue_sort(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
     let options = Sort::ALL.map(|c| rune_kit::SelectOption::new(c.names().0, c.label()));
-    rune_kit::Select::options("sort-library", options)
-        .label("Sort books by")
-        .current(Some(s.order.names().0))
-        .appearance(rune_kit::SelectAppearance::Field)
-        .control_size(rune_kit::ControlSize::Large)
-        .width(132.)
-        .open_state(&s.sort_select, |s: &mut State| &mut s.sort_select)
-        .disabled(s.busy)
-        .on_choose(|s: &mut State, picked: &str, _| {
+    theme::field_select(
+        theme::FieldSelectSpec {
+            key: "sort-library".into(),
+            label: "Sort books by".into(),
+            current: Some(s.order.names().0),
+            width: Some(132.),
+            disabled: s.busy,
+            p,
+        },
+        options,
+        s.sort_select,
+        |s: &mut State| &mut s.sort_select,
+        |s: &mut State, picked: &str, _| {
             if let Some(column) = Sort::ALL.into_iter().find(|c| c.names().0 == picked) {
                 s.set_sort(column, column.descending_by_default());
             }
-        })
-        .build(theme::kit_ref(p), overlays)
+        },
+        overlays,
+    )
 }
 
 fn sort_direction(s: &State, p: Palette) -> El {
@@ -2020,12 +2393,7 @@ fn catalogue_filter_bar(s: &State, lib: &crate::Library, p: Palette, overlays: &
     let toggle = |key: &'static str, label: &str, active: bool, action: fn(&mut State)| {
         let btn = control(label).pressed(active).on_press(action);
         if active {
-            btn.variant(rune_kit::ButtonVariant::Neutral)
-                .skin_with(move |skin| {
-                    skin.ink(p.on_secondary_container)
-                        .icon(p.on_secondary_container)
-                })
-                .build(kit)
+            theme::tonal_skin(btn, p).build(kit)
         } else {
             btn.build(kit)
         }
@@ -2188,6 +2556,7 @@ fn open_bulk_more_menu(s: &mut State, tx: &mut rune::Tx) {
     }
     menu = menu
         .item(rune::PopupItem::new("embed", "Update metadata inside files").enabled(has_formats))
+        .item(rune::PopupItem::new("recount-pages", "Recount pages").enabled(has_formats))
         .item(rune::PopupItem::new("copy", "Copy to another library…"))
         .item(rune::PopupItem::new("move", "Move to another library…"))
         .item(rune::PopupItem::new("save", "Export books…").enabled(has_formats));
@@ -2206,6 +2575,7 @@ fn open_bulk_more_menu(s: &mut State, tx: &mut rune::Tx) {
             match picked {
                 Some("merge") => s.toggle_bulk_panel(BulkPanel::Merge),
                 Some("embed") => s.embed_metadata_for(s.selected_book_ids()),
+                Some("recount-pages") => s.recount_pages_for(s.selected_book_ids()),
                 Some("copy") => s.copy_books_to_library(tx, s.selected_book_ids(), false),
                 Some("move") => s.copy_books_to_library(tx, s.selected_book_ids(), true),
                 Some("save") => s.bulk_save_to_disk(tx),
@@ -2298,7 +2668,6 @@ fn merge_confirmation(s: &State, lib: &crate::Library, p: Palette) -> El {
         .map(|b| b.title.as_str())
         .unwrap_or("target book");
     Callout::info()
-        .title(format!("Merge {}?", theme::plural(n, "book", "books")))
         .description(format!(
             "Merge {} into “{target_title}”?",
             theme::plural(n, "selected book", "selected books")
@@ -2310,17 +2679,26 @@ fn merge_confirmation(s: &State, lib: &crate::Library, p: Palette) -> El {
         }))
         .action(button(
             "bulk-merge-keep",
-            "Merge and keep all books",
+            "Merge — keep others",
             p,
             !s.busy,
-            |s, _| s.merge_selected_books(false),
+            |s, _| s.merge_selected_books(bindery_catalogue::bulk::MergeMode::KeepOthers),
+        ))
+        .action(tonal_button(
+            "bulk-merge-only-formats",
+            "Merge only formats — delete others",
+            p,
+            !s.busy,
+            |s, _| {
+                s.merge_selected_books(bindery_catalogue::bulk::MergeMode::OnlyFormatsDeleteOthers)
+            },
         ))
         .action(filled_button(
             "bulk-merge-delete",
-            "Merge and remove duplicates",
+            "Merge — delete others",
             p,
             !s.busy,
-            |s, _| s.merge_selected_books(true),
+            |s, _| s.merge_selected_books(bindery_catalogue::bulk::MergeMode::DeleteOthers),
         ))
         .build(theme::kit_ref(p))
         .key("bulk-confirm-merge")
@@ -2332,36 +2710,31 @@ fn bulk_conversion(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             .into_iter()
             .map(|ext| rune_kit::ComboboxOption::new(ext, ext.to_uppercase()))
             .collect();
-    let combo = rune_kit::Combobox::new(
-        "bulk-convert-target",
-        &s.bulk_convert_combo,
+    let combo = theme::field_combobox(
+        theme::FieldComboboxSpec {
+            key: "bulk-convert-target",
+            label: "Bulk conversion target format",
+            current_id: None,
+            current_label: None,
+            placeholder: "Choose target format…",
+            search_placeholder: format!("Search {} formats…", options.len()),
+            width: Some(220.),
+            disabled: s.busy,
+            p,
+        },
         &options,
+        &s.bulk_convert_combo,
         |s: &mut State| &mut s.bulk_convert_combo,
+        |s: &mut State, picked: &str, _| {
+            if let Some(&ext) = bindery_formats::OUTPUT_FORMATS
+                .iter()
+                .find(|&&f| f.eq_ignore_ascii_case(picked))
+            {
+                s.bulk_convert_and_add(ext);
+            }
+        },
+        overlays,
     )
-    .label("Bulk conversion target format")
-    .placeholder("Choose target format…")
-    .search_placeholder(format!("Search {} formats…", options.len()))
-    .width(220.)
-    .trigger(theme::combobox_trigger(theme::ComboboxTriggerSpec {
-        key: "bulk-convert-target",
-        current: None,
-        placeholder: "Choose target format…",
-        label: "Bulk conversion target format",
-        width: Some(220.),
-        fill: false,
-        disabled: s.busy,
-        p,
-    }))
-    .disabled(s.busy)
-    .on_choose(|s: &mut State, picked: &str, _| {
-        if let Some(&ext) = bindery_formats::OUTPUT_FORMATS
-            .iter()
-            .find(|&&f| f.eq_ignore_ascii_case(picked))
-        {
-            s.bulk_convert_and_add(ext);
-        }
-    })
-    .build(theme::kit_ref(p), overlays)
     .on_focus_within_change(|s: &mut State, focused, _| {
         s.set_input_focus("bulk-convert-target", focused)
     });
@@ -2655,6 +3028,8 @@ fn catalogue(
     };
     let max_filter_height = if s.selected_books.is_empty() {
         height * 0.4
+    } else if s.bulk_panel.is_some() && height < 680. {
+        (height * 0.2).max(88.)
     } else {
         (height * 0.3).max(150.)
     };
@@ -2885,6 +3260,9 @@ fn details_metadata_section(
     {
         info_rows.push(("Added".into(), added));
     }
+    if let Some(pages) = crate::catalogue::book_pages(book) {
+        info_rows.push(("Pages".into(), pages.to_string()));
+    }
     if let Some(bytes) = book
         .extra
         .get("size")
@@ -2897,8 +3275,38 @@ fn details_metadata_section(
     if let Some(langs) = book.extra.get("languages").filter(|v| !v.is_empty()) {
         info_rows.push(("Languages".into(), langs.join(", ")));
     }
-    if let Some(ids) = book.extra.get("identifiers").filter(|v| !v.is_empty()) {
-        info_rows.push(("Identifiers".into(), ids.join(", ")));
+    let raw_ids = book
+        .extra
+        .get("identifiers")
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut id_map = std::collections::BTreeMap::new();
+    for entry in raw_ids {
+        if let Some((scheme, val)) = entry.split_once(':') {
+            let k = scheme.trim().to_ascii_lowercase();
+            let v = val.trim();
+            if !k.is_empty() && !v.is_empty() {
+                id_map.insert(k, v.to_owned());
+            }
+        }
+    }
+    let id_urls = bindery_providers::urls_from_identifiers(&id_map);
+    let linked_schemes: std::collections::BTreeSet<String> = id_urls
+        .iter()
+        .map(|(_, scheme, _)| scheme.clone())
+        .collect();
+    let plain_ids: Vec<&str> = raw_ids
+        .iter()
+        .filter(|entry| {
+            entry
+                .split_once(':')
+                .map(|(k, _)| k.trim().to_ascii_lowercase())
+                .is_none_or(|k| !linked_schemes.contains(&k))
+        })
+        .map(String::as_str)
+        .collect();
+    if id_urls.is_empty() && !plain_ids.is_empty() {
+        info_rows.push(("Identifiers".into(), plain_ids.join(", ")));
     }
     for c in &lib.custom_columns {
         if let Some(vals) = book.extra.get(&c.key).filter(|v| !v.is_empty()) {
@@ -2915,7 +3323,7 @@ fn details_metadata_section(
         .map(|raw| strip_html_description(raw))
         .filter(|s| !s.is_empty());
 
-    if info_rows.is_empty() && desc.is_none() {
+    if info_rows.is_empty() && id_urls.is_empty() && desc.is_none() {
         return None;
     }
     let mut meta_box = col()
@@ -2926,6 +3334,53 @@ fn details_metadata_section(
         .child(section("Book details", p));
     if !info_rows.is_empty() {
         meta_box = meta_box.child(theme::metadata_list(info_rows, p).key("detail-meta-list"));
+    }
+    if !id_urls.is_empty() {
+        let mut pills = row().w_full().min_w(0.).gap(4.).center_y().flex_wrap();
+        for (idx, (name, id_type, url)) in id_urls.into_iter().enumerate() {
+            let open_url = url.clone();
+            let (label, tooltip) = match id_map.get(&id_type) {
+                Some(val) if name.eq_ignore_ascii_case(&id_type) => {
+                    (format!("{id_type}:{val}"), format!("Open {name}: {url}"))
+                }
+                Some(val) => (
+                    format!("{name} ({id_type}:{val})"),
+                    format!("Open {name}: {url}"),
+                ),
+                None => (name, url),
+            };
+            pills = pills.child(
+                theme::value_button(label)
+                    .variant(rune_kit::ButtonVariant::Outline)
+                    .help(tooltip)
+                    .disabled(s.busy)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        match crate::actions::open_external_url(&open_url, tx) {
+                            Ok(()) => s.clear_message(),
+                            Err(e) => s.set_error(e),
+                        }
+                    })
+                    .build(kit)
+                    .max_w_full()
+                    .key(format!("detail-id-link-{idx}")),
+            );
+        }
+        for (idx, raw) in plain_ids.into_iter().enumerate() {
+            pills = pills.child(
+                badge(raw, BadgeTone::Subtle, p)
+                    .max_w_full()
+                    .key(format!("detail-id-plain-{idx}")),
+            );
+        }
+        meta_box = meta_box.child(
+            col()
+                .key("detail-identifiers")
+                .w_full()
+                .min_w(0.)
+                .gap(4.)
+                .child(muted("Identifiers", p))
+                .child(pills),
+        );
     }
     if let Some(text_body) = desc {
         let char_count = text_body.chars().count();
@@ -3068,37 +3523,36 @@ fn details_formats_section(
                     .collect();
             let existing_formats: Vec<String> =
                 book.formats.iter().map(|f| f.name.clone()).collect();
-            let combo = rune_kit::Combobox::new(
-                "convert-target",
-                &s.convert_target_combo,
+            let combo = theme::field_combobox(
+                theme::FieldComboboxSpec {
+                    key: "convert-target",
+                    label: "Target format",
+                    current_id: None,
+                    current_label: None,
+                    placeholder: "Choose target format…",
+                    search_placeholder: format!("Search {} output formats…", options.len()),
+                    width: None,
+                    disabled: s.busy,
+                    p,
+                },
                 &options,
+                &s.convert_target_combo,
                 |s: &mut State| &mut s.convert_target_combo,
+                move |s: &mut State, picked: &str, _| {
+                    if let Some(&ext) = bindery_formats::OUTPUT_FORMATS
+                        .iter()
+                        .find(|&&f| f.eq_ignore_ascii_case(picked))
+                    {
+                        let exists = existing_formats.iter().any(|f| f.eq_ignore_ascii_case(ext));
+                        if exists {
+                            s.request_conversion_replace(ext);
+                        } else {
+                            s.attach_conversion(ext);
+                        }
+                    }
+                },
+                overlays,
             )
-            .label("Target format")
-            .placeholder("Choose target format…")
-            .search_placeholder(format!("Search {} output formats…", options.len()))
-            .fill()
-            .trigger(theme::combobox_trigger(theme::ComboboxTriggerSpec {
-                key: "convert-target",
-                current: None,
-                placeholder: "Choose target format…",
-                label: "Target format",
-                width: None,
-                fill: true,
-                disabled: s.busy,
-                p,
-            }))
-            .disabled(s.busy)
-            .on_choose(move |s: &mut State, picked: &str, _| {
-                if let Some(&ext) = bindery_formats::OUTPUT_FORMATS
-                    .iter()
-                    .find(|&&f| f.eq_ignore_ascii_case(picked))
-                {
-                    let exists = existing_formats.iter().any(|f| f.eq_ignore_ascii_case(ext));
-                    s.attach_conversion(ext, exists);
-                }
-            })
-            .build(kit, overlays)
             .w_full()
             .min_w(0.)
             .on_focus_within_change(|s: &mut State, focused, _| {
@@ -3123,6 +3577,7 @@ fn details_formats_section(
     if let Some(change) = &s.format_change {
         let confirm_label = match change {
             crate::attachments::FormatChange::Replace { .. } => "Replace format",
+            crate::attachments::FormatChange::ConvertReplace { .. } => "Convert & replace",
             crate::attachments::FormatChange::Remove { .. } => "Move to trash",
         };
         items.push(
@@ -3203,6 +3658,7 @@ fn open_detail_more_menu(book_id: i64, has_formats: bool, s: &mut State, tx: &mu
     let menu = rune::PopupMenu::new()
         .item(rune::PopupItem::new("export-copy", "Save single format copy…").enabled(has_formats))
         .item(rune::PopupItem::new("embed", "Update metadata inside files").enabled(has_formats))
+        .item(rune::PopupItem::new("recount-pages", "Recount pages").enabled(has_formats))
         .separator()
         .item(rune::PopupItem::new("copy-lib", "Copy to another library…"))
         .item(rune::PopupItem::new("move-lib", "Move to another library…"))
@@ -3219,6 +3675,7 @@ fn open_detail_more_menu(book_id: i64, has_formats: bool, s: &mut State, tx: &mu
             match picked {
                 Some("export-copy") => s.export_copy(tx),
                 Some("embed") => s.embed_metadata_for(vec![book_id]),
+                Some("recount-pages") => s.recount_pages_for(vec![book_id]),
                 Some("copy-lib") => s.copy_books_to_library(tx, vec![book_id], false),
                 Some("move-lib") => s.copy_books_to_library(tx, vec![book_id], true),
                 Some("copy-meta") => s.copy_book_metadata(tx),

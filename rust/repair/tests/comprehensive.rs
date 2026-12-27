@@ -1,6 +1,4 @@
-use bindery_repair::{
-    Edition, Mode, Sources, decision::Decider, edition, preview_with, preview_with_decider,
-};
+use bindery_repair::{Edition, Mode, Sources, decision::Decider, edition, preview_with_decider};
 use std::{collections::BTreeMap, fs, io::Write, sync::atomic::AtomicBool};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -133,12 +131,14 @@ fn preview_rejects_conflicting_store_edition_identity() {
         )]),
         covers: BTreeMap::new(),
     };
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     assert!(!previews[0].actionable());
@@ -167,12 +167,14 @@ fn preview_skips_book_when_no_identifiers_or_sources_match() {
         editions: BTreeMap::new(),
         covers: BTreeMap::new(),
     };
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     assert!(!previews[0].actionable());
@@ -201,7 +203,15 @@ fn preview_stops_cleanly_when_cancelled() {
         editions: BTreeMap::new(),
         covers: BTreeMap::new(),
     };
-    let res = preview_with(&lib, &[id], Mode::Merge, &cancel, &mut sources);
+    let res = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &cancel,
+        &mut sources,
+        None,
+        |_, _| {},
+    );
     assert!(res.unwrap().is_empty());
 }
 
@@ -260,12 +270,14 @@ fn preview_omits_noop_author_sort_diff_when_author_sort_unchanged() {
         )]),
         covers: BTreeMap::new(),
     };
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     let p = &previews[0];
@@ -337,9 +349,17 @@ fn verified_cover_selection_prefers_resolution_and_rejects_conflicting_art() {
         sources.covers.insert(store.into(), cover(width, false));
     }
     let preview = |s: &mut MockSources| {
-        preview_with(&lib, &[id], Mode::Merge, &AtomicBool::new(false), s)
-            .unwrap()
-            .remove(0)
+        preview_with_decider(
+            &lib,
+            &[id],
+            Mode::Merge,
+            &AtomicBool::new(false),
+            s,
+            None,
+            |_, _| {},
+        )
+        .unwrap()
+        .remove(0)
     };
     let first = preview(&mut sources);
     assert!(
@@ -467,12 +487,14 @@ fn preview_falls_back_to_asin_when_labelled_isbn_is_unlisted_and_matches_split_a
         )]),
         covers: BTreeMap::new(),
     };
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     assert!(previews[0].actionable(), "{:?}", previews[0]);
@@ -495,12 +517,14 @@ fn preview_falls_back_to_asin_when_labelled_isbn_is_unlisted_and_matches_split_a
         )]),
         covers: BTreeMap::new(),
     };
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     assert!(previews[0].skipped.is_some(), "{:?}", previews[0]);
@@ -561,12 +585,14 @@ fn preview_tests_multiple_ebook_isbns_and_picks_closest_match() {
         ]),
         covers: BTreeMap::new(),
     };
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     let p = &previews[0];
@@ -775,12 +801,14 @@ fn per_candidate_completeness_and_asin_fallback_after_isbn_conflict() {
             "timeout".into(),
         )]),
     };
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id1],
         Mode::Wipe,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     assert!(previews[0].actionable(), "{:?}", previews[0]);
@@ -829,12 +857,14 @@ fn per_candidate_completeness_and_asin_fallback_after_isbn_conflict() {
         ]),
         errors: BTreeMap::new(),
     };
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id2],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut conflict_sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     assert!(previews[0].actionable(), "{:?}", previews[0]);
@@ -854,12 +884,14 @@ fn per_candidate_completeness_and_asin_fallback_after_isbn_conflict() {
             "HTTP 503".into(),
         )]),
     };
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id2],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut outage_sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     assert!(previews[0].skipped.is_some(), "{:?}", previews[0]);
@@ -919,12 +951,14 @@ fn amazon_isbn10_identifiers_are_extracted_as_isbns_from_opf_and_library() {
         )]),
         covers: BTreeMap::new(),
     };
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     assert!(previews[0].actionable(), "{:?}", previews[0]);
@@ -980,12 +1014,14 @@ fn kindle_listed_isbn_upgrade_requires_confirmed_ebook_evidence() {
         ]),
         covers: BTreeMap::new(),
     };
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     assert!(previews[0].actionable(), "{:?}", previews[0]);
@@ -1005,12 +1041,14 @@ fn kindle_listed_isbn_upgrade_requires_confirmed_ebook_evidence() {
         .get_mut(&("Google Books".into(), "9780156030304".into()))
         .unwrap()[0]
         .needs_ebook_evidence = false;
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     assert!(previews[0].actionable(), "{:?}", previews[0]);
@@ -1055,12 +1093,13 @@ fn merge_preserves_custom_identifier_with_comma_colon_and_reports_progress() {
         covers: BTreeMap::new(),
     };
     let mut ticks = Vec::new();
-    let previews = bindery_repair::preview_with_progress(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
         |done, total| ticks.push((done, total)),
     )
     .unwrap();
@@ -1166,12 +1205,14 @@ fn per_field_store_precedence_applies_independently_by_field() {
         covers: BTreeMap::new(),
     };
 
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     let p = &previews[0];
@@ -1202,12 +1243,14 @@ fn per_field_store_precedence_applies_independently_by_field() {
         .unwrap()[0]
         .publisher
         .clear();
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     assert_eq!(
@@ -1221,12 +1264,14 @@ fn per_field_store_precedence_applies_independently_by_field() {
         .get_mut(&("Apple Books".into(), isbn.into()))
         .unwrap()[0]
         .publisher = "Apple Press".into();
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     assert_eq!(
@@ -1282,12 +1327,14 @@ fn pubdate_picks_earliest_valid_full_date_and_handles_invalid_and_partial_dates(
         ]),
         covers: BTreeMap::new(),
     };
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     let p = &previews[0];
@@ -1327,12 +1374,14 @@ fn pubdate_picks_earliest_valid_full_date_and_handles_invalid_and_partial_dates(
     sources
         .editions
         .remove(&("Amazon Kindle".into(), isbn.into()));
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     let p = &previews[0];
@@ -1360,12 +1409,14 @@ fn pubdate_picks_earliest_valid_full_date_and_handles_invalid_and_partial_dates(
         ]),
         covers: BTreeMap::new(),
     };
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut partial_sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     let p = &previews[0];
@@ -1424,12 +1475,14 @@ fn mode_wipe_preserves_fields_when_winning_row_is_incomplete() {
         covers: BTreeMap::new(),
     };
 
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Wipe,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     let p = &previews[0];
@@ -1478,12 +1531,14 @@ fn unverified_degraded_row_does_not_confirm_unlabelled_isbn() {
         covers: BTreeMap::new(),
     };
 
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     assert_eq!(
@@ -1518,12 +1573,14 @@ fn store_row_with_empty_authors_is_rejected_when_local_authors_known() {
         covers: BTreeMap::new(),
     };
 
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     assert_eq!(
@@ -2273,12 +2330,14 @@ fn author_as_publisher_is_deprioritized_with_self_published_fallback() {
         editions: BTreeMap::from([(("Apple Books".into(), isbn.into()), vec![apple])]),
         covers: BTreeMap::new(),
     };
-    let previews = preview_with(
+    let previews = preview_with_decider(
         &lib,
         &[id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut self_pub_sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     assert_eq!(
@@ -2327,12 +2386,14 @@ fn merge_mode_avoids_punctuation_and_casing_only_title_churn() {
     };
 
     // Merge mode keeps existing mixed-case title, but fixes ALL-CAPS and all-lowercase.
-    let merge = preview_with(
+    let merge = preview_with_decider(
         &lib,
         &[mixed_id, upper_id, lower_id],
         Mode::Merge,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     assert!(
@@ -2350,12 +2411,14 @@ fn merge_mode_avoids_punctuation_and_casing_only_title_churn() {
     );
 
     // Wipe mode still updates the mixed-case title to the store value.
-    let wipe = preview_with(
+    let wipe = preview_with_decider(
         &lib,
         &[mixed_id],
         Mode::Wipe,
         &AtomicBool::new(false),
         &mut sources,
+        None,
+        |_, _| {},
     )
     .unwrap();
     assert_eq!(

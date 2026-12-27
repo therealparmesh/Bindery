@@ -60,7 +60,8 @@ fn duplicate(src: &Path, dst: &Path) -> Result<()> {
 pub(crate) struct LibraryLock(fs::File);
 impl LibraryLock {
     pub(crate) fn take(root: &Path) -> Result<Self> {
-        let f = crate::preferences::acquire_path_lock("lib", root)?;
+        let f = crate::state::open_path_lock("lib", root)?;
+        f.lock()?;
         Ok(Self(f))
     }
 }

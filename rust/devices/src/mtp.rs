@@ -24,6 +24,21 @@ use mtp_rs::{MtpDevice, ObjectHandle, StorageId};
 use std::{io, path::Path};
 use tempfile::NamedTempFile;
 
+pub(super) fn is_ebook_filename(filename: &str) -> bool {
+    if filename.starts_with("._") {
+        return false;
+    }
+    Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            !["mbp", "tan", "rar", "zip", "xml"]
+                .iter()
+                .any(|skip| e.eq_ignore_ascii_case(skip))
+                && EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x))
+        })
+}
+
 // An unreadable handle can be the destination itself. Never infer absence
 // from a partial listing when writing files or rebuilding the catalogue.
 async fn complete_listing(
@@ -118,6 +133,39 @@ pub struct ReaderInfo {
     pub label: String,
 }
 
+fn is_wpd_pnp_id(s: &str) -> bool {
+    s.starts_with(r"\\?\") || s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("usb#"))
+}
+
+fn wpd_pnp_matches_serial(s: &str, serial: &str) -> bool {
+    is_wpd_pnp_id(s)
+        && s.split('#')
+            .skip(2)
+            .take_while(|seg| !seg.starts_with('{'))
+            .any(|seg| seg.eq_ignore_ascii_case(serial))
+}
+
+/// Return true when a `mtp_devices.json` blacklist entry identifies `serial`
+/// (exact serial string, `"device-<serial>"`, `[vid, pid, serial]`, or a WPD PNP ID).
+pub(super) fn blacklist_entry_matches_serial(entry: &serde_json::Value, serial: &str) -> bool {
+    let serial = serial.trim();
+    if serial.is_empty() {
+        return false;
+    }
+    match entry {
+        serde_json::Value::Array(arr) if arr.len() >= 3 => {
+            arr[2].as_str().map(str::trim).is_some_and(|s| s == serial)
+        }
+        serde_json::Value::String(raw) => {
+            let s = raw.trim();
+            s == serial
+                || s.strip_prefix("device-") == Some(serial)
+                || wpd_pnp_matches_serial(s, serial)
+        }
+        _ => false,
+    }
+}
+
 /// Return true when an MTP device matches an entry in `mtp_devices.json`'s `blacklist`.
 /// Supports Calibre's `[vid, pid, serial]` / `[vid, pid]` tuples as well as string
 /// serial numbers, `"device-<serial>"`, `"vid:pid"`, and Windows WPD PNP IDs.
@@ -163,12 +211,11 @@ fn is_blacklisted(
             if s.eq_ignore_ascii_case(&vid_pid) {
                 return true;
             }
-            let lower = s.to_ascii_lowercase();
-            if (lower.starts_with(r"\\?\") || lower.starts_with("usb#"))
-                && lower.contains(&wpd_vid)
-                && lower.contains(&wpd_pid)
-            {
-                return serial.is_none_or(|ser| lower.contains(&ser.to_ascii_lowercase()));
+            if is_wpd_pnp_id(s) {
+                let lower = s.to_ascii_lowercase();
+                if lower.contains(&wpd_vid) && lower.contains(&wpd_pid) {
+                    return serial.is_none_or(|ser| wpd_pnp_matches_serial(s, ser));
+                }
             }
             false
         }
@@ -457,11 +504,9 @@ impl Reader {
             if !storage.info().is_writable {
                 return Err(io::Error::other("Reader storage is read-only"));
             }
-            let (path, meta, extras_err) = kindle::send(&storage, book, &settings, self).await?;
-            let mut sent_book = book.clone();
-            sent_book.metadata = meta;
+            let (path, extras_err) = kindle::send(&storage, book, &settings, self).await?;
             let joined = path.join("/");
-            self.after_transfer(&storage, Some((&joined, &sent_book)), "sent")
+            self.after_transfer(&storage, Some((&joined, book)), "sent")
                 .await?;
             if let Some(err) = extras_err {
                 return Err(err);
@@ -539,18 +584,7 @@ impl Reader {
                                         | ".bindery-cover-index"
                                 )));
                     }
-                    if r.filename.starts_with("._") {
-                        return false;
-                    }
-                    Path::new(&r.filename)
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| {
-                            !["mbp", "tan", "rar", "zip", "xml"]
-                                .iter()
-                                .any(|skip| e.eq_ignore_ascii_case(skip))
-                                && EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x))
-                        })
+                    is_ebook_filename(&r.filename)
                 })
                 .map(|r| Entry {
                     id: r.handle.0,
@@ -626,10 +660,8 @@ impl Reader {
                 book.metadata["uuid"].as_str(),
             )
             .await?;
-            let mut sent_book = book.clone();
-            sent_book.metadata = prepared.metadata;
             let joined = path.join("/");
-            self.after_transfer(&storage, Some((&joined, &sent_book)), "sent")
+            self.after_transfer(&storage, Some((&joined, book)), "sent")
                 .await?;
             Ok((joined, payload_len))
         });
@@ -696,6 +728,19 @@ impl Reader {
                 .delete(found.handle)
                 .await
                 .map_err(io::Error::other)?;
+            if self.is_kindle()
+                && let Err(err) = kindle::remove_sidecar(&storage, parent, &entry.name).await
+            {
+                crate::diag::record(
+                    "mtp",
+                    "remove_sidecar_err",
+                    format_args!(
+                        "volume={volume} name={} err={}",
+                        crate::diag::quote(&entry.name),
+                        crate::diag::quote(&err.to_string()),
+                    ),
+                );
+            }
             // Prune now-empty parent subdirectories created by send templates,
             // stopping before storage roots, device/system folders, and configured destinations.
             // Skip pruning if settings cannot be read so custom destinations are never deleted.
@@ -719,8 +764,6 @@ impl Reader {
                 }
             }
             let cover_err = if self.is_kindle() {
-                // A sibling .sdr directory may hold notes or other formats'
-                // assets. Only the selected object and its indexed cover belong here.
                 let path = folders
                     .iter()
                     .map(|(_, name)| name.as_str())
@@ -936,11 +979,11 @@ fn is_protected_folder(path: &[(u64, String)], settings: &serde_json::Value) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use mtp_rs::virtual_device::{VirtualDeviceConfig, VirtualStorageConfig};
 
-    fn virtual_reader(
+    pub(super) fn virtual_reader(
         dir: &Path,
         description: &str,
         capacity: u64,
@@ -1245,132 +1288,122 @@ mod tests {
 
     #[test]
     fn virtual_reader_send_creates_template_subdirs_and_scans_kfx() {
-        let child = "BINDERY_MTP_SUBDIRS_KFX_CHILD";
-        if std::env::var_os(child).is_none() {
-            let cfg = tempfile::tempdir().unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "mtp::tests::virtual_reader_send_creates_template_subdirs_and_scans_kfx",
-                    "--nocapture",
-                ])
-                .env(child, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-                .status()
+        folder::run_in_isolated_config(
+            "mtp::tests::virtual_reader_send_creates_template_subdirs_and_scans_kfx",
+            "BINDERY_MTP_SUBDIRS_KFX_CHILD",
+            |cfg| {
+                std::fs::write(cfg.join("mtp_devices.json"), b"{").unwrap();
+                assert!(readers().is_err());
+                std::fs::write(
+                    cfg.join("mtp_devices.json"),
+                    serde_json::to_vec(&serde_json::json!({
+                        "blacklist":[[123,456]], "format_map": ["txt"], "send_to": ["Books"],
+                        "send_template": "{author_sort}/{title} - {authors}"
+                    }))
+                    .unwrap(),
+                )
                 .unwrap();
-            assert!(status.success());
-            return;
-        }
-        let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
-        std::fs::write(cfg.join("mtp_devices.json"), b"{").unwrap();
-        assert!(readers().is_err());
-        std::fs::write(
-            cfg.join("mtp_devices.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "blacklist":[[123,456]], "format_map": ["txt"], "send_to": ["Books"],
-                "send_template": "{author_sort}/{title} - {authors}"
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let library = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("Books")).unwrap();
-        for ext in ["mbp", "tan", "rar", "zip", "xml"] {
-            std::fs::write(dir.path().join(format!("Books/ignored.{ext}")), b"sidecar").unwrap();
-        }
-        std::fs::create_dir(dir.path().join("DCIM")).unwrap();
-        // Place a KFX file in Books to verify MTP catalogue KFX metadata path runs cleanly
-        std::fs::write(dir.path().join("Books/Dune - Frank Herbert.kfx"), b"stub").unwrap();
-        let dev = virtual_reader(dir.path(), "Reader", 100_000_000, (0, 0));
-        let serial = dev.serial_number().unwrap();
-        let path = cfg.join("mtp_devices.json");
-        let original = std::fs::read(&path).unwrap();
-        for invalid in [
-            serde_json::json!(false),
-            serde_json::json!("bad"),
-            serde_json::json!([]),
-        ] {
-            let mut prefs = serde_json::json!({});
-            prefs[format!("device-{serial}")] = invalid;
-            std::fs::write(&path, serde_json::to_vec(&prefs).unwrap()).unwrap();
-            assert_eq!(
-                dev.settings().unwrap_err().kind(),
-                io::ErrorKind::InvalidData
-            );
-        }
-        std::fs::write(&path, original).unwrap();
-        dev.record_connection().unwrap();
-        let before = folder::config_file("mtp_devices.json").unwrap();
-        let record = &before["history"][serial];
-        assert!(chrono::DateTime::parse_from_rfc3339(record[1].as_str().unwrap()).is_ok());
-        set_ignored(serial, true).unwrap();
-        set_ignored(serial, true).unwrap();
-        let prefs = folder::config_file("mtp_devices.json").unwrap();
-        assert_eq!(prefs["blacklist"], serde_json::json!([[123, 456], serial]));
-        assert!(is_blacklisted(&prefs, 0, 0, Some(serial)));
-        assert_eq!(
-            ignored_readers().unwrap(),
-            vec![(serial.to_owned(), record[0].as_str().unwrap().to_owned())]
-        );
-        set_ignored(serial, false).unwrap();
-        assert!(ignored_readers().unwrap().is_empty());
-        assert_eq!(folder::config_file("mtp_devices.json").unwrap(), before);
-        let volume = dev.volumes().unwrap().remove(0).id;
-        let folders = dev.list(volume, None).unwrap();
-        let folder_id = folders.iter().find(|f| f.name == "Books").unwrap().id;
-        let ignored = folders.iter().find(|f| f.name == "DCIM").unwrap().id;
-        let source = library.path().join("book.txt");
-        std::fs::write(&source, b"hello").unwrap();
-        let book = TransferBook {
-            stored: Default::default(),
-            plugboards: serde_json::Value::Null,
-            template_fields: Default::default(),
-            file: source,
-            format: "txt".into(),
-            metadata: serde_json::json!({
-                "title": "Subdir Book",
-                "author_sort": "Herbert, Frank",
-                "authors": ["Frank Herbert"]
-            }),
-        };
-        let err = dev.send(volume, Some(ignored), &book).unwrap_err();
-        assert!(err.to_string().contains("ignored reader folder"));
-        assert_eq!(
-            std::fs::read_dir(dir.path().join("DCIM")).unwrap().count(),
-            0
-        );
-        dev.send(volume, Some(folder_id), &book).unwrap();
-        assert!(
-            dir.path()
-                .join("Books/Herbert, Frank/Subdir Book - Frank Herbert.txt")
-                .is_file()
-        );
-        // The original has no UUID. A default send targeting this browsed
-        // folder must refuse replacement even when the incoming UUID is set.
-        let mut replacement = book;
-        replacement.metadata["uuid"] = serde_json::json!("other");
-        std::fs::write(&replacement.file, b"different").unwrap();
-        let err = dev.send_default(volume, &replacement).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
-        assert_eq!(
-            std::fs::read(
-                dir.path()
-                    .join("Books/Herbert, Frank/Subdir Book - Frank Herbert.txt")
-            )
-            .unwrap(),
-            b"hello"
-        );
-        let books = dev.refresh_catalogue(volume).unwrap();
-        assert!(
-            !books
-                .iter()
-                .any(|book| book.filename.starts_with("ignored."))
-        );
-        assert!(
-            books
-                .iter()
-                .any(|b| b.title == "Dune" && b.authors == ["Frank Herbert"])
+                let dir = tempfile::tempdir().unwrap();
+                let library = tempfile::tempdir().unwrap();
+                std::fs::create_dir(dir.path().join("Books")).unwrap();
+                for ext in ["mbp", "tan", "rar", "zip", "xml"] {
+                    std::fs::write(dir.path().join(format!("Books/ignored.{ext}")), b"sidecar")
+                        .unwrap();
+                }
+                std::fs::create_dir(dir.path().join("DCIM")).unwrap();
+                // Place a KFX file in Books to verify MTP catalogue KFX metadata path runs cleanly
+                std::fs::write(dir.path().join("Books/Dune - Frank Herbert.kfx"), b"stub").unwrap();
+                let dev = virtual_reader(dir.path(), "Reader", 100_000_000, (0, 0));
+                let serial = dev.serial_number().unwrap();
+                let path = cfg.join("mtp_devices.json");
+                let original = std::fs::read(&path).unwrap();
+                for invalid in [
+                    serde_json::json!(false),
+                    serde_json::json!("bad"),
+                    serde_json::json!([]),
+                ] {
+                    let mut prefs = serde_json::json!({});
+                    prefs[format!("device-{serial}")] = invalid;
+                    std::fs::write(&path, serde_json::to_vec(&prefs).unwrap()).unwrap();
+                    assert_eq!(
+                        dev.settings().unwrap_err().kind(),
+                        io::ErrorKind::InvalidData
+                    );
+                }
+                std::fs::write(&path, original).unwrap();
+                dev.record_connection().unwrap();
+                let before = folder::config_file("mtp_devices.json").unwrap();
+                let record = &before["history"][serial];
+                assert!(chrono::DateTime::parse_from_rfc3339(record[1].as_str().unwrap()).is_ok());
+                set_ignored(serial, true).unwrap();
+                set_ignored(serial, true).unwrap();
+                let prefs = folder::config_file("mtp_devices.json").unwrap();
+                assert_eq!(prefs["blacklist"], serde_json::json!([[123, 456], serial]));
+                assert!(is_blacklisted(&prefs, 0, 0, Some(serial)));
+                assert_eq!(
+                    ignored_readers().unwrap(),
+                    vec![(serial.to_owned(), record[0].as_str().unwrap().to_owned())]
+                );
+                set_ignored(serial, false).unwrap();
+                assert!(ignored_readers().unwrap().is_empty());
+                assert_eq!(folder::config_file("mtp_devices.json").unwrap(), before);
+                let volume = dev.volumes().unwrap().remove(0).id;
+                let folders = dev.list(volume, None).unwrap();
+                let folder_id = folders.iter().find(|f| f.name == "Books").unwrap().id;
+                let ignored = folders.iter().find(|f| f.name == "DCIM").unwrap().id;
+                let source = library.path().join("book.txt");
+                std::fs::write(&source, b"hello").unwrap();
+                let book = TransferBook {
+                    stored: Default::default(),
+                    plugboards: serde_json::Value::Null,
+                    template_fields: Default::default(),
+                    file: source,
+                    format: "txt".into(),
+                    metadata: serde_json::json!({
+                        "title": "Subdir Book",
+                        "author_sort": "Herbert, Frank",
+                        "authors": ["Frank Herbert"]
+                    }),
+                };
+                let err = dev.send(volume, Some(ignored), &book).unwrap_err();
+                assert!(err.to_string().contains("ignored reader folder"));
+                assert_eq!(
+                    std::fs::read_dir(dir.path().join("DCIM")).unwrap().count(),
+                    0
+                );
+                dev.send(volume, Some(folder_id), &book).unwrap();
+                assert!(
+                    dir.path()
+                        .join("Books/Herbert, Frank/Subdir Book - Frank Herbert.txt")
+                        .is_file()
+                );
+                // The original has no UUID. A default send targeting this browsed
+                // folder must refuse replacement even when the incoming UUID is set.
+                let mut replacement = book;
+                replacement.metadata["uuid"] = serde_json::json!("other");
+                std::fs::write(&replacement.file, b"different").unwrap();
+                let err = dev.send_default(volume, &replacement).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+                assert_eq!(
+                    std::fs::read(
+                        dir.path()
+                            .join("Books/Herbert, Frank/Subdir Book - Frank Herbert.txt")
+                    )
+                    .unwrap(),
+                    b"hello"
+                );
+                let books = dev.refresh_catalogue(volume).unwrap();
+                assert!(
+                    !books
+                        .iter()
+                        .any(|book| book.filename.starts_with("ignored."))
+                );
+                assert!(
+                    books
+                        .iter()
+                        .any(|b| b.title == "Dune" && b.authors == ["Frank Herbert"])
+                );
+            },
         );
     }
 
@@ -1394,8 +1427,38 @@ mod tests {
         assert!(is_blacklisted(&prefs, 0x0001, 0x0002, Some("PREFIXED-SER")));
         assert!(is_blacklisted(&prefs, 0x1234, 0xabcd, None));
         assert!(is_blacklisted(&prefs, 0x04e8, 0x6860, Some("R58M123456")));
+        assert!(is_blacklisted(&prefs, 0x04e8, 0x6860, Some("r58m123456")));
         assert!(!is_blacklisted(&prefs, 0x04e8, 0x6860, Some("OTHER")));
         assert!(!is_blacklisted(&prefs, 0x2237, 0x4236, Some("KOBO123")));
+
+        // WPD PnP matching must use exact instance segments, never substrings of VID/PID/serial/GUID.
+        for non_match in [
+            "1234",
+            "R58M",
+            "04e8",
+            "vid_04e8",
+            "6860",
+            "pid_6860",
+            "6ac27878",
+            "{6ac27878}",
+            "usb",
+        ] {
+            assert!(
+                !is_blacklisted(&prefs, 0x04e8, 0x6860, Some(non_match)),
+                "unexpected WPD blacklist match for {non_match:?}"
+            );
+            assert!(
+                !blacklist_entry_matches_serial(
+                    &serde_json::json!(r"\\?\usb#vid_04e8&pid_6860#R58M123456#{6ac27878}"),
+                    non_match
+                ),
+                "unexpected WPD serial match for {non_match:?}"
+            );
+        }
+        assert!(blacklist_entry_matches_serial(
+            &serde_json::json!("USB#VID_04E8&PID_6860#R58M123456#{6ac27878}"),
+            "r58m123456"
+        ));
     }
 
     #[test]
@@ -1407,32 +1470,8 @@ mod tests {
 
         // Build a minimal MOBI with ASIN + CDE + cover.jpg beside it
         let mobi_path = lib_dir.path().join("book.mobi");
-        let mut header = vec![0u8; 94];
-        header[..4].copy_from_slice(b"TEST");
-        header[60..68].copy_from_slice(b"BOOKMOBI");
-        header[76..78].copy_from_slice(&2u16.to_be_bytes());
-        let mut exth = Vec::new();
-        exth.extend_from_slice(b"EXTH");
-        let mut body = Vec::new();
-        for (kind, val) in [(113u32, b"B00MTPCOV1".as_slice()), (501u32, b"EBOK")] {
-            body.extend_from_slice(&kind.to_be_bytes());
-            body.extend_from_slice(&((8 + val.len()) as u32).to_be_bytes());
-            body.extend_from_slice(val);
-        }
-        exth.extend_from_slice(&((12 + body.len()) as u32).to_be_bytes());
-        exth.extend_from_slice(&2u32.to_be_bytes());
-        exth.extend_from_slice(&body);
-        let mut rec0 = vec![0u8; 16 + 232];
-        rec0[4..8].copy_from_slice(&10_000u32.to_be_bytes());
-        rec0[16..20].copy_from_slice(b"MOBI");
-        rec0[20..24].copy_from_slice(&232u32.to_be_bytes());
-        rec0[0x68..0x6c].copy_from_slice(&6u32.to_be_bytes());
-        rec0[0x80..0x84].copy_from_slice(&0x40u32.to_be_bytes());
-        rec0.extend_from_slice(&exth);
-        header[78..82].copy_from_slice(&94u32.to_be_bytes());
-        header[86..90].copy_from_slice(&((94 + rec0.len()) as u32).to_be_bytes());
-        let mut mobi = header;
-        mobi.extend_from_slice(&rec0);
+        let mobi =
+            crate::kindle::tests::build_test_mobi(10_000, &[(113, b"B00MTPCOV1"), (501, b"EBOK")]);
         std::fs::write(&mobi_path, mobi).unwrap();
 
         let img = image::RgbImage::from_pixel(60, 90, image::Rgb([120, 80, 200]));
@@ -1487,17 +1526,23 @@ mod tests {
         let sibling = "documents/second edition.mobi";
         let sibling_hash = format!("{:x}", Sha1::digest(sibling.as_bytes()));
         block_on(async {
-            let sys = kindle::directory(&storage, &["system".into(), "thumbnails".into()], false)
-                .await
-                .unwrap();
+            let sys = kindle::directory_from(
+                &storage,
+                None,
+                &["system".into(), "thumbnails".into()],
+                false,
+            )
+            .await
+            .unwrap();
             let cover = named_object(&storage, sys, key).await.unwrap().unwrap();
             storage.delete(cover.handle).await.unwrap();
             kindle::restore(&storage, false).await.unwrap();
             assert!(system.join(key).is_file());
             assert!(!system.join(&hash).exists());
-            let legacy = kindle::directory(&storage, &[".bindery-cover-index".into()], true)
-                .await
-                .unwrap();
+            let legacy =
+                kindle::directory_from(&storage, None, &[".bindery-cover-index".into()], true)
+                    .await
+                    .unwrap();
             for name in [&hash, &sibling_hash] {
                 kindle::put_bytes(&storage, legacy, name, key.as_bytes().to_vec(), false)
                     .await
@@ -1621,76 +1666,93 @@ mod tests {
 
     #[test]
     fn reader_settings_ignores_explicit_null_overrides_in_mtp_devices_json() {
-        let child = "BINDERY_MTP_NULL_PREFS_CHILD";
-        if std::env::var_os(child).is_none() {
-            let cfg = tempfile::tempdir().unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "mtp::tests::reader_settings_ignores_explicit_null_overrides_in_mtp_devices_json",
-                    "--nocapture",
-                ])
-                .env(child, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-                .status()
+        folder::run_in_isolated_config(
+            "mtp::tests::reader_settings_ignores_explicit_null_overrides_in_mtp_devices_json",
+            "BINDERY_MTP_NULL_PREFS_CHILD",
+            |cfg| {
+                std::fs::write(
+                    cfg.join("mtp_devices.json"),
+                    serde_json::to_vec(&serde_json::json!({
+                        "format_map": null,
+                        "send_to": null
+                    }))
+                    .unwrap(),
+                )
                 .unwrap();
-            assert!(status.success());
-            return;
-        }
-        let cfg = std::path::PathBuf::from(std::env::var_os("BINDERY_CONFIG_DIRECTORY").unwrap());
-        std::fs::write(
-            cfg.join("mtp_devices.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "format_map": null,
-                "send_to": null
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let reader = virtual_reader(dir.path(), "Reader", 1_000_000, (0x1234, 0x5678));
-        let settings = reader.settings().unwrap();
-        assert!(settings["format_map"].is_array());
-        assert!(settings["send_to"].is_array());
-        let formats = reader.formats().unwrap();
-        assert!(formats.iter().any(|f| f == "epub"));
+                let dir = tempfile::tempdir().unwrap();
+                let reader = virtual_reader(dir.path(), "Reader", 1_000_000, (0x1234, 0x5678));
+                let settings = reader.settings().unwrap();
+                assert!(settings["format_map"].is_array());
+                assert!(settings["send_to"].is_array());
+                let formats = reader.formats().unwrap();
+                assert!(formats.iter().any(|f| f == "epub"));
+            },
+        );
     }
 
     #[test]
     fn download_supports_bare_relative_destination_filename() {
-        let child = "BINDERY_MTP_BARE_DOWNLOAD_CHILD";
-        if std::env::var_os(child).is_none() {
-            let out_dir = tempfile::tempdir().unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "mtp::tests::download_supports_bare_relative_destination_filename",
-                    "--nocapture",
-                ])
-                .current_dir(out_dir.path())
-                .env(child, "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
-            assert_eq!(
-                std::fs::read(out_dir.path().join("bare-book.txt")).unwrap(),
-                b"downloaded payload"
-            );
-            return;
-        }
-        let storage_dir = tempfile::tempdir().unwrap();
-        std::fs::write(storage_dir.path().join("book.txt"), b"downloaded payload").unwrap();
-        let reader = virtual_reader(storage_dir.path(), "Reader", 1_000_000, (0x1234, 0x5678));
+        folder::run_in_isolated_config(
+            "mtp::tests::download_supports_bare_relative_destination_filename",
+            "BINDERY_MTP_BARE_DOWNLOAD_CHILD",
+            |out_dir| {
+                std::env::set_current_dir(out_dir).unwrap();
+                let storage_dir = tempfile::tempdir().unwrap();
+                std::fs::write(storage_dir.path().join("book.txt"), b"downloaded payload").unwrap();
+                let reader =
+                    virtual_reader(storage_dir.path(), "Reader", 1_000_000, (0x1234, 0x5678));
+                let vol = reader.volumes().unwrap()[0].id;
+                let entry = reader
+                    .list(vol, None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|e| e.name == "book.txt")
+                    .unwrap();
+                reader
+                    .download(vol, &entry, Path::new("bare-book.txt"))
+                    .unwrap();
+                assert_eq!(
+                    std::fs::read(out_dir.join("bare-book.txt")).unwrap(),
+                    b"downloaded payload"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn mtp_plugboard_embeds_in_file_without_mutating_metadata_calibre() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("harbour.epub");
+        std::fs::write(
+            &src,
+            include_bytes!("../../formats/tests/fixtures/harbour.epub"),
+        )
+        .unwrap();
+        let storage_dir = dir.path().join("Device");
+        std::fs::create_dir_all(storage_dir.join("Books")).unwrap();
+        let reader = virtual_reader(&storage_dir, "Reader", 10_000_000, (0x1234, 0x5678));
         let vol = reader.volumes().unwrap()[0].id;
-        let entry = reader
-            .list(vol, None)
-            .unwrap()
-            .into_iter()
-            .find(|e| e.name == "book.txt")
-            .unwrap();
-        reader
-            .download(vol, &entry, Path::new("bare-book.txt"))
-            .unwrap();
+        let book = TransferBook {
+            file: src,
+            format: "epub".into(),
+            metadata: serde_json::json!({
+                "title": "Harbour Ledger",
+                "authors": ["Ada"],
+                "uuid": "mtp-pb-uuid"
+            }),
+            plugboards: serde_json::json!({
+                "epub": {"MTP_DEVICE": [["MTP_PB: {title}", "title"]]}
+            }),
+            stored: Default::default(),
+            template_fields: Default::default(),
+        };
+        reader.send_default(vol, &book).unwrap();
+        let books = reader.refresh_catalogue(vol).unwrap();
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].title, "Harbour Ledger");
+        let on_device = storage_dir.join("Books").join(&books[0].filename);
+        let embedded = bindery_formats::read_metadata(&on_device).unwrap();
+        assert_eq!(embedded.title, "MTP_PB: Harbour Ledger");
     }
 
     #[test]
@@ -1817,5 +1879,185 @@ mod tests {
             ],
             &settings
         ));
+    }
+
+    #[test]
+    fn kindle_remove_deletes_unshared_sdr_sidecar_and_prunes_empty_parent_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let solo_dir = dir.path().join("documents/Author One");
+        std::fs::create_dir_all(solo_dir.join("Solo.sdr/assets/parts")).unwrap();
+        std::fs::write(solo_dir.join("Solo.azw3"), b"solo book").unwrap();
+        std::fs::write(solo_dir.join("Solo.sdr/Solo.apnx"), b"apnx").unwrap();
+        std::fs::write(solo_dir.join("Solo.sdr/assets/parts/part.kfx"), b"asset").unwrap();
+
+        let shared_dir = dir.path().join("documents/Author Two");
+        std::fs::create_dir_all(shared_dir.join("two.sdr/nested")).unwrap();
+        std::fs::write(shared_dir.join("Two.azw3"), b"azw3 copy").unwrap();
+        std::fs::write(shared_dir.join("TWO.pdf"), b"pdf copy").unwrap();
+        std::fs::write(shared_dir.join("two.sdr/nested/notes.dat"), b"notes").unwrap();
+
+        let kindle = virtual_reader(dir.path(), "Kindle", 10_000_000, (0x1949, 0x9981));
+        let vol = kindle.volumes().unwrap()[0].id;
+        let docs = kindle
+            .list(vol, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "documents")
+            .unwrap();
+
+        // 1. Unshared .sdr is recursively deleted BEFORE pruning, so Author One is pruned cleanly.
+        let author_one = kindle
+            .list(vol, Some(docs.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Author One")
+            .unwrap();
+        let solo = kindle
+            .list(vol, Some(author_one.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Solo.azw3")
+            .unwrap();
+        kindle
+            .remove(
+                vol,
+                &[
+                    (docs.id, "documents".into()),
+                    (author_one.id, "Author One".into()),
+                ],
+                &solo,
+            )
+            .unwrap();
+        assert!(!solo_dir.exists());
+        assert!(dir.path().join("documents").is_dir());
+
+        // 2. Shared case-insensitive stem preserves .sdr while another ebook exists,
+        //    then deletes .sdr and prunes Author Two when the last sibling is deleted.
+        let author_two = kindle
+            .list(vol, Some(docs.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Author Two")
+            .unwrap();
+        let two_azw3 = kindle
+            .list(vol, Some(author_two.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Two.azw3")
+            .unwrap();
+        let two_pdf = kindle
+            .list(vol, Some(author_two.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "TWO.pdf")
+            .unwrap();
+        kindle
+            .remove(
+                vol,
+                &[
+                    (docs.id, "documents".into()),
+                    (author_two.id, "Author Two".into()),
+                ],
+                &two_azw3,
+            )
+            .unwrap();
+        assert!(!shared_dir.join("Two.azw3").exists());
+        assert!(shared_dir.join("TWO.pdf").is_file());
+        assert!(shared_dir.join("two.sdr/nested/notes.dat").is_file());
+
+        kindle
+            .remove(
+                vol,
+                &[
+                    (docs.id, "documents".into()),
+                    (author_two.id, "Author Two".into()),
+                ],
+                &two_pdf,
+            )
+            .unwrap();
+        assert!(!shared_dir.exists());
+
+        // 3. Sidecar deletion errors are non-fatal: the book is deleted and remove() succeeds.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_root = tempfile::tempdir().unwrap();
+            let locked_dir = locked_root.path().join("documents/Locked");
+            let sdr_dir = locked_dir.join("Broken.sdr");
+            std::fs::create_dir_all(&sdr_dir).unwrap();
+            std::fs::write(locked_dir.join("Broken.azw3"), b"book").unwrap();
+            std::fs::write(sdr_dir.join("locked.dat"), b"locked").unwrap();
+            std::fs::set_permissions(&sdr_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+            let locked_kindle =
+                virtual_reader(locked_root.path(), "Kindle", 10_000_000, (0x1949, 0x9981));
+            let lvol = locked_kindle.volumes().unwrap()[0].id;
+            let ldocs = locked_kindle
+                .list(lvol, None)
+                .unwrap()
+                .into_iter()
+                .find(|e| e.name == "documents")
+                .unwrap();
+            let locked = locked_kindle
+                .list(lvol, Some(ldocs.id))
+                .unwrap()
+                .into_iter()
+                .find(|e| e.name == "Locked")
+                .unwrap();
+            let broken = locked_kindle
+                .list(lvol, Some(locked.id))
+                .unwrap()
+                .into_iter()
+                .find(|e| e.name == "Broken.azw3")
+                .unwrap();
+            let remove_result = locked_kindle.remove(
+                lvol,
+                &[(ldocs.id, "documents".into()), (locked.id, "Locked".into())],
+                &broken,
+            );
+            std::fs::set_permissions(&sdr_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            remove_result.unwrap();
+            assert!(!locked_dir.join("Broken.azw3").exists());
+            assert!(sdr_dir.join("locked.dat").is_file());
+            assert!(locked_kindle.catalogue(lvol).unwrap().is_empty());
+        }
+
+        // 4. Non-Kindle MTP devices must NOT delete .sdr folders.
+        let nook_dir = tempfile::tempdir().unwrap();
+        let nook_author = nook_dir.path().join("Books/Author");
+        std::fs::create_dir_all(nook_author.join("Keep.sdr")).unwrap();
+        std::fs::write(nook_author.join("Keep.epub"), b"epub").unwrap();
+        std::fs::write(nook_author.join("Keep.sdr/notes.txt"), b"keep").unwrap();
+        let nook = virtual_reader(nook_dir.path(), "Nook", 10_000_000, (0x2080, 0x000f));
+        let nvol = nook.volumes().unwrap()[0].id;
+        let books_dir = nook
+            .list(nvol, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Books")
+            .unwrap();
+        let author_dir = nook
+            .list(nvol, Some(books_dir.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Author")
+            .unwrap();
+        let keep = nook
+            .list(nvol, Some(author_dir.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Keep.epub")
+            .unwrap();
+        nook.remove(
+            nvol,
+            &[
+                (books_dir.id, "Books".into()),
+                (author_dir.id, "Author".into()),
+            ],
+            &keep,
+        )
+        .unwrap();
+        assert!(!nook_author.join("Keep.epub").exists());
+        assert!(nook_author.join("Keep.sdr/notes.txt").is_file());
     }
 }

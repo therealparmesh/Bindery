@@ -1,8 +1,8 @@
 //! Drive the Rune editor against a temporary native catalogue, including a custom column.
 use super::cover_art::CoverEdit;
 use super::*;
-use crate::{Library, ui};
-use rune::{Env, Runtime};
+use crate::Library;
+use crate::tests::{click, drain_job, test_runtime, test_runtime_with, wait_cover};
 use rusqlite::{Connection, OpenFlags};
 use std::{
     fs,
@@ -82,7 +82,7 @@ fn metadata_and_cover_survive_real_library_round_trip() {
         ..State::default()
     };
     state.set_library(Library::open(&root).unwrap());
-    crate::tests::wait_cover(&mut state);
+    wait_cover(&mut state);
     let seeded = state.book().unwrap();
     let files: BTreeMap<_, _> = seeded
         .formats
@@ -116,30 +116,15 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     assert!(state.message.contains("width"));
     assert_eq!(state.editor.as_ref().unwrap().cover_path, previous);
     state.change_cover(CoverEdit::RotateRight);
-    crate::tests::drain_job(&mut state);
+    drain_job(&mut state);
     edit_field(&mut state, "title", "Canceled title");
     let draft = state.editor.as_ref().unwrap().cover_path.clone().unwrap();
     assert_eq!(cover::dimensions(&draft).unwrap(), (42, 30));
-    let mut rt = Runtime::new(
-        state,
-        ui::view,
-        (1100., 780.),
-        Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
-    rt.frame(0.);
-    let (x, y) = rt.find("cancel").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(1. / 60.);
+    let mut rt = test_runtime_with(state, (1100., 780.));
+    click(&mut rt, "cancel");
     // Dirty draft asks for discard confirmation before closing.
     assert!(rt.state.editor.is_some());
-    let (dx, dy) = rt.find("metadata-discard-yes").unwrap();
-    rt.pointer_down(dx, dy);
-    rt.pointer_up(dx, dy);
-    rt.frame(2. / 60.);
+    click(&mut rt, "metadata-discard-yes");
     assert!(rt.state.editor.is_none());
     let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while draft.exists() && std::time::Instant::now() < cleanup_deadline {
@@ -242,14 +227,14 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     assert_eq!(e.crop_box.text, "0, 0, 80, 110");
     e.crop_box = TextEdit::new("10, 20, 35, 50");
     state.change_cover(CoverEdit::Crop);
-    crate::tests::drain_job(state);
+    drain_job(state);
     let changes = state.editor.as_ref().unwrap().changes().unwrap();
     assert!(!changes.fields.is_empty());
     assert!(changes.cover.as_ref().is_some_and(Option::is_some));
     assert_eq!(fs::read(&original_cover).unwrap(), original_bytes);
     actions::set_fields(&root, 1, &changes).unwrap();
     state.set_library(Library::open(&root).unwrap());
-    crate::tests::wait_cover(state);
+    wait_cover(state);
     let updated = state.book().unwrap();
     assert_eq!(updated.authors, ["Second, B.", "First, A."]);
     assert_eq!(updated.formats.len(), 2);
@@ -283,11 +268,11 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     let old_preview = state.cover.clone().unwrap();
     check_preview(&old_preview);
     state.change_cover(CoverEdit::RotateRight);
-    crate::tests::drain_job(state);
+    drain_job(state);
     let changes = state.editor.as_ref().unwrap().changes().unwrap();
     actions::set_fields(&root, 1, &changes).unwrap();
     state.set_library(Library::open(&root).unwrap());
-    crate::tests::wait_cover(state);
+    wait_cover(state);
     let refreshed = state.cover.as_ref().unwrap();
     check_preview(refreshed);
     assert_eq!(refreshed.intrinsic_size(), Some([50.0, 35.0]));
@@ -305,7 +290,7 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     assert!(new_cover.exists());
     actions::set_fields(&root, 1, &changes).unwrap();
     state.set_library(Library::open(&root).unwrap());
-    crate::tests::wait_cover(state);
+    wait_cover(state);
     assert!(state.book().unwrap().cover(&root).is_none());
     assert!(!new_cover.exists());
     assert_eq!(state.book().unwrap().authors, ["Second, B.", "First, A."]);
@@ -387,32 +372,10 @@ fn selecting_a_ranked_edition_and_applying_saved_preferences() {
         state.editor.as_ref().unwrap().value("title"),
         "An earlier title"
     );
-    let mut rt = Runtime::new(
-        state,
-        ui::view,
-        (1450., 1700.),
-        Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
-    rt.frame(0.);
-    let (x, y) = rt.find("metadata-edition-1").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
+    let mut rt = test_runtime_with(state, (1450., 1700.));
+    click(&mut rt, "metadata-edition-1");
+    drain_job(&mut rt.state);
     rt.frame(1. / 60.);
-    let start = Instant::now();
-    while rt.state.busy && start.elapsed() < Duration::from_secs(8) {
-        thread::sleep(Duration::from_millis(10));
-        if let Some(result) = rt.state.job.take() {
-            rt.state.busy = false;
-            match result.unwrap() {
-                Update::Lookup(id, query, result) => rt.state.received_lookup(id, query, result),
-                _ => panic!("expected an edition lookup"),
-            }
-        }
-        rt.frame(1. / 60.);
-    }
     assert!(!rt.state.busy, "edition lookup timed out");
     let state = &mut rt.state;
     assert_eq!(
@@ -557,29 +520,14 @@ fn metadata_lookup_pubdate_cover_toggle_ignored_cover_revert_and_edition_cache()
         state.editor.as_ref().unwrap().cover_path.as_ref(),
         Some(&cover_dl)
     );
-    let mut rt = Runtime::new(
-        state,
-        ui::view,
-        (1450., 1700.),
-        Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
-    rt.frame(0.5);
-    let (x, y) = rt.find("lookup-diff-cover").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.5);
+    let mut rt = test_runtime_with(state, (1450., 1700.));
+    click(&mut rt, "lookup-diff-cover");
     assert_eq!(
         rt.state.editor.as_ref().unwrap().cover_path,
         orig_cover_path,
         "Toggling switch OFF must restore previous cover"
     );
-    let (x, y) = rt.find("lookup-diff-cover").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.5);
+    click(&mut rt, "lookup-diff-cover");
     assert_eq!(
         rt.state.editor.as_ref().unwrap().cover_path.as_ref(),
         Some(&cover_dl),
@@ -647,15 +595,37 @@ fn custom_float_column_ending_in_index_is_not_treated_as_series_index() {
     let src = work.path().join("book.txt");
     fs::write(&src, b"body").unwrap();
     let (book_id, _) = bindery_catalogue::import_file(&root, &src).unwrap();
+    // Calibre 9.21 (#28): creating new custom columns ending in `_index` is rejected,
+    // while pre-existing legacy libraries may still contain one.
+    assert!(
+        bindery_catalogue::custom::create(
+            &root,
+            "price_index",
+            "Price Index",
+            "float",
+            false,
+            serde_json::json!({}),
+        )
+        .is_err(),
+        "creating a new custom column ending with _index must be rejected"
+    );
     bindery_catalogue::custom::create(
         &root,
-        "price_index",
+        "price_idx",
         "Price Index",
         "float",
         false,
         serde_json::json!({}),
     )
     .unwrap();
+    {
+        let db = rusqlite::Connection::open(root.join("metadata.db")).unwrap();
+        db.execute(
+            "UPDATE custom_columns SET label = 'price_index' WHERE label = 'price_idx'",
+            [],
+        )
+        .unwrap();
+    }
     bindery_catalogue::custom::create(&root, "arc", "Arc", "series", false, serde_json::json!({}))
         .unwrap();
     bindery_catalogue::edit(
@@ -698,15 +668,7 @@ fn custom_float_column_ending_in_index_is_not_treated_as_series_index() {
         price.draft = TextEdit::new("-2.5");
         price.sync_typed_state();
     }
-    let mut rt = Runtime::new(
-        state,
-        ui::view,
-        (1100., 780.),
-        Env {
-            system_dark: false,
-            scale: 1.,
-        },
-    );
+    let mut rt = test_runtime_with(state, (1100., 780.));
     rt.frame(0.5);
     let changes = rt.state.editor.as_ref().unwrap().changes().unwrap();
     assert_eq!(
@@ -838,12 +800,7 @@ fn fractional_rating_input_stays_mounted_during_backspace_and_clear() {
     )
     .unwrap();
 
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        crate::ui::view,
-        (1100., 800.),
-        rune::Env::new(false, 1.),
-    );
+    let mut rt = test_runtime((1100., 800.));
     rt.state.set_library(Library::open(&root).unwrap());
     rt.state.edit();
     rt.invalidate();
@@ -971,5 +928,250 @@ fn lookup_diff_uses_live_series_index_dedups_tags_and_trims_rating() {
     assert_eq!(
         cover_art::default_cover_save_name(Some(Path::new("/tmp/noext"))),
         "cover.jpg"
+    );
+}
+
+#[test]
+fn ignore_fields_skips_cover_kindle_editions_and_specific_or_wildcard_identifiers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Lib");
+    bindery_catalogue::create(&root).unwrap();
+    let src = dir.path().join("book.txt");
+    fs::write(&src, "content").unwrap();
+    let orig_cover = dir.path().join("orig.jpg");
+    let dl_cover = dir.path().join("downloaded.jpg");
+    image::RgbImage::from_pixel(20, 30, image::Rgb([10, 40, 80]))
+        .save(&orig_cover)
+        .unwrap();
+    image::RgbImage::from_pixel(24, 36, image::Rgb([90, 20, 20]))
+        .save(&dl_cover)
+        .unwrap();
+    bindery_catalogue::add(
+        &root,
+        &src,
+        &bindery_catalogue::Import {
+            title: "Harbor".into(),
+            authors: vec!["Ada".into()],
+            fields: BTreeMap::from([("identifiers".into(), "isbn:1111111111".into())]),
+            cover: Some(fs::read(&orig_cover).unwrap()),
+        },
+    )
+    .unwrap();
+
+    let mut state = State::default();
+    state.set_library(Library::open(&root).unwrap());
+    state.edit();
+    let book_id = state.editor.as_ref().unwrap().book_id;
+    let initial_cover = state.editor.as_ref().unwrap().cover_path.clone();
+    let query = LookupQuery {
+        title: "Harbor".into(),
+        authors: "Ada".into(),
+        identifiers: "isbn:1111111111".into(),
+        source: None,
+    };
+
+    // 1. Ignoring "cover" + "identifier:isbn" keeps existing cover, clears kindle_editions,
+    //    preserves existing isbn, and merges non-ignored google identifier.
+    state.received_lookup(
+        book_id,
+        query.clone(),
+        Downloaded {
+            preferences: bindery_providers::ApplyPreferences {
+                ignored: ["Cover".into(), "Identifier:ISBN".into()]
+                    .into_iter()
+                    .collect(),
+                append_comments: false,
+            },
+            values: BTreeMap::from([(
+                "identifiers".into(),
+                "isbn:9999999999, google:vol42".into(),
+            )]),
+            cover: Some(dl_cover.clone()),
+            kindle_editions: vec![KindleEditionCover {
+                asin: "B000000001".into(),
+                dimensions: (24, 36),
+                path: dl_cover,
+            }],
+            ..Downloaded::default()
+        },
+    );
+    let ed = state.editor.as_ref().unwrap();
+    assert_eq!(ed.cover_path, initial_cover);
+    assert!(ed.kindle_editions.is_empty());
+    assert_eq!(ed.value("identifiers"), "google:vol42, isbn:1111111111");
+
+    // 2. Ignoring "identifier:*" skips all downloaded identifiers without emitting a diff.
+    state.received_lookup(
+        book_id,
+        query.clone(),
+        Downloaded {
+            preferences: bindery_providers::ApplyPreferences {
+                ignored: ["identifier:*".into()].into_iter().collect(),
+                append_comments: false,
+            },
+            values: BTreeMap::from([(
+                "identifiers".into(),
+                "amazon:B012345678, doi:10.1000/182".into(),
+            )]),
+            ..Downloaded::default()
+        },
+    );
+    let ed = state.editor.as_ref().unwrap();
+    assert_eq!(ed.value("identifiers"), "google:vol42, isbn:1111111111");
+    assert!(ed.lookup_diff.is_empty());
+
+    // 3. Ignoring "identifiers" skips all downloaded identifiers as well.
+    state.received_lookup(
+        book_id,
+        query,
+        Downloaded {
+            preferences: bindery_providers::ApplyPreferences {
+                ignored: ["identifiers".into()].into_iter().collect(),
+                append_comments: false,
+            },
+            values: BTreeMap::from([("identifiers".into(), "oclc:7777".into())]),
+            ..Downloaded::default()
+        },
+    );
+    assert_eq!(
+        state.editor.as_ref().unwrap().value("identifiers"),
+        "google:vol42, isbn:1111111111"
+    );
+}
+
+fn minimal_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let offset = out.len() as u32;
+        let crc = crc32(data);
+        let len = data.len() as u32;
+        let nbytes = name.as_bytes();
+        let nlen = nbytes.len() as u16;
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(nbytes);
+        out.extend_from_slice(data);
+
+        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&nlen.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(nbytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    let count = entries.len() as u16;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn transparent_rgba_covers_composite_white_on_download_and_extract() {
+    let dir = tempfile::tempdir().unwrap();
+    let rgba = image::RgbaImage::from_fn(24, 32, |x, _| {
+        if x < 12 {
+            image::Rgba([0, 0, 0, 0])
+        } else {
+            image::Rgba([30, 90, 180, 255])
+        }
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png_bytes = png.into_inner();
+
+    // 1. stage_download (retailer + Kindle edition cover) composites alpha over white.
+    let meta = bindery_providers::BookMetadata {
+        cover: Some(png_bytes.clone()),
+        kindle_editions: vec![bindery_providers::KindleCover {
+            asin: "B00ALPHA01".into(),
+            image: png_bytes.clone(),
+            dimensions: (24, 32),
+        }],
+        ..Default::default()
+    };
+    let staged = super::stage_download(meta, dir.path()).unwrap();
+    for path in [
+        staged.cover.as_ref().unwrap(),
+        &staged.kindle_editions[0].path,
+    ] {
+        let rgb = cover::load(path).unwrap().to_rgb8();
+        let px = rgb.get_pixel(2, 16).0;
+        assert!(
+            px[0] > 240 && px[1] > 240 && px[2] > 240,
+            "staged retailer cover transparent area must be white, got {px:?}"
+        );
+    }
+
+    // 2. extract_from_format (CBZ with RGBA PNG cover) composites alpha over white.
+    let root = dir.path().join("Lib");
+    bindery_catalogue::create(&root).unwrap();
+    let cbz = dir.path().join("AlphaComic.cbz");
+    fs::write(&cbz, minimal_stored_zip(&[("001.png", &png_bytes)])).unwrap();
+    bindery_catalogue::import_file(&root, &cbz).unwrap();
+
+    let mut state = State::default();
+    state.set_library(Library::open(&root).unwrap());
+    state.edit();
+    state.extract_from_format(true);
+    drain_job(&mut state);
+    let extracted = state
+        .editor
+        .as_ref()
+        .unwrap()
+        .cover_path
+        .as_ref()
+        .expect("extracted cover path");
+    let rgb = cover::load(extracted).unwrap().to_rgb8();
+    let px = rgb.get_pixel(2, 16).0;
+    assert!(
+        px[0] > 240 && px[1] > 240 && px[2] > 240,
+        "extracted ebook cover transparent area must be white, got {px:?}"
     );
 }

@@ -12,8 +12,8 @@ use rune::{El, FileDialogOptions, ScrollSpec, TextEdit, row};
 use rune_kit::{Divider, Field, ScrollBar};
 use std::path::{Path, PathBuf};
 
-pub struct Pane {
-    pub entries: Vec<Entry>,
+pub(crate) struct Pane {
+    pub(crate) entries: Vec<Entry>,
     pub(crate) name: TextEdit,
     selected: Option<String>,
     replace: bool,
@@ -31,7 +31,7 @@ impl Default for Pane {
     }
 }
 impl State {
-    pub fn open_attachments(&mut self) {
+    pub(crate) fn open_attachments(&mut self) {
         self.attachments = Some(Pane::default());
         self.convert_target_combo.close();
         self.focused_inputs.clear();
@@ -60,7 +60,7 @@ impl State {
             ))
         });
     }
-    pub fn attachment_result(
+    pub(crate) fn attachment_result(
         &mut self,
         root: &Path,
         id: i64,
@@ -83,7 +83,7 @@ impl State {
         }
     }
 }
-pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
+pub(crate) fn view(s: &State, pane: &Pane, p: Palette) -> El {
     let kit = crate::theme::kit_ref(p);
     let ready = !s.busy;
     let outer = rune::col()
@@ -357,32 +357,35 @@ pub fn view(s: &State, pane: &Pane, p: Palette) -> El {
                 .key("data-confirm-row"),
             );
         } else {
-            el = el.child(
-                danger_button(
-                    "data-remove",
-                    "Move to Trash…",
-                    p,
-                    ready,
-                    false,
-                    |s, _| {
-                        if let Some(a) = s.attachments.as_mut() {
-                            a.confirm = true;
-                        }
-                    },
-                )
-                .key("data-remove"),
-            );
+            el = el.child(danger_button(
+                "data-remove",
+                "Move to Trash…",
+                p,
+                ready,
+                false,
+                |s, _| {
+                    if let Some(a) = s.attachments.as_mut() {
+                        a.confirm = true;
+                    }
+                },
+            ));
         }
     }
     outer.child(el).scroll_bar(kit)
 }
 
-pub enum FormatChange {
+pub(crate) enum FormatChange {
     Replace {
         root: PathBuf,
         id: i64,
         fmt: String,
         file: PathBuf,
+    },
+    ConvertReplace {
+        root: PathBuf,
+        id: i64,
+        ext: &'static str,
+        source: PathBuf,
     },
     Remove {
         root: PathBuf,
@@ -391,36 +394,57 @@ pub enum FormatChange {
     },
 }
 impl FormatChange {
-    pub fn question(&self) -> String {
+    pub(crate) fn question(&self) -> String {
         match self {
-            Self::Replace { fmt, .. } => format!("Replace the existing {fmt} format?"),
+            Self::Replace { fmt, .. } => {
+                format!(
+                    "Replace the existing {fmt} format? The previous copy will move to library trash."
+                )
+            }
+            Self::ConvertReplace { ext, .. } => format!(
+                "Convert and replace the existing {} format? The previous copy will move to library trash.",
+                ext.to_uppercase()
+            ),
             Self::Remove { fmt, .. } => format!("Move the {fmt} format to the library trash?"),
         }
     }
 }
 impl State {
-    pub fn finish_format_change(&mut self) {
+    pub(crate) fn finish_format_change(&mut self) {
         if self.busy {
             return;
         }
         let Some(change) = self.format_change.take() else {
             return;
         };
-        self.run("Updating book formats…", move || {
+        let label = match &change {
+            FormatChange::ConvertReplace { .. } => "Converting for the library…",
+            _ => "Updating book formats…",
+        };
+        self.run(label, move || {
             let (root, message) = match change {
                 FormatChange::Replace { root, id, file, .. } => {
-                    bindery_catalogue::attach_format(&root, id, &file, true)
+                    bindery_catalogue::attach_format_archived(&root, id, &file, true)
                         .map_err(|e| e.to_string())?;
-                    (root, "Format replaced.")
+                    (root, "Format replaced.".to_owned())
+                }
+                FormatChange::ConvertReplace {
+                    root,
+                    id,
+                    ext,
+                    source,
+                } => {
+                    let msg = crate::convert_and_attach_format(&root, id, &source, ext, true)?;
+                    (root, msg)
                 }
                 FormatChange::Remove { root, id, fmt } => {
                     bindery_catalogue::remove_format(&root, id, &fmt).map_err(|e| e.to_string())?;
-                    (root, "Format moved to library trash.")
+                    (root, "Format moved to library trash.".to_owned())
                 }
             };
             Ok(Update::Catalogue(
                 crate::Library::open(&root)?,
-                message.into(),
+                message,
                 crate::theme::StatusLevel::Success,
             ))
         });

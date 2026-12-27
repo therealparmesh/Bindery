@@ -1,6 +1,6 @@
 //! Generate a portable catalogue from one snapshot of the selected library records.
 use crate::{Result, custom, read_metadata};
-use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, Local, Utc};
 use rusqlite::params;
 use serde_json::Value;
 use std::{
@@ -62,15 +62,12 @@ fn attr(s: &str) -> String {
         .replace('\t', "&#9;")
 }
 
-fn is_utc_midnight(raw: &str, time: DateTime<Utc>) -> bool {
-    if time.hour() != 0 || time.minute() != 0 || time.second() != 0 {
-        return false;
-    }
-    let iso = crate::metadata::normalize_iso_string(raw.trim());
-    match DateTime::parse_from_rfc3339(&iso) {
-        Ok(dt) => dt.offset().local_minus_utc() == 0,
-        Err(_) => true,
-    }
+fn parse_utc_datetime(raw: &str) -> Option<(DateTime<Utc>, bool)> {
+    let trimmed = raw.trim();
+    (!crate::is_undefined_datetime(trimmed))
+        .then(|| crate::metadata::parse_utc_preserving_midnight(trimmed))
+        .flatten()
+        .filter(|(dt, _)| dt.year() > 101)
 }
 
 fn date(raw: &str) -> String {
@@ -78,10 +75,12 @@ fn date(raw: &str) -> String {
     if crate::is_undefined_datetime(trimmed) {
         return String::new();
     }
-    let Some(time) = parse_utc_datetime(trimmed) else {
+    let Some((time, utc_midnight)) =
+        crate::metadata::parse_utc_preserving_midnight(trimmed).filter(|(dt, _)| dt.year() > 101)
+    else {
         return raw.to_owned();
     };
-    if is_utc_midnight(trimmed, time) {
+    if utc_midnight {
         return format!("{}+00:00", time.format("%Y-%m-%dT%H:%M:%S"));
     }
     let time = time.with_timezone(&Local);
@@ -121,8 +120,24 @@ struct Entry {
 }
 
 impl Entry {
-    fn field(&self, key: &str, library: &str) -> String {
+    fn field(&self, key: &str, library: &str, custom_cols: &[custom::Column]) -> String {
         let m = &self.meta;
+        if key.starts_with('#')
+            && let Some(col) = custom_cols.iter().find(|c| c.key == key)
+        {
+            return match col.kind.as_str() {
+                "rating" => m[key]
+                    .as_f64()
+                    .filter(|v| *v > 0.0)
+                    .map(|v| (v / 2.0).to_string())
+                    .unwrap_or_default(),
+                "datetime" => date(m[key].as_str().unwrap_or_default()),
+                _ if col.display["is_names"] == true && m[key].is_array() => {
+                    strings(&m[key]).collect::<Vec<_>>().join(" & ")
+                }
+                _ => scalar(&m[key]),
+            };
+        }
         match key {
             "cover" => self
                 .cover
@@ -164,30 +179,184 @@ impl Entry {
     }
 }
 
-fn csv_text(value: &str) -> String {
+fn render_html_element_md(el_ref: scraper::ElementRef<'_>, out: &mut String) {
+    let push_children = |parent: scraper::ElementRef<'_>, buf: &mut String| {
+        for child in parent.children() {
+            match child.value() {
+                scraper::Node::Text(text) => {
+                    let mut prev_ws = buf.ends_with([' ', '\n', '\t']);
+                    for ch in text.chars() {
+                        if ch.is_whitespace() {
+                            if !prev_ws {
+                                buf.push(' ');
+                                prev_ws = true;
+                            }
+                        } else {
+                            buf.push(ch);
+                            prev_ws = false;
+                        }
+                    }
+                }
+                scraper::Node::Element(_) => {
+                    if let Some(child_el) = scraper::ElementRef::wrap(child) {
+                        render_html_element_md(child_el, buf);
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    let el = el_ref.value();
+    let tag = el.name().to_ascii_lowercase();
+    if matches!(tag.as_str(), "script" | "style") {
+        return;
+    }
+    match tag.as_str() {
+        "br" => {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            out.push('\n');
+        }
+        "hr" => {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("---\n");
+        }
+        "b" | "strong" => {
+            let mut inner = String::new();
+            push_children(el_ref, &mut inner);
+            let t = inner.trim();
+            if !t.is_empty() {
+                out.push_str("**");
+                out.push_str(t);
+                out.push_str("**");
+            }
+        }
+        "i" | "em" => {
+            let mut inner = String::new();
+            push_children(el_ref, &mut inner);
+            let t = inner.trim();
+            if !t.is_empty() {
+                out.push('*');
+                out.push_str(t);
+                out.push('*');
+            }
+        }
+        "a" => {
+            let mut inner = String::new();
+            push_children(el_ref, &mut inner);
+            let t = inner.trim();
+            let href = el.attr("href").map(str::trim).filter(|s| !s.is_empty());
+            match (t.is_empty(), href) {
+                (false, Some(h)) if h != t => {
+                    let _ = write!(out, "[{t}]({h})");
+                }
+                (false, _) => out.push_str(t),
+                (true, Some(h)) => out.push_str(h),
+                (true, None) => {}
+            }
+        }
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            let level = usize::from(tag.as_bytes()[1] - b'0');
+            let mut inner = String::new();
+            push_children(el_ref, &mut inner);
+            let t = inner.trim();
+            if !t.is_empty() {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                for _ in 0..level {
+                    out.push('#');
+                }
+                out.push(' ');
+                out.push_str(t);
+                out.push_str("\n\n");
+            }
+        }
+        "li" => {
+            let mut inner = String::new();
+            push_children(el_ref, &mut inner);
+            let t = inner.trim();
+            if !t.is_empty() {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str("- ");
+                out.push_str(t);
+                out.push('\n');
+            }
+        }
+        "p" | "div" | "blockquote" => {
+            let mut inner = String::new();
+            push_children(el_ref, &mut inner);
+            let t = inner.trim();
+            if !t.is_empty() {
+                if !out.is_empty() && !out.ends_with("\n\n") {
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push('\n');
+                }
+                out.push_str(t);
+                out.push_str("\n\n");
+            }
+        }
+        _ => push_children(el_ref, out),
+    }
+}
+
+fn html_to_markdown(value: &str) -> String {
+    let doc = scraper::Html::parse_fragment(value);
+    let mut out = String::new();
+    render_html_element_md(doc.root_element(), &mut out);
+    let mut cleaned = String::with_capacity(out.len());
+    let mut blank_run = 0usize;
+    for line in out.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run == 1 && !cleaned.is_empty() {
+                cleaned.push('\n');
+            }
+        } else {
+            blank_run = 0;
+            if !cleaned.is_empty() {
+                cleaned.push('\n');
+            }
+            cleaned.push_str(trimmed);
+        }
+    }
+    cleaned.trim().to_owned()
+}
+
+fn csv_text(value: &str, is_comments: bool) -> String {
     let value = value.trim_end_matches('\r');
     let trimmed = value.trim();
-    let plain = if trimmed.starts_with('<') && trimmed.ends_with('>') {
-        html_to_text(trimmed)
+    let looks_html = trimmed.starts_with('<') && trimmed.ends_with('>')
+        || (is_comments && trimmed.contains('<') && trimmed.contains('>'));
+    let plain = if looks_html {
+        html_to_markdown(trimmed)
     } else {
-        value.to_owned()
+        value.replace("\r\n", "\n")
     };
-    format!(
-        "\"{}\"",
-        plain
-            .replace("\r\n", " ")
-            .replace('\n', " ")
-            .replace('"', "\"\"")
-    )
+    format!("\"{}\"", plain.replace('"', "\"\""))
 }
 fn html_to_text(value: &str) -> String {
     let doc = scraper::Html::parse_fragment(value);
     doc.root_element().text().collect::<Vec<_>>().join(" ")
 }
 
-fn xml_record(out: &mut String, b: &Entry, fields: &[String], library: &str) {
+fn xml_record(
+    out: &mut String,
+    b: &Entry,
+    fields: &[String],
+    library: &str,
+    custom_cols: &[custom::Column],
+) {
     let has = |k: &str| fields.iter().any(|f| f == k);
-    let field = |k: &str| xml(&b.field(k, library));
+    let field = |k: &str| xml(&b.field(k, library, custom_cols));
     let m = &b.meta;
     out.push_str("  <record>\n");
     for key in fields.iter().filter(|s| s.starts_with('#')) {
@@ -228,7 +397,7 @@ fn xml_record(out: &mut String, b: &Entry, fields: &[String], library: &str) {
         writeln!(
             out,
             "    <title sort=\"{}\">{}</title>",
-            attr(&b.field("title_sort", library)),
+            attr(&b.field("title_sort", library, custom_cols)),
             field("title")
         )
         .unwrap();
@@ -237,7 +406,7 @@ fn xml_record(out: &mut String, b: &Entry, fields: &[String], library: &str) {
         writeln!(
             out,
             "    <authors sort=\"{}\">",
-            attr(&b.field("author_sort", library))
+            attr(&b.field("author_sort", library, custom_cols))
         )
         .unwrap();
         for a in strings(&m["authors"]) {
@@ -260,21 +429,29 @@ fn xml_record(out: &mut String, b: &Entry, fields: &[String], library: &str) {
         }
         out.push_str("    </tags>\n");
     }
-    if has("comments") && !field("comments").is_empty() {
-        writeln!(out, "    <comments>{}</comments>", field("comments")).unwrap();
+    if has("comments") {
+        let v = field("comments");
+        if !v.is_empty() {
+            writeln!(out, "    <comments>{v}</comments>").unwrap();
+        }
     }
-    if has("series") && !field("series").is_empty() {
-        writeln!(
-            out,
-            "    <series index=\"{}\">{}</series>",
-            attr(&b.field("series_index", library)),
-            field("series")
-        )
-        .unwrap();
+    if has("series") {
+        let v = field("series");
+        if !v.is_empty() {
+            writeln!(
+                out,
+                "    <series index=\"{}\">{v}</series>",
+                attr(&b.field("series_index", library, custom_cols)),
+            )
+            .unwrap();
+        }
     }
     for k in ["languages", "cover"] {
-        if has(k) && !field(k).is_empty() {
-            writeln!(out, "    <{k}>{}</{k}>", field(k)).unwrap();
+        if has(k) {
+            let v = field(k);
+            if !v.is_empty() {
+                writeln!(out, "    <{k}>{v}</{k}>").unwrap();
+            }
         }
     }
     if has("formats") && !b.paths.is_empty() {
@@ -299,14 +476,12 @@ fn bibtex_escape(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    let text = text
-        .replace("&mdash;", "{---}")
-        .replace("&ndash;", "{--}")
-        .replace('"', "{\"}");
+    let text = text.replace("&mdash;", "{---}").replace("&ndash;", "{--}");
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
             '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("{\\\"}"),
             '~' => out.push_str("{\\char`\\~}"),
             '#' | '&' | '%' | '_' => {
                 out.push('\\');
@@ -350,51 +525,13 @@ fn bibtex_strip_unmatched(text: &str, open: char, close: char) -> String {
         .collect()
 }
 
-fn parse_utc_datetime(raw: &str) -> Option<DateTime<Utc>> {
-    let trimmed = raw.trim();
-    if crate::is_undefined_datetime(trimmed) {
-        return None;
-    }
-    let iso = crate::metadata::normalize_iso_string(trimmed);
-    DateTime::parse_from_rfc3339(&iso)
-        .map(|v| v.to_utc())
-        .or_else(|_| {
-            NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f")
-                .map(|v| Utc.from_utc_datetime(&v))
-        })
-        .ok()
-        .filter(|dt| dt.year() > 101)
-}
-
-fn format_isbn_bibtex(raw: &str) -> String {
-    let digits: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_digit() || matches!(c, 'x' | 'X'))
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    if digits.len() == 10 {
-        format!(
-            "{}-{}-{}-{}",
-            &digits[..2],
-            &digits[2..6],
-            &digits[6..9],
-            &digits[9..10]
-        )
-    } else if digits.len() == 13 {
-        format!(
-            "{}-{}-{}-{}-{}",
-            &digits[..3],
-            &digits[3..5],
-            &digits[5..9],
-            &digits[9..12],
-            &digits[12..13]
-        )
-    } else {
-        raw.to_owned()
-    }
-}
-
-fn bibtex_record(out: &mut String, b: &Entry, fields: &[String], library: &str) {
+fn bibtex_record(
+    out: &mut String,
+    b: &Entry,
+    fields: &[String],
+    library: &str,
+    custom_cols: &[custom::Column],
+) {
     let m = &b.meta;
     let has_title = m["title"].as_str().is_some_and(|s| !s.is_empty());
     let has_authors = strings(&m["authors"]).next().is_some();
@@ -426,7 +563,7 @@ fn bibtex_record(out: &mut String, b: &Entry, fields: &[String], library: &str) 
                 }
             }
             "languages" => {
-                let v = b.field("languages", library);
+                let v = b.field("languages", library, custom_cols);
                 if !v.is_empty() {
                     parts.push(format!("language = \"{v}\""));
                 }
@@ -453,7 +590,7 @@ fn bibtex_record(out: &mut String, b: &Entry, fields: &[String], library: &str) 
                 }
             }
             "comments" => {
-                let v = b.field("comments", library);
+                let v = b.field("comments", library, custom_cols);
                 if !v.is_empty() {
                     let v = v.replace("\r\n", " ").replace('\n', " ");
                     let v = if v.contains('<') && v.contains('>') {
@@ -466,13 +603,13 @@ fn bibtex_record(out: &mut String, b: &Entry, fields: &[String], library: &str) 
                 }
             }
             "isbn" => {
-                let v = b.field("isbn", library);
+                let v = b.field("isbn", library, custom_cols);
                 if !v.is_empty() {
                     parts.push(format!("isbn = \"{}\"", format_isbn_bibtex(&v)));
                 }
             }
             "identifiers" => {
-                let v = b.field("identifiers", library);
+                let v = b.field("identifiers", library, custom_cols);
                 if !v.is_empty() {
                     parts.push(format!("identifiers = \"{}\"", bibtex_escape(&v)));
                 }
@@ -509,14 +646,13 @@ fn bibtex_record(out: &mut String, b: &Entry, fields: &[String], library: &str) 
                 }
             }
             "timestamp" => {
-                if let Some(dt) = m["timestamp"].as_str().and_then(parse_utc_datetime) {
+                if let Some((dt, _)) = m["timestamp"].as_str().and_then(parse_utc_datetime) {
                     parts.push(format!("timestamp = \"{}\"", dt.format("%Y-%m-%d")));
                 }
             }
             "pubdate" => {
-                if let Some(dt) = pubdate {
-                    let raw = m["pubdate"].as_str().unwrap_or_default();
-                    if is_utc_midnight(raw, dt) {
+                if let Some((dt, utc_midnight)) = pubdate {
+                    if utc_midnight {
                         parts.push(format!("year = \"{}\"", dt.year()));
                         parts.push(format!(
                             "month = \"{}\"",
@@ -540,7 +676,7 @@ fn bibtex_record(out: &mut String, b: &Entry, fields: &[String], library: &str) 
                 }
             }
             k => {
-                let v = b.field(k, library);
+                let v = b.field(k, library, custom_cols);
                 if !v.is_empty() {
                     parts.push(format!("{k} = \"{}\"", bibtex_escape(&v)));
                 }
@@ -549,6 +685,34 @@ fn bibtex_record(out: &mut String, b: &Entry, fields: &[String], library: &str) 
     }
     out.push_str(&parts.join(",\n    "));
     out.push_str(" }\n\n");
+}
+
+fn format_isbn_bibtex(raw: &str) -> String {
+    let digits: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_digit() || matches!(c, 'x' | 'X'))
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if digits.len() == 10 {
+        format!(
+            "{}-{}-{}-{}",
+            &digits[..2],
+            &digits[2..6],
+            &digits[6..9],
+            &digits[9..10]
+        )
+    } else if digits.len() == 13 {
+        format!(
+            "{}-{}-{}-{}-{}",
+            &digits[..3],
+            &digits[3..5],
+            &digits[5..9],
+            &digits[9..12],
+            &digits[12..13]
+        )
+    } else {
+        raw.to_owned()
+    }
 }
 
 pub fn generate(
@@ -591,13 +755,14 @@ pub fn generate(
     }
     let mut db = crate::connect_read(&root)?;
     let tx = db.transaction()?;
+    let custom_cols = custom::columns(&tx)?;
     let mut available = STANDARD.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let mut custom_fields = Vec::new();
-    for col in custom::columns(&tx)? {
+    for col in &custom_cols {
         if col.kind == "series" {
             custom_fields.push(format!("{}_index", col.key));
         }
-        custom_fields.push(col.key);
+        custom_fields.push(col.key.clone());
     }
     custom_fields.sort();
     available.extend(custom_fields);
@@ -670,7 +835,14 @@ pub fn generate(
                     "{}",
                     fields
                         .iter()
-                        .map(|k| csv_text(&b.field(k, lib)))
+                        .map(|k| {
+                            let is_comments = k == "comments"
+                                || custom_cols
+                                    .iter()
+                                    .find(|c| c.key == *k)
+                                    .is_some_and(|c| c.kind == "comments");
+                            csv_text(&b.field(k, lib, &custom_cols), is_comments)
+                        })
                         .collect::<Vec<_>>()
                         .join(",")
                 )
@@ -686,7 +858,7 @@ pub fn generate(
             };
             writeln!(out, "<calibredb{attribute}>").unwrap();
             for b in &books {
-                xml_record(&mut out, b, &fields, lib)
+                xml_record(&mut out, b, &fields, lib, &custom_cols)
             }
             out.push_str("</calibredb>\n");
         }
@@ -699,7 +871,7 @@ pub fn generate(
             )
             .unwrap();
             for b in &books {
-                bibtex_record(&mut out, b, &fields, lib);
+                bibtex_record(&mut out, b, &fields, lib, &custom_cols);
             }
         }
         _ => {
@@ -709,9 +881,14 @@ pub fn generate(
             let title = xhtml_text(title);
             write!(out,"<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><meta charset=\"utf-8\"/><title>{title}</title></head><body><h1>{title}</h1>").unwrap();
             for b in &books {
-                writeln!(out, "<h2>{}</h2><dl>", xhtml_text(&b.field("title", lib))).unwrap();
+                writeln!(
+                    out,
+                    "<h2>{}</h2><dl>",
+                    xhtml_text(&b.field("title", lib, &custom_cols))
+                )
+                .unwrap();
                 for k in fields.iter().filter(|s| s.as_str() != "title") {
-                    let mut v = b.field(k, lib);
+                    let mut v = b.field(k, lib, &custom_cols);
                     if v.is_empty() {
                         continue;
                     }
@@ -744,19 +921,13 @@ mod tests {
 
     #[test]
     fn utc_midnight_pubdate_does_not_shift_day_or_year_in_western_timezones() {
-        let child = "BINDERY_CATALOG_TZ_CHILD";
-        if std::env::var_os(child).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "catalog::tests::utc_midnight_pubdate_does_not_shift_day_or_year_in_western_timezones",
-                    "--nocapture",
-                ])
-                .env(child, "1")
-                .env("TZ", "PST8PDT")
-                .status()
-                .unwrap();
-            assert!(status.success());
+        if !crate::run_in_subprocess(
+            "catalog::tests::utc_midnight_pubdate_does_not_shift_day_or_year_in_western_timezones",
+            "BINDERY_CATALOG_TZ_CHILD",
+            |cmd| {
+                cmd.env("TZ", "PST8PDT");
+            },
+        ) {
             return;
         }
 
@@ -781,6 +952,7 @@ mod tests {
             &entry,
             &["title".into(), "authors".into(), "pubdate".into()],
             "Lib",
+            &[],
         );
         assert!(out.contains("year = \"2024\""), "{out}");
         assert!(out.contains("month = \"Jan\""), "{out}");
@@ -857,8 +1029,8 @@ mod tests {
             paths: vec![],
             cover: None,
         };
-        assert_eq!(without_series.field("series_index", "Lib"), "");
-        assert_eq!(without_series.field("isbn", "Lib"), "0-201-61622-X");
+        assert_eq!(without_series.field("series_index", "Lib", &[]), "");
+        assert_eq!(without_series.field("isbn", "Lib", &[]), "0-201-61622-X");
 
         let mut bib = String::new();
         bibtex_record(
@@ -866,6 +1038,7 @@ mod tests {
             &without_series,
             &["title".into(), "isbn".into(), "series_index".into()],
             "Lib",
+            &[],
         );
         assert!(bib.contains("isbn = \"02-0161-622-X\""), "{bib}");
         assert!(!bib.contains("volume ="), "{bib}");
@@ -881,7 +1054,7 @@ mod tests {
             paths: vec![],
             cover: None,
         };
-        assert_eq!(with_series.field("series_index", "Lib"), "2.5");
-        assert_eq!(with_series.field("isbn", "Lib"), "020161622X");
+        assert_eq!(with_series.field("series_index", "Lib", &[]), "2.5");
+        assert_eq!(with_series.field("isbn", "Lib", &[]), "020161622X");
     }
 }

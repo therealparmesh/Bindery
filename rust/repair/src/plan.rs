@@ -619,6 +619,10 @@ fn resolve_with_decider(
     None
 }
 
+fn is_mixed_case(s: &str) -> bool {
+    s.chars().any(char::is_uppercase) && s.chars().any(char::is_lowercase)
+}
+
 pub(crate) fn fields<S: Sources>(
     original: &Value,
     e: &Evidence,
@@ -688,9 +692,10 @@ pub(crate) fn fields<S: Sources>(
             });
             let preserve_mixed_title = name == "title"
                 && existing.as_deref().is_some_and(|prev| {
-                    prev.chars().any(char::is_uppercase)
-                        && prev.chars().any(char::is_lowercase)
-                        && candidates.iter().all(|c| norm(&c.value) == norm(prev))
+                    is_mixed_case(prev) && {
+                        let prev_norm = norm(prev);
+                        candidates.iter().all(|c| norm(&c.value) == prev_norm)
+                    }
                 });
             if preserve_mixed_title {
                 None
@@ -718,11 +723,7 @@ pub(crate) fn fields<S: Sources>(
     }
     if !wipe && let Some(new_title) = out.get("title") {
         let prev = previous(original, "title");
-        if known(&prev)
-            && norm(new_title) == norm(&prev)
-            && prev.chars().any(char::is_uppercase)
-            && prev.chars().any(char::is_lowercase)
-        {
+        if known(&prev) && is_mixed_case(&prev) && norm(new_title) == norm(&prev) {
             out.remove("title");
         }
     }

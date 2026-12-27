@@ -20,8 +20,31 @@ const EP: &str = "http://schemas.openxmlformats.org/officeDocument/2006/extended
 const CORE: &str = "metadata/core-properties";
 const APP: &str = "extended-properties";
 const THUMB: &str = "metadata/thumbnail";
+const OFFICE_DOC: &str = "officeDocument";
+const STYLES_REL: &str = "styles";
 type Changes = BTreeMap<String, Vec<u8>>;
 type Result<T> = std::result::Result<T, String>;
+
+fn find_zip_name_ci(z: &mut ZipArchive<File>, target: &str) -> Option<String> {
+    if z.index_for_name(target).is_some() {
+        return Some(target.to_owned());
+    }
+    for i in 0..z.len() {
+        if let Ok(entry) = z.by_index(i)
+            && let Ok(name) = entry.name()
+            && name.eq_ignore_ascii_case(target)
+        {
+            return Some(name.into_owned());
+        }
+    }
+    None
+}
+
+fn part_name_matches(existing: &str, target: &str) -> bool {
+    existing
+        .trim_start_matches('/')
+        .eq_ignore_ascii_case(target.trim_start_matches('/'))
+}
 
 fn is_rel_kind(rel_type: &str, kind: &str) -> bool {
     rel_type.ends_with(&format!("/{kind}"))
@@ -126,32 +149,22 @@ fn relationship(rels: &mut String, kind: &str, target: Option<&str>) -> Result<(
     )?;
     Ok(())
 }
-fn content_type(types: &mut String, target: &str, mime: &str) -> Result<()> {
-    let name = format!("/{target}");
-    *types = children(
-        types,
-        |n| {
-            n.tag_name().name() == "Override"
-                && n.attribute("PartName")
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&name))
-        },
-        &format!(
-            "<Override xmlns=\"{CT}\" PartName=\"{}\" ContentType=\"{mime}\"/>",
+fn set_content_type(types: &mut String, target: &str, mime: Option<&str>) -> Result<()> {
+    let add = mime.map_or(String::new(), |m| {
+        let name = format!("/{}", target.trim_start_matches('/'));
+        format!(
+            "<Override xmlns=\"{CT}\" PartName=\"{}\" ContentType=\"{m}\"/>",
             xml_escape(&name)
-        ),
-    )?;
-    Ok(())
-}
-fn remove_content_type(types: &mut String, target: &str) -> Result<()> {
-    let name = format!("/{target}");
+        )
+    });
     *types = children(
         types,
         |n| {
             n.tag_name().name() == "Override"
                 && n.attribute("PartName")
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&name))
+                    .is_some_and(|s| part_name_matches(s, target))
         },
-        "",
+        &add,
     )?;
     Ok(())
 }
@@ -164,7 +177,7 @@ fn rel_references(rels: &str, target: &str) -> Result<bool> {
         if let Some(t) = r.attribute("Target")
             && let Some(resolved) =
                 metadata::resolve(RELS.trim_start_matches("_rels/"), t.trim_start_matches('/'))
-            && resolved == target
+            && resolved.eq_ignore_ascii_case(target)
         {
             return Ok(true);
         }
@@ -202,6 +215,7 @@ fn props(
     let root_ns = doc.root_element().tag_name().namespace();
     let inserted = values
         .iter()
+        .filter(|(_, _, val)| !val.trim().is_empty())
         .map(|(ns, key, val)| {
             let escaped = xml_escape(val);
             if kind == APP {
@@ -225,6 +239,7 @@ fn props(
                     n.tag_name().name() == *key
                 } else {
                     n.has_tag_name((*ns, *key))
+                        || (*ns == CP && *key == "keywords" && n.has_tag_name((DC, "subject")))
                 }
             })
         },
@@ -244,33 +259,182 @@ fn properties(doc: &Document<'_>, ns: &str, key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+fn unescape_ooxml_cr(s: &str) -> String {
+    static OOXML_CR: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)_x000d_\r?\n?").unwrap());
+    OOXML_CR.replace_all(s, "\n").into_owned()
+}
+
+fn rels_path_for(part_path: &str) -> String {
+    match part_path.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{part_path}.rels"),
+    }
+}
+
+fn parse_part_rels(
+    z: &mut ZipArchive<File>,
+    part_path: &str,
+) -> BTreeMap<String, (String, String)> {
+    let mut map = BTreeMap::new();
+    let rels_file = rels_path_for(part_path);
+    let Some(actual) = find_zip_name_ci(z, &rels_file) else {
+        return map;
+    };
+    let Ok(xml) = metadata::xml(z, &actual) else {
+        return map;
+    };
+    let Ok(doc) = parse_xml_dtd(&xml) else {
+        return map;
+    };
+    for r in doc.root_element().children().filter(|n| n.is_element()) {
+        if r.attribute("TargetMode") == Some("External") {
+            continue;
+        }
+        let (Some(id), Some(target)) = (r.attribute("Id"), r.attribute("Target")) else {
+            continue;
+        };
+        let resolved = if let Some(abs) = target.strip_prefix('/') {
+            metadata::resolve("", abs)
+        } else {
+            metadata::resolve(part_path, target)
+        };
+        if let Some(path) = resolved {
+            let kind = r.attribute("Type").unwrap_or_default().to_owned();
+            map.insert(id.to_owned(), (kind, path));
+        }
+    }
+    map
+}
+
+fn first_document_image(
+    z: &mut ZipArchive<File>,
+    doc_path: &str,
+    doc_rels: &BTreeMap<String, (String, String)>,
+) -> Option<Vec<u8>> {
+    let actual_doc = find_zip_name_ci(z, doc_path)?;
+    let xml = metadata::xml(z, &actual_doc).ok()?;
+    let doc = parse_xml_dtd(&xml).ok()?;
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        let local = node.tag_name().name();
+        let rel_id = if local == "drawing" {
+            node.descendants()
+                .find(|d| d.is_element() && d.tag_name().name() == "blip")
+                .and_then(|b| {
+                    b.attributes()
+                        .find(|a| a.name() == "embed")
+                        .map(|a| a.value())
+                })
+        } else if local == "pict" {
+            node.descendants()
+                .find(|d| d.is_element() && d.tag_name().name() == "imagedata")
+                .and_then(|img| {
+                    img.attributes()
+                        .find(|a| a.name() == "id")
+                        .map(|a| a.value())
+                })
+        } else {
+            None
+        };
+        if let Some(rid) = rel_id
+            && let Some((_, target)) = doc_rels.get(rid)
+            && let Some(actual_target) = find_zip_name_ci(z, target)
+            && let Ok(bytes) = metadata::entry(z, &actual_target, 32 << 20)
+            && image::guess_format(&bytes).is_ok()
+            && let Some((w, h)) = crate::cover::oriented_dimensions(&bytes)
+            && w > 0
+            && h > 0
+            && (0.8..=1.8).contains(&(f64::from(h) / f64::from(w)))
+            && u64::from(w) * u64::from(h) >= 160_000
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn styles_default_language(
+    z: &mut ZipArchive<File>,
+    doc_rels: &BTreeMap<String, (String, String)>,
+) -> Option<String> {
+    let styles_path = doc_rels
+        .values()
+        .find(|(kind, _)| is_rel_kind(kind, STYLES_REL))
+        .map(|(_, path)| path.as_str())
+        .unwrap_or("word/styles.xml");
+    let actual_styles = find_zip_name_ci(z, styles_path)?;
+    let xml = metadata::xml(z, &actual_styles).ok()?;
+    let doc = parse_xml_dtd(&xml).ok()?;
+    let defaults = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "docDefaults")?;
+    let lang_el = defaults
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "lang")?;
+    for key in ["val", "eastAsia", "bidi"] {
+        if let Some(val) = lang_el
+            .attributes()
+            .find(|a| a.name() == key)
+            .map(|a| a.value().trim())
+            .filter(|s| !s.is_empty())
+        {
+            let norm = metadata::language(val);
+            if !norm.is_empty() && !norm.eq_ignore_ascii_case("und") {
+                return Some(norm);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
     let mut z =
         ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let rels = metadata::xml(&mut z, RELS)?;
+    let rels_name = find_zip_name_ci(&mut z, RELS).unwrap_or_else(|| RELS.to_owned());
+    let rels = metadata::xml(&mut z, &rels_name)?;
     let mut m = BookMetadata::default();
-    if let Some(core) = part(&rels, CORE)? {
+    let core_part = match part(&rels, CORE)? {
+        Some(t) => find_zip_name_ci(&mut z, &t),
+        None => find_zip_name_ci(&mut z, "docProps/core.xml"),
+    };
+    if let Some(core) = core_part {
         let xml = metadata::xml(&mut z, &core)?;
         let d = parse_xml_dtd(&xml).map_err(|e| e.to_string())?;
         m.title = properties(&d, DC, "title").unwrap_or_default();
-        m.authors = crate::split_authors(properties(&d, DC, "creator").as_deref().unwrap_or(""));
+        m.authors = crate::edit::split_authors_with_tweak(
+            properties(&d, DC, "creator").as_deref().unwrap_or(""),
+        );
         if let Some(id) = properties(&d, DC, "identifier") {
             metadata::identifier(&mut m.identifiers, None, id.trim());
         }
-        m.comments = properties(&d, DC, "description");
-        m.tags = properties(&d, CP, "keywords")
-            .unwrap_or_default()
-            .split([',', ';', ':'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
+        m.comments = properties(&d, DC, "description").map(|s| unescape_ooxml_cr(&s));
+        let mut tags = Vec::new();
+        for raw in properties(&d, CP, "keywords")
+            .into_iter()
+            .chain(properties(&d, DC, "subject"))
+        {
+            for tag in raw
+                .split([',', ';', ':', '\u{FF0C}', '\u{FF1B}'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !tags.iter().any(|t: &String| t == tag) {
+                    tags.push(tag.to_owned());
+                }
+            }
+        }
+        m.tags = tags;
         m.languages = properties(&d, DC, "language")
             .into_iter()
             .map(|l| metadata::language(&l))
+            .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("und"))
             .collect();
     }
-    if let Some(app) = part(&rels, APP)? {
+    let app_part = match part(&rels, APP)? {
+        Some(t) => find_zip_name_ci(&mut z, &t),
+        None => find_zip_name_ci(&mut z, "docProps/app.xml"),
+    };
+    if let Some(app) = app_part {
         let xml = metadata::xml(&mut z, &app)?;
         let d = parse_xml_dtd(&xml).map_err(|e| e.to_string())?;
         m.publisher = d
@@ -280,34 +444,38 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
             .map(node_text)
             .filter(|s| !s.is_empty());
     }
-    if let Some(t) = part(&rels, THUMB)? {
+    if let Some(t) = part(&rels, THUMB)?.and_then(|t| find_zip_name_ci(&mut z, &t)) {
         m.cover = metadata::entry(&mut z, &t, 32 << 20)
             .ok()
             .filter(|b| image::guess_format(b).is_ok());
     }
+    let doc_path = part(&rels, OFFICE_DOC)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "word/document.xml".to_owned());
+    let doc_rels = if m.languages.is_empty() || m.cover.is_none() {
+        parse_part_rels(&mut z, &doc_path)
+    } else {
+        BTreeMap::new()
+    };
+    if m.languages.is_empty()
+        && let Some(lang) = styles_default_language(&mut z, &doc_rels)
+    {
+        m.languages.push(lang);
+    }
     if m.cover.is_none() {
-        let mut media: Vec<String> = (0..z.len())
-            .filter_map(|i| {
-                let entry = z.by_index(i).ok()?;
-                if entry.is_dir() || entry.size() > 32 << 20 {
-                    return None;
-                }
-                let name = entry.name().ok()?.into_owned();
-                name.starts_with("word/media/").then_some(name)
-            })
-            .collect();
-        media.sort_by(|a, b| {
-            let a_cov = !a.to_ascii_lowercase().contains("cover");
-            let b_cov = !b.to_ascii_lowercase().contains("cover");
-            a_cov.cmp(&b_cov).then_with(|| a.cmp(b))
-        });
-        m.cover = media.into_iter().find_map(|name| {
-            metadata::entry(&mut z, &name, 32 << 20)
-                .ok()
-                .filter(|b| image::guess_format(b).is_ok())
-        });
+        m.cover = first_document_image(&mut z, &doc_path, &doc_rels);
     }
     Ok(m)
+}
+
+fn format_docx_keywords<'a>(tags: impl IntoIterator<Item = &'a str>) -> String {
+    tags.into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|t| t.replace(',', "_"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub(crate) fn edit(
@@ -324,8 +492,10 @@ pub(crate) fn edit(
     }
     let mut z =
         ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let (original_rels, re) = xml_source(&mut z, RELS)?;
-    let (original_types, ce) = xml_source(&mut z, TYPES)?;
+    let rels_name = find_zip_name_ci(&mut z, RELS).unwrap_or_else(|| RELS.to_owned());
+    let types_name = find_zip_name_ci(&mut z, TYPES).unwrap_or_else(|| TYPES.to_owned());
+    let (original_rels, re) = xml_source(&mut z, &rels_name)?;
+    let (original_types, ce) = xml_source(&mut z, &types_name)?;
     let (mut rels, mut types) = (original_rels.clone(), original_types.clone());
     let mut changes = Changes::new();
     let mut core = vec![];
@@ -340,14 +510,25 @@ pub(crate) fn edit(
                 crate::edit::join_authors(crate::edit::split_authors(value)),
             )),
             "comments" => core.push((DC, "description", v)),
-            "tags" => core.push((CP, "keywords", v)),
+            "tags" => {
+                let joined = format_docx_keywords(metadata::split_comma_tags(value));
+                core.push((CP, "keywords", joined));
+            }
             "languages" => {
-                let v = value
-                    .split(',')
-                    .map(str::trim)
-                    .find(|s| !s.is_empty())
-                    .unwrap_or("");
-                core.push((DC, "language", metadata::bcp47_or_short(v)));
+                let normalized = metadata::split_comma_tags(value)
+                    .find(|s| metadata::canonical_language_opt(s).as_deref() != Some("und"))
+                    .and_then(|v| {
+                        let iso3 = metadata::canonical_language_opt(v)?;
+                        (iso3 != "und").then(|| {
+                            crate::languages::bcp47(v).unwrap_or_else(|| {
+                                crate::languages::short_code(&iso3)
+                                    .unwrap_or(&iso3)
+                                    .to_owned()
+                            })
+                        })
+                    })
+                    .unwrap_or_default();
+                core.push((DC, "language", normalized));
             }
             "publisher" => app.push((EP, "Company", v)),
             k => return Err(format!("Word document properties do not support {k}")),
@@ -370,26 +551,36 @@ pub(crate) fn edit(
         if values.is_empty() {
             continue;
         }
-        let p = part(&rels, kind)?.unwrap_or_else(|| default.into());
+        let rel_target = part(&rels, kind)?;
+        let existing_zip = match rel_target.as_deref() {
+            Some(t) => find_zip_name_ci(&mut z, t),
+            None => find_zip_name_ci(&mut z, default),
+        };
+        let all_empty = values.iter().all(|(_, _, v)| v.trim().is_empty());
+        if kind == APP && existing_zip.is_none() && all_empty {
+            continue;
+        }
+        let p = existing_zip
+            .or(rel_target)
+            .unwrap_or_else(|| default.to_owned());
         props(&mut z, &p, kind, &values, &mut changes)?;
         relationship(&mut rels, kind, Some(&p))?;
-        content_type(&mut types, &p, mime)?;
+        set_content_type(&mut types, &p, Some(mime))?;
     }
     let mut removed_parts = HashSet::new();
     if let Some(cover) = cover {
         let previous = part(&rels, THUMB)?;
+        let previous_zip = previous
+            .as_deref()
+            .and_then(|t| find_zip_name_ci(&mut z, t));
         let name = if let Some(bytes) = cover {
             let (mime, ext, payload) =
                 match image::guess_format(bytes).map_err(|e| e.to_string())? {
                     image::ImageFormat::Png => ("image/png", "png", bytes.to_vec()),
                     image::ImageFormat::Jpeg => ("image/jpeg", "jpg", bytes.to_vec()),
                     image::ImageFormat::Gif | image::ImageFormat::WebP => {
-                        let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
-                        let mut out = std::io::Cursor::new(Vec::new());
-                        image::DynamicImage::ImageRgb8(img.to_rgb8())
-                            .write_to(&mut out, image::ImageFormat::Jpeg)
-                            .map_err(|e| e.to_string())?;
-                        ("image/jpeg", "jpg", out.into_inner())
+                        let img = crate::cover::decode_oriented(bytes)?;
+                        ("image/jpeg", "jpg", crate::cover::encode_jpeg(&img, 90)?)
                     }
                     _ => return Err("Choose a JPEG, PNG, GIF, or WebP document thumbnail".into()),
                 };
@@ -401,9 +592,14 @@ pub(crate) fn edit(
                         format!("docProps/calibre-cover-{i}.{ext}")
                     }
                 })
-                .find(|n| z.index_for_name(n).is_none() || previous.as_ref() == Some(n))
+                .find(|n| {
+                    find_zip_name_ci(&mut z, n).is_none()
+                        || previous
+                            .as_deref()
+                            .is_some_and(|prev| prev.eq_ignore_ascii_case(n))
+                })
                 .unwrap();
-            content_type(&mut types, &p, mime)?;
+            set_content_type(&mut types, &p, Some(mime))?;
             changes.insert(p.clone(), payload);
             Some(p)
         } else {
@@ -411,18 +607,20 @@ pub(crate) fn edit(
         };
         relationship(&mut rels, THUMB, name.as_deref())?;
         if let Some(old) = previous
-            && name.as_deref() != Some(old.as_str())
+            && !name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&old))
             && !rel_references(&rels, &old)?
         {
-            remove_content_type(&mut types, &old)?;
-            removed_parts.insert(old);
+            set_content_type(&mut types, &old, None)?;
+            removed_parts.insert(previous_zip.unwrap_or(old));
         }
     }
     if rels != original_rels {
-        changes.insert(RELS.into(), re.encode(&rels));
+        changes.insert(rels_name, re.encode(&rels));
     }
     if types != original_types {
-        changes.insert(TYPES.into(), ce.encode(&types));
+        changes.insert(types_name, ce.encode(&types));
     }
     save_edited_with_meta(
         path,
@@ -646,5 +844,108 @@ mod tests {
         assert_eq!(rels[0].attribute("Type"), Some(STRICT_REL));
         assert_eq!(rels[0].attribute("Target"), Some("docProps/strict-app.xml"));
         assert!(z.index_for_name("docProps/app.xml").is_none());
+    }
+
+    fn png_of_size(w: u32, h: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            w,
+            h,
+            image::Rgb([40, 80, 120]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn docx_cover_enforces_calibre_aspect_area_gate_and_omits_media_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = png_of_size(100, 120); // 12_000 px < 160_000
+        let banner = png_of_size(1000, 200); // aspect 0.2 < 0.8
+        let cover = png_of_size(400, 500); // 200_000 px, aspect 1.25
+
+        // First two drawings fail size/aspect gate; third w:pict qualifies.
+        let qualified = dir.path().join("qualified.docx");
+        {
+            let mut z = ZipWriter::new(File::create(&qualified).unwrap());
+            let o = SimpleFileOptions::default();
+            z.start_file(TYPES, o).unwrap();
+            z.write_all(
+                br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
+            )
+            .unwrap();
+            z.start_file(RELS, o).unwrap();
+            z.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rDoc" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).unwrap();
+            z.start_file("word/_rels/document.xml.rels", o).unwrap();
+            z.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rSmall" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/small.png"/><Relationship Id="rBanner" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/banner.png"/><Relationship Id="rCover" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/cover.png"/></Relationships>"#).unwrap();
+            z.start_file("word/document.xml", o).unwrap();
+            z.write_all(br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:drawing><a:blip r:embed="rSmall"/></w:drawing><w:drawing><a:blip r:embed="rBanner"/></w:drawing><w:pict><v:shape><v:imagedata r:id="rCover"/></v:shape></w:pict></w:r></w:p></w:body></w:document>"#).unwrap();
+            z.start_file("word/media/small.png", o).unwrap();
+            z.write_all(&small).unwrap();
+            z.start_file("word/media/banner.png", o).unwrap();
+            z.write_all(&banner).unwrap();
+            z.start_file("word/media/cover.png", o).unwrap();
+            z.write_all(&cover).unwrap();
+            z.finish().unwrap();
+        }
+        assert_eq!(
+            read(&qualified).unwrap().cover.as_deref(),
+            Some(cover.as_slice())
+        );
+
+        // No docProps thumbnail and no qualifying drawing: unreferenced word/media/cover.png is NOT picked up.
+        let unreferenced = dir.path().join("unreferenced.docx");
+        {
+            let mut z = ZipWriter::new(File::create(&unreferenced).unwrap());
+            let o = SimpleFileOptions::default();
+            z.start_file(TYPES, o).unwrap();
+            z.write_all(
+                br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
+            )
+            .unwrap();
+            z.start_file(RELS, o).unwrap();
+            z.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#).unwrap();
+            z.start_file("word/document.xml", o).unwrap();
+            z.write_all(br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>No images</w:t></w:r></w:p></w:body></w:document>"#).unwrap();
+            z.start_file("word/media/cover.png", o).unwrap();
+            z.write_all(&cover).unwrap();
+            z.finish().unwrap();
+        }
+        assert_eq!(read(&unreferenced).unwrap().cover, None);
+    }
+
+    #[test]
+    fn docx_splits_authors_with_tweak_and_escapes_commas_in_keywords() {
+        assert_eq!(
+            format_docx_keywords(["Sci-Fi, Space", "Classic", "  "]),
+            "Sci-Fi_ Space, Classic"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authors.docx");
+        {
+            let mut z = ZipWriter::new(File::create(&path).unwrap());
+            let o = SimpleFileOptions::default();
+            z.start_file(TYPES, o).unwrap();
+            z.write_all(
+                br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
+            )
+            .unwrap();
+            z.start_file(RELS, o).unwrap();
+            z.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#).unwrap();
+            z.start_file("docProps/core.xml", o).unwrap();
+            z.write_all(br#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>Alice and Bob with Carol</dc:creator></cp:coreProperties>"#).unwrap();
+            z.finish().unwrap();
+        }
+        assert_eq!(read(&path).unwrap().authors, vec!["Alice", "Bob", "Carol"]);
+
+        edit(
+            &path,
+            &BTreeMap::from([("languages".into(), "und, fr".into())]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(read(&path).unwrap().languages, vec!["fra"]);
     }
 }

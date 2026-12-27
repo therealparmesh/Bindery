@@ -324,25 +324,6 @@ pub fn preview_with_decider(
     }
     Ok(results)
 }
-pub fn preview_with_progress(
-    root: &Path,
-    ids: &[i64],
-    mode: Mode,
-    stop: &AtomicBool,
-    sources: &mut impl Sources,
-    on_progress: impl FnMut(usize, usize),
-) -> Result<Vec<Preview>, String> {
-    preview_with_decider(root, ids, mode, stop, sources, None, on_progress)
-}
-pub fn preview_with(
-    root: &Path,
-    ids: &[i64],
-    mode: Mode,
-    stop: &AtomicBool,
-    sources: &mut impl Sources,
-) -> Result<Vec<Preview>, String> {
-    preview_with_progress(root, ids, mode, stop, sources, |_, _| {})
-}
 pub fn preview_progress_with_model(
     root: &Path,
     ids: &[i64],
@@ -361,12 +342,4 @@ pub fn preview_progress_with_model(
         local.as_mut().map(|d| d as &mut dyn decision::Decider),
         on_progress,
     )
-}
-pub fn preview(
-    root: &Path,
-    ids: &[i64],
-    mode: Mode,
-    stop: &AtomicBool,
-) -> Result<Vec<Preview>, String> {
-    preview_progress_with_model(root, ids, mode, true, stop, |_, _| {})
 }

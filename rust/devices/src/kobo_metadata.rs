@@ -50,16 +50,11 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn load() -> io::Result<Self> {
-        let raw = Self::load_raw_for_device("KOBOTOUCH")?;
-        Self::from_raw(raw)
-    }
-
     fn load_raw_for_device(device: &str) -> io::Result<Value> {
         folder::config_file(&format!("device_drivers_{device}.py.json"))
     }
 
-    fn from_raw(raw: Value) -> io::Result<Self> {
+    pub fn from_raw(raw: Value) -> io::Result<Self> {
         if raw.is_null() {
             return Ok(Self::default());
         }
@@ -175,22 +170,46 @@ fn template_field(metadata: &Value, key: &str) -> String {
     }
 }
 
-pub(crate) fn render_template(
+pub(crate) fn template_globals(
+    version: &crate::kobo_covers::KoboVersion,
+    dbversion: i64,
+) -> BTreeMap<String, String> {
+    let fw = version.display_firmware_version();
+    BTreeMap::from([
+        ("serial_number".into(), version.serial_number.clone()),
+        ("firmware_version".into(), fw.clone()),
+        ("display_firmware_version".into(), fw),
+        (
+            "dbversion".into(),
+            if dbversion > 0 {
+                dbversion.to_string()
+            } else {
+                String::new()
+            },
+        ),
+    ])
+}
+
+pub(crate) fn render_template_with_globals(
     template: &str,
     metadata: &Value,
     stored: Option<&bindery_catalogue::template::Stored>,
+    globals: Option<&BTreeMap<String, String>>,
 ) -> io::Result<String> {
     let trimmed = template.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
     }
     let lookup = |name: &str| Ok(template_field(metadata, name));
-    bindery_catalogue::template::Context {
+    let ctx = bindery_catalogue::template::Context {
         metadata,
         field: &lookup,
         stored,
+    };
+    match globals {
+        Some(g) => ctx.render_with_globals(trimmed, g),
+        None => ctx.render(trimmed),
     }
-    .render(trimmed)
     .map_err(io::Error::other)
 }
 
@@ -221,10 +240,41 @@ fn format_series_index(value: f64) -> String {
     }
 }
 
+/// Only allow UUID-less `application_id` resolution when `driveinfo.calibre`
+/// does not record a different library UUID (scanned books already require a
+/// UUID before setting `application_id`, so this also protects explicit callers).
+pub(crate) fn allow_application_id(root: &Path, lib_db: &Connection) -> bool {
+    let Ok(info) =
+        folder::read_device_json::<Value>(root, "driveinfo.calibre", Some(".driveinfo.calibre"))
+    else {
+        return true;
+    };
+    let Some(last_lib) = info["last_library_uuid"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    let Ok(Some(lib_uuid)) = lib_db
+        .query_row("SELECT uuid FROM library_id LIMIT 1", [], |r| {
+            r.get::<_, Option<String>>(0)
+        })
+        .optional()
+    else {
+        return true;
+    };
+    lib_uuid
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(|u| u.is_empty() || u.eq_ignore_ascii_case(last_lib))
+}
+
 pub(crate) fn resolve_library_book(
     lib_db: &Connection,
     library: &Path,
     book: &DeviceBook,
+    allow_app_id: bool,
 ) -> io::Result<Option<(i64, Value)>> {
     let mut id = None;
     let book_uuid = book
@@ -248,6 +298,7 @@ pub(crate) fn resolve_library_book(
         }
     }
     if id.is_none()
+        && allow_app_id
         && let Some(app_id) = book.application_id
     {
         let exists: bool = lib_db
@@ -439,10 +490,6 @@ fn sql_values_equal(a: &Sql, b: &Sql) -> bool {
 }
 
 /// Synchronize library metadata into `.kobo/KoboReader.sqlite` for matched `DeviceBook`s.
-pub fn sync(root: &Path, library: &Path, books: &[DeviceBook]) -> io::Result<SyncReport> {
-    sync_for_device(root, library, books, "KOBOTOUCH", None)
-}
-
 pub fn sync_for_device(
     root: &Path,
     library: &Path,
@@ -465,12 +512,10 @@ pub fn sync_for_device(
     if books.is_empty() {
         return Ok(SyncReport::default());
     }
-    let mut kobo_db = crate::kobo_db::write(&root)?;
-    let ver: i64 = kobo_db
-        .query_row("SELECT version FROM dbversion LIMIT 1", [], |r| r.get(0))
-        .unwrap_or(0);
-    let fw = crate::kobo_catalogue::firmware(&root);
-    if ver < 53 || crate::kobo_catalogue::check_database(ver, &fw, &raw_prefs, false).is_err() {
+    let (mut kobo_db, ctx) = crate::kobo_db::open_write(&root)?;
+    let ver = ctx.db_version;
+    let fw = &ctx.version.firmware;
+    if !ctx.supports_touch_writes(&raw_prefs, false) {
         crate::diag::record(
             "kobo",
             "metadata_sync_skip",
@@ -478,27 +523,29 @@ pub fn sync_for_device(
         );
         return Ok(SyncReport::default());
     }
+    let globals = template_globals(&ctx.version, ver);
     let lib_db = folder::open_sqlite(
         &library.join("metadata.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .map_err(io::Error::other)?;
+    let allow_app_id = allow_application_id(&root, &lib_db);
     let stored = bindery_catalogue::template::Stored::read(&lib_db).map_err(io::Error::other)?;
     let plugboards = bindery_catalogue::plugboard::read(&lib_db).map_err(io::Error::other)?;
-    let cols = content_columns(&kobo_db).map_err(io::Error::other)?;
+    let cols = content_columns(&kobo_db).map_err(crate::kobo_db::map_error)?;
     if !cols.contains_key("contentid") || !cols.contains_key("bookid") {
         return Ok(SyncReport::default());
     }
     let col = |name: &str| cols.get(&name.to_ascii_lowercase()).cloned();
 
     let any_series = settings.update_core_metadata || settings.update_series;
-    let series_list = any_series && crate::kobo_catalogue::supports_series_list(ver, &fw);
+    let series_list = any_series && crate::kobo_catalogue::supports_series_list(ver, fw);
     let store_ids = if series_list
         && !settings.force_series_id
         && col("SeriesID").is_some()
         && col("Series").is_some()
     {
-        purchased_series(&kobo_db).map_err(io::Error::other)?
+        purchased_series(&kobo_db).map_err(crate::kobo_db::map_error)?
     } else {
         BTreeMap::new()
     };
@@ -507,11 +554,12 @@ pub fn sync_for_device(
     let mut pending_writes: Vec<(String, Vec<(String, Sql)>)> = Vec::new();
 
     for book in books {
-        let Some((_, raw_meta)) = resolve_library_book(&lib_db, library, book)? else {
+        let Some((_, raw_meta)) = resolve_library_book(&lib_db, library, book, allow_app_id)?
+        else {
             continue;
         };
         let Some(content_id) =
-            find_content_id(&kobo_db, book, storage).map_err(io::Error::other)?
+            find_content_id(&kobo_db, book, storage).map_err(crate::kobo_db::map_error)?
         else {
             continue;
         };
@@ -525,32 +573,40 @@ pub fn sync_for_device(
         let update_core = settings.update_core_metadata
             && (!is_purchased_kepub || settings.update_purchased_kepubs);
         let update_series = update_core || settings.update_series;
-        if !update_core && !update_series {
+        if !update_series {
             continue;
         }
 
-        // calibre tries the actual format, then EPUB for KEPUB. Keep Bindery's
-        // device_db rules ahead of "any format" fallback for existing libraries.
+        // Match Calibre 9.19 KoboTouch: try full 4-step find_plugboard for the
+        // actual format first, then fall back to 4-step find_plugboard for EPUB
+        // when the file is KEPUB. Only if neither matched, fall back to an exact
+        // `device_db[device]` rule (never `device_db["any device"]`).
         let mut meta = std::borrow::Cow::Borrowed(&raw_meta);
         if update_core {
             let format = plugboard_format(&content_id).to_ascii_lowercase();
-            let chosen = [
-                Some(format.as_str()),
-                (format == "kepub").then_some("epub"),
-                Some("device_db"),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|candidate| folder::has_format_plugboard(&plugboards, candidate, device))
-            .unwrap_or(format.as_str());
-            meta = bindery_catalogue::plugboard::apply_with_stored(
-                &raw_meta,
-                &plugboards,
-                chosen,
-                device,
-                Some(&stored),
-            )
-            .map_err(io::Error::other)?;
+            let has_exact_device_db = plugboards["device_db"]
+                .get(device)
+                .and_then(Value::as_array)
+                .is_some_and(|v| !v.is_empty());
+            let chosen = if folder::has_any_plugboard(&plugboards, &format, device) {
+                Some(format.as_str())
+            } else if format == "kepub" && folder::has_any_plugboard(&plugboards, "epub", device) {
+                Some("epub")
+            } else if has_exact_device_db {
+                Some("device_db")
+            } else {
+                None
+            };
+            if let Some(chosen) = chosen {
+                meta = bindery_catalogue::plugboard::apply_with_stored(
+                    &raw_meta,
+                    &plugboards,
+                    chosen,
+                    device,
+                    Some(&stored),
+                )
+                .map_err(io::Error::other)?;
+            }
         }
         let mut updates: Vec<(String, Sql)> = Vec::new();
 
@@ -566,9 +622,26 @@ pub fn sync_for_device(
                     if settings.series_index_template.trim().is_empty() {
                         None
                     } else {
-                        let rendered =
-                            render_template(&settings.series_index_template, &meta, Some(&stored))?;
-                        Some(rendered.trim().to_owned())
+                        match render_template_with_globals(
+                            &settings.series_index_template,
+                            &meta,
+                            Some(&stored),
+                            Some(&globals),
+                        ) {
+                            Ok(rendered) => Some(rendered.trim().to_owned()),
+                            Err(err) => {
+                                crate::diag::record(
+                                    "kobo",
+                                    "series_index_template_err",
+                                    format_args!(
+                                        "content_id={} err={}",
+                                        crate::diag::quote(&content_id),
+                                        crate::diag::quote(&err.to_string()),
+                                    ),
+                                );
+                                None
+                            }
+                        }
                     }
                 } else {
                     series_index
@@ -610,7 +683,26 @@ pub fn sync_for_device(
             && ver >= 65
             && let Some(sub_col) = col("Subtitle")
         {
-            let rendered = render_template(&settings.subtitle_template, &raw_meta, Some(&stored))?;
+            let rendered = match render_template_with_globals(
+                &settings.subtitle_template,
+                &raw_meta,
+                Some(&stored),
+                Some(&globals),
+            ) {
+                Ok(rendered) => rendered,
+                Err(err) => {
+                    crate::diag::record(
+                        "kobo",
+                        "subtitle_template_err",
+                        format_args!(
+                            "content_id={} err={}",
+                            crate::diag::quote(&content_id),
+                            crate::diag::quote(&err.to_string()),
+                        ),
+                    );
+                    "PLUGBOARD TEMPLATE ERROR".to_owned()
+                }
+            };
             let trimmed = rendered.trim();
             updates.push((
                 sub_col,
@@ -643,9 +735,28 @@ pub fn sync_for_device(
                 if let Some(template) = raw_prefs[key].as_str()
                     && let Some(stat_col) = col(name)
                 {
-                    let rendered = render_template(template, &raw_meta, Some(&stored))?;
-                    if let Some(val) = book_stat(&rendered) {
-                        updates.push((stat_col, val));
+                    match render_template_with_globals(
+                        template,
+                        &raw_meta,
+                        Some(&stored),
+                        Some(&globals),
+                    ) {
+                        Ok(rendered) => {
+                            if let Some(val) = book_stat(&rendered) {
+                                updates.push((stat_col, val));
+                            }
+                        }
+                        Err(err) => {
+                            crate::diag::record(
+                                "kobo",
+                                "bookstats_template_err",
+                                format_args!(
+                                    "content_id={} col={name} err={}",
+                                    crate::diag::quote(&content_id),
+                                    crate::diag::quote(&err.to_string()),
+                                ),
+                            );
+                        }
                     }
                 }
             }
@@ -722,7 +833,7 @@ pub fn sync_for_device(
                     .collect::<rusqlite::Result<Vec<_>>>()
             })
             .optional()
-            .map_err(io::Error::other)?;
+            .map_err(crate::kobo_db::map_error)?;
         let changed_updates: Vec<(String, Sql)> = if let Some(existing) = existing {
             updates
                 .into_iter()
@@ -758,7 +869,7 @@ pub fn sync_for_device(
 
     let tx = kobo_db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(io::Error::other)?;
+        .map_err(crate::kobo_db::map_error)?;
     for (content_id, updates) in pending_writes {
         let assignments: Vec<String> = updates
             .iter()
@@ -774,13 +885,13 @@ pub fn sync_for_device(
         values.push(Sql::Text(content_id));
         let changed = tx
             .execute(&sql, rusqlite::params_from_iter(values))
-            .map_err(io::Error::other)?;
+            .map_err(crate::kobo_db::map_error)?;
         if changed > 0 {
             report.updated += 1;
         }
     }
 
-    tx.commit().map_err(io::Error::other)?;
+    tx.commit().map_err(crate::kobo_db::map_error)?;
     crate::diag::record(
         "kobo",
         "metadata_sync_ok",
@@ -957,21 +1068,36 @@ mod tests {
                 }
             }
         });
-        assert_eq!(render_template("{rating}", &unrated, None).unwrap(), "");
         assert_eq!(
-            render_template("{title}{rating:| - |}", &unrated, None).unwrap(),
-            "Dune"
-        );
-        assert_eq!(render_template("{pubdate}", &unrated, None).unwrap(), "");
-        assert_eq!(render_template("{timestamp}", &unrated, None).unwrap(), "");
-        assert_eq!(render_template("{date}", &unrated, None).unwrap(), "");
-        assert_eq!(
-            render_template("{last_modified}", &unrated, None).unwrap(),
+            render_template_with_globals("{rating}", &unrated, None, None).unwrap(),
             ""
         );
-        assert_eq!(render_template("{#read_at}", &unrated, None).unwrap(), "");
         assert_eq!(
-            render_template("{#empty_date}", &unrated, None).unwrap(),
+            render_template_with_globals("{title}{rating:| - |}", &unrated, None, None).unwrap(),
+            "Dune"
+        );
+        assert_eq!(
+            render_template_with_globals("{pubdate}", &unrated, None, None).unwrap(),
+            ""
+        );
+        assert_eq!(
+            render_template_with_globals("{timestamp}", &unrated, None, None).unwrap(),
+            ""
+        );
+        assert_eq!(
+            render_template_with_globals("{date}", &unrated, None, None).unwrap(),
+            ""
+        );
+        assert_eq!(
+            render_template_with_globals("{last_modified}", &unrated, None, None).unwrap(),
+            ""
+        );
+        assert_eq!(
+            render_template_with_globals("{#read_at}", &unrated, None, None).unwrap(),
+            ""
+        );
+        assert_eq!(
+            render_template_with_globals("{#empty_date}", &unrated, None, None).unwrap(),
             ""
         );
 
@@ -989,23 +1115,23 @@ mod tests {
             }
         });
         assert_eq!(
-            render_template("{rating}", &populated, None).unwrap(),
+            render_template_with_globals("{rating}", &populated, None, None).unwrap(),
             "3.5"
         );
         assert_eq!(
-            render_template("{pubdate}", &populated, None).unwrap(),
+            render_template_with_globals("{pubdate}", &populated, None, None).unwrap(),
             "1965-08-01 00:00:00+00:00"
         );
         assert_eq!(
-            render_template("{date}", &populated, None).unwrap(),
+            render_template_with_globals("{date}", &populated, None, None).unwrap(),
             "2024-05-01T12:00:00+00:00"
         );
         assert_eq!(
-            render_template("{last_modified}", &populated, None).unwrap(),
+            render_template_with_globals("{last_modified}", &populated, None, None).unwrap(),
             "2024-06-02 08:30:00+00:00"
         );
         assert_eq!(
-            render_template("{#read_at}", &populated, None).unwrap(),
+            render_template_with_globals("{#read_at}", &populated, None, None).unwrap(),
             "2025-01-15T00:00:00+00:00"
         );
     }
@@ -1027,13 +1153,22 @@ mod tests {
                 }
             }
         });
-        assert_eq!(render_template("{pubdate}", &shifted, None).unwrap(), "");
-        assert_eq!(render_template("{timestamp}", &shifted, None).unwrap(), "");
         assert_eq!(
-            render_template("{last_modified}", &shifted, None).unwrap(),
+            render_template_with_globals("{pubdate}", &shifted, None, None).unwrap(),
             ""
         );
-        assert_eq!(render_template("{#read_at}", &shifted, None).unwrap(), "");
+        assert_eq!(
+            render_template_with_globals("{timestamp}", &shifted, None, None).unwrap(),
+            ""
+        );
+        assert_eq!(
+            render_template_with_globals("{last_modified}", &shifted, None, None).unwrap(),
+            ""
+        );
+        assert_eq!(
+            render_template_with_globals("{#read_at}", &shifted, None, None).unwrap(),
+            ""
+        );
 
         assert_eq!(clean_pubdate(Some("0100-12-31T18:00:00-06:00")), None);
         assert_eq!(clean_pubdate(Some("0100-12-31 18:00")), None);
@@ -1056,79 +1191,197 @@ mod tests {
 
     #[test]
     fn load_raw_for_device_does_not_cross_fallback_between_kobo_and_kobotouch() {
-        let child = "BINDERY_KOBO_NO_CROSS_FALLBACK_CHILD";
-        if std::env::var_os(child).is_none() {
-            let cfg = tempfile::tempdir().unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "kobo_metadata::tests::load_raw_for_device_does_not_cross_fallback_between_kobo_and_kobotouch",
-                    "--nocapture",
-                ])
-                .env(child, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-                .status()
+        folder::run_in_isolated_config(
+            "kobo_metadata::tests::load_raw_for_device_does_not_cross_fallback_between_kobo_and_kobotouch",
+            "BINDERY_KOBO_NO_CROSS_FALLBACK_CHILD",
+            |dir| {
+                let touch_path = dir.join("device_drivers_KOBOTOUCH.py.json");
+                let kobo_path = dir.join("device_drivers_KOBO.py.json");
+                std::fs::write(
+                    &touch_path,
+                    serde_json::to_vec(&serde_json::json!({
+                        "support_newer_firmware": true,
+                        "update_core_metadata": true
+                    }))
+                    .unwrap(),
+                )
                 .unwrap();
-            assert!(status.success());
-            return;
-        }
-        let dir = bindery_catalogue::preferences::config_dir().unwrap();
-        std::fs::create_dir_all(&dir).unwrap();
-        let touch_path = dir.join("device_drivers_KOBOTOUCH.py.json");
-        let kobo_path = dir.join("device_drivers_KOBO.py.json");
-        std::fs::write(
-            &touch_path,
-            serde_json::to_vec(&serde_json::json!({
-                "support_newer_firmware": true,
-                "update_core_metadata": true
-            }))
-            .unwrap(),
-        )
-        .unwrap();
 
-        let legacy_raw = Settings::load_raw_for_device("KOBO").unwrap();
-        assert!(
-            legacy_raw.is_null(),
-            "legacy KOBO must not inherit KOBOTOUCH settings: {legacy_raw}"
-        );
-        assert!(
-            crate::kobo_catalogue::check_database(180, &[4, 38, 0], &legacy_raw, true).is_err()
-        );
+                let legacy_raw = Settings::load_raw_for_device("KOBO").unwrap();
+                assert!(
+                    legacy_raw.is_null(),
+                    "legacy KOBO must not inherit KOBOTOUCH settings: {legacy_raw}"
+                );
+                assert!(
+                    crate::kobo_catalogue::check_database(180, &[4, 38, 0], &legacy_raw, true)
+                        .is_err()
+                );
 
-        std::fs::remove_file(&touch_path).unwrap();
-        std::fs::write(
-            &kobo_path,
-            serde_json::to_vec(&serde_json::json!({
-                "update_core_metadata": true
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let touch_raw = Settings::load_raw_for_device("KOBOTOUCH").unwrap();
-        assert!(
-            touch_raw.is_null(),
-            "KOBOTOUCH must not inherit legacy KOBO settings: {touch_raw}"
+                std::fs::remove_file(&touch_path).unwrap();
+                std::fs::write(
+                    &kobo_path,
+                    serde_json::to_vec(&serde_json::json!({
+                        "update_core_metadata": true
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                let touch_raw = Settings::load_raw_for_device("KOBOTOUCH").unwrap();
+                assert!(
+                    touch_raw.is_null(),
+                    "KOBOTOUCH must not inherit legacy KOBO settings: {touch_raw}"
+                );
+            },
         );
     }
 
     #[test]
-    fn kepub_plugboard_prefers_epub_and_device_db_over_any_format() {
-        let child = "BINDERY_KOBO_PLUGBOARD_ORDER_CHILD";
-        if std::env::var_os(child).is_none() {
-            let cfg = tempfile::tempdir().unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "kobo_metadata::tests::kepub_plugboard_prefers_epub_and_device_db_over_any_format",
-                    "--nocapture",
-                ])
-                .env(child, "1")
-                .env("BINDERY_CONFIG_DIRECTORY", cfg.path())
-                .status()
+    fn kepub_plugboard_follows_calibre_four_step_precedence_and_ignores_any_device_db() {
+        folder::run_in_isolated_config(
+            "kobo_metadata::tests::kepub_plugboard_follows_calibre_four_step_precedence_and_ignores_any_device_db",
+            "BINDERY_KOBO_PLUGBOARD_ORDER_CHILD",
+            |cfg_dir| {
+                let dir = tempfile::tempdir().unwrap();
+                let lib = dir.path().join("Lib");
+                bindery_catalogue::create(&lib).unwrap();
+                let src = dir.path().join("dune.epub");
+                std::fs::write(&src, b"dummy").unwrap();
+                let id = bindery_catalogue::add(
+                    &lib,
+                    &src,
+                    &bindery_catalogue::Import {
+                        title: "Dune".into(),
+                        authors: vec!["Frank Herbert".into()],
+                        ..Default::default()
+                    },
+                )
                 .unwrap();
-            assert!(status.success());
-            return;
-        }
+                let uuid: String = Connection::open(lib.join("metadata.db"))
+                    .unwrap()
+                    .query_row("SELECT uuid FROM books WHERE id=?", [id], |r| r.get(0))
+                    .unwrap();
+                std::fs::write(
+                    cfg_dir.join("device_drivers_KOBOTOUCH.py.json"),
+                    serde_json::to_vec(&serde_json::json!({
+                        "update_device_metadata": true,
+                        "update_core_metadata": true
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+
+                let dev = dir.path().join("Kobo");
+                std::fs::create_dir_all(dev.join(".kobo")).unwrap();
+                let kobo_db = Connection::open(dev.join(".kobo/KoboReader.sqlite")).unwrap();
+                kobo_db
+                    .execute_batch(
+                        "CREATE TABLE dbversion (version INTEGER);
+                         INSERT INTO dbversion VALUES (175);
+                         CREATE TABLE content (ContentID TEXT, BookID TEXT, Title TEXT, Attribution TEXT);
+                         INSERT INTO content VALUES
+                             ('file:///mnt/onboard/Dune.kepub.epub', NULL, 'Old', 'Frank Herbert'),
+                             ('file:///mnt/onboard/Dune.pdf', NULL, 'Old', 'Frank Herbert');",
+                    )
+                    .unwrap();
+                drop(kobo_db);
+
+                let books = vec![
+                    DeviceBook {
+                        title: "Dune".into(),
+                        authors: vec!["Frank Herbert".into()],
+                        path: "Dune.kepub.epub".into(),
+                        uuid: Some(uuid.clone()),
+                        application_id: Some(id),
+                        kobo: None,
+                        collections: vec![],
+                    },
+                    DeviceBook {
+                        title: "Dune".into(),
+                        authors: vec!["Frank Herbert".into()],
+                        path: "Dune.pdf".into(),
+                        uuid: Some(uuid),
+                        application_id: Some(id),
+                        kobo: None,
+                        collections: vec![],
+                    },
+                ];
+                let set_boards = |boards: Value| {
+                    Connection::open(lib.join("metadata.db"))
+                        .unwrap()
+                        .execute(
+                            "INSERT OR REPLACE INTO preferences(key, val) VALUES ('plugboards', ?)",
+                            [boards.to_string()],
+                        )
+                        .unwrap();
+                };
+                let read_titles = || -> (String, String) {
+                    let db = Connection::open(dev.join(".kobo/KoboReader.sqlite")).unwrap();
+                    let kepub: String = db
+                        .query_row(
+                            "SELECT Title FROM content WHERE ContentID='file:///mnt/onboard/Dune.kepub.epub'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let pdf: String = db
+                        .query_row(
+                            "SELECT Title FROM content WHERE ContentID='file:///mnt/onboard/Dune.pdf'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    (kepub, pdf)
+                };
+
+                // 1. Calibre's 4-step find_plugboard("kepub") hits ("any format", "any device")
+                //    before falling back to "epub" or "device_db".
+                set_boards(serde_json::json!({
+                    "any format": {"any device": [["ANY: {title}", "title"]]},
+                    "epub": {"KOBOTOUCH": [["EPUB: {title}", "title"]]},
+                    "device_db": {"KOBOTOUCH": [["DB: {title}", "title"]]}
+                }));
+                assert_eq!(
+                    sync_for_device(&dev, &lib, &books, "KOBOTOUCH", None)
+                        .unwrap()
+                        .updated,
+                    2
+                );
+                assert_eq!(read_titles(), ("ANY: Dune".into(), "ANY: Dune".into()));
+
+                // 2. Without a matching kepub or any-format rule, kepub falls back to 4-step epub,
+                //    while pdf falls back to exact device_db[KOBOTOUCH].
+                set_boards(serde_json::json!({
+                    "epub": {"any device": [["EPUB_ANY: {title}", "title"]]},
+                    "device_db": {"KOBOTOUCH": [["DB_EXACT: {title}", "title"]]}
+                }));
+                assert_eq!(
+                    sync_for_device(&dev, &lib, &books, "KOBOTOUCH", None)
+                        .unwrap()
+                        .updated,
+                    2
+                );
+                assert_eq!(
+                    read_titles(),
+                    ("EPUB_ANY: Dune".into(), "DB_EXACT: Dune".into())
+                );
+
+                // 3. device_db["any device"] (e.g. a Sony rule) must NEVER hijack Kobo.
+                set_boards(serde_json::json!({
+                    "device_db": {"any device": [["SONY_HIJACK: {title}", "title"]]}
+                }));
+                assert_eq!(
+                    sync_for_device(&dev, &lib, &books, "KOBOTOUCH", None)
+                        .unwrap()
+                        .updated,
+                    2
+                );
+                assert_eq!(read_titles(), ("Dune".into(), "Dune".into()));
+            },
+        );
+    }
+
+    #[test]
+    fn mismatched_driveinfo_library_uuid_blocks_uuidless_application_id() {
         let dir = tempfile::tempdir().unwrap();
         let lib = dir.path().join("Lib");
         bindery_catalogue::create(&lib).unwrap();
@@ -1144,90 +1397,275 @@ mod tests {
             },
         )
         .unwrap();
-        let uuid: String = Connection::open(lib.join("metadata.db"))
-            .unwrap()
-            .query_row("SELECT uuid FROM books WHERE id=?", [id], |r| r.get(0))
-            .unwrap();
-        let lib_db = Connection::open(lib.join("metadata.db")).unwrap();
-        let boards = serde_json::json!({
-            "any format": {"any device": [["ANY: {title}", "title"]]},
-            "epub": {"KOBOTOUCH": [["EPUB: {title}", "title"]]},
-            "device_db": {"KOBOTOUCH": [["DB: {title}", "title"]]}
-        });
-        lib_db
-            .execute(
-                "INSERT OR REPLACE INTO preferences(key, val) VALUES ('plugboards', ?)",
-                [boards.to_string()],
-            )
-            .unwrap();
-        drop(lib_db);
-
-        let cfg_dir = bindery_catalogue::preferences::config_dir().unwrap();
-        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let dev = dir.path().join("Kobo");
+        std::fs::create_dir_all(&dev).unwrap();
         std::fs::write(
-            cfg_dir.join("device_drivers_KOBOTOUCH.py.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "update_device_metadata": true,
-                "update_core_metadata": true
-            }))
-            .unwrap(),
+            dev.join("driveinfo.calibre"),
+            r#"{"last_library_uuid":"other-library-uuid"}"#,
         )
         .unwrap();
+        let lib_db =
+            folder::open_sqlite(&lib.join("metadata.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        assert!(!allow_application_id(&dev, &lib_db));
+        let renamed_other = DeviceBook {
+            title: "Unrelated Old Title".into(),
+            authors: vec!["Other".into()],
+            path: "Other.epub".into(),
+            uuid: None,
+            application_id: Some(id),
+            kobo: None,
+            collections: vec![],
+        };
+        assert!(
+            resolve_library_book(&lib_db, &lib, &renamed_other, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            resolve_library_book(&lib_db, &lib, &renamed_other, true)
+                .unwrap()
+                .is_some()
+        );
+    }
 
+    #[test]
+    fn template_errors_do_not_abort_kobo_metadata_sync_and_corrupt_db_surfaces_guidance() {
+        folder::run_in_isolated_config(
+            "kobo_metadata::tests::template_errors_do_not_abort_kobo_metadata_sync_and_corrupt_db_surfaces_guidance",
+            "BINDERY_KOBO_TEMPLATE_RESILIENCE_CHILD",
+            |cfg_dir| {
+                let dir = tempfile::tempdir().unwrap();
+                let lib = dir.path().join("Lib");
+                bindery_catalogue::create(&lib).unwrap();
+                let src1 = dir.path().join("one.epub");
+                let src2 = dir.path().join("two.epub");
+                fs::write(&src1, b"one").unwrap();
+                fs::write(&src2, b"two").unwrap();
+                let id1 = bindery_catalogue::add(
+                    &lib,
+                    &src1,
+                    &bindery_catalogue::Import {
+                        title: "Dune".into(),
+                        authors: vec!["Frank Herbert".into()],
+                        fields: [
+                            ("series".into(), "Dune Chronicles".into()),
+                            ("series_index".into(), "1".into()),
+                            ("publisher".into(), "Chilton".into()),
+                        ]
+                        .into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let id2 = bindery_catalogue::add(
+                    &lib,
+                    &src2,
+                    &bindery_catalogue::Import {
+                        title: "Dune Messiah".into(),
+                        authors: vec!["Frank Herbert".into()],
+                        fields: [
+                            ("series".into(), "Dune Chronicles".into()),
+                            ("series_index".into(), "2".into()),
+                            ("publisher".into(), "Putnam".into()),
+                        ]
+                        .into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+
+                let lib_db = Connection::open(lib.join("metadata.db")).unwrap();
+                let uuid1: String = lib_db
+                    .query_row("SELECT uuid FROM books WHERE id=?", [id1], |r| r.get(0))
+                    .unwrap();
+                let uuid2: String = lib_db
+                    .query_row("SELECT uuid FROM books WHERE id=?", [id2], |r| r.get(0))
+                    .unwrap();
+                drop(lib_db);
+
+                fs::write(
+                    cfg_dir.join("device_drivers_KOBOTOUCH.py.json"),
+                    serde_json::to_vec(&serde_json::json!({
+                        "update_device_metadata": true,
+                        "update_core_metadata": true,
+                        "update_series": true,
+                        "use_series_index_template": true,
+                        "series_index_template": "python: def evaluate(book, context): return '1'",
+                        "update_subtitle": true,
+                        "subtitle_template": "program: unknown_template_fn()",
+                        "update_bookstats": true,
+                        "bookstats_pagecount_template": "program: unknown_template_fn()",
+                        "bookstats_wordcount_template": "50000"
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+
+                let dev = dir.path().join("Kobo");
+                fs::create_dir_all(dev.join(".kobo")).unwrap();
+                fs::write(
+                    dev.join(".kobo/version"),
+                    "N418123456,4.9.77,4.38.23038,h1,h2,00000000-0000-0000-0000-000000000389",
+                )
+                .unwrap();
+                let db_path = dev.join(".kobo/KoboReader.sqlite");
+                let conn = Connection::open(&db_path).unwrap();
+                conn.execute_batch(
+                    "CREATE TABLE dbversion (version INTEGER);
+                     INSERT INTO dbversion VALUES (175);
+                     CREATE TABLE content (
+                         ContentID TEXT, BookID TEXT, Title TEXT, Attribution TEXT,
+                         Publisher TEXT, Series TEXT, SeriesNumber TEXT, SeriesID TEXT,
+                         SeriesNumberFloat REAL, Subtitle TEXT, StorePages INTEGER,
+                         StoreWordCount INTEGER
+                     );
+                     INSERT INTO content VALUES
+                         ('file:///mnt/onboard/Dune.epub', NULL, 'Old 1', 'Old', NULL, NULL, 'old', NULL, NULL, NULL, 123, NULL),
+                         ('file:///mnt/onboard/Messiah.epub', NULL, 'Old 2', 'Old', NULL, NULL, 'old', NULL, NULL, NULL, 456, NULL);",
+                )
+                .unwrap();
+                drop(conn);
+
+                let books = vec![
+                    DeviceBook {
+                        title: "Dune".into(),
+                        authors: vec!["Frank Herbert".into()],
+                        path: "Dune.epub".into(),
+                        uuid: Some(uuid1),
+                        application_id: Some(id1),
+                        kobo: None,
+                        collections: vec![],
+                    },
+                    DeviceBook {
+                        title: "Dune Messiah".into(),
+                        authors: vec!["Frank Herbert".into()],
+                        path: "Messiah.epub".into(),
+                        uuid: Some(uuid2),
+                        application_id: Some(id2),
+                        kobo: None,
+                        collections: vec![],
+                    },
+                ];
+
+                let report = sync_for_device(&dev, &lib, &books, "KOBOTOUCH", None).unwrap();
+                assert_eq!(report.matched, 2);
+                assert_eq!(report.updated, 2);
+
+                struct SyncedRow {
+                    title: String,
+                    publisher: String,
+                    series: String,
+                    series_number: Option<String>,
+                    subtitle: Option<String>,
+                    store_pages: Option<i64>,
+                    store_word_count: Option<i64>,
+                }
+                let conn = Connection::open(&db_path).unwrap();
+                for (cid, expected_title, expected_pub, expected_pages) in [
+                    ("file:///mnt/onboard/Dune.epub", "Dune", "Chilton", 123i64),
+                    (
+                        "file:///mnt/onboard/Messiah.epub",
+                        "Dune Messiah",
+                        "Putnam",
+                        456i64,
+                    ),
+                ] {
+                    let row = conn
+                        .query_row(
+                            "SELECT Title, Publisher, Series, SeriesNumber, Subtitle, StorePages, StoreWordCount
+                             FROM content WHERE ContentID = ?",
+                            [cid],
+                            |r| {
+                                Ok(SyncedRow {
+                                    title: r.get(0)?,
+                                    publisher: r.get(1)?,
+                                    series: r.get(2)?,
+                                    series_number: r.get(3)?,
+                                    subtitle: r.get(4)?,
+                                    store_pages: r.get(5)?,
+                                    store_word_count: r.get(6)?,
+                                })
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(row.title, expected_title);
+                    assert_eq!(row.publisher, expected_pub);
+                    assert_eq!(row.series, "Dune Chronicles");
+                    assert_eq!(
+                        row.series_number, None,
+                        "failed series_index_template must yield NULL"
+                    );
+                    assert_eq!(row.subtitle.as_deref(), Some("PLUGBOARD TEMPLATE ERROR"));
+                    assert_eq!(
+                        row.store_pages,
+                        Some(expected_pages),
+                        "failed bookstats template must skip corrupting numeric stat column"
+                    );
+                    assert_eq!(
+                        row.store_word_count,
+                        Some(50000),
+                        "sibling valid bookstats template must still apply"
+                    );
+                }
+
+                // Invalid UTF-8 in existing content column surfaces Kobo corruption guidance.
+                conn.execute(
+                    "UPDATE content SET Title = CAST(X'41e3' AS TEXT) WHERE ContentID = 'file:///mnt/onboard/Dune.epub'",
+                    [],
+                )
+                .unwrap();
+                drop(conn);
+                let err = sync_for_device(&dev, &lib, &books, "KOBOTOUCH", None).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(
+                    err.to_string().contains("The Kobo database is corrupted"),
+                    "{err}"
+                );
+                assert!(err.to_string().contains("sign back in"), "{err}");
+            },
+        );
+    }
+
+    #[test]
+    fn settings_accepts_integer_booleans_and_sync_skips_empty_dbversion() {
+        let settings = Settings::from_raw(serde_json::json!({
+            "update_device_metadata": 1,
+            "update_series": 0,
+            "update_core_metadata": 1,
+            "update_bookstats": 1,
+            "force_series_id": 0
+        }))
+        .unwrap();
+        assert!(settings.update_device_metadata);
+        assert!(!settings.update_series);
+        assert!(settings.update_core_metadata);
+        assert!(settings.update_bookstats);
+        assert!(!settings.force_series_id);
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
         let dev = dir.path().join("Kobo");
-        std::fs::create_dir_all(dev.join(".kobo")).unwrap();
-        let kobo_db = Connection::open(dev.join(".kobo/KoboReader.sqlite")).unwrap();
-        kobo_db
-            .execute_batch(
-                "CREATE TABLE dbversion (version INTEGER);
-                 INSERT INTO dbversion VALUES (175);
-                 CREATE TABLE content (ContentID TEXT, BookID TEXT, Title TEXT, Attribution TEXT);
-                 INSERT INTO content VALUES
-                     ('file:///mnt/onboard/Dune.kepub.epub', NULL, 'Old', 'Frank Herbert'),
-                     ('file:///mnt/onboard/Dune.pdf', NULL, 'Old', 'Frank Herbert');",
-            )
-            .unwrap();
-        drop(kobo_db);
-
-        let books = vec![
-            DeviceBook {
-                title: "Dune".into(),
-                authors: vec!["Frank Herbert".into()],
-                path: "Dune.kepub.epub".into(),
-                uuid: Some(uuid.clone()),
-                application_id: Some(id),
-                kobo: None,
-                collections: vec![],
-            },
-            DeviceBook {
-                title: "Dune".into(),
-                authors: vec!["Frank Herbert".into()],
-                path: "Dune.pdf".into(),
-                uuid: Some(uuid),
-                application_id: Some(id),
-                kobo: None,
-                collections: vec![],
-            },
-        ];
-        let report = sync(&dev, &lib, &books).unwrap();
-        assert_eq!(report.updated, 2);
-
-        let kobo_db = Connection::open(dev.join(".kobo/KoboReader.sqlite")).unwrap();
-        let kepub_title: String = kobo_db
-            .query_row(
-                "SELECT Title FROM content WHERE ContentID='file:///mnt/onboard/Dune.kepub.epub'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let pdf_title: String = kobo_db
-            .query_row(
-                "SELECT Title FROM content WHERE ContentID='file:///mnt/onboard/Dune.pdf'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(kepub_title, "EPUB: Dune");
-        assert_eq!(pdf_title, "DB: Dune");
+        fs::create_dir_all(dev.join(".kobo")).unwrap();
+        let db = Connection::open(dev.join(".kobo/KoboReader.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE dbversion (version INTEGER);
+             CREATE TABLE content (ContentID TEXT, BookID TEXT, Title TEXT);",
+        )
+        .unwrap();
+        drop(db);
+        let book = DeviceBook {
+            title: "Dune".into(),
+            authors: vec!["Frank Herbert".into()],
+            path: "Dune.epub".into(),
+            uuid: None,
+            application_id: None,
+            kobo: None,
+            collections: vec![],
+        };
+        let report =
+            sync_for_device(&dev, &lib, std::slice::from_ref(&book), "KOBOTOUCH", None).unwrap();
+        assert_eq!(report, SyncReport::default());
     }
 }

@@ -170,6 +170,30 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
             }
         },
     ),
+    menu_entry(
+        "Book",
+        "menu-recount-pages",
+        "Recount Pages",
+        None,
+        |s, _| {
+            let ids = if !s.selected_books.is_empty() {
+                if s.any_selected_book_has_formats() {
+                    s.selected_book_ids()
+                } else {
+                    Vec::new()
+                }
+            } else if let Some(id) = s.selected
+                && s.book().is_some_and(|b| !b.formats.is_empty())
+            {
+                vec![id]
+            } else {
+                Vec::new()
+            };
+            if !ids.is_empty() && s.dismiss_editor() {
+                s.recount_pages_for(ids);
+            }
+        },
+    ),
     menu_entry("Book", "menu-save-disk", "Export Book…", None, |s, tx| {
         if !s.busy && s.book().is_some_and(|b| !b.formats.is_empty()) {
             s.save_to_disk(tx);

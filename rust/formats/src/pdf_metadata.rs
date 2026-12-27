@@ -1,6 +1,6 @@
 //! Add an incremental Info/XMP revision; publisher pages and the original revision are retained.
 mod xmp;
-use crate::metadata::{BookMetadata, save_edited};
+use crate::metadata::{BookMetadata, save_edited, split_comma_tags};
 use lopdf::{Dictionary, Document, IncrementalDocument, Object, Stream, dictionary};
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 type Result<T> = std::result::Result<T, String>;
@@ -29,12 +29,11 @@ fn packet(doc: &Document) -> Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     let reference = catalog.get(b"Metadata").map_err(err)?;
-    let stream = doc
-        .dereference(reference)
-        .map_err(err)?
-        .1
-        .as_stream()
-        .map_err(err)?;
+    let obj = doc.dereference(reference).map_err(err)?.1;
+    if matches!(obj, Object::Null) {
+        return Ok(None);
+    }
+    let stream = obj.as_stream().map_err(err)?;
     Ok(Some(
         stream
             .get_plain_content_with_limit(16 * 1024 * 1024)
@@ -108,16 +107,10 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
     let mut m = BookMetadata {
         title: value(b"Title").unwrap_or_default(),
         authors: value(b"Author")
-            .map(|s| crate::edit::split_authors(&s))
+            .map(|s| crate::edit::split_authors_with_tweak(&s))
             .unwrap_or_else(|| vec!["Unknown".into()]),
         tags: value(b"Keywords")
-            .map(|s| {
-                s.split(',')
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
+            .map(|s| split_comma_tags(&s).map(str::to_owned).collect())
             .unwrap_or_default(),
         ..Default::default()
     };
@@ -164,12 +157,7 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<()>
         if let Some(value) = fields.get(key) {
             let stored = match key {
                 "authors" => crate::edit::join_authors(crate::edit::split_authors(value)),
-                "tags" => value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                "tags" => split_comma_tags(value).collect::<Vec<_>>().join(", "),
                 _ => value.trim().to_owned(),
             };
             if stored.is_empty() {
@@ -192,4 +180,91 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<()>
     next.new_document.set_object(root, catalog);
     next.new_document.trailer.set("Info", aid);
     save_edited(path, |file| next.save_to(file).map_err(err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_pdf(metadata_obj: Option<Object>, author: Option<&str>) -> Vec<u8> {
+        let mut doc = Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let mut catalog = dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        };
+        if let Some(meta) = metadata_obj {
+            catalog.set("Metadata", meta);
+        }
+        let catalog_id = doc.add_object(catalog);
+        let mut info = dictionary! {
+            "Title" => lopdf::text_string("NullMeta"),
+        };
+        if let Some(a) = author {
+            info.set("Author", lopdf::text_string(a));
+        }
+        let info_id = doc.add_object(info);
+        doc.trailer.set("Root", catalog_id);
+        doc.trailer.set("Info", info_id);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn catalog_metadata_null_reads_and_edits_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        // Direct /Metadata null
+        let direct = dir.path().join("direct_null.pdf");
+        fs::write(&direct, minimal_pdf(Some(Object::Null), None)).unwrap();
+        assert_eq!(read(&direct).unwrap().title, "NullMeta");
+        edit(
+            &direct,
+            &BTreeMap::from([("title".into(), "Updated Direct".into())]),
+        )
+        .unwrap();
+        assert_eq!(read(&direct).unwrap().title, "Updated Direct");
+
+        // Indirect /Metadata -> Object::Null
+        let mut doc = Document::load_mem(&minimal_pdf(None, None)).unwrap();
+        let null_id = doc.add_object(Object::Null);
+        let root_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        doc.get_object_mut(root_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Metadata", Object::Reference(null_id));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let indirect = dir.path().join("indirect_null.pdf");
+        fs::write(&indirect, bytes).unwrap();
+        assert_eq!(read(&indirect).unwrap().title, "NullMeta");
+        edit(
+            &indirect,
+            &BTreeMap::from([("title".into(), "Updated Indirect".into())]),
+        )
+        .unwrap();
+        assert_eq!(read(&indirect).unwrap().title, "Updated Indirect");
+    }
+
+    #[test]
+    fn read_splits_pdf_info_author_with_tweak_regex() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authors.pdf");
+        fs::write(&path, minimal_pdf(None, Some("Alice and Bob with Carol"))).unwrap();
+        assert_eq!(read(&path).unwrap().authors, vec!["Alice", "Bob", "Carol"]);
+    }
 }

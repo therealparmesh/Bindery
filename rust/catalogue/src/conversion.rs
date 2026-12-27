@@ -77,16 +77,27 @@ pub fn embed_export(m: &serde_json::Value, path: &Path, cover: Option<&[u8]>) ->
     }
     let has_series = m["series"].as_str().is_some_and(|s| !s.trim().is_empty());
     if has_series
-        && let Some(idx) = m["series_index"].as_f64()
+        && let Some(idx) = m["series_index"].as_f64().or_else(|| {
+            m["series_index"]
+                .as_str()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+        })
         && idx.is_finite()
     {
         fields.insert("series_index".into(), idx.to_string());
     } else {
         fields.insert("series_index".into(), String::new());
     }
-    let rating = m["rating"].as_f64().unwrap_or_default();
+    let rating = m["rating"]
+        .as_f64()
+        .or_else(|| {
+            m["rating"]
+                .as_str()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+        })
+        .unwrap_or_default();
     if rating.is_finite() && rating > 0.0 {
-        fields.insert("rating".into(), (2. * rating).to_string());
+        fields.insert("rating".into(), (2. * rating).clamp(0.0, 10.0).to_string());
     } else {
         fields.insert("rating".into(), String::new());
     }

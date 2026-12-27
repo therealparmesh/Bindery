@@ -2,9 +2,12 @@
 use crate::escape_xml_text as xml_escape;
 use crate::metadata::{
     BookMetadata, decode_xml, element_inner_range, expand_self_closing, node_text as value,
-    parse_xml_dtd, save_edited,
+    opening_tag_end, parse_xml_dtd, save_edited, split_comma_tags,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+};
 use roxmltree::{Document, Node};
 use std::{
     collections::BTreeMap,
@@ -92,22 +95,95 @@ fn root<'a>(d: &'a Document<'a>) -> Result<Node<'a, 'a>> {
         Ok(r)
     }
 }
+fn image_href_id<'a>(img: Node<'a, 'a>) -> Option<&'a str> {
+    img.attribute((XL, "href"))
+        .or_else(|| img.attribute("href"))
+        .map(|h| h.trim().trim_start_matches('#'))
+        .filter(|s| !s.is_empty())
+}
 fn used_in_body(root: Node<'_, '_>, id: &str) -> bool {
     !id.is_empty()
         && root.descendants().any(|n| {
             n.is_element()
                 && n.tag_name().name() == "image"
-                && n.attribute((XL, "href")).and_then(|h| h.strip_prefix('#')) == Some(id)
+                && image_href_id(n) == Some(id)
                 && !n
                     .ancestors()
                     .any(|a| a.is_element() && a.tag_name().name() == "coverpage")
         })
 }
 fn cover_id<'a>(ti: Node<'a, 'a>) -> Option<&'a str> {
-    child(child(ti, "coverpage")?, "image")?
-        .attribute((XL, "href"))?
-        .strip_prefix('#')
+    image_href_id(child(child(ti, "coverpage")?, "image")?)
 }
+fn read_annotation(node: Node<'_, '_>) -> String {
+    fn flush_inline(inline: &mut String, blocks: &mut Vec<String>) {
+        let trimmed = inline.trim();
+        if !trimmed.is_empty() {
+            blocks.push(trimmed.to_owned());
+        }
+        inline.clear();
+    }
+    fn collect_blocks(n: Node<'_, '_>, blocks: &mut Vec<String>) {
+        let mut inline = String::new();
+        for ch in n.children() {
+            if ch.is_text() {
+                if let Some(t) = ch.text() {
+                    inline.push_str(t);
+                }
+            } else if ch.is_element() {
+                match ch.tag_name().name() {
+                    "p" | "subtitle" | "v" | "text-author" => {
+                        flush_inline(&mut inline, blocks);
+                        let text = value(ch);
+                        if !text.is_empty() {
+                            blocks.push(text);
+                        }
+                    }
+                    "empty-line" => {
+                        flush_inline(&mut inline, blocks);
+                        if blocks.last().is_some_and(|b| !b.is_empty()) {
+                            blocks.push(String::new());
+                        }
+                    }
+                    "tr" => {
+                        flush_inline(&mut inline, blocks);
+                        let row = ch
+                            .children()
+                            .filter(|c| {
+                                c.is_element() && matches!(c.tag_name().name(), "td" | "th")
+                            })
+                            .map(value)
+                            .filter(|t| !t.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if !row.is_empty() {
+                            blocks.push(row);
+                        }
+                    }
+                    "cite" | "poem" | "stanza" | "table" | "epigraph" | "title" => {
+                        flush_inline(&mut inline, blocks);
+                        collect_blocks(ch, blocks);
+                    }
+                    _ => {
+                        for d in ch.descendants().filter(Node::is_text) {
+                            if let Some(t) = d.text() {
+                                inline.push_str(t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        flush_inline(&mut inline, blocks);
+    }
+    let mut blocks = Vec::new();
+    collect_blocks(node, &mut blocks);
+    while blocks.last().is_some_and(String::is_empty) {
+        blocks.pop();
+    }
+    blocks.join("\n")
+}
+
 pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
     let (bytes, _) = input(path)?;
     let (xml, _) = decode_xml(&bytes, "FictionBook")?;
@@ -158,16 +234,24 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
     if m.authors.is_empty() {
         m.authors.push("Unknown".into())
     }
-    m.comments = first(&[ti, src], "annotation");
+    m.comments = [ti, src].into_iter().flatten().find_map(|s| {
+        child(s, "annotation")
+            .map(read_annotation)
+            .filter(|v| !v.is_empty())
+    });
     m.publisher = first(&[pi], "publisher");
-    if let Some(y) =
-        first(&[pi], "year").filter(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()))
+    if let Some(y) = first(&[pi], "year")
+        .filter(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&yr| (102..=9999).contains(&yr))
     {
-        m.pubdate = Some(format!("{y}-{}-15", chrono::Utc::now().format("%m")));
+        m.pubdate = Some(format!("{y:04}-06-02"));
     }
     if let Some(l) = first(&[ti], "lang") {
-        m.languages
-            .push(crate::languages::canonical(&l).unwrap_or(&l).to_owned());
+        let canon = crate::languages::canonical(&l).unwrap_or(&l);
+        if !canon.trim().is_empty() && !canon.eq_ignore_ascii_case("und") {
+            m.languages.push(canon.to_owned());
+        }
     }
     if let Some(id) = first(&[pi], "isbn") {
         let cleaned = id.split(',').next().unwrap_or_default().trim();
@@ -207,11 +291,14 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
     if let Some(id) = [ti, src].into_iter().flatten().find_map(cover_id)
         && let Some(bin) = named(r, "binary").find(|v| v.attribute("id") == Some(id))
     {
-        let bytes = value(bin)
+        let mut bytes = value(bin)
             .bytes()
             .filter(|b| !b.is_ascii_whitespace())
             .collect::<Vec<_>>();
-        m.cover = STANDARD
+        while bytes.last() == Some(&b'=') {
+            bytes.pop();
+        }
+        m.cover = STANDARD_NO_PAD
             .decode(bytes)
             .ok()
             .filter(|v| image::guess_format(v).is_ok());
@@ -224,6 +311,12 @@ fn tag(name: &str, raw: &str, ns: &str) -> String {
 fn member(name: &str, val: &str, ns: &str) -> String {
     tag(name, &xml_escape(val), ns)
 }
+#[derive(Default)]
+struct SectionEdits<'a> {
+    replaced: Vec<&'a str>,
+    added: Vec<(&'a str, String)>,
+}
+
 struct Change<'a> {
     source: &'a str,
     edits: Vec<(std::ops::Range<usize>, String)>,
@@ -241,6 +334,51 @@ impl Change<'_> {
             self.edits.push((pos..pos, v.to_owned()));
         }
         Ok(())
+    }
+    fn update_section(
+        &mut self,
+        ns: &str,
+        section_name: &str,
+        existing: Option<Node<'_, '_>>,
+        section: SectionEdits<'_>,
+        order_fn: fn(&str) -> usize,
+    ) -> Option<String> {
+        if section.replaced.is_empty() && section.added.is_empty() {
+            return None;
+        }
+        let mut children: Vec<(usize, String)> = Vec::new();
+        if let Some(n) = existing {
+            for ch in n.children().filter(Node::is_element) {
+                let name = ch.tag_name().name();
+                if !section.replaced.contains(&name) {
+                    children.push((order_fn(name), self.source[ch.range()].to_owned()));
+                }
+            }
+        }
+        for (name, markup) in section.added {
+            children.push((order_fn(name), markup));
+        }
+        children.sort_by_key(|(order, _)| *order);
+        let ordered: String = children.into_iter().map(|(_, s)| s).collect();
+
+        // Reorder children in place while preserving original section attributes & namespaces.
+        if let Some(n) = existing {
+            if let Some(edit) = expand_self_closing(self.source, n, &ordered) {
+                if !ordered.is_empty() {
+                    self.edits.push(edit);
+                }
+            } else if let Some(inner) = element_inner_range(self.source, n) {
+                self.edits.push((inner, ordered));
+            } else {
+                self.edits
+                    .push((n.range(), tag(section_name, &ordered, ns)));
+            }
+            None
+        } else if !ordered.is_empty() {
+            Some(tag(section_name, &ordered, ns))
+        } else {
+            None
+        }
     }
     fn finish(mut self) -> Result<String> {
         let mut xml = self.source.to_owned();
@@ -283,6 +421,18 @@ fn title_info_order(name: &str) -> usize {
     }
 }
 
+fn publish_info_order(name: &str) -> usize {
+    match name {
+        "book-name" => 0,
+        "publisher" => 1,
+        "city" => 2,
+        "year" => 3,
+        "isbn" => 4,
+        "sequence" => 5,
+        _ => 6,
+    }
+}
+
 pub(crate) const FIELDS: &[&str] = &[
     "authors",
     "title",
@@ -318,9 +468,8 @@ pub(crate) fn edit(
         source: &xml,
         edits: Vec::new(),
     };
-    let mut replaced_ti_tags: Vec<&str> = Vec::new();
-    let mut new_ti_items: Vec<(&str, String)> = Vec::new();
-    let mut publishing = String::new();
+    let mut ti_edits = SectionEdits::default();
+    let mut pi_edits = SectionEdits::default();
     let existing_seq = [ti, pi]
         .into_iter()
         .flatten()
@@ -344,9 +493,7 @@ pub(crate) fn edit(
             ),
             "tags" => (
                 "genre",
-                val.split(',')
-                    .map(str::trim)
-                    .filter(|x| !x.is_empty())
+                split_comma_tags(val)
                     .map(|s| member("genre", s, ns))
                     .collect(),
                 false,
@@ -354,17 +501,17 @@ pub(crate) fn edit(
             "languages" => {
                 let code = crate::languages::for_opf(std::iter::empty(), val)
                     .into_iter()
-                    .next()
-                    .unwrap_or_default();
-                (
-                    "lang",
-                    if code.is_empty() {
-                        String::new()
-                    } else {
-                        member("lang", &code, ns)
-                    },
-                    false,
-                )
+                    .find(|c| {
+                        let base = c.split(['-', '_']).next().unwrap_or(c);
+                        !matches!(
+                            base.to_ascii_lowercase().as_str(),
+                            "" | "und" | "mul" | "zxx"
+                        )
+                    });
+                let Some(code) = code else {
+                    continue;
+                };
+                ("lang", member("lang", &code, ns), false)
             }
             "publisher" => (
                 "publisher",
@@ -377,12 +524,15 @@ pub(crate) fn edit(
             ),
             "pubdate" => {
                 let y = val.trim().split('-').next().unwrap_or_default();
+                let valid = y.len() == 4
+                    && y.bytes().all(|b| b.is_ascii_digit())
+                    && y.parse::<u16>().is_ok_and(|yr| (102..=9999).contains(&yr));
                 (
                     "year",
-                    if y.is_empty() {
-                        String::new()
-                    } else {
+                    if valid {
                         member("year", y, ns)
+                    } else {
+                        String::new()
                     },
                     true,
                 )
@@ -445,25 +595,24 @@ pub(crate) fn edit(
             }
             _ => continue,
         };
-        if let Some(p) = pi {
-            for old in named(p, element) {
-                changes.edits.push((old.range(), String::new()));
+        if publication {
+            pi_edits.replaced.push(element);
+            if !new.is_empty() {
+                pi_edits.added.push((element, new));
             }
-        }
-        if !publication {
-            replaced_ti_tags.push(element);
-        }
-        if !new.is_empty() {
-            if publication {
-                publishing += &new;
-            } else {
-                new_ti_items.push((element, new));
+        } else {
+            ti_edits.replaced.push(element);
+            if element == "sequence" && pi.is_some() {
+                pi_edits.replaced.push("sequence");
+            }
+            if !new.is_empty() {
+                ti_edits.added.push((element, new));
             }
         }
     }
     let mut extra = String::new();
     if let Some(None) = cover {
-        replaced_ti_tags.push("coverpage");
+        ti_edits.replaced.push("coverpage");
         if let Some(cid) = ti.and_then(cover_id)
             && !used_in_body(r, cid)
         {
@@ -476,12 +625,8 @@ pub(crate) fn edit(
             Ok(image::ImageFormat::Jpeg) => (image.to_vec(), "image/jpeg", "jpg"),
             Ok(image::ImageFormat::Png) => (image.to_vec(), "image/png", "png"),
             _ => {
-                let mut v = Vec::new();
-                let img = image::load_from_memory(image).map_err(err)?.to_rgb8();
-                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut v, 90)
-                    .encode_image(&img)
-                    .map_err(err)?;
-                (v, "image/jpeg", "jpg")
+                let img = crate::cover::decode_oriented(image)?;
+                (crate::cover::encode_jpeg(&img, 90)?, "image/jpeg", "jpg")
             }
         };
         let old_id = ti.and_then(cover_id).unwrap_or_default();
@@ -509,8 +654,10 @@ pub(crate) fn edit(
             xml_escape(ns),
             xml_escape(&id)
         );
-        replaced_ti_tags.push("coverpage");
-        new_ti_items.push(("coverpage", tag("coverpage", &image, ns)));
+        ti_edits.replaced.push("coverpage");
+        ti_edits
+            .added
+            .push(("coverpage", tag("coverpage", &image, ns)));
         let bin = format!(
             "<binary xmlns=\"{}\" id=\"{}\" content-type=\"{content_type}\">{}</binary>",
             xml_escape(ns),
@@ -523,54 +670,42 @@ pub(crate) fn edit(
             extra += &bin;
         }
     }
-    let mut sections = String::new();
-    if !replaced_ti_tags.is_empty() || !new_ti_items.is_empty() {
-        let mut ti_children: Vec<(usize, String)> = Vec::new();
-        if let Some(n) = ti {
-            for ch in n.children().filter(Node::is_element) {
-                let name = ch.tag_name().name();
-                if !replaced_ti_tags.contains(&name) {
-                    ti_children.push((title_info_order(name), xml[ch.range()].to_owned()));
-                }
-            }
-        }
-        for (name, markup) in new_ti_items {
-            ti_children.push((title_info_order(name), markup));
-        }
-        ti_children.sort_by_key(|(order, _)| *order);
-        let ordered_ti: String = ti_children.into_iter().map(|(_, s)| s).collect();
-
-        // Reorder children in place while preserving original `<title-info ...>` attributes & namespaces.
-        if let Some(n) = ti {
-            if let Some(edit) = expand_self_closing(&xml, n, &ordered_ti) {
-                if !ordered_ti.is_empty() {
-                    changes.edits.push(edit);
-                }
-            } else if let Some(inner) = element_inner_range(&xml, n) {
-                changes.edits.push((inner, ordered_ti));
-            } else {
-                changes
-                    .edits
-                    .push((n.range(), tag("title-info", &ordered_ti, ns)));
-            }
-        } else if !ordered_ti.is_empty() {
-            sections += &tag("title-info", &ordered_ti, ns);
-        }
-    }
-    if let Some(n) = pi {
-        changes.add(n, &publishing)?;
-    } else if !publishing.is_empty() {
-        sections += &tag("publish-info", &publishing, ns);
-    }
+    let new_ti = changes.update_section(ns, "title-info", ti, ti_edits, title_info_order);
+    let new_pi = changes.update_section(ns, "publish-info", pi, pi_edits, publish_info_order);
     if let Some(d) = desc {
-        changes.add(d, &sections)?
-    } else if !sections.is_empty() {
-        let pos = r.children().find(Node::is_element).map(|v| v.range().start);
-        let insert = tag("description", &sections, ns);
-        if let Some(pos) = pos {
-            changes.edits.push((pos..pos, insert))
-        } else {
-            extra = insert + &extra
+        let combined = format!(
+            "{}{}",
+            new_ti.as_deref().unwrap_or(""),
+            new_pi.as_deref().unwrap_or("")
+        );
+        if !combined.is_empty() {
+            if let Some(edit) = expand_self_closing(&xml, d, &combined) {
+                changes.edits.push(edit);
+            } else {
+                if let Some(ti_xml) = new_ti {
+                    let pos =
+                        opening_tag_end(&xml, d).ok_or("Invalid FictionBook description tag")?;
+                    changes.edits.push((pos..pos, ti_xml));
+                }
+                if let Some(pi_xml) = new_pi {
+                    changes.add(d, &pi_xml)?;
+                }
+            }
+        }
+    } else {
+        let sections = format!(
+            "{}{}",
+            new_ti.as_deref().unwrap_or(""),
+            new_pi.as_deref().unwrap_or("")
+        );
+        if !sections.is_empty() {
+            let pos = r.children().find(Node::is_element).map(|v| v.range().start);
+            let insert = tag("description", &sections, ns);
+            if let Some(pos) = pos {
+                changes.edits.push((pos..pos, insert));
+            } else {
+                extra = insert + &extra;
+            }
         }
     }
     changes.add(r, &extra)?;
@@ -674,5 +809,135 @@ mod tests {
         let meta = read(&path).unwrap();
         assert_eq!(meta.series.as_deref(), Some("Renamed Saga"));
         assert_eq!(meta.series_index, Some(2.5));
+    }
+
+    #[test]
+    fn annotation_preserves_paragraph_separators_on_read_and_edit_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("annotated.fb2");
+        std::fs::write(
+            &path,
+            r#"<?xml version="1.0" encoding="utf-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><book-title>Book</book-title><annotation><p>First paragraph.</p><p>Second paragraph.</p></annotation></title-info></description><body><section><p>Hi</p></section></body></FictionBook>"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            read(&path).unwrap().comments.as_deref(),
+            Some("First paragraph.\nSecond paragraph.")
+        );
+
+        // Pretty-printed XML with inline markup, empty-line, cite, and poem lines.
+        std::fs::write(
+            &path,
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+  <description>
+    <title-info>
+      <book-title>Book</book-title>
+      <annotation>
+        <p>First <strong>bold</strong> paragraph.</p>
+        <empty-line/>
+        <subtitle>Subhead</subtitle>
+        <cite><p>Quoted line.</p><text-author>Author</text-author></cite>
+        <poem><stanza><v>Verse 1</v><v>Verse 2</v></stanza></poem>
+      </annotation>
+    </title-info>
+  </description>
+  <body><section><p>Hi</p></section></body>
+</FictionBook>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read(&path).unwrap().comments.as_deref(),
+            Some("First bold paragraph.\n\nSubhead\nQuoted line.\nAuthor\nVerse 1\nVerse 2")
+        );
+
+        // Edit roundtrip preserves paragraph breaks instead of fusing lines.
+        edit(
+            &path,
+            &BTreeMap::from([("comments".into(), "Alpha line.\nBeta line.".into())]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            read(&path).unwrap().comments.as_deref(),
+            Some("Alpha line.\nBeta line.")
+        );
+    }
+
+    #[test]
+    fn cover_accepts_unpadded_base64_and_loose_href_attributes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(3, 5, image::Rgb([9, 8, 7])))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        // Ensure non-mod-3 length so STANDARD_NO_PAD actually omits '=' padding.
+        if png.len().is_multiple_of(3) {
+            png.push(0);
+        }
+        let unpadded = STANDARD_NO_PAD.encode(&png);
+        assert!(!unpadded.ends_with('='));
+
+        for img_tag in [
+            r#"<image l:href="cov.png"/>"#,
+            r##"<image href="#cov.png"/>"##,
+            r#"<image href="cov.png"/>"#,
+        ] {
+            let path = dir.path().join("cov.fb2");
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="{XL}"><description><title-info><book-title>Cover</book-title><coverpage>{img_tag}</coverpage><lang>UND</lang></title-info></description><body><section><image href="cov.png"/></section></body><binary id="cov.png" content-type="image/png">{unpadded}</binary></FictionBook>"#
+            );
+            std::fs::write(&path, xml).unwrap();
+            let meta = read(&path).unwrap();
+            assert_eq!(
+                meta.cover.as_deref(),
+                Some(png.as_slice()),
+                "tag: {img_tag}"
+            );
+            assert!(meta.languages.is_empty(), "und lang must be skipped");
+
+            // Removing cover must preserve shared binary referenced via unprefixed href in body.
+            edit(&path, &BTreeMap::new(), Some(None)).unwrap();
+            let after = std::fs::read_to_string(&path).unwrap();
+            assert!(after.contains(r#"id="cov.png""#));
+        }
+    }
+
+    #[test]
+    fn new_title_info_is_inserted_before_document_info_in_xsd_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no_ti.fb2");
+        std::fs::write(
+            &path,
+            r#"<?xml version="1.0" encoding="utf-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><document-info><id>1</id></document-info></description><body><section><p>Hi</p></section></body></FictionBook>"#,
+        )
+        .unwrap();
+
+        edit(
+            &path,
+            &BTreeMap::from([
+                ("title".into(), "Added".into()),
+                ("publisher".into(), "Pub".into()),
+            ]),
+            None,
+        )
+        .unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        let ti_pos = after.find("<title-info").expect("title-info created");
+        let di_pos = after
+            .find("<document-info")
+            .expect("document-info preserved");
+        let pi_pos = after.find("<publish-info").expect("publish-info created");
+        assert!(
+            ti_pos < di_pos,
+            "title-info must precede document-info: {after}"
+        );
+        assert!(
+            di_pos < pi_pos,
+            "publish-info must follow document-info: {after}"
+        );
+        assert_eq!(read(&path).unwrap().title, "Added");
+        assert_eq!(read(&path).unwrap().publisher.as_deref(), Some("Pub"));
     }
 }

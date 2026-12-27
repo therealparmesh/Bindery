@@ -171,16 +171,6 @@ fn nook_and_repair_share_ebook_variant_and_image_selection() {
     assert_eq!(editions[0].covers, ["https://cdn.shopify.com/book.jpg"]);
 }
 
-struct UnusedWire;
-impl crate::http::Wire for UnusedWire {
-    fn get(&self, url: &Url) -> Result<crate::http::Reply, String> {
-        panic!("unexpected wire get {url}");
-    }
-    fn form(&self, url: &Url, _: &str) -> Result<crate::http::Reply, String> {
-        panic!("unexpected wire form {url}");
-    }
-}
-
 fn test_providers() -> (
     tempfile::TempDir,
     crate::Providers,
@@ -190,22 +180,13 @@ fn test_providers() -> (
     let waits = Arc::new(Mutex::new(Vec::new()));
     let w = waits.clone();
     let providers = crate::Providers {
-        wire: Arc::new(UnusedWire),
+        wire: Arc::new(crate::http::DummyWire),
         cache: dir.path().join("cache"),
         config: dir.path().join("config"),
         now: Arc::new(|| std::time::UNIX_EPOCH + Duration::from_secs(1000)),
         sleep: Arc::new(move |d| w.lock().unwrap().push(d)),
     };
     (dir, providers, waits)
-}
-
-fn png_bytes(width: u32, height: u32) -> Vec<u8> {
-    let img = image::RgbImage::from_pixel(width, height, image::Rgb([12, 34, 56]));
-    let mut out = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgb8(img)
-        .write_to(&mut out, image::ImageFormat::Png)
-        .unwrap();
-    out.into_inner()
 }
 
 fn gif_1x1_bytes() -> Vec<u8> {
@@ -302,7 +283,7 @@ fn kindle_repair_respects_the_shared_queue_limit() {
 #[test]
 fn kindle_download_caches_valid_covers_and_ignores_cache_open_errors() {
     let (_dir, providers, waits) = test_providers();
-    let cover = png_bytes(120, 180);
+    let cover = crate::png_bytes(120, 180);
     let reply_bytes = cover.clone();
     let calls = Arc::new(Mutex::new(0usize));
     let c = calls.clone();

@@ -5,82 +5,51 @@ use crate::{
     listings::{parse_page, sel, text},
     metadata::isbn,
 };
-use chrono::{DateTime, Datelike, NaiveDate};
+use regex::Regex;
 use scraper::ElementRef;
+use std::sync::LazyLock;
 use url::Url;
 
-fn normalize_edelweiss_date(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.format("%Y-%m-%d").to_string());
-    }
-    if trimmed.len() == 4
-        && trimmed.bytes().all(|b| b.is_ascii_digit())
-        && trimmed
-            .parse::<i32>()
-            .is_ok_and(|y| (1000..=9999).contains(&y))
+static EDELWEISS_RATING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)width:\s*(\d+)px;.*max-width:\s*(\d+)px").unwrap());
+
+fn parse_edelweiss_ship_date(raw: &str) -> Option<String> {
+    crate::parse_iso_date(raw).or_else(|| {
+        raw.split_once(':')
+            .and_then(|(_, rest)| crate::parse_iso_date(rest))
+    })
+}
+
+fn parse_edelweiss_rating(row: ElementRef<'_>) -> Option<String> {
+    for bar in row
+        .select(&sel("[class*=bgdColorCommunity][style]"))
+        .filter_map(|e| e.attr("style"))
     {
-        return Some(trimmed.to_owned());
-    }
-    if trimmed.len() == 7
-        && trimmed.is_ascii()
-        && trimmed.as_bytes()[4] == b'-'
-        && trimmed[..4].bytes().all(|b| b.is_ascii_digit())
-        && trimmed[5..7].bytes().all(|b| b.is_ascii_digit())
-        && let Ok(y) = trimmed[..4].parse::<i32>()
-        && let Ok(m) = trimmed[5..7].parse::<u32>()
-        && (1000..=9999).contains(&y)
-        && NaiveDate::from_ymd_opt(y, m, 1).is_some()
-    {
-        return Some(format!("{y:04}-{m:02}"));
-    }
-    // Normalize dotted month abbreviations (e.g., "Mar. 5, 2024", "Sept. 5, 2024").
-    let cleaned = crate::clean_date_tokens(trimmed);
-    for fmt in [
-        "%Y-%m-%d",
-        "%Y/%m/%d",
-        "%m/%d/%Y",
-        "%m-%d-%Y",
-        "%B %e, %Y",
-        "%b %e, %Y",
-        "%B %e %Y",
-        "%b %e %Y",
-        "%e %B %Y",
-        "%e %b %Y",
-        "%e %B, %Y",
-        "%e %b, %Y",
-    ] {
-        if let Ok(d) = NaiveDate::parse_from_str(&cleaned, fmt)
-            && (1000..=9999).contains(&d.year())
-        {
-            return Some(d.format("%Y-%m-%d").to_string());
-        }
-    }
-    for fmt in ["%m/%d/%y", "%m-%d-%y"] {
-        if let Ok(d) = NaiveDate::parse_from_str(&cleaned, fmt) {
-            return Some(d.format("%Y-%m-%d").to_string());
-        }
-    }
-    // Month + Year (e.g., "May 2024", "Mar 2024")
-    let with_day = format!("1 {cleaned}");
-    for fmt in ["%e %B %Y", "%e %b %Y"] {
-        if let Ok(d) = NaiveDate::parse_from_str(&with_day, fmt)
-            && (1000..=9999).contains(&d.year())
-        {
-            return Some(format!("{:04}-{:02}", d.year(), d.month()));
+        if let Some(cap) = EDELWEISS_RATING_RE.captures(bar) {
+            let width = cap[1].parse::<f64>().ok()?;
+            let max_width = cap[2].parse::<f64>().ok()?;
+            if max_width > 0.0 {
+                let rating = width / max_width;
+                if rating.is_finite() && rating > 0.0 {
+                    return Some(rating.to_string());
+                }
+            }
+            return None;
         }
     }
     None
 }
 
-fn parse_edelweiss_ship_date(raw: &str) -> Option<String> {
-    normalize_edelweiss_date(raw).or_else(|| {
-        raw.split_once(':')
-            .and_then(|(_, rest)| normalize_edelweiss_date(rest))
-    })
+fn parse_edelweiss_cover_url(row: ElementRef<'_>, base: &Url) -> String {
+    row.select(&sel("img[src]"))
+        .find_map(|e| e.attr("src"))
+        .and_then(|s| s.split('?').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('/'))
+        .and_then(|s| base.join(s).ok())
+        .filter(public_web_url)
+        .map(|s| s.to_string())
+        .unwrap_or_default()
 }
 
 impl Providers {
@@ -168,6 +137,9 @@ impl Providers {
                 .collect::<Vec<_>>()
                 .join(", "),
         );
+        if let Some(rating) = parse_edelweiss_rating(row) {
+            m.insert("rating", rating);
+        }
         let date = value("[class*=pev_shipDate]");
         if let Some(d) = parse_edelweiss_ship_date(&date) {
             m.insert("pubdate", d);
@@ -180,13 +152,7 @@ impl Providers {
         if let Some(n) = isbns.first() {
             m.identifiers.insert("isbn".into(), n.clone());
         }
-        let cover = row
-            .select(&sel("img[src]"))
-            .find_map(|e| e.attr("src"))
-            .and_then(|s| url.join(s.split('?').next()?).ok())
-            .filter(public_web_url)
-            .map(|s| s.to_string())
-            .unwrap_or_default();
+        let cover = parse_edelweiss_cover_url(row, &url);
         self.remember_cover("Edelweiss", sku, isbns.first(), &cover)?;
         let mut url=Url::parse("https://www.edelweiss.plus/GetTreelineControl.aspx?controlName=/uc/product/two_Enhanced.ascx").unwrap();
         url.query_pairs_mut()
@@ -199,9 +165,10 @@ impl Providers {
             ["summary", "contributorbio", "quotes_reviews"]
                 .iter()
                 .filter_map(|key| {
+                    let target_id = format!("desc_{key}{sku}-content");
                     detail
                         .select(&sel("[id]"))
-                        .find(|e| e.attr("id") == Some(&format!("desc_{sku}{key}-content")))
+                        .find(|e| e.attr("id") == Some(target_id.as_str()))
                         .map(text)
                         .filter(|s| !s.is_empty())
                 })
@@ -214,54 +181,38 @@ impl Providers {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_edelweiss_date, parse_edelweiss_ship_date};
+    use super::{parse_edelweiss_cover_url, parse_edelweiss_rating, parse_edelweiss_ship_date};
+    use crate::parse_iso_date;
+    use url::Url;
 
     #[test]
     fn edelweiss_dates_normalize_to_iso() {
+        assert_eq!(parse_iso_date("05/14/2024").as_deref(), Some("2024-05-14"));
+        assert_eq!(parse_iso_date("5/4/2024").as_deref(), Some("2024-05-04"));
+        assert_eq!(parse_iso_date("05/14/24").as_deref(), Some("2024-05-14"));
         assert_eq!(
-            normalize_edelweiss_date("05/14/2024").as_deref(),
+            parse_iso_date("May 14, 2024").as_deref(),
             Some("2024-05-14")
         );
         assert_eq!(
-            normalize_edelweiss_date("5/4/2024").as_deref(),
-            Some("2024-05-04")
-        );
-        assert_eq!(
-            normalize_edelweiss_date("05/14/24").as_deref(),
-            Some("2024-05-14")
-        );
-        assert_eq!(
-            normalize_edelweiss_date("May 14, 2024").as_deref(),
-            Some("2024-05-14")
-        );
-        assert_eq!(
-            normalize_edelweiss_date("Mar. 5, 2024").as_deref(),
+            parse_iso_date("Mar. 5, 2024").as_deref(),
             Some("2024-03-05")
         );
         assert_eq!(
-            normalize_edelweiss_date("Sept. 9, 2024").as_deref(),
+            parse_iso_date("Sept. 9, 2024").as_deref(),
             Some("2024-09-09")
         );
+        assert_eq!(parse_iso_date("May 2024").as_deref(), Some("2024-05"));
+        assert_eq!(parse_iso_date("2024-05-14").as_deref(), Some("2024-05-14"));
+        assert_eq!(parse_iso_date("2024-05").as_deref(), Some("2024-05"));
+        assert_eq!(parse_iso_date("2024").as_deref(), Some("2024"));
         assert_eq!(
-            normalize_edelweiss_date("May 2024").as_deref(),
-            Some("2024-05")
-        );
-        assert_eq!(
-            normalize_edelweiss_date("2024-05-14").as_deref(),
+            parse_iso_date("2024-05-14T00:00:00Z").as_deref(),
             Some("2024-05-14")
         );
-        assert_eq!(
-            normalize_edelweiss_date("2024-05").as_deref(),
-            Some("2024-05")
-        );
-        assert_eq!(normalize_edelweiss_date("2024").as_deref(), Some("2024"));
-        assert_eq!(
-            normalize_edelweiss_date("2024-05-14T00:00:00Z").as_deref(),
-            Some("2024-05-14")
-        );
-        assert_eq!(normalize_edelweiss_date("2024-+5"), None);
-        assert_eq!(normalize_edelweiss_date("TBD"), None);
-        assert_eq!(normalize_edelweiss_date(""), None);
+        assert_eq!(parse_iso_date("2024-+5"), None);
+        assert_eq!(parse_iso_date("TBD"), None);
+        assert_eq!(parse_iso_date(""), None);
     }
 
     #[test]
@@ -283,5 +234,60 @@ mod tests {
             Some("2024-05-14")
         );
         assert_eq!(parse_edelweiss_ship_date("On Sale: TBD"), None);
+    }
+
+    #[test]
+    fn edelweiss_rating_matches_calibre_community_bar_scale() {
+        let parse = |html: &str| {
+            let doc = scraper::Html::parse_fragment(html);
+            parse_edelweiss_rating(doc.root_element())
+        };
+        assert_eq!(
+            parse(
+                r#"<div class="bar bgdColorCommunity" style="width: 40px; max-width: 50px"></div>"#
+            )
+            .as_deref(),
+            Some("0.8")
+        );
+        assert_eq!(
+            parse(
+                r#"<span class="bgdColorCommunity" style="width: 80px; background: red; max-width: 20px;"></span>"#
+            )
+            .as_deref(),
+            Some("4")
+        );
+        // Zero width or zero max-width yields no rating (matching Calibre's `if rating:`).
+        assert_eq!(
+            parse(r#"<div class="bgdColorCommunity" style="width: 0px; max-width: 50px"></div>"#),
+            None
+        );
+        assert_eq!(
+            parse(r#"<div class="bgdColorCommunity" style="width: 40px; max-width: 0px"></div>"#),
+            None
+        );
+        // Unrelated styles or missing community bar yield None.
+        assert_eq!(
+            parse(r#"<div class="bgdColorCommunity" style="height: 10px"></div>"#),
+            None
+        );
+        assert_eq!(parse(r#"<div>no rating</div>"#), None);
+    }
+
+    #[test]
+    fn edelweiss_cover_rejects_site_relative_placeholder_paths() {
+        let base = Url::parse("https://www.edelweiss.plus/GetTreelineControl.aspx").unwrap();
+        let parse = |html: &str| {
+            let doc = scraper::Html::parse_fragment(html);
+            parse_edelweiss_cover_url(doc.root_element(), &base)
+        };
+        assert_eq!(
+            parse(r#"<img src="https://images.example/9780743273565.jpg?small">"#),
+            "https://images.example/9780743273565.jpg"
+        );
+        assert_eq!(parse(r#"<img src="/images/no-cover.png">"#), "");
+        assert_eq!(parse(r#"<img src="  /images/no-cover.png?v=1  ">"#), "");
+        assert_eq!(parse(r#"<img src="//images.example/placeholder.png">"#), "");
+        assert_eq!(parse(r#"<img src="?small">"#), "");
+        assert_eq!(parse(r#"<img src="   ">"#), "");
     }
 }

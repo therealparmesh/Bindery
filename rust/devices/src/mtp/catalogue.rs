@@ -4,8 +4,8 @@ use super::{
     metadata::{embedded, filename},
 };
 use crate::{
-    EXTENSIONS, TransferBook,
-    device_cache::{merge_embedded, record, update},
+    TransferBook,
+    device_cache::{default_fields, merge_embedded, record, update},
 };
 use futures_lite::future::block_on;
 use mtp_rs::{ByteRange, DeviceInfo, ObjectHandle, Storage, StorageId, StorageInfo, StorageType};
@@ -14,7 +14,6 @@ use std::borrow::Cow;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::{self, Write},
-    path::Path,
     sync::{Arc, Mutex},
 };
 
@@ -93,7 +92,7 @@ pub(super) fn ignored(path: &[String], volume: &str, kindle: bool, settings: &Va
         return excluded
             .iter()
             .filter_map(Value::as_str)
-            .any(|s| s.to_lowercase() == here);
+            .any(|s| crate::normalize_lpath(s).trim_matches('/').to_lowercase() == here);
     }
     let Some(first) = path.first().map(String::as_str) else {
         return false;
@@ -160,10 +159,13 @@ async fn json_file(
     let Some(obj) = super::named_object(storage, parent, name).await? else {
         return Ok(Value::Null);
     };
-    let mut file = tempfile::tempfile()?;
-    transfer(storage, obj.handle, obj.size, &mut file).await?;
-    std::io::Seek::rewind(&mut file)?;
-    match serde_json::from_reader(file) {
+    let mut bytes = Vec::with_capacity(usize::try_from(obj.size).unwrap_or(0).min(1024 * 1024));
+    transfer(storage, obj.handle, obj.size, &mut bytes).await?;
+    let slice = crate::folder::strip_utf8_bom(&bytes);
+    if slice.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Null);
+    }
+    match serde_json::from_slice(slice) {
         Ok(value) => Ok(value),
         Err(error) if error.is_io() => Err(io::Error::other(error)),
         Err(_) => Ok(Value::Null),
@@ -206,7 +208,8 @@ impl Reader {
             (0x2080, _) => "NOOK",
             (0x2207, 0x31 | 0x11 | 0x07 | 0x17) => {
                 for name in ["Document", "Documents"] {
-                    let folder = kindle::directory(storage, &[name.into()], false).await?;
+                    let folder =
+                        kindle::directory_from(storage, None, &[name.into()], false).await?;
                     if folder.is_some() {
                         return Ok(folder);
                     }
@@ -215,7 +218,7 @@ impl Reader {
             }
             _ => return Ok(None),
         };
-        kindle::directory(storage, &[name.into()], storage.info().is_writable).await
+        kindle::directory_from(storage, None, &[name.into()], storage.info().is_writable).await
     }
 
     // Read the current volume's catalogue only when an object already exists.
@@ -228,10 +231,11 @@ impl Reader {
     ) -> io::Result<()> {
         let parent = self.cache_parent(storage).await?;
         let rows = json_file(storage, parent, "metadata.calibre").await?;
+        let target_norm = crate::normalize_lpath(path);
         let mut matches = rows.as_array().into_iter().flatten().filter(|row| {
             row["lpath"]
                 .as_str()
-                .is_some_and(|p| p.eq_ignore_ascii_case(path))
+                .is_some_and(|p| crate::normalize_lpath(p).eq_ignore_ascii_case(&target_norm))
         });
         let existing = matches
             .next()
@@ -277,7 +281,11 @@ impl Reader {
         if let Some(name) = name {
             info["device_name"] = json!(name);
         }
-        info["last_library_uuid"] = json!(library_uuid);
+        if let Some(uuid) = library_uuid {
+            info["last_library_uuid"] = json!(uuid);
+        } else if info.get("last_library_uuid").is_none() {
+            info["last_library_uuid"] = Value::Null;
+        }
         stamp_identity(&mut info, self.device.device_info(), storage.info());
         info["location_code"] = json!(location);
         info["date_last_connected"] = json!(chrono::Utc::now().to_rfc3339());
@@ -401,7 +409,7 @@ impl Reader {
             if let Some(path) = row["lpath"].as_str() {
                 // A refresh must never resolve conflicting identities by row order.
                 previous
-                    .entry(path.to_ascii_lowercase())
+                    .entry(crate::normalize_lpath(path).to_ascii_lowercase())
                     .and_modify(|old: &mut Value| old["uuid"] = Value::Null)
                     .or_insert_with(|| row.clone());
             }
@@ -445,16 +453,7 @@ impl Reader {
                         .replace("!!", " ");
                     format!("Scribe {notebook} Notebook.kfx")
                 } else {
-                    let ext = Path::new(&obj.filename)
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    if obj.filename.starts_with("._")
-                        || ["mbp", "tan", "rar", "zip", "xml"]
-                            .iter()
-                            .any(|s| s.eq_ignore_ascii_case(ext))
-                        || !EXTENSIONS.iter().any(|s| s.eq_ignore_ascii_case(ext))
-                    {
+                    if !super::is_ebook_filename(&obj.filename) {
                         continue;
                     }
                     obj.filename.clone()
@@ -486,14 +485,14 @@ impl Reader {
                     row = record();
                 }
                 if let Value::Object(fields) = &mut row {
-                    for (key, default) in record().as_object().unwrap() {
-                        fields.entry(key).or_insert_with(|| default.clone());
+                    for (key, default) in default_fields() {
+                        fields.entry(key.clone()).or_insert_with(|| default.clone());
                     }
                 }
                 if let Some((_, book)) = incoming {
                     row = record();
                     update(&mut row, &book.metadata);
-                    row["lpath"] = json!(key);
+                    row["lpath"] = json!(&lpath);
                     dirty = true;
                 } else if row["size"].as_u64() != Some(obj.size) {
                     let metadata = embedded(
@@ -513,20 +512,24 @@ impl Reader {
                     dirty = true;
                 }
                 row["size"] = json!(obj.size);
-                if row["lpath"].as_str().is_none_or(str::is_empty) {
-                    row["lpath"] = json!(key);
+                if row["lpath"].as_str() != Some(lpath.as_str()) {
+                    row["lpath"] = json!(lpath);
+                    dirty = true;
                 }
+                let uuid = row["uuid"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let application_id = uuid.as_ref().and_then(|_| row["application_id"].as_i64());
                 books.push(CatalogueBook {
                     entry,
                     folders: folders.clone(),
                     filename: name,
                     title: row["title"].as_str().unwrap_or("Unknown").into(),
                     authors: serde_json::from_value(row["authors"].clone()).unwrap_or_default(),
-                    uuid: row["uuid"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .map(String::from),
-                    application_id: row["application_id"].as_i64(),
+                    uuid,
+                    application_id,
                 });
                 records.push(row);
             }
@@ -605,5 +608,163 @@ mod tests {
         stamp_identity(&mut blank, &device, &volumes[0]);
         assert_eq!(blank["device_name"], "Kindle Paperwhite");
         assert!(uuid::Uuid::parse_str(blank["device_store_uuid"].as_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn metadata_calibre_preserves_original_case_lpath_and_upgrades_lowercased_cache() {
+        use mtp_rs::virtual_device::{VirtualDeviceConfig, VirtualStorageConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = tempfile::tempdir().unwrap();
+        let books_dir = dir.path().join("Books");
+        std::fs::create_dir_all(books_dir.join("Ursula K Le Guin")).unwrap();
+        std::fs::write(
+            books_dir.join("Ursula K Le Guin/Left Hand - Ursula K Le Guin.txt"),
+            b"scanned book",
+        )
+        .unwrap();
+
+        let src = lib.path().join("dune.txt");
+        std::fs::write(&src, b"dune messiah payload").unwrap();
+
+        let device = block_on(
+            mtp_rs::MtpDevice::builder().open_virtual(VirtualDeviceConfig {
+                storages: vec![VirtualStorageConfig {
+                    description: "Reader".into(),
+                    capacity: 10_000_000,
+                    backing_dir: dir.path().to_owned(),
+                    read_only: false,
+                }],
+                event_poll_interval: std::time::Duration::ZERO,
+                watch_backing_dirs: false,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let reader = Reader {
+            device,
+            vendor: 0x1234,
+            product: 0x5678,
+            catalogue: Default::default(),
+            cover_warning: None,
+        };
+        let vol = reader.volumes().unwrap()[0].id;
+        let folder_id = reader
+            .list(vol, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Books")
+            .unwrap()
+            .id;
+        let book = TransferBook {
+            file: src,
+            format: "txt".into(),
+            metadata: json!({
+                "title": "Dune Messiah",
+                "authors": ["Frank Herbert"],
+                "uuid": "dune-messiah-uuid",
+                "application_id": 42
+            }),
+            stored: Default::default(),
+            template_fields: Default::default(),
+            plugboards: Value::Null,
+        };
+        reader.send(vol, Some(folder_id), &book).unwrap();
+
+        let cache_path = dir.path().join("metadata.calibre");
+        let read_cache = || -> Vec<Value> {
+            serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap()
+        };
+        let rows = read_cache();
+        let sent_lpath = "Books/Dune Messiah - Frank Herbert.txt";
+        let scanned_lpath = "Books/Ursula K Le Guin/Left Hand - Ursula K Le Guin.txt";
+        assert!(rows.iter().any(|r| r["lpath"] == sent_lpath), "{rows:?}");
+        assert!(rows.iter().any(|r| r["lpath"] == scanned_lpath), "{rows:?}");
+
+        // Downgrade cached lpaths to lowercase (simulating pre-9.21 cache) and verify refresh upgrades them.
+        let mut downgraded = rows;
+        for row in &mut downgraded {
+            if let Some(p) = row["lpath"].as_str() {
+                row["lpath"] = json!(p.to_ascii_lowercase());
+            }
+        }
+        std::fs::write(&cache_path, serde_json::to_vec(&downgraded).unwrap()).unwrap();
+
+        let refreshed = reader.refresh_catalogue(vol).unwrap();
+        assert_eq!(refreshed.len(), 2);
+        let upgraded = read_cache();
+        let dune_row = upgraded
+            .iter()
+            .find(|r| r["lpath"] == sent_lpath)
+            .expect("sent book lpath upgraded to original case");
+        assert_eq!(dune_row["uuid"], "dune-messiah-uuid");
+        assert_eq!(dune_row["application_id"], 42);
+        assert!(
+            upgraded.iter().any(|r| r["lpath"] == scanned_lpath),
+            "{upgraded:?}"
+        );
+
+        // Case-insensitive replacement check continues to work after upgrade.
+        reader.send(vol, Some(folder_id), &book).unwrap();
+    }
+
+    #[test]
+    fn mtp_ignored_folders_bom_json_and_backslash_lpath_compat() {
+        let settings = json!({
+            "ignored_folders": {
+                "vol1": ["/Download/", "Books\\Temp\\", "/System/Cache"]
+            }
+        });
+        assert!(ignored(&["Download".into()], "vol1", false, &settings));
+        assert!(ignored(
+            &["Books".into(), "Temp".into()],
+            "vol1",
+            false,
+            &settings
+        ));
+        assert!(ignored(
+            &["System".into(), "Cache".into()],
+            "vol1",
+            false,
+            &settings
+        ));
+        assert!(!ignored(&["Books".into()], "vol1", false, &settings));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("Books")).unwrap();
+        let file = dir.path().join("Books/Dune.txt");
+        std::fs::write(&file, b"hello dune").unwrap();
+        // UTF-8 BOM-prefixed metadata.calibre with Windows backslash lpath.
+        let mut cache = b"\xEF\xBB\xBF".to_vec();
+        cache.extend_from_slice(
+            serde_json::to_string(&json!([{
+                "lpath": "Books\\Dune.txt",
+                "title": "Dune",
+                "authors": ["Frank Herbert"],
+                "uuid": "uuid-mtp-win",
+                "size": 10
+            }]))
+            .unwrap()
+            .as_bytes(),
+        );
+        std::fs::write(dir.path().join("metadata.calibre"), cache).unwrap();
+        std::fs::write(
+            dir.path().join("driveinfo.calibre"),
+            b"\xEF\xBB\xBF{\"device_name\":\"Old\",\"last_library_uuid\":\"keep-uuid\"}",
+        )
+        .unwrap();
+
+        let reader = super::super::tests::virtual_reader(dir.path(), "Reader", 10_000_000, (1, 1));
+        let vol = reader.volumes().unwrap()[0].id;
+        let books = reader.refresh_catalogue(vol).unwrap();
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].uuid.as_deref(), Some("uuid-mtp-win"));
+        // Renaming without setting library_uuid preserves existing last_library_uuid.
+        reader.rename_storage(vol, "Renamed").unwrap();
+        let drive: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("driveinfo.calibre")).unwrap())
+                .unwrap();
+        assert_eq!(drive["device_name"], "Renamed");
+        assert_eq!(drive["last_library_uuid"], "keep-uuid");
     }
 }

@@ -53,7 +53,11 @@ impl State {
         match edit {
             CoverEdit::Generate => {
                 let title = editor.value("title").to_owned();
-                let authors = editor.value("authors").to_owned();
+                let authors = crate::metadata::split_authors_raw(editor.value("authors"))
+                    .into_iter()
+                    .filter(|a| !a.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" & ");
                 self.run_cover_edit(
                     "Generating cover…",
                     "Generated cover draft. Save changes to keep it.",
