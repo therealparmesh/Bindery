@@ -184,7 +184,7 @@ fn prepare(
     let mut evidence = edition::Evidence::default();
     // Prefer the original evidence sources in their established order. Additional
     // formats contribute only when the shared reader finds an edition identifier.
-    const PRIMARY: [&str; 5] = ["EPUB", "KEPUB", "AZW3", "AZW", "MOBI"];
+    const PRIMARY: [&str; 6] = ["EPUB", "EPUB3", "KEPUB", "AZW3", "AZW", "MOBI"];
     let priority = |name: &str| PRIMARY.iter().position(|f| name.eq_ignore_ascii_case(f));
     let mut formats = book.formats.iter().collect::<Vec<_>>();
     formats.sort_by_key(|f| priority(&f.name).unwrap_or(PRIMARY.len()));
@@ -220,6 +220,9 @@ fn prepare(
         }
         if !evidence.authors.iter().any(|v| edition::known(v)) {
             evidence.authors = e.authors;
+        }
+        if evidence.publisher.is_none() {
+            evidence.publisher = e.publisher.filter(|v| edition::known(v));
         }
         evidence.labelled.extend(e.labelled);
         evidence.isbns.extend(e.isbns);

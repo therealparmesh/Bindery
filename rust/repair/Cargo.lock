@@ -201,7 +201,6 @@ dependencies = [
  "chrono",
  "image",
  "regex",
- "roxmltree",
  "scraper",
  "serde_json",
  "sha2",

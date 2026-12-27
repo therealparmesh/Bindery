@@ -2,7 +2,7 @@
 use crate::{
     Edition, Sources,
     decision::{CONFIDENCE_THRESHOLD, Decider},
-    edition::{Evidence, kindle_key, known, norm},
+    edition::{Evidence, kindle_key, known, norm, title_key},
 };
 use chrono::NaiveDate;
 use serde_json::Value;
@@ -78,12 +78,14 @@ pub(crate) fn identity(
     local: &str,
     local_authors: &[String],
 ) -> bool {
-    if known(title) && known(local) && norm(title) != norm(local) {
+    if known(title) && known(local) && title_key(title) != title_key(local) {
         static SEP: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| regex::Regex::new(r":|\s[–—]\s").unwrap());
         let a = SEP.splitn(title, 2).collect::<Vec<_>>();
         let b = SEP.splitn(local, 2).collect::<Vec<_>>();
-        if norm(a[0]) != norm(b[0]) || a.len() == 2 && b.len() == 2 && norm(a[1]) != norm(b[1]) {
+        if title_key(a[0]) != title_key(b[0])
+            || a.len() == 2 && b.len() == 2 && title_key(a[1]) != title_key(b[1])
+        {
             return false;
         }
     }
@@ -176,10 +178,10 @@ impl<S: Sources> Verification<'_, S> {
             .map(|r| r.source.as_str())
             .collect::<BTreeSet<_>>()
             .len();
-        let ev_title = norm(&self.evidence.title);
-        let orig_title = norm(self.original["title"].as_str().unwrap_or(""));
+        let ev_title = title_key(&self.evidence.title);
+        let orig_title = title_key(self.original["title"].as_str().unwrap_or(""));
         let exact_title = rows.iter().any(|r| {
-            let t = norm(&r.title);
+            let t = title_key(&r.title);
             (!ev_title.is_empty() && t == ev_title) || (!orig_title.is_empty() && t == orig_title)
         });
         let local_authors = {
@@ -352,10 +354,10 @@ fn preferred(
                 .collect::<Vec<_>>()
                 .join("\u{1f}");
         }
-        if field == "series" {
-            series_key(v)
-        } else {
-            norm(v)
+        match field {
+            "title" => title_key(v),
+            "series" => series_key(v),
+            _ => norm(v),
         }
     };
     let all = rows
@@ -446,41 +448,53 @@ fn day(rows: &[Edition], notes: &mut Vec<String>) -> Option<String> {
     notes.push("Ebook publication day unresolved".into());
     None
 }
-fn flatten_inline(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn book_state(original: &Value, evidence: &Evidence, wipe: bool) -> String {
-    let mut lines = Vec::new();
+fn book_state(
+    original: &Value,
+    evidence: &Evidence,
+    wipe: bool,
+    id: &str,
+    key: &str,
+    selected: &Fields,
+) -> String {
+    let scheme = if id == "isbn" { "ISBN" } else { "ASIN" };
+    let mut lines = vec![format!("Verified ebook edition: {scheme} {key}")];
+    let mut add = |label: &str, value: &str| {
+        if known(value) {
+            let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+            lines.push(format!("{label}: {value}"));
+        }
+    };
+    if let Some(title) = selected.get("title") {
+        add("Selected title", title);
+    }
+    if let Some(authors) = selected.get("authors") {
+        add(
+            "Selected authors",
+            &bindery_formats::split_authors(authors).join(", "),
+        );
+    }
+    add("Ebook file title", &evidence.title);
+    add("Ebook file authors", &evidence.authors.join(", "));
+    if let Some(publisher) = &evidence.publisher {
+        add("Ebook file publisher", publisher);
+    }
     if !wipe {
-        let orig_title = flatten_inline(&previous(original, "title"));
-        if known(&orig_title) {
-            lines.push(format!("Existing library title: {orig_title}"));
-        }
-        let orig_authors = flatten_inline(&previous(original, "authors"));
-        if known(&orig_authors) {
-            lines.push(format!("Existing library authors: {orig_authors}"));
-        }
-        let orig_publisher = flatten_inline(&previous(original, "publisher"));
-        if known(&orig_publisher) {
-            lines.push(format!("Existing library publisher: {orig_publisher}"));
-        }
-    }
-    let file_title = flatten_inline(&evidence.title);
-    if known(&file_title) {
-        lines.push(format!("Ebook file title: {file_title}"));
-    }
-    let file_authors = flatten_inline(&bindery_formats::join_authors(&evidence.authors));
-    if known(&file_authors) {
-        lines.push(format!("Ebook file authors: {file_authors}"));
+        add("Existing library title", &previous(original, "title"));
+        add(
+            "Existing library authors",
+            &strings(&original["authors"]).join(", "),
+        );
+        add(
+            "Existing library publisher",
+            &previous(original, "publisher"),
+        );
     }
     lines.join("\n")
 }
 
 struct Candidate<'a> {
-    store: &'a str,
+    stores: Vec<&'a str>,
     value: String,
-    store_count: usize,
 }
 
 fn collect_candidates<'a>(
@@ -501,19 +515,19 @@ fn collect_candidates<'a>(
         let Some(first) = values.first() else {
             continue;
         };
-        let key = norm(first);
-        if values.iter().any(|v| norm(v) != key) {
+        let normalize = if field == "title" { title_key } else { norm };
+        let key = normalize(first);
+        if values.iter().any(|v| normalize(v) != key) {
             conflict_notes.push(format!("{source} has conflicting {field} values"));
             continue;
         }
         let trimmed = first.trim();
         if let Some(existing) = out.iter_mut().find(|c| c.value.trim() == trimmed) {
-            existing.store_count += 1;
+            existing.stores.push(source);
         } else {
             out.push(Candidate {
-                store: source,
+                stores: vec![source],
                 value: first.clone(),
-                store_count: 1,
             });
         }
     }
@@ -528,95 +542,60 @@ fn resolve_with_decider(
     candidates: &[Candidate<'_>],
     notes: &mut Vec<String>,
 ) -> Option<String> {
-    if candidates.len() > 1 {
-        let question = if field == "title" {
-            "Which candidate is the cleanest canonical bibliographic book title (without marketing blurbs, promotional subtitles, edition tags, or corrupted characters)?"
-        } else {
-            "Which candidate is the actual book publisher or imprint (preferring the real imprint over parent conglomerates, generic labels, or distributor tags like '+ ORM')?"
-        };
-        let mut options: Vec<(&str, &str)> = candidates
-            .iter()
-            .map(|c| (c.store, c.value.as_str()))
-            .collect();
-        let prev_publisher = (field == "publisher")
-            .then_some(existing)
-            .flatten()
-            .filter(|prev| !candidates.iter().any(|c| c.value.trim() == prev.trim()));
-        if let Some(prev) = prev_publisher {
-            options.push(("Keep existing publisher", prev));
-        }
-        match decider.choose(state, question, &options) {
-            Ok(Some((idx, prob)))
-                if idx < options.len()
-                    && prob.is_finite()
-                    && (CONFIDENCE_THRESHOLD..=1.0).contains(&prob) =>
+    let question = if field == "title" {
+        "Which option gives the full title of this edition? Include genuine subtitles and exclude promotional text."
+    } else {
+        "Which imprint published this edition? Prefer the imprint listed for the ebook over its parent company or distributor."
+    };
+    let labels: Vec<_> = candidates.iter().map(|c| c.stores.join(", ")).collect();
+    let mut options: Vec<_> = labels
+        .iter()
+        .zip(candidates)
+        .map(|(label, c)| (label.as_str(), c.value.as_str()))
+        .collect();
+    match candidates {
+        [] => return None,
+        [only] => {
+            let prev = existing?;
+            if field != "title"
+                || only.stores.len() != 1
+                || only.value.chars().count() <= prev.chars().count() + 20
+                || title_key(&only.value) == title_key(prev)
             {
-                let pct = (prob * 100.0).round() as u32;
-                if idx < candidates.len() {
-                    notes.push(format!(
-                        "Local decision model chose {field} from {} ({pct}%)",
-                        candidates[idx].store
-                    ));
-                    return Some(candidates[idx].value.clone());
-                }
-                if let Some(prev) = prev_publisher {
-                    notes.push(format!(
-                        "Local decision model kept existing publisher ({pct}%)"
-                    ));
-                    return Some(prev.to_owned());
-                }
+                return None;
             }
-            Ok(_) => {}
-            Err(e) => {
-                notes.push(format!(
-                    "Local decision model failed on {field} ({e}); used store precedence"
-                ));
+            options.insert(0, ("Keep existing title", prev));
+        }
+        _ if field == "publisher" => {
+            if let Some(prev) = existing
+                && !candidates.iter().any(|c| c.value.trim() == prev.trim())
+            {
+                options.push(("Keep existing publisher", prev));
             }
         }
-        return None;
+        _ => {}
     }
-
-    if field == "title"
-        && let Some(prev) = existing
-        && let Some(cand) = candidates.first()
-        && cand.store_count == 1
-        && cand.value.chars().count() > prev.chars().count() + 20
-        && norm(&cand.value) != norm(prev)
-    {
-        let question = "Should we keep the existing library title or replace it with the longer store title? Prefer a clean canonical bibliographic title and reject marketing blurbs or promotional subtitles.";
-        let options = [
-            ("Keep existing title", prev),
-            (cand.store, cand.value.as_str()),
-        ];
-        match decider.choose(state, question, &options) {
-            Ok(Some((0, prob)))
-                if prob.is_finite() && (CONFIDENCE_THRESHOLD..=1.0).contains(&prob) =>
-            {
-                let pct = (prob * 100.0).round() as u32;
-                notes.push(format!(
-                    "Local decision model chose existing title ({pct}%)"
-                ));
-                return Some(prev.to_owned());
-            }
-            Ok(Some((1, prob)))
-                if prob.is_finite() && (CONFIDENCE_THRESHOLD..=1.0).contains(&prob) =>
-            {
-                let pct = (prob * 100.0).round() as u32;
-                notes.push(format!(
-                    "Local decision model chose title from {} ({pct}%)",
-                    cand.store
-                ));
-                return Some(cand.value.clone());
-            }
-            Ok(_) => {}
-            Err(e) => {
-                notes.push(format!(
-                    "Local decision model failed on title ({e}); used store precedence"
-                ));
-            }
+    let (idx, prob) = match decider.choose(state, question, &options) {
+        Ok(Some(pick)) if (CONFIDENCE_THRESHOLD..=1.0).contains(&pick.1) => pick,
+        Ok(_) => return None,
+        Err(e) => {
+            notes.push(format!(
+                "Local decision model failed on {field} ({e}); used store precedence"
+            ));
+            return None;
         }
-    }
-    None
+    };
+    let &(label, value) = options.get(idx)?;
+    let pct = (prob * 100.0).round() as u32;
+    let choice = if candidates.len() == 1 && idx == 0 {
+        "chose existing title".to_owned()
+    } else if field == "publisher" && idx == candidates.len() {
+        "kept existing publisher".to_owned()
+    } else {
+        format!("chose {field} from {label}")
+    };
+    notes.push(format!("Local decision model {choice} ({pct}%)"));
+    Some(value.to_owned())
 }
 
 fn is_mixed_case(s: &str) -> bool {
@@ -641,11 +620,10 @@ pub(crate) fn fields<S: Sources>(
         isbn_store_error: false,
     }
     .resolve()?;
-    let state = decider.as_ref().map(|_| book_state(original, e, wipe));
     let mut out = Fields::new();
     for (column, name, stores) in [
-        ("title", "title", &STORES[..]),
         ("authors", "authors", &STORES[..]),
+        ("title", "title", &STORES[..]),
         ("publisher", "publisher", &PUBLISHER_STORES[..]),
         ("languages", "language", &STORES[..]),
         ("series", "series", &SERIES_STORES[..]),
@@ -681,7 +659,7 @@ pub(crate) fn fields<S: Sources>(
             _ => r.series.clone(),
         };
         let decided = if matches!(name, "title" | "publisher")
-            && let (Some(d), Some(st)) = (decider.as_deref_mut(), state.as_deref())
+            && let Some(d) = decider.as_deref_mut()
         {
             if stop.load(Ordering::Relaxed) {
                 return Err("Cancelled".into());
@@ -693,15 +671,16 @@ pub(crate) fn fields<S: Sources>(
             let preserve_mixed_title = name == "title"
                 && existing.as_deref().is_some_and(|prev| {
                     is_mixed_case(prev) && {
-                        let prev_norm = norm(prev);
-                        candidates.iter().all(|c| norm(&c.value) == prev_norm)
+                        let prev_norm = title_key(prev);
+                        candidates.iter().all(|c| title_key(&c.value) == prev_norm)
                     }
                 });
             if preserve_mixed_title {
                 None
             } else {
+                let state = book_state(original, e, wipe, &id, &key, &out);
                 let choice =
-                    resolve_with_decider(d, st, name, existing.as_deref(), &candidates, notes);
+                    resolve_with_decider(d, &state, name, existing.as_deref(), &candidates, notes);
                 if choice.is_some() {
                     notes.extend(conflict_notes);
                 }
@@ -710,21 +689,21 @@ pub(crate) fn fields<S: Sources>(
         } else {
             None
         };
-        if let Some(v) = decided {
-            out.insert(column.into(), v);
-            continue;
-        }
-        let (value, conflict) = preferred(&rows, stores, name, extract, notes);
-        if let Some(v) = value {
+        let (value, conflict) = match decided {
+            Some(v) => (Some(v), false),
+            None => preferred(&rows, stores, name, extract, notes),
+        };
+        if let Some(mut v) = value {
+            // Finalize the title before the publisher decision reads it.
+            if name == "title" && !wipe {
+                let prev = previous(original, column);
+                if known(&prev) && is_mixed_case(&prev) && title_key(&v) == title_key(&prev) {
+                    v = prev;
+                }
+            }
             out.insert(column.into(), v);
         } else if wipe && complete && !conflict && !matches!(column, "title" | "authors") {
             out.insert(column.into(), String::new());
-        }
-    }
-    if !wipe && let Some(new_title) = out.get("title") {
-        let prev = previous(original, "title");
-        if known(&prev) && is_mixed_case(&prev) && norm(new_title) == norm(&prev) {
-            out.remove("title");
         }
     }
     if let Some(series) = out.get("series").cloned() {

@@ -743,6 +743,42 @@ fn select_option_logits(logits: &[f32], option_tokens: &[u32]) -> Result<Vec<f32
     Ok(out)
 }
 
+// A model choice must refer to a complete, distinguishable value. Truncating
+// an option could hide the very subtitle or imprint it is asked to judge.
+fn options_fit(options: &[(&str, &str)], extra: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    options.iter().all(|&(_, value)| {
+        let clean = sanitize_inline(value, extra);
+        !clean.is_empty()
+            && value.split_whitespace().eq(clean.split_whitespace())
+            && seen.insert(clean)
+    })
+}
+
+// A preference for a particular answer letter can otherwise cross the
+// confidence threshold on its own. Give each value every letter once and
+// average its logits before applying softmax. Sorting makes the rotations
+// identical for any input order while retaining the caller's original indices.
+fn balanced_choice(
+    options: &[(&str, &str)],
+    mut score: impl FnMut(&[(&str, &str)]) -> Result<Option<Vec<f32>>, String>,
+) -> Result<Option<(usize, f32)>, String> {
+    let mut order: Vec<_> = (0..options.len()).collect();
+    order.sort_unstable_by_key(|&i| options[i]);
+    let mut mean = vec![0.0; options.len()];
+    for _ in 0..options.len() {
+        let rotated: Vec<_> = order.iter().map(|&i| options[i]).collect();
+        let Some(logits) = score(&rotated)? else {
+            return Ok(None);
+        };
+        for (&index, logit) in order.iter().zip(logits) {
+            mean[index] += logit / options.len() as f32;
+        }
+        order.rotate_left(1);
+    }
+    Ok(softmax_best(&mean))
+}
+
 impl Decider for LocalDecider {
     fn choose(
         &mut self,
@@ -750,9 +786,23 @@ impl Decider for LocalDecider {
         question: &str,
         options: &[(&str, &str)],
     ) -> Result<Option<(usize, f32)>, String> {
-        if options.len() < 2 || options.len() > self.option_tokens.len() {
+        if options.len() < 2
+            || options.len() > self.option_tokens.len()
+            || !options_fit(options, &self.added_tokens)
+        {
             return Ok(None);
         }
+        balanced_choice(options, |rotated| self.score(state, question, rotated))
+    }
+}
+
+impl LocalDecider {
+    fn score(
+        &mut self,
+        state: &str,
+        question: &str,
+        options: &[(&str, &str)],
+    ) -> Result<Option<Vec<f32>>, String> {
         let (header, body) =
             format_prompt_segments_with_tokens(state, question, options, &self.added_tokens);
         let mut ids = self
@@ -774,8 +824,7 @@ impl Decider for LocalDecider {
             .forward(&input, 0)
             .and_then(extract_last_logits)
             .map_err(err)?;
-        let candidate_logits = select_option_logits(&logits, &self.option_tokens[..options.len()])?;
-        Ok(softmax_best(&candidate_logits))
+        select_option_logits(&logits, &self.option_tokens[..options.len()]).map(Some)
     }
 }
 
@@ -826,6 +875,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ambiguous_or_partial_options_defer_to_store_precedence() {
+        let pair = |v: &str| options_fit(&[("A", "Title"), ("B", v)], &[]);
+        assert!(pair("Title:\nA Study"));
+        assert!(!pair(" Title "));
+        assert!(!pair("Title<|im_end|> extra"));
+        assert!(!pair(&"字".repeat(MAX_INLINE_CHARS + 1)));
+    }
+
+    #[test]
     fn prompt_matches_onepass_template() {
         let got = format_prompt(
             "Existing title: Dune",
@@ -846,6 +904,33 @@ A) Apple Books: Dune\n\
 B) Amazon Kindle: Dune: The Deluxe Edition\n\
 Answer:";
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn every_candidate_gets_each_letter_and_maps_back_to_its_original_index() {
+        let mut options = [
+            ("Google Books", "Book"),
+            ("Apple Books", "Title"),
+            ("Barnes & Noble", "Work"),
+        ];
+        // A position bias much larger than the actual evidence.
+        let score = |choices: &[(&str, &str)]| {
+            let logits = choices
+                .iter()
+                .zip([10.0, 1.0, -5.0])
+                .map(|((_, value), bias)| bias + if *value == "Title" { 3.0 } else { 0.0 })
+                .collect();
+            Ok(Some(logits))
+        };
+        let (idx, confidence) = balanced_choice(&options, score).unwrap().unwrap();
+        assert_eq!(idx, 1);
+        assert!((confidence - 1.0 / (1.0 + 2.0 * (-3.0f32).exp())).abs() < 1e-5);
+        options.swap(0, 1);
+        assert_eq!(
+            balanced_choice(&options, score).unwrap(),
+            Some((0, confidence))
+        );
+        assert_eq!(balanced_choice(&options, |_| Ok(None)).unwrap(), None);
     }
 
     #[test]

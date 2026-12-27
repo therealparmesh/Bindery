@@ -614,14 +614,10 @@ fn local_model_panel(settings: &Settings, ready: bool, p: Palette) -> El {
             ModelStatus::NotInstalled => badge("Not installed", BadgeTone::Neutral, p),
         }
     };
-    let model_desc = if settings.model_cancel.is_none()
-        && matches!(settings.model_status, ModelStatus::Installed { .. })
-    {
-        format!(
-            "Active on-device for resolving conflicting store metadata and filtering promotional subtitles. Removing deletes the ~{model_mb} MB cached files."
-        )
+    let model_desc = if matches!(settings.model_status, ModelStatus::Installed { .. }) {
+        "Choose Local model when previewing repairs to compare titles and publishers on this device. Removing the model deletes its cached files."
     } else {
-        "Optional on-device model that resolves conflicting store metadata and filters promotional subtitles. Built-in rules are used when not installed.".to_owned()
+        "Bindery uses built-in rules by default. Download this optional model to compare conflicting titles and publishers on this device."
     };
     let mut model_controls = col().w_full().gap(8.);
     if let Some(token) = &settings.model_cancel {
@@ -807,25 +803,6 @@ fn repair_setup_view(s: &State, pane: &RepairTools, ready: bool, p: Palette) -> 
             s.tools.repair.mode = if idx == 0 { Mode::Merge } else { Mode::Wipe };
         },
     ));
-    let resolver_selected = usize::from(pane.use_local_model && pane.model_installed);
-    let resolver = row().child(segmented_control(
-        "repair-resolver",
-        "Conflict resolution",
-        &["Deterministic rules", "Local model"],
-        resolver_selected,
-        p,
-        ready && pane.model_installed,
-        |s, idx, _| {
-            s.tools.repair.use_local_model = idx == 1;
-        },
-    ));
-    let resolver_help = if !pane.model_installed {
-        "Using deterministic 4-store rules. Download the optional local model in Repair settings… to enable on-device tie-breaking."
-    } else if pane.use_local_model {
-        "Uses the local model (~408 MB) to resolve conflicting titles, publishers, and promotional subtitles; falls back to deterministic rules below 80% confidence."
-    } else {
-        "Uses deterministic 4-store per-field rules without loading the local model."
-    };
     let mut setup = col()
         .key("repair-setup")
         .w_full()
@@ -845,35 +822,54 @@ fn repair_setup_view(s: &State, pane: &RepairTools, ready: bool, p: Palette) -> 
                 .child(section("Mode", p))
                 .child(mode)
                 .child(muted(help, p)),
-        )
-        .child(
+        );
+    if pane.model_installed {
+        let resolver = segmented_control(
+            "repair-resolver",
+            "Conflict resolution",
+            &["Built-in rules", "Local model"],
+            usize::from(pane.use_local_model),
+            p,
+            ready,
+            |s, idx, _| s.tools.repair.use_local_model = idx == 1,
+        );
+        let help = if pane.use_local_model {
+            format!(
+                "The model compares titles and publishers. Below {:.0}% confidence, Bindery uses the built-in rules.",
+                decision::CONFIDENCE_THRESHOLD * 100.
+            )
+        } else {
+            "Bindery compares store listings without loading the model.".to_owned()
+        };
+        setup = setup.child(
             col()
                 .w_full()
                 .gap(4.)
                 .child(section("Conflict resolution", p))
-                .child(resolver)
-                .child(muted(resolver_help, p)),
-        )
-        .child(
-            row()
-                .gap(8.)
-                .pt(4.)
-                .flex_wrap()
-                .child(filled_button(
-                    "repair-preview",
-                    "Preview repairs",
-                    p,
-                    ready && scope_has_books,
-                    |s, _| s.preview_repair(),
-                ))
-                .child(tonal_button(
-                    "repair-settings",
-                    "Repair settings…",
-                    p,
-                    ready,
-                    |s, _| s.open_repair_settings(),
-                )),
+                .child(row().child(resolver))
+                .child(muted(help, p)),
         );
+    }
+    setup = setup.child(
+        row()
+            .gap(8.)
+            .pt(4.)
+            .flex_wrap()
+            .child(filled_button(
+                "repair-preview",
+                "Preview repairs",
+                p,
+                ready && scope_has_books,
+                |s, _| s.preview_repair(),
+            ))
+            .child(tonal_button(
+                "repair-settings",
+                "Repair settings…",
+                p,
+                ready,
+                |s, _| s.open_repair_settings(),
+            )),
+    );
     if let Some(token) = &pane.cancel {
         let canceling = token.load(Ordering::Relaxed);
         let mut progress_col = col().w_full().gap(8.);
@@ -2032,20 +2028,9 @@ mod tests {
         click(&mut rt, "primary-nav/segments/#0/segment2");
         click(&mut rt, "edition-repair");
 
-        // 1. Not installed: disabled at "Deterministic rules" (clicking "Local model" is a no-op).
         assert!(!rt.state.tools.repair.model_installed);
         assert!(!rt.state.tools.repair.use_local_model);
-        click(&mut rt, "repair-resolver/segment1");
-        assert!(
-            !rt.state.tools.repair.use_local_model,
-            "Conflict resolution toggle must be disabled when model is not installed"
-        );
-        assert!(rt.elements().into_iter().any(|e| {
-                    e.text.as_deref()
-                        == Some(
-                            "Using deterministic 4-store rules. Download the optional local model in Repair settings… to enable on-device tie-breaking.",
-                        )
-                }));
+        assert!(rt.find("repair-resolver/segment1").is_none());
 
         // 2. Install model files into isolated BINDERY_MODEL_DIR and complete download.
         let model_dir = decision::model_dir().unwrap();
@@ -2067,33 +2052,13 @@ mod tests {
 
         assert!(rt.state.tools.repair.model_installed);
         assert!(rt.state.tools.repair.use_local_model);
-        assert!(rt.elements().into_iter().any(|e| {
-                    e.text.as_deref()
-                        == Some(
-                            "Uses the local model (~408 MB) to resolve conflicting titles, publishers, and promotional subtitles; falls back to deterministic rules below 80% confidence.",
-                        )
-                }));
-
-        // 3. Toggle to "Deterministic rules" and back to "Local model".
+        assert!(rt.find("repair-resolver/segment1").is_some());
         click(&mut rt, "repair-resolver/segment0");
         assert!(!rt.state.tools.repair.use_local_model);
-        assert!(rt.elements().into_iter().any(|e| {
-            e.text.as_deref()
-                == Some(
-                    "Uses deterministic 4-store per-field rules without loading the local model.",
-                )
-        }));
-
         click(&mut rt, "repair-resolver/segment1");
         assert!(rt.state.tools.repair.use_local_model);
-        assert!(rt.elements().into_iter().any(|e| {
-                    e.text.as_deref()
-                        == Some(
-                            "Uses the local model (~408 MB) to resolve conflicting titles, publishers, and promotional subtitles; falls back to deterministic rules below 80% confidence.",
-                        )
-                }));
 
-        // 4. Remove model via Repair settings resets toggle back to disabled "Deterministic rules".
+        // Removing the model leaves no choice to display.
         click(&mut rt, "repair-settings");
         drain_ui_job(&mut rt);
         click(&mut rt, "repair-model-remove");
@@ -2101,16 +2066,6 @@ mod tests {
         click(&mut rt, "repair-key-cancel");
         assert!(!rt.state.tools.repair.model_installed);
         assert!(!rt.state.tools.repair.use_local_model);
-        click(&mut rt, "repair-resolver/segment1");
-        assert!(
-            !rt.state.tools.repair.use_local_model,
-            "Conflict resolution toggle must disable again after removing model"
-        );
-        assert!(rt.elements().into_iter().any(|e| {
-                    e.text.as_deref()
-                        == Some(
-                            "Using deterministic 4-store rules. Download the optional local model in Repair settings… to enable on-device tie-breaking.",
-                        )
-                }));
+        assert!(rt.find("repair-resolver/segment1").is_none());
     }
 }

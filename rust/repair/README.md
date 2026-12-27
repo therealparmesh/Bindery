@@ -9,9 +9,9 @@
 1. Open **Library tools → Maintenance & integrity → Repair ebook metadata…**.
 2. Choose a **Scope**: **Selected book** (or **Current book** / **Checked (N)** when books are checked) or **Matching books**.
 3. Choose a **Mode**:
-   - **Merge (default):** Updates verified bibliographic fields while keeping personal tags, comments, ratings, and unrelated identifiers. Preserves already-clean mixed-case titles when the verified title matches case- and punctuation-insensitively.
+   - **Merge (default):** Updates verified bibliographic fields while keeping personal tags, comments, ratings, and unrelated identifiers. Preserves already-clean mixed-case titles when the verified title matches apart from case and ordinary punctuation. A plus sign or hash can change the title, as in *C++ Primer* and *C# Primer*.
    - **Wipe and rebuild:** Replaces verified bibliographic fields and clears personal tags, comments, ratings, and unrelated identifiers on verified books. When all stores respond completely without conflicts, unresolved publisher, publication date, language, and series fields are also cleared.
-4. Choose **Conflict resolution**: **Deterministic rules** (always available) or **Local model** (enabled once downloaded in **Repair settings…**).
+4. Bindery uses built-in rules by default. If you download the optional model in **Repair settings…**, **Conflict resolution** lets you choose **Built-in rules** or **Local model**.
 5. Click **Preview repairs** (live progress with **Cancel lookup**). Review proposed field changes, **Library cover** vs. **Proposed cover**, and store notes using **Previous book** / **Next book**, toggling **Skip this book** / **Include this book** on any book you want to exclude.
 6. Click **Save N repair(s)** (or **Wipe and save N repair(s)**) to apply the reviewed updates.
 
@@ -21,7 +21,7 @@
 
 ### 1. Identifier Extraction
 
-- Reads library identifiers and attached book formats in priority order: `EPUB`, `KEPUB`, `AZW3`, `AZW`, `MOBI` first, then additional formats (`PDF`, `KFX`, `FB2`, `FBZ`, `DOCX`, `ODT`, `RTF`) only when their metadata reader finds a valid ISBN or ASIN.
+- Reads library identifiers and attached book formats in priority order: `EPUB` (including `.epub3`), `KEPUB`, `AZW3`, `AZW`, `MOBI` first, then additional formats (`PDF`, `KFX`, `FB2`, `FBZ`, `DOCX`, `ODT`, `RTF`) only when their metadata reader finds a valid ISBN or ASIN.
 - Scans EPUB and KEPUB copyright, colophon, imprint, and front-matter pages for ebook-labelled and unlabelled ISBNs (ignoring non-ISBN labels such as `LCCN`, `ISSN`, `OCLC`, and `DOI`) alongside OPF ISBNs and ASINs (including `urn:asin:`, `amazon`, and `mobi-asin`).
 
 ### 2. 4-Store Edition Verification
@@ -54,7 +54,8 @@ Repair works completely deterministically out of the box with no model download.
 
 - **Model:** `OnePass Qwen3 0.6B (Q4_K_M)` (~408 MB total: `onepass-qwen3-0.6b-Q4_K_M.gguf` + `tokenizer.json`), running locally on CPU via `candle-core` and `candle-transformers`.
 - **What it decides:** Breaks ties when verified stores disagree on `title` or `publisher` (including offering **Keep existing publisher** in Merge mode while isolating Wipe mode from existing library metadata), and decides whether to keep an existing clean title when a single store appends a long promotional subtitle (> 20 characters longer).
-- **Confidence gate & lazy loading:** Loaded only when a tie actually occurs. A pick is applied only at **≥ 80% softmax confidence**; otherwise Bindery falls back to deterministic per-field store precedence.
+- **What the model sees:** The verified ISBN or ASIN, the ebook’s title, authors and publisher when available, and the fields already selected for this edition. Each option lists every store that supplied that value. Merge includes current library metadata. Wipe leaves those values out of the prompt.
+- **How choices are scored** — Bindery loads the model only when a decision is needed. Each candidate gets a turn in every answer position so that a preference for the first letter cannot decide the result. Bindery averages the scores before applying softmax. Below **80% confidence**, or when an option cannot be shown in full, the usual store order applies.
 - **Integrity & prompt safety:** Downloaded over HTTPS from validated public hosts into temporary `.part` files with exact byte-size checks and pinned SHA-256 verification on both download and every load. Untrusted store metadata is stripped of chat-template tokens (`<|im_start|>`, `<|im_end|>`, `<|endoftext|>`) before inference.
 - **Cache paths & clean removal:** Remove anytime via **Repair settings… → Remove model** (deletes the model subfolder and prunes `models/` if empty), or delete the platform model directory directly:
   - **macOS:** `~/Library/Caches/bindery/models`

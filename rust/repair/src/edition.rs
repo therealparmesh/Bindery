@@ -95,12 +95,21 @@ fn bounded_match(text: &str, m: regex::Match<'_>) -> bool {
     true
 }
 pub fn norm(s: &str) -> String {
+    normalized(s, false)
+}
+
+// Title punctuation can identify the subject (e.g. C, C++ and C#).
+pub(crate) fn title_key(s: &str) -> String {
+    normalized(s, true)
+}
+
+fn normalized(s: &str, title: bool) -> String {
     let mut folded = String::with_capacity(s.len());
     for ch in s.nfkc() {
         crate::casefold::push_folded(&mut folded, ch);
     }
     folded
-        .split(|c: char| !c.is_alphanumeric())
+        .split(|c: char| !(c.is_alphanumeric() || title && matches!(c, '+' | '#')))
         .filter(|x| !x.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
@@ -115,6 +124,7 @@ pub struct Evidence {
     pub asins: BTreeSet<String>,
     pub title: String,
     pub authors: Vec<String>,
+    pub publisher: Option<String>,
     pub cover: Vec<u8>,
 }
 impl Evidence {
@@ -227,26 +237,18 @@ fn entry(z: &mut ZipArchive<File>, name: &str, limit: u64) -> Result<Vec<u8>, St
     }
     Ok(b)
 }
-fn values(n: roxmltree::Node<'_, '_>, tag: &str) -> Vec<String> {
-    n.children()
-        .filter(|c| c.tag_name().name() == tag)
-        .filter_map(|c| c.text())
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
 pub fn read(path: &Path) -> Result<Evidence, String> {
     let mut e = Evidence::default();
     if !path
         .extension()
         .and_then(|s| s.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("epub") || s.eq_ignore_ascii_case("kepub"))
+        .is_some_and(bindery_formats::is_epub)
     {
         let m = bindery_formats::read_metadata(path)?;
         e.add_ids(&m.identifiers);
         e.title = m.title;
         e.authors = m.authors;
+        e.publisher = m.publisher;
         e.cover = m.cover.unwrap_or_default();
         return Ok(e);
     }
@@ -260,8 +262,11 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
         .descendants()
         .find(|n| n.tag_name().name() == "metadata")
         .ok_or("No EPUB metadata")?;
-    e.title = values(m, "title").into_iter().next().unwrap_or_default();
-    e.authors = values(m, "creator");
+    let metadata = bindery_formats::metadata_from_opf_node(m);
+    e.title = metadata.title;
+    e.authors = metadata.authors;
+    e.publisher = metadata.publisher;
+    // Keep every candidate identifier, even when several share the same scheme.
     for n in m.children().filter(|n| n.tag_name().name() == "identifier") {
         let s = n.text().unwrap_or("");
         let scheme = n

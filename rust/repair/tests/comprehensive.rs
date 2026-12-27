@@ -33,7 +33,7 @@ fn epub_with_copyright(path: &std::path::Path, isbn_line: &str) {
     z.start_file("META-INF/container.xml", defl).unwrap();
     z.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
     z.start_file("book.opf", defl).unwrap();
-    z.write_all(br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="u">id1</dc:identifier><dc:title>Draft Title</dc:title><dc:creator>Draft Author</dc:creator></metadata><manifest><item id="c" href="copy.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#).unwrap();
+    z.write_all(br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="u">id1</dc:identifier><dc:title>Draft Title</dc:title><dc:creator xmlns:opf="http://www.idpf.org/2007/opf" opf:role="aut">Draft Author</dc:creator><dc:creator xmlns:opf="http://www.idpf.org/2007/opf" opf:role="edt">Other Editor</dc:creator><dc:publisher>File Press</dc:publisher></metadata><manifest><item id="c" href="copy.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#).unwrap();
     z.start_file("copy.xhtml", defl).unwrap();
     z.write_all(
         format!("<html><body><p>Copyright 2024</p><p>{isbn_line}</p></body></html>").as_bytes(),
@@ -95,11 +95,65 @@ fn edition_read_extracts_ebook_isbn_and_handles_missing_isbns() {
     let ev = edition::read(&epub).unwrap();
     assert!(ev.labelled.contains("9780156030304"), "{ev:?}");
 
+    let alias = epub.with_extension("EPUB3");
+    fs::copy(&epub, &alias).unwrap();
+    assert_eq!(edition::read(&alias).unwrap().labelled, ev.labelled);
+
     let plain = dir.path().join("plain.epub");
     epub_with_copyright(&plain, "All rights reserved.");
     let ev = edition::read(&plain).unwrap();
     assert!(ev.isbns.is_empty());
     assert!(ev.labelled.is_empty());
+}
+
+#[test]
+fn repair_rejects_a_different_programming_language_even_with_matching_author_and_isbn() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let isbn = "9780156030304";
+    let id = bindery_catalogue::add_checked(
+        &lib,
+        None,
+        &bindery_catalogue::Import {
+            title: "C++ Primer".into(),
+            authors: vec!["Dana Smith".into()],
+            fields: BTreeMap::from([("identifiers".into(), format!("isbn:{isbn}"))]),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let mut sources = MockSources {
+        editions: BTreeMap::from([(
+            ("Apple Books".into(), isbn.into()),
+            vec![sample_edition(
+                "Apple Books",
+                isbn,
+                "C# Primer",
+                "Dana Smith",
+            )],
+        )]),
+        covers: BTreeMap::new(),
+    };
+    let preview = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Wipe,
+        &AtomicBool::new(false),
+        &mut sources,
+        None,
+        |_, _| {},
+    )
+    .unwrap();
+    assert!(preview[0].skipped.is_some(), "{:?}", preview[0].changes);
+    assert!(
+        preview[0]
+            .notes
+            .iter()
+            .any(|s| s.contains("conflicts with the book"))
+    );
 }
 
 #[test]
@@ -2096,8 +2150,15 @@ fn decider_mode_wipe_omits_existing_library_context_from_state() {
             &mut self,
             state: &str,
             _question: &str,
-            _options: &[(&str, &str)],
+            options: &[(&str, &str)],
         ) -> Result<Option<(usize, f32)>, String> {
+            assert!(
+                options
+                    .iter()
+                    .any(|(label, _)| label.contains("Google Books")
+                        && label.contains("Barnes & Noble")),
+                "{options:?}"
+            );
             self.states.push(state.to_owned());
             Ok(Some((1, 0.95)))
         }
@@ -2114,7 +2175,7 @@ fn decider_mode_wipe_omits_existing_library_context_from_state() {
         &epub,
         &bindery_catalogue::Import {
             title: "Draft Title".into(),
-            authors: vec!["Draft Author".into()],
+            authors: vec!["Draft Author".into(), "Wren & Finch".into()],
             fields: BTreeMap::from([("publisher".into(), "Stale Library Press".into())]),
             ..Default::default()
         },
@@ -2131,10 +2192,13 @@ fn decider_mode_wipe_omits_existing_library_context_from_state() {
     let mut google = sample_edition("Google Books", isbn, "Draft Title", "Draft Author");
     google.publisher = "Google Press".into();
 
+    let mut bn = google.clone();
+    bn.source = "Barnes & Noble".into();
     let mut sources = MockSources {
         editions: BTreeMap::from([
             (("Apple Books".into(), isbn.into()), vec![apple]),
             (("Google Books".into(), isbn.into()), vec![google]),
+            (("Barnes & Noble".into(), isbn.into()), vec![bn]),
         ]),
         covers: BTreeMap::new(),
     };
@@ -2150,7 +2214,8 @@ fn decider_mode_wipe_omits_existing_library_context_from_state() {
         |_, _| {},
     )
     .unwrap();
-    assert!(!wipe_decider.states.is_empty());
+    assert_eq!(wipe_decider.states.len(), 2);
+    assert!(wipe_decider.states[1].contains("Selected title: Draft Title\n"));
     for st in &wipe_decider.states {
         assert!(
             !st.contains("Existing library"),
@@ -2158,6 +2223,8 @@ fn decider_mode_wipe_omits_existing_library_context_from_state() {
         );
         assert!(st.contains("Ebook file title: Draft Title"), "{st}");
         assert!(st.contains("Ebook file authors: Draft Author"), "{st}");
+        assert!(!st.contains("Other Editor"));
+        assert!(st.contains("Ebook file publisher: File Press"), "{st}");
     }
 
     let mut merge_decider = CapturingDecider { states: Vec::new() };
@@ -2173,12 +2240,114 @@ fn decider_mode_wipe_omits_existing_library_context_from_state() {
     .unwrap();
     assert!(!merge_decider.states.is_empty());
     for st in &merge_decider.states {
+        assert!(
+            st.contains("Existing library authors: Draft Author, Wren & Finch"),
+            "{st}"
+        );
         assert!(st.contains("Existing library title: Draft Title"), "{st}");
         assert!(
             st.contains("Existing library publisher: Stale Library Press"),
             "{st}"
         );
     }
+
+    let bare = bindery_catalogue::add_checked(
+        &lib,
+        None,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            fields: BTreeMap::from([
+                ("identifiers".into(), format!("isbn:{isbn}")),
+                ("publisher".into(), "Stale Library Press".into()),
+            ]),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    wipe_decider.states.clear();
+    preview_with_decider(
+        &lib,
+        &[bare],
+        Mode::Wipe,
+        &AtomicBool::new(false),
+        &mut sources,
+        Some(&mut wipe_decider),
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(wipe_decider.states.len(), 2);
+    for state in wipe_decider.states {
+        assert!(
+            state.contains(&format!("Verified ebook edition: ISBN {isbn}")),
+            "{state}"
+        );
+        assert!(state.contains("Selected authors: Draft Author"), "{state}");
+        assert!(!state.contains("Stale Library Press") && !state.contains("Ebook file"));
+    }
+
+    // The publisher decision must see the title that Merge will actually keep.
+    sources
+        .editions
+        .get_mut(&("Apple Books".into(), isbn.into()))
+        .unwrap()[0]
+        .title = "DRAFT TITLE".into();
+    merge_decider.states.clear();
+    let preview = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+        Some(&mut merge_decider),
+        |_, _| {},
+    )
+    .unwrap();
+    assert!(!preview[0].changes.contains_key("title"));
+    assert_eq!(merge_decider.states.len(), 1);
+    assert!(merge_decider.states[0].contains("Selected title: Draft Title\n"));
+}
+
+#[test]
+fn an_epub_editor_cannot_verify_a_wrong_author() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("roles.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let wrong = sample_edition("Apple Books", isbn, "Draft Title", "Other Editor");
+    let mut sources = MockSources {
+        editions: BTreeMap::from([(("Apple Books".into(), isbn.into()), vec![wrong])]),
+        covers: BTreeMap::new(),
+    };
+    let preview = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Merge,
+        &AtomicBool::new(false),
+        &mut sources,
+        None,
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(
+        preview[0].skipped.as_deref(),
+        Some("no verified ebook edition")
+    );
+    assert!(preview[0].changes.is_empty());
 }
 
 #[test]
