@@ -2715,7 +2715,6 @@ fn sort_book_ids(
             specs.push((*field, *asc == "1"));
         }
     }
-    let in_composite = ctx.stored.is_some_and(super::Stored::is_in_composite);
     let Some(sorted_ids) = with_db(ctx, db, |conn| -> Result<Vec<i64>> {
         let columns = crate::custom::columns(conn)?;
         for (field, _) in &specs {
@@ -2723,17 +2722,33 @@ fn sort_book_ids(
                 return Err(format!("sort_book_ids: unknown field '{field}'").into());
             }
         }
-        let needs_composites = !in_composite
-            && specs.iter().any(|(field, _)| {
-                let norm = normalize_sort_field(field);
+        let composite_sort_keys: Vec<String> = specs
+            .iter()
+            .map(|(field, _)| normalize_sort_field(field))
+            .filter(|norm| {
                 columns
                     .iter()
-                    .any(|c| c.key == norm && c.kind == "composite")
-            });
+                    .any(|c| c.key == *norm && c.kind == "composite")
+            })
+            .collect();
+        let need_defs = !composite_sort_keys.is_empty();
         let mut meta_map: HashMap<i64, Option<serde_json::Value>> = HashMap::new();
         for &id in &bids {
             meta_map.entry(id).or_insert_with(|| {
-                crate::read_metadata_fields_with_composites(conn, id, false, needs_composites).ok()
+                let mut meta =
+                    crate::read_metadata_fields_with_composites(conn, id, need_defs, false).ok()?;
+                for key in &composite_sort_keys {
+                    let rendered = crate::composite::format_metadata_field(
+                        &meta,
+                        &columns,
+                        ctx.stored,
+                        Some(conn),
+                        key,
+                    )
+                    .unwrap_or_else(|e| format!("TEMPLATE ERROR {e}"));
+                    meta[key] = serde_json::Value::String(rendered);
+                }
+                Some(meta)
             });
         }
         let col = collator();

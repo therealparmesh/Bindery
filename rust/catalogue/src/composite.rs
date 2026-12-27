@@ -3,6 +3,34 @@ use crate::{Result, custom::Column, template::Context};
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::BTreeMap};
 
+thread_local! {
+    static ACTIVE_COMPOSITE_KEYS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ActiveCompositeGuard;
+
+impl ActiveCompositeGuard {
+    fn enter(key: &str) -> Option<Self> {
+        ACTIVE_COMPOSITE_KEYS.with(|active| {
+            let mut active = active.borrow_mut();
+            if active.iter().any(|existing| existing == key) {
+                None
+            } else {
+                active.push(key.to_owned());
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for ActiveCompositeGuard {
+    fn drop(&mut self) {
+        ACTIVE_COMPOSITE_KEYS.with(|active| {
+            active.borrow_mut().pop();
+        });
+    }
+}
+
 #[derive(Clone, Debug)]
 struct DateFormats {
     pubdate: String,
@@ -61,6 +89,9 @@ impl Evaluator<'_> {
             if depth >= 64 {
                 return Err("Calculated column nesting is too deep".into());
             }
+            let Some(_active_guard) = ActiveCompositeGuard::enter(key) else {
+                return Ok(format!("RECURSIVE_COMPOSITE FIELD (Metadata) {key}"));
+            };
             self.rendered.borrow_mut().insert(
                 key.into(),
                 format!("RECURSIVE_COMPOSITE FIELD (Metadata) {key}"),

@@ -63,9 +63,6 @@ impl Stored {
         copy.in_composite = true;
         copy
     }
-    pub(super) fn is_in_composite(&self) -> bool {
-        self.in_composite
-    }
     #[cfg(test)]
     pub(super) fn allow_db_in_composite(&mut self) {
         self.allow_database_in_composite = true;

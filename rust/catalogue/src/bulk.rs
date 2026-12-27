@@ -1965,10 +1965,7 @@ fn evaluate_sr_preview(
         }
         for dest in &touched_fields {
             let stored_before = read_field_text(&meta, dest);
-            let final_after = fields
-                .get(dest)
-                .cloned()
-                .unwrap_or_else(|| stored_before.clone());
+            let final_after = read_pending_field(&meta, &fields, dest);
             if !all_touched || final_after != stored_before {
                 rows.push((id, dest.clone(), stored_before, final_after));
             }
@@ -5835,5 +5832,47 @@ mod tests {
         let clear_preview =
             preview_search_replace_for_edit(&lib, &[id], &clear_arc_spec, 10).unwrap();
         assert_eq!(clear_preview, vec![(id, String::new(), "CLEARED".into())]);
+
+        // 4. Preview reports derived final_after when an S&R step targeting title_sort or
+        // #arc_index did not match, matching what apply() commits.
+        let non_matching_title_sort = BulkEdit {
+            search_replace_steps: vec![
+                SearchReplaceStep {
+                    field: "title".into(),
+                    search: "The Dune".into(),
+                    replace: "The Foundation".into(),
+                    ..Default::default()
+                },
+                SearchReplaceStep {
+                    field: "title_sort".into(),
+                    destination: Some("title_sort".into()),
+                    search: "NO_SUCH_MATCH".into(),
+                    replace: "X".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let ts_preview =
+            preview_search_replace_for_edit(&lib, &[id], &non_matching_title_sort, 10).unwrap();
+        assert_eq!(
+            ts_preview,
+            vec![(id, "Old Book, The".into(), "Foundation, The".into())]
+        );
+
+        let non_matching_arc_idx = BulkEdit {
+            custom: BTreeMap::from([("#arc".into(), String::new())]),
+            search_replace_steps: vec![SearchReplaceStep {
+                field: "#arc_index".into(),
+                destination: Some("#arc_index".into()),
+                search: "NO_SUCH_MATCH".into(),
+                replace: "9".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let arc_preview =
+            preview_search_replace_for_edit(&lib, &[id], &non_matching_arc_idx, 10).unwrap();
+        assert_eq!(arc_preview, vec![(id, "4.0".into(), String::new())]);
     }
 }

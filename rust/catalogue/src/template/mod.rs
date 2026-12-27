@@ -4741,5 +4741,47 @@ mod tests {
         crate::composite::evaluate(&mut data, &cols, &stored, Some(&db));
         assert_eq!(data["#sorted_ids"], format!("{b2}, {b3}, {b1}"));
         assert_eq!(data["#other_title"], "Alpha");
+
+        // 3. Sorting by another composite column inside a composite evaluates only that
+        // composite cleanly (not unsorted), and self-recursive composite sort terminates fast.
+        crate::custom::create(
+            &root,
+            "label",
+            "Label",
+            "composite",
+            false,
+            serde_json::json!({"composite_template": "{title}"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "sorted_by_label",
+            "SortedByLabel",
+            "composite",
+            false,
+            serde_json::json!({
+                "composite_template": format!("program: sort_book_ids('{b1}, {b2}, {b3}', '#label', 1)")
+            }),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "self_sort",
+            "SelfSort",
+            "composite",
+            false,
+            serde_json::json!({
+                "composite_template": format!("program: sort_book_ids('{b1}, {b2}, {b3}', '#self_sort', 1)")
+            }),
+        )
+        .unwrap();
+        let db2 = crate::connect_read(&root).unwrap();
+        let cols2 = crate::custom::columns(&db2).unwrap();
+        let mut stored2 = Stored::read(&db2).unwrap();
+        stored2.allow_db_in_composite();
+        let mut data2 = crate::read_metadata_fields_with_composites(&db2, b1, true, false).unwrap();
+        crate::composite::evaluate(&mut data2, &cols2, &stored2, Some(&db2));
+        assert_eq!(data2["#sorted_by_label"], format!("{b2}, {b3}, {b1}"));
+        assert_eq!(data2["#self_sort"], format!("{b1}, {b2}, {b3}"));
     }
 }
