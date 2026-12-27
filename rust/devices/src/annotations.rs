@@ -406,6 +406,7 @@ pub fn import_from_mounted(
             color: ann.color.unwrap_or_else(|| "yellow".to_owned()),
             location: ann.location,
             annot_id: ann.annot_id,
+            calibre_highlight: None,
             timestamp: ann.timestamp,
             user: Some(ann.source_user),
         });

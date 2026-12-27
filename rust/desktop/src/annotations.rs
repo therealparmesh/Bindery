@@ -361,6 +361,7 @@ impl State {
             &[
                 "pdf",
                 "epub",
+                "epub3",
                 "kepub",
                 "txt",
                 "lua",
@@ -548,11 +549,9 @@ fn annotations_controls_card(
 
     let scan_book_id = active_book
         .filter(|b| {
-            b.formats.iter().any(|f| {
-                ["PDF", "EPUB", "KEPUB"]
-                    .iter()
-                    .any(|ext| f.name.eq_ignore_ascii_case(ext))
-            })
+            b.formats
+                .iter()
+                .any(|f| f.name.eq_ignore_ascii_case("pdf") || bindery_formats::is_epub(&f.name))
         })
         .map(|b| b.id);
     let library = s.root();

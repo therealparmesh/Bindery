@@ -75,6 +75,7 @@ impl Annotation {
             timestamp: ts,
             book_title: Some(self.book_title.clone()),
             book_author: None,
+            calibre_highlight: None,
         }
     }
 }
@@ -90,6 +91,7 @@ pub struct NewAnnotation {
     pub color: String,
     pub location: String,
     pub annot_id: Option<String>,
+    pub calibre_highlight: Option<Value>,
     pub timestamp: Option<f64>,
     pub user: Option<String>,
 }
@@ -595,7 +597,12 @@ fn upsert_in_tx(
                 Uuid::new_v4().to_string()
             }
         });
-    let data = build_annot_data(item, &annot_id, kind, epoch);
+    let mut data = build_annot_data(item, &annot_id, kind, epoch);
+    if let Some(Value::Object(native)) = &item.calibre_highlight
+        && let Value::Object(map) = &mut data
+    {
+        map.extend(native.clone());
+    }
 
     if policy == UpsertPolicy::Import
         && let Some((existing_ts, existing_raw)) = tx
@@ -1648,6 +1655,34 @@ pub fn import_extracted_batch(root: &Path, items: Vec<NewAnnotation>) -> Result<
                     let duplicate = counts[resolved_bookmark_title(&item)] > 1;
                     item.title = existing.bookmark_title(&item, duplicate, &mut used);
                     item.annot_id = None;
+                } else if let (Some(native), Some(uuid)) = (&item.calibre_highlight, &item.annot_id)
+                {
+                    // Older scans used a synthetic key. Move only an exact match, retaining
+                    // local edits and tombstones. Never replace an existing Calibre row.
+                    let old = existing
+                        .legacy_id(&item)
+                        .unwrap_or_else(|| item.content_id());
+                    if tx.execute(
+                        "UPDATE OR IGNORE annotations SET annot_id = ?5, annot_data =
+                           json_set(json_patch(?6, annot_data), '$.uuid', ?5)
+                         WHERE book = ?1 AND user_type = ?2 AND user = ?3 AND format = ?4
+                           AND annot_type = 'highlight' AND annot_id = ?7 AND annot_id != ?5",
+                        params![
+                            book,
+                            DEFAULT_USER_TYPE,
+                            user,
+                            format,
+                            uuid,
+                            native.to_string(),
+                            old
+                        ],
+                    )? > 0
+                    {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO annotations_dirtied (book) VALUES (?1)",
+                            [book],
+                        )?;
+                    }
                 } else if item.annot_id.is_none() {
                     item.annot_id = Some(
                         existing
@@ -1684,7 +1719,12 @@ fn extracted_item(
         title,
         color: item.color.clone().unwrap_or_else(|| "yellow".to_owned()),
         location: item.location.clone(),
-        annot_id: None,
+        annot_id: item
+            .calibre_highlight
+            .as_ref()
+            .and_then(|v| v["uuid"].as_str())
+            .map(str::to_owned),
+        calibre_highlight: item.calibre_highlight.clone(),
         timestamp: item.timestamp.as_deref().and_then(parse_timestamp_str),
         user: Some(user.to_owned()),
     }
@@ -2025,11 +2065,14 @@ pub fn import_from_file_scoped(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    let ext = path
+    let ext = if path
         .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
+        .is_some_and(|e| e.eq_ignore_ascii_case("epub3"))
+    {
+        "epub3".to_owned()
+    } else {
+        bindery_formats::format(path).unwrap_or_default()
+    };
     if file_name.eq_ignore_ascii_case(".calibre-annotations")
         || matches!(ext.as_str(), "json" | "calibre-annotations")
     {
@@ -2042,15 +2085,10 @@ pub fn import_from_file_scoped(
             let items = extract_pdf_annotations(path)?;
             Ok((import_extracted(root, bid, "PDF", &items, "pdf")?, 0))
         }
-        "epub" | "kepub" => {
+        ext if bindery_formats::is_epub(ext) => {
             let bid = book_id.ok_or("Select a specific book to import EPUB annotations.")?;
             let items = extract_epub_calibre_bookmarks(path)?;
-            let fmt = if file_name.to_ascii_lowercase().ends_with(".kepub.epub") || ext == "kepub" {
-                "KEPUB"
-            } else {
-                "EPUB"
-            };
-            Ok((import_extracted(root, bid, fmt, &items, DEFAULT_USER)?, 0))
+            Ok((import_extracted(root, bid, ext, &items, DEFAULT_USER)?, 0))
         }
         "lua" => {
             let bid = book_id.ok_or("Select a specific book to import KOReader annotations.")?;
@@ -2131,7 +2169,7 @@ pub fn import_book_embedded(root: &Path, book_id: i64) -> Result<usize> {
         let format = fmt.name.to_ascii_uppercase();
         let (items, user) = match format.as_str() {
             "PDF" => (extract_pdf_annotations(&book.file(root, fmt)?)?, "pdf"),
-            "EPUB" | "KEPUB" => (
+            ext if bindery_formats::is_epub(ext) => (
                 extract_epub_calibre_bookmarks(&book.file(root, fmt)?)?,
                 DEFAULT_USER,
             ),
@@ -2322,6 +2360,7 @@ mod tests {
                 timestamp: Some("2026-04-01T12:30:00Z".into()),
                 book_title: None,
                 book_author: None,
+                calibre_highlight: None,
             },
             ExtractedAnnotation {
                 kind: AnnotationKind::Bookmark,
@@ -2333,6 +2372,7 @@ mod tests {
                 timestamp: Some("2026-04-02 14:22:00".into()),
                 book_title: None,
                 book_author: None,
+                calibre_highlight: None,
             },
         ];
         assert_eq!(
@@ -2490,6 +2530,7 @@ mod tests {
                 timestamp: None,
                 book_title: None,
                 book_author: None,
+                calibre_highlight: None,
             },
             ExtractedAnnotation {
                 kind: AnnotationKind::Bookmark,
@@ -2501,6 +2542,7 @@ mod tests {
                 timestamp: None,
                 book_title: None,
                 book_author: None,
+                calibre_highlight: None,
             },
         ];
         assert_eq!(
@@ -3117,6 +3159,99 @@ mod tests {
         out.extend_from_slice(&cd_offset.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn scanning_embedded_highlights_respects_calibre_ids_ranges_and_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Library");
+        crate::create(&lib).unwrap();
+        let uuid = "4cec68f0-6117-4df2-aa03-379c59114d29";
+        let payload = json!([{
+            "type":"highlight", "uuid":uuid, "highlighted_text":"Fish & Chips",
+            "notes":"my note", "start_cfi":"/4/2/1:0", "end_cfi":"/4/2/1:12",
+            "spine_index":0, "spine_name":"ch.xhtml",
+            "style":{"kind":"decoration","which":"underline"},
+            "timestamp":"2026-01-15T16:14:00+00:00"
+        }])
+        .to_string();
+        let epub = dir.path().join("study.epub");
+        fs::write(
+            &epub,
+            minimal_stored_zip(&[
+                ("mimetype", b"application/epub+zip"),
+                ("META-INF/calibre_bookmarks.txt", payload.as_bytes()),
+            ]),
+        )
+        .unwrap();
+        let book = crate::add(
+            &lib,
+            &epub,
+            &crate::Import {
+                title: "Study".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let scan = || import_book_embedded(&lib, book).unwrap();
+        let rows = || list(&lib, Some(book), Some("EPUB"), None).unwrap();
+        assert_eq!(scan(), 1);
+        assert_eq!(scan(), 0);
+        let row = rows().pop().unwrap();
+        assert_eq!(row.annot_id, uuid);
+        assert_eq!(row.raw_data["end_cfi"], "/4/2/1:12");
+        assert_eq!(row.raw_data["spine_index"], 0);
+        assert_eq!(row.annot_type, "underline");
+        update_note(&lib, row.id, "corrected", None).unwrap();
+        assert_eq!(scan(), 0);
+        assert_eq!(rows()[0].notes, "corrected");
+        delete(&lib, row.id).unwrap();
+        assert_eq!(scan(), 0);
+        assert!(rows().is_empty());
+        // An explicit Calibre import can restore a deletion. A scan must
+        // recognize that same highlight rather than adding a second one.
+        import_calibre_json_scoped(&lib, Some(book), "EPUB", &payload).unwrap();
+        assert_eq!(scan(), 0);
+        assert_eq!(rows().len(), 1);
+
+        let alias = epub.with_extension("epub3");
+        fs::copy(&epub, &alias).unwrap();
+        let (other, _) = crate::import_file(&lib, &alias).unwrap();
+        assert_eq!(import_book_embedded(&lib, other).unwrap(), 1);
+        assert_eq!(
+            import_from_file_scoped(&lib, Some(other), "EPUB3", &alias).unwrap(),
+            (0, 0)
+        );
+        let highlights = list(&lib, Some(other), None, None).unwrap();
+        assert_eq!(highlights.len(), 1);
+        assert_eq!(highlights[0].format, "EPUB3");
+
+        // Upgrade a pre-UUID scan in place without losing an edit made since then.
+        let old_book = crate::add_checked(
+            &lib,
+            Some(&epub),
+            &crate::Import {
+                title: "Old scan".into(),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let mut old = parse_calibre_bookmarks(payload.as_bytes()).pop().unwrap();
+        old.calibre_highlight = None;
+        import_extracted(&lib, old_book, "EPUB", &[old], DEFAULT_USER).unwrap();
+        let saved = || list(&lib, Some(old_book), Some("EPUB"), None).unwrap();
+        let old_row = saved().pop().unwrap();
+        assert!(old_row.annot_id.starts_with("bindery:"));
+        update_note(&lib, old_row.id, "local note", None).unwrap();
+        import_book_embedded(&lib, old_book).unwrap();
+        let migrated = saved();
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].id, old_row.id);
+        assert_eq!(migrated[0].annot_id, uuid);
+        assert_eq!(migrated[0].raw_data["end_cfi"], "/4/2/1:12");
+        assert_eq!(migrated[0].notes, "local note");
     }
 
     #[test]

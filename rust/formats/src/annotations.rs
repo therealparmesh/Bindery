@@ -43,6 +43,8 @@ pub struct ExtractedAnnotation {
     pub timestamp: Option<String>,
     pub book_title: Option<String>,
     pub book_author: Option<String>,
+    /// Calibre viewer range, style, and identity, which a display location cannot represent.
+    pub calibre_highlight: Option<Value>,
 }
 
 fn parse_iso_pdf_date(s: &str) -> Option<String> {
@@ -318,6 +320,7 @@ pub fn extract_pdf_annotations(path: &Path) -> Result<Vec<ExtractedAnnotation>, 
                 timestamp,
                 book_title: None,
                 book_author: None,
+                calibre_highlight: None,
             });
         }
     }
@@ -522,6 +525,27 @@ fn calibre_json_object_to_annotation(
         timestamp,
         book_title,
         book_author,
+        calibre_highlight: (kind == AnnotationKind::Highlight)
+            .then(|| calibre_json_str(obj, &["uuid", "id"]))
+            .flatten()
+            .map(|uuid| {
+                let mut data = serde_json::Map::new();
+                data.insert("uuid".into(), Value::String(uuid));
+                for key in [
+                    "start_cfi",
+                    "end_cfi",
+                    "spine_index",
+                    "spine_name",
+                    "style",
+                    "color",
+                    "toc_family_titles",
+                ] {
+                    if let Some(v) = obj.get(key) {
+                        data.insert(key.into(), v.clone());
+                    }
+                }
+                Value::Object(data)
+            }),
     })
 }
 
@@ -678,6 +702,7 @@ fn parse_calibre_legacy_line(line: &str) -> Option<ExtractedAnnotation> {
         timestamp: None,
         book_title: None,
         book_author: None,
+        calibre_highlight: None,
     })
 }
 
@@ -1506,6 +1531,7 @@ pub fn parse_kindle_clippings(raw: &str) -> Vec<ExtractedAnnotation> {
                 timestamp,
                 book_title,
                 book_author: author,
+                calibre_highlight: None,
             },
             loc_info,
         ));
@@ -2194,6 +2220,7 @@ pub fn parse_koreader_lua(raw: &str) -> Vec<ExtractedAnnotation> {
             timestamp: datetime,
             book_title: book_title.clone(),
             book_author: book_author.clone(),
+            calibre_highlight: None,
         });
     }
     out
@@ -2585,6 +2612,7 @@ return {
                 timestamp: None,
                 book_title: Some("Book B".into()),
                 book_author: None,
+                calibre_highlight: None,
             },
             ExtractedAnnotation {
                 kind: AnnotationKind::Highlight,
@@ -2596,6 +2624,7 @@ return {
                 timestamp: Some("2026-04-02 14:22:00".into()),
                 book_title: Some("Book A".into()),
                 book_author: None,
+                calibre_highlight: None,
             },
         ];
         let json1 = to_w3c_json("urn:book:1", &items).unwrap();
