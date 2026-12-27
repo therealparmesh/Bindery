@@ -315,14 +315,14 @@ impl State {
         });
     }
 
-    fn import_book_pdf_annotations(&mut self, book_id: i64) {
+    fn import_embedded_annotations(&mut self, book_id: i64) {
         let (Some(root), Some(filter)) = (
             self.root(),
             self.annotations.as_ref().map(Pane::reload_filter),
         ) else {
             return;
         };
-        self.run("Extracting PDF annotations…", move || {
+        self.run("Scanning attached files…", move || {
             let n = bindery_catalogue::annotations::import_book_embedded(&root, book_id)
                 .map_err(|e| e.to_string())?;
             let items = load_annotations(&root, &filter, Some(MAX_SHOWN_ANNOTATIONS))?;
@@ -333,7 +333,7 @@ impl State {
                 Some((
                     format!(
                         "Imported {}.",
-                        theme::plural(n, "PDF annotation", "PDF annotations")
+                        theme::plural(n, "annotation", "annotations")
                     ),
                     level,
                 )),
@@ -546,9 +546,16 @@ fn annotations_controls_card(
         ));
     }
 
-    let pdf_book_id = active_book
-        .filter(|b| b.formats.iter().any(|f| f.name.eq_ignore_ascii_case("pdf")))
+    let scan_book_id = active_book
+        .filter(|b| {
+            b.formats.iter().any(|f| {
+                ["PDF", "EPUB", "KEPUB"]
+                    .iter()
+                    .any(|ext| f.name.eq_ignore_ascii_case(ext))
+            })
+        })
         .map(|b| b.id);
+    let library = s.root();
     let has_book = active_book.is_some();
     let reader_folder = s.devices.folder.clone();
     let can_import = has_book || pane.scope_all || reader_folder.is_some();
@@ -605,8 +612,8 @@ fn annotations_controls_card(
                 let mut menu = rune::PopupMenu::new().item(
                     rune::PopupItem::new("file", "Import from file…").enabled(can_import_file),
                 );
-                if pdf_book_id.is_some() {
-                    menu = menu.item(rune::PopupItem::new("pdf", "Scan attached PDF"));
+                if scan_book_id.is_some() {
+                    menu = menu.item(rune::PopupItem::new("embedded", "Scan attached files"));
                 }
                 if reader_folder.is_some() {
                     menu = menu.item(rune::PopupItem::new(
@@ -614,20 +621,16 @@ fn annotations_controls_card(
                         "Import from connected reader",
                     ));
                 }
+                let library = library.clone();
                 tx.popup_menu(menu, "ann-import-menu", move |s: &mut State, picked, tx| {
-                    if s.busy {
+                    if s.busy || s.root() != library {
                         return;
                     }
                     match picked {
                         Some("file") => s.import_annotations_file(tx),
-                        Some("pdf") => {
-                            let bid = s
-                                .annotations
-                                .as_ref()
-                                .and_then(|a| a.book_id)
-                                .or(s.selected);
-                            if let Some(bid) = bid {
-                                s.import_book_pdf_annotations(bid);
+                        Some("embedded") => {
+                            if let Some(bid) = scan_book_id {
+                                s.import_embedded_annotations(bid);
                             }
                         }
                         Some("reader") => {

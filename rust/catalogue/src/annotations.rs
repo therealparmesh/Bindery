@@ -8,7 +8,8 @@
 use crate::{Result, library::Book};
 use bindery_formats::annotations::{
     AnnotationKind, ExtractedAnnotation, extract_epub_calibre_bookmarks, extract_pdf_annotations,
-    parse_calibre_bookmarks, parse_kindle_clippings, parse_koreader_lua, to_markdown, to_w3c_json,
+    koreader_sidecar_format, parse_calibre_bookmarks, parse_kindle_clippings, parse_koreader_lua,
+    to_markdown, to_w3c_json,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -2056,10 +2057,15 @@ pub fn import_from_file_scoped(
             let bytes = fs::read(path)?;
             let raw = String::from_utf8_lossy(&bytes);
             let items = parse_koreader_lua(&raw);
-            Ok((
-                import_extracted(root, bid, default_format, &items, "koreader")?,
-                0,
-            ))
+            let format = match koreader_sidecar_format(file_name) {
+                Some(ext) if crate::connect_read(root)?.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM data WHERE book = ?1 AND format = ?2 COLLATE NOCASE)",
+                    params![bid, ext],
+                    |row| row.get::<_, bool>(0),
+                )? => ext,
+                _ => default_format,
+            };
+            Ok((import_extracted(root, bid, format, &items, "koreader")?, 0))
         }
         _ => {
             let bytes = fs::read(path)?;
@@ -2119,25 +2125,25 @@ pub fn import_book_embedded(root: &Path, book_id: i64) -> Result<usize> {
         .iter()
         .find(|b| b.id == book_id)
         .ok_or("Book not found in library")?;
-    let mut total = 0usize;
+    // Finish reading every attachment before committing any of the imports.
+    let mut batch = Vec::new();
     for fmt in &book.formats {
-        if fmt.name.eq_ignore_ascii_case("pdf") {
-            let path = book.file(root, fmt)?;
-            let items = extract_pdf_annotations(&path)?;
-            total += import_extracted(root, book_id, "PDF", &items, "pdf")?;
-        } else if fmt.name.eq_ignore_ascii_case("epub") || fmt.name.eq_ignore_ascii_case("kepub") {
-            let path = book.file(root, fmt)?;
-            let items = extract_epub_calibre_bookmarks(&path)?;
-            total += import_extracted(
-                root,
-                book_id,
-                &fmt.name.to_ascii_uppercase(),
-                &items,
+        let format = fmt.name.to_ascii_uppercase();
+        let (items, user) = match format.as_str() {
+            "PDF" => (extract_pdf_annotations(&book.file(root, fmt)?)?, "pdf"),
+            "EPUB" | "KEPUB" => (
+                extract_epub_calibre_bookmarks(&book.file(root, fmt)?)?,
                 DEFAULT_USER,
-            )?;
-        }
+            ),
+            _ => continue,
+        };
+        batch.extend(
+            items
+                .iter()
+                .map(|item| extracted_item(book_id, &format, item, user)),
+        );
     }
-    Ok(total)
+    import_extracted_batch(root, batch)
 }
 
 #[cfg(test)]
@@ -3233,6 +3239,17 @@ mod tests {
         let epub_file = dir.path().join("embedded.epub");
         fs::write(&epub_file, &epub_bytes).unwrap();
         crate::attach_format(&lib, b2, &epub_file, true).unwrap();
+        // A later unreadable PDF must not leave a partial EPUB import behind.
+        let pdf_file = dir.path().join("unreadable.pdf");
+        fs::write(&pdf_file, b"not a PDF").unwrap();
+        crate::attach_format(&lib, b2, &pdf_file, true).unwrap();
+        assert!(import_book_embedded(&lib, b2).is_err());
+        assert!(
+            list(&lib, Some(b2), Some("EPUB"), Some("bookmark"))
+                .unwrap()
+                .is_empty()
+        );
+        crate::remove_format(&lib, b2, "PDF").unwrap();
         assert_eq!(import_book_embedded(&lib, b2).unwrap(), 1);
         let b2_epub_bms = list(&lib, Some(b2), Some("EPUB"), Some("bookmark")).unwrap();
         assert_eq!(b2_epub_bms.len(), 1);

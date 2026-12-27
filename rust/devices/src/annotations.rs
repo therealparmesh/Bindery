@@ -9,7 +9,8 @@ use bindery_catalogue::annotations::{
     AnnotationBooks, NewAnnotation, import_extracted_batch, parse_timestamp_str,
 };
 use bindery_formats::annotations::{
-    AnnotationKind, ExtractedAnnotation, parse_kindle_clippings, parse_koreader_lua,
+    AnnotationKind, ExtractedAnnotation, koreader_sidecar_format, parse_kindle_clippings,
+    parse_koreader_lua,
 };
 use std::{fs, io, path::Path};
 
@@ -316,11 +317,7 @@ fn read_sidecars(
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("sdr"))
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && let Some(raw_fmt) = name
-                    .strip_prefix("metadata.")
-                    .and_then(|s| s.strip_suffix(".lua"))
-                && !raw_fmt.is_empty()
-                && raw_fmt.chars().all(|c| c.is_ascii_alphanumeric())
+                && let Some(raw_fmt) = koreader_sidecar_format(name)
                 && let Ok(raw_bytes) = fs::read(&path)
             {
                 let raw = String::from_utf8_lossy(&raw_bytes);
@@ -867,6 +864,30 @@ mod tests {
                 .iter()
                 .any(|b| b.location == "p20" && b.title == "Chapter 1 (p20)")
         );
+    }
+
+    #[test]
+    fn koreader_sidecar_uses_the_attached_format_instead_of_the_first_format() {
+        use bindery_catalogue::annotations as a;
+        let dir = tempfile::tempdir().unwrap();
+        let (lib, book_id) = dune_library(dir.path());
+        let pdf = dir.path().join("dune.pdf");
+        fs::write(&pdf, b"dummy").unwrap();
+        bindery_catalogue::attach_format(&lib, book_id, &pdf, false).unwrap();
+        let dev = dir.path().join("reader");
+        let sdr = dev.join("Dune.sdr");
+        fs::create_dir_all(&sdr).unwrap();
+        let path = sdr.join("metadata.pdf.lua");
+        fs::write(&path, r#"return { ["annotations"] = { [1] = { ["datetime"] = "2024-03-11 10:05:00", ["note"] = "PDF note", ["page"] = 9 } } }"#).unwrap();
+        assert_eq!(
+            a::import_from_file_scoped(&lib, Some(book_id), "EPUB", &path).unwrap(),
+            (1, 0)
+        );
+        assert_eq!(
+            a::list(&lib, Some(book_id), None, None).unwrap()[0].format,
+            "PDF"
+        );
+        assert_eq!(import_from_mounted(&dev, &lib).unwrap(), (0, 0));
     }
 
     #[test]

@@ -2042,6 +2042,13 @@ fn koreader_entry_page(entry: &LuaValue, fallback_page: Option<&str>) -> String 
     String::new()
 }
 
+/// KOReader encodes the source book format in metadata.<format>.lua.
+pub fn koreader_sidecar_format(name: &str) -> Option<&str> {
+    name.strip_prefix("metadata.")?
+        .strip_suffix(".lua")
+        .filter(|ext| !ext.is_empty() && ext.bytes().all(|c| c.is_ascii_alphanumeric()))
+}
+
 /// Parse KOReader `.sdr/metadata.*.lua` highlights, notes, and bookmarks.
 pub fn parse_koreader_lua(raw: &str) -> Vec<ExtractedAnnotation> {
     let Some(root) = LuaParser::new(raw).parse_root() else {
