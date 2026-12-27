@@ -155,7 +155,7 @@ pub(super) fn parse_xmp_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>>
         let tz = &time_tz[idx + 1..];
         let (hh_str, mm_str) = if let Some((h, m)) = tz.split_once(':') {
             (h, m)
-        } else if tz.len() == 4 {
+        } else if tz.len() == 4 && tz.bytes().all(|b| b.is_ascii_digit()) {
             (&tz[..2], &tz[2..4])
         } else {
             (tz, "")
@@ -1058,5 +1058,18 @@ mod tests {
             meta2.identifiers.get("doi").map(String::as_str),
             Some("10.5555/prism-norm")
         );
+    }
+
+    #[test]
+    fn parse_xmp_date_rejects_multibyte_4_byte_timezone_without_panicking() {
+        assert_eq!(parse_xmp_date("2024-05-10T12:00:00+😀"), None);
+        assert_eq!(parse_xmp_date("2024-05-10T12:00:00+a€"), None);
+        assert_eq!(parse_xmp_date("2024-05-10T12:00:00-éé"), None);
+        assert_eq!(parse_xmp_date("2024-05-10T12:00:00+05ab"), None);
+
+        let dt = parse_xmp_date("2024-05-10T12:00:00+0530").unwrap();
+        assert_eq!(dt.to_rfc3339(), "2024-05-10T06:30:00+00:00");
+        let dt_neg = parse_xmp_date("2024-05-10T12:00:00-0500").unwrap();
+        assert_eq!(dt_neg.to_rfc3339(), "2024-05-10T17:00:00+00:00");
     }
 }

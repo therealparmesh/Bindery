@@ -1637,4 +1637,64 @@ mod tests {
         assert_eq!(meta_both.title, "新海港物語");
         assert_eq!(meta_both.authors, vec!["一二三四五六七八九十甲乙丙丁戊😀"]);
     }
+
+    #[test]
+    fn ereader_device_target_preserves_embedded_isbn_when_identifiers_lack_isbn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ereader_device.pdb");
+        let rec0 = vec![0u8; 132];
+        let meta_rec =
+            b"MeTaInFo\0Old Title\0Ada Lovelace\0Copyright 1843\0Old Press\09780140449136\0";
+        fs::write(
+            &path,
+            build_pdb("Old_Title", *b"PNPdPPrs", &[&rec0, b"body", meta_rec]),
+        )
+        .unwrap();
+
+        // Device target (apply_null=False) with non-ISBN identifiers must preserve embedded ISBN.
+        crate::edit_library_metadata(
+            &path,
+            BTreeMap::from([
+                ("title".into(), "Device Title".into()),
+                ("identifiers".into(), "goodreads:12345".into()),
+            ]),
+            None,
+            crate::MetadataTarget::Device,
+        )
+        .unwrap();
+        let after_device = read(&path).unwrap();
+        assert_eq!(after_device.title, "Device Title");
+        assert_eq!(
+            after_device.identifiers.get("isbn").map(String::as_str),
+            Some("9780140449136")
+        );
+
+        // Device target with a non-empty ISBN updates the embedded ISBN.
+        crate::edit_library_metadata(
+            &path,
+            BTreeMap::from([(
+                "identifiers".into(),
+                "goodreads:12345, isbn:9780306406157".into(),
+            )]),
+            None,
+            crate::MetadataTarget::Device,
+        )
+        .unwrap();
+        let after_isbn = read(&path).unwrap();
+        assert_eq!(
+            after_isbn.identifiers.get("isbn").map(String::as_str),
+            Some("9780306406157")
+        );
+
+        // Library target (apply_null=True) with non-ISBN identifiers clears the embedded ISBN.
+        crate::edit_library_metadata(
+            &path,
+            BTreeMap::from([("identifiers".into(), "goodreads:12345".into())]),
+            None,
+            crate::MetadataTarget::Library,
+        )
+        .unwrap();
+        let after_library = read(&path).unwrap();
+        assert_eq!(after_library.identifiers.get("isbn"), None);
+    }
 }

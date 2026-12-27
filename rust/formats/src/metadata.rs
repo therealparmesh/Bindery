@@ -2394,4 +2394,114 @@ mod tests {
             "package unique-identifier must remain untouched across edits: {opf3}"
         );
     }
+
+    #[test]
+    fn epub3_relocated_and_mixed_case_opf_scheme_identifiers_preserve_scheme() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_epub = |name: &str, opf: &[u8]| {
+            let path = dir.path().join(name);
+            let mut z = ZipWriter::new(File::create(&path).unwrap());
+            let opts = SimpleFileOptions::default();
+            z.start_file("META-INF/container.xml", opts).unwrap();
+            z.write_all(br#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("content.opf", opts).unwrap();
+            z.write_all(opf).unwrap();
+            z.start_file("c1.xhtml", opts).unwrap();
+            z.write_all(b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>Hi</body></html>")
+                .unwrap();
+            z.finish().unwrap();
+            path
+        };
+
+        // 1. EPUB 3 relocating <dc:identifier opf:scheme="DOI"> before unique-identifier preserves scheme.
+        let epub3_reloc = make_epub(
+            "epub3_reloc.epub",
+            br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="pkg">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:title>Book</dc:title>
+    <dc:identifier id="pkg">doi:10.1000/old</dc:identifier>
+    <dc:identifier opf:scheme="DOI">10.1000/second</dc:identifier>
+  </metadata>
+  <manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#,
+        );
+        crate::edit_metadata(
+            &epub3_reloc,
+            &BTreeMap::from([("identifiers".into(), "doi:10.1000/new".into())]),
+            None,
+        )
+        .unwrap();
+        let meta = crate::read_metadata(&epub3_reloc).unwrap();
+        assert_eq!(
+            meta.identifiers.get("doi").map(String::as_str),
+            Some("10.1000/new")
+        );
+        assert_eq!(meta.identifiers.get("uri"), None);
+        let mut z = ZipArchive::new(File::open(&epub3_reloc).unwrap()).unwrap();
+        let opf = xml(&mut z, "content.opf").unwrap();
+        assert!(
+            opf.contains(r#"<dc:identifier id="pkg">doi:10.1000/old</dc:identifier>"#),
+            "unique-identifier must remain untouched: {opf}"
+        );
+        assert!(
+            opf.find("doi:10.1000/new").unwrap() < opf.find(r#"id="pkg""#).unwrap(),
+            "relocated doi must appear before unique-identifier: {opf}"
+        );
+
+        // 2. EPUB 3 mixed-case <dc:IDENTIFIER opf:scheme="DOI"> preserves scheme when normalized.
+        let epub3_mixed = make_epub(
+            "epub3_mixed.epub",
+            br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="pkg">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:title>Book</dc:title>
+    <dc:identifier id="pkg">urn:uuid:1111-2222</dc:identifier>
+    <dc:IDENTIFIER opf:scheme="DOI">10.1000/mixed</dc:IDENTIFIER>
+  </metadata>
+  <manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#,
+        );
+        crate::edit_metadata(
+            &epub3_mixed,
+            &BTreeMap::from([("identifiers".into(), "doi:10.1000/fixed".into())]),
+            None,
+        )
+        .unwrap();
+        let meta_mixed = crate::read_metadata(&epub3_mixed).unwrap();
+        assert_eq!(
+            meta_mixed.identifiers.get("doi").map(String::as_str),
+            Some("10.1000/fixed")
+        );
+        assert_eq!(meta_mixed.identifiers.get("uri"), None);
+
+        // 3. EPUB 2 relocating <dc:identifier opf:scheme="DOI"> before unique-identifier keeps opf:scheme.
+        let epub2_reloc = make_epub(
+            "epub2_reloc.epub",
+            br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="pkg">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:title>Book</dc:title>
+    <dc:identifier id="pkg" opf:scheme="DOI">10.1000/old</dc:identifier>
+    <dc:identifier opf:scheme="DOI">10.1000/second</dc:identifier>
+  </metadata>
+  <manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#,
+        );
+        crate::edit_metadata(
+            &epub2_reloc,
+            &BTreeMap::from([("identifiers".into(), "doi:10.1000/new2".into())]),
+            None,
+        )
+        .unwrap();
+        let meta2 = crate::read_metadata(&epub2_reloc).unwrap();
+        assert_eq!(
+            meta2.identifiers.get("doi").map(String::as_str),
+            Some("10.1000/new2")
+        );
+        assert_eq!(meta2.identifiers.get("uri"), None);
+    }
 }

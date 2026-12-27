@@ -2254,6 +2254,16 @@ pub fn edit_library_metadata(
     } else if matches!(ext.as_str(), "pdb" | "updb") {
         let supported = pdb_metadata::supported_fields(path);
         fields.retain(|k, _| supported.contains(&k.as_str()));
+        if for_device
+            && let Some(ids) = fields.get("identifiers")
+            && edit::split_identifier_pairs(ids).is_ok_and(|pairs| {
+                !pairs
+                    .iter()
+                    .any(|(k, v)| k == "isbn" && !v.trim().is_empty())
+            })
+        {
+            fields.remove("identifiers");
+        }
     } else if ext == "kfx" {
         fields.retain(|k, _| {
             kfx_metadata::FIELDS.contains(&k.as_str()) && (!for_device || k != "identifiers")

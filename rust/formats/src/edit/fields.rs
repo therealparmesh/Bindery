@@ -517,6 +517,10 @@ impl<'a> FieldEditor<'a> {
         {
             values.remove(pk);
         }
+        let epub3_text = |kind: &str, val: &str| match kind {
+            "isbn" | "uuid" => as_urn(kind, val),
+            _ => format!("{kind}:{val}"),
+        };
         let mut emitted = String::new();
         for node in id_nodes {
             if is_pkg_node(node) {
@@ -556,7 +560,12 @@ impl<'a> FieldEditor<'a> {
                     .unwrap_or_default();
                 remove(&mut self.edits, node, self.metadata);
                 let xml = if self.epub3 {
-                    write_dc("identifier", &replacement, &attrs)
+                    let text = if is_urn || is_bare {
+                        replacement
+                    } else {
+                        epub3_text(&kind, &new)
+                    };
+                    write_dc("identifier", &text, &attrs)
                 } else {
                     epub2_id(prefix, &kind, &new, &attrs)
                 };
@@ -565,11 +574,7 @@ impl<'a> FieldEditor<'a> {
         }
         for (kind, val) in values {
             let xml = if self.epub3 {
-                let text = match kind.as_str() {
-                    "isbn" | "uuid" => as_urn(&kind, &val),
-                    _ => format!("{kind}:{val}"),
-                };
-                write_dc("identifier", &text, "")
+                write_dc("identifier", &epub3_text(&kind, &val), "")
             } else {
                 epub2_id(prefix, &kind, &val, "")
             };

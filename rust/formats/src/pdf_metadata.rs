@@ -154,54 +154,71 @@ fn parse_pdf_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         .single()
         .map(|dt| dt.with_timezone(&chrono::Utc))
 }
-pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
-    let bytes = fs::read(path).map_err(err)?;
-    let doc = Document::load_mem(&bytes).map_err(err)?;
+struct InfoMetadata {
+    title: Option<String>,
+    authors: Option<Vec<String>>,
+    tags: Vec<String>,
+    mod_date: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+fn read_info(doc: &Document) -> InfoMetadata {
     let value = |k: &[u8]| {
-        info(&doc)
+        info(doc)
             .and_then(|i| i.get(k).ok())
             .and_then(|s| doc.dereference(s).ok().map(|(_, o)| o).or(Some(s)))
             .and_then(|s| lopdf::decode_text_string(s).ok())
             .filter(|s| !s.trim().is_empty())
     };
-    let info_title = value(b"Title");
-    let info_authors = value(b"Author")
+    let title = value(b"Title");
+    let authors = value(b"Author")
         .map(|s| crate::edit::split_authors_with_tweak(&s))
         .filter(|v| !v.is_empty());
-    let mut info_tags: Vec<String> = value(b"Keywords")
+    let mut tags: Vec<String> = value(b"Keywords")
         .map(|s| split_comma_tags(&s).map(str::to_owned).collect())
         .unwrap_or_default();
     if let Some(subject) = value(b"Subject")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        && !info_tags.iter().any(|t| t.eq_ignore_ascii_case(&subject))
+        && !tags.iter().any(|t| t.eq_ignore_ascii_case(&subject))
     {
-        info_tags.insert(0, subject);
+        tags.insert(0, subject);
     }
-    let info_mod_date = value(b"ModDate").and_then(|s| parse_pdf_date(&s));
+    let mod_date = value(b"ModDate").and_then(|s| parse_pdf_date(&s));
+    InfoMetadata {
+        title,
+        authors,
+        tags,
+        mod_date,
+    }
+}
+
+pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
+    let bytes = fs::read(path).map_err(err)?;
+    let doc = Document::load_mem(&bytes).map_err(err)?;
+    let info_meta = read_info(&doc);
     let mut m = BookMetadata::default();
     let xmp_date = packet(&doc)
         .ok()
         .flatten()
         .and_then(|content| xmp::read(&content, &mut m));
     let prefer_info = matches!(
-        (info_mod_date, xmp_date),
+        (info_meta.mod_date, xmp_date),
         (Some(info_dt), Some(xmp_dt)) if info_dt > xmp_dt
     );
-    if let Some(title) = info_title
+    if let Some(title) = info_meta.title
         && (prefer_info || m.title.is_empty())
     {
         m.title = title;
     }
-    if let Some(authors) = info_authors {
+    if let Some(authors) = info_meta.authors {
         if prefer_info || m.authors.is_empty() {
             m.authors = authors;
         }
     } else if m.authors.is_empty() {
         m.authors.push("Unknown".into());
     }
-    if !info_tags.is_empty() && (prefer_info || m.tags.is_empty()) {
-        m.tags = info_tags;
+    if !info_meta.tags.is_empty() && (prefer_info || m.tags.is_empty()) {
+        m.tags = info_meta.tags;
     }
     drop(doc);
     m.cover = picture(bytes);
@@ -220,7 +237,36 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<()>
         return Err("Cannot edit metadata in an encrypted PDF".into());
     }
     let previous = packet(&doc)?;
-    let content = xmp::update(previous.as_deref(), fields)?;
+    let info_meta = read_info(&doc);
+    let xmp_date = previous
+        .as_deref()
+        .and_then(|content| xmp::read(content, &mut BookMetadata::default()));
+    let prefer_info = matches!(
+        (info_meta.mod_date, xmp_date),
+        (Some(info_dt), Some(xmp_dt)) if info_dt > xmp_dt
+    );
+    let seeded;
+    let xmp_fields = if prefer_info {
+        let mut merged = fields.clone();
+        if !merged.contains_key("title")
+            && let Some(title) = info_meta.title
+        {
+            merged.insert("title".into(), title);
+        }
+        if !merged.contains_key("authors")
+            && let Some(authors) = info_meta.authors
+        {
+            merged.insert("authors".into(), crate::edit::join_authors(authors));
+        }
+        if !merged.contains_key("tags") && !info_meta.tags.is_empty() {
+            merged.insert("tags".into(), info_meta.tags.join(", "));
+        }
+        seeded = merged;
+        &seeded
+    } else {
+        fields
+    };
+    let content = xmp::update(previous.as_deref(), xmp_fields)?;
     let root = doc
         .trailer
         .get(b"Root")
@@ -484,5 +530,72 @@ mod tests {
         assert_eq!(meta4.title, "Partial Newer Title");
         assert_eq!(meta4.authors, vec!["Older XMP Author"]);
         assert_eq!(meta4.tags, vec!["OldTag"]);
+    }
+
+    #[test]
+    fn partial_edit_preserves_newer_info_title_authors_and_tags_when_xmp_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about=""
+                    xmlns:dc="http://purl.org/dc/elements/1.1/"
+                    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+                    xmp:MetadataDate="2024-05-10T12:00:00Z">
+                    <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Stale XMP Title</rdf:li></rdf:Alt></dc:title>
+                    <dc:creator><rdf:Seq><rdf:li>Stale XMP Author</rdf:li></rdf:Seq></dc:creator>
+                    <dc:subject><rdf:Bag><rdf:li>StaleTag</rdf:li></rdf:Bag></dc:subject>
+                </rdf:Description>
+            </rdf:RDF>
+        </x:xmpmeta>"#;
+
+        // 1. Partial edit (publisher only) carries newer Info Title/Author/Keywords into XMP.
+        let full = dir.path().join("newer_info_partial_edit.pdf");
+        fs::write(
+            &full,
+            pdf_with_info_and_xmp(
+                &[
+                    ("Title", "Newer Info Title"),
+                    ("Author", "Alice and Bob"),
+                    ("Keywords", "InfoTag1, InfoTag2"),
+                    ("ModDate", "D:20240510150000Z"),
+                ],
+                xmp,
+            ),
+        )
+        .unwrap();
+        edit(
+            &full,
+            &BTreeMap::from([("publisher".into(), "Acme".into())]),
+        )
+        .unwrap();
+        let after = read(&full).unwrap();
+        assert_eq!(after.title, "Newer Info Title");
+        assert_eq!(after.authors, vec!["Alice", "Bob"]);
+        assert_eq!(after.tags, vec!["InfoTag1", "InfoTag2"]);
+        assert_eq!(after.publisher.as_deref(), Some("Acme"));
+
+        // 2. When newer Info omits Author/Keywords, partial edit keeps Info Title without clearing XMP fields.
+        let partial = dir.path().join("newer_info_missing_fields_edit.pdf");
+        fs::write(
+            &partial,
+            pdf_with_info_and_xmp(
+                &[
+                    ("Title", "Partial Newer Title"),
+                    ("ModDate", "D:20240510150000Z"),
+                ],
+                xmp,
+            ),
+        )
+        .unwrap();
+        edit(
+            &partial,
+            &BTreeMap::from([("publisher".into(), "Acme".into())]),
+        )
+        .unwrap();
+        let after_partial = read(&partial).unwrap();
+        assert_eq!(after_partial.title, "Partial Newer Title");
+        assert_eq!(after_partial.authors, vec!["Stale XMP Author"]);
+        assert_eq!(after_partial.tags, vec!["StaleTag"]);
+        assert_eq!(after_partial.publisher.as_deref(), Some("Acme"));
     }
 }
