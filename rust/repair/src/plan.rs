@@ -448,46 +448,84 @@ fn day(rows: &[Edition], notes: &mut Vec<String>) -> Option<String> {
     notes.push("Ebook publication day unresolved".into());
     None
 }
+fn clean_inline_value(value: &str) -> Option<String> {
+    if !known(value) {
+        return None;
+    }
+    let clean = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn push_source_pair(
+    lines: &mut Vec<String>,
+    kind: &str,
+    file_val: Option<String>,
+    lib_val: Option<String>,
+) {
+    match (file_val, lib_val) {
+        (Some(f), Some(l)) if f.eq_ignore_ascii_case(&l) => {
+            lines.push(format!("File & library {kind}: {f}"));
+        }
+        (Some(f), Some(l)) => {
+            lines.push(format!("File {kind}: {f}"));
+            lines.push(format!("Library {kind}: {l}"));
+        }
+        (Some(f), None) => lines.push(format!("File {kind}: {f}")),
+        (None, Some(l)) => lines.push(format!("Library {kind}: {l}")),
+        (None, None) => {}
+    }
+}
+
 fn book_state(
     original: &Value,
     evidence: &Evidence,
     wipe: bool,
+    field: &str,
     id: &str,
     key: &str,
     selected: &Fields,
 ) -> String {
     let scheme = if id == "isbn" { "ISBN" } else { "ASIN" };
-    let mut lines = vec![format!("Verified ebook edition: {scheme} {key}")];
-    let mut add = |label: &str, value: &str| {
-        if known(value) {
-            let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
-            lines.push(format!("{label}: {value}"));
-        }
-    };
-    if let Some(title) = selected.get("title") {
-        add("Selected title", title);
+    let mut lines = vec![format!("Edition: {scheme} {key}")];
+    if field != "title"
+        && let Some(title) = selected.get("title").and_then(|v| clean_inline_value(v))
+    {
+        lines.push(format!("Title: {title}"));
     }
-    if let Some(authors) = selected.get("authors") {
-        add(
-            "Selected authors",
-            &bindery_formats::split_authors(authors).join(", "),
-        );
+    let sel_authors = selected
+        .get("authors")
+        .and_then(|v| clean_inline_value(&bindery_formats::split_authors(v).join(", ")));
+    let file_authors = clean_inline_value(&evidence.authors.join(", "));
+    let lib_authors = (!wipe)
+        .then(|| clean_inline_value(&strings(&original["authors"]).join(", ")))
+        .flatten();
+    if let Some(authors) = &sel_authors {
+        lines.push(format!("Authors: {authors}"));
     }
-    add("Ebook file title", &evidence.title);
-    add("Ebook file authors", &evidence.authors.join(", "));
-    if let Some(publisher) = &evidence.publisher {
-        add("Ebook file publisher", publisher);
-    }
-    if !wipe {
-        add("Existing library title", &previous(original, "title"));
-        add(
-            "Existing library authors",
-            &strings(&original["authors"]).join(", "),
-        );
-        add(
-            "Existing library publisher",
-            &previous(original, "publisher"),
-        );
+    let extra_file_authors = file_authors.filter(|f| {
+        sel_authors
+            .as_deref()
+            .is_none_or(|s| !f.eq_ignore_ascii_case(s))
+    });
+    let extra_lib_authors = lib_authors.filter(|l| {
+        sel_authors
+            .as_deref()
+            .is_none_or(|s| !l.eq_ignore_ascii_case(s))
+    });
+    push_source_pair(&mut lines, "authors", extra_file_authors, extra_lib_authors);
+
+    if field == "title" {
+        let file_title = clean_inline_value(&evidence.title);
+        let lib_title = (!wipe)
+            .then(|| clean_inline_value(&previous(original, "title")))
+            .flatten();
+        push_source_pair(&mut lines, "title", file_title, lib_title);
+    } else if field == "publisher" {
+        let file_pub = evidence.publisher.as_deref().and_then(clean_inline_value);
+        let lib_pub = (!wipe)
+            .then(|| clean_inline_value(&previous(original, "publisher")))
+            .flatten();
+        push_source_pair(&mut lines, "publisher", file_pub, lib_pub);
     }
     lines.join("\n")
 }
@@ -543,9 +581,9 @@ fn resolve_with_decider(
     notes: &mut Vec<String>,
 ) -> Option<String> {
     let question = if field == "title" {
-        "Which option gives the full title of this edition? Include genuine subtitles and exclude promotional text."
+        "Which is the canonical title of this edition? Keep genuine subtitles and exclude promotional text."
     } else {
-        "Which imprint published this edition? Prefer the imprint listed for the ebook over its parent company or distributor."
+        "Which imprint published this ebook edition? Prefer the specific imprint over a parent company or distributor."
     };
     let labels: Vec<_> = candidates.iter().map(|c| c.stores.join(", ")).collect();
     let mut options: Vec<_> = labels
@@ -564,13 +602,13 @@ fn resolve_with_decider(
             {
                 return None;
             }
-            options.insert(0, ("Keep existing title", prev));
+            options.insert(0, ("Library", prev));
         }
         _ if field == "publisher" => {
             if let Some(prev) = existing
                 && !candidates.iter().any(|c| c.value.trim() == prev.trim())
             {
-                options.push(("Keep existing publisher", prev));
+                options.push(("Library", prev));
             }
         }
         _ => {}
@@ -678,7 +716,7 @@ pub(crate) fn fields<S: Sources>(
             if preserve_mixed_title {
                 None
             } else {
-                let state = book_state(original, e, wipe, &id, &key, &out);
+                let state = book_state(original, e, wipe, name, &id, &key, &out);
                 let choice =
                     resolve_with_decider(d, &state, name, existing.as_deref(), &candidates, notes);
                 if choice.is_some() {

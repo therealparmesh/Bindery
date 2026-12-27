@@ -2215,16 +2215,24 @@ fn decider_mode_wipe_omits_existing_library_context_from_state() {
     )
     .unwrap();
     assert_eq!(wipe_decider.states.len(), 2);
-    assert!(wipe_decider.states[1].contains("Selected title: Draft Title\n"));
+    // Title decision: scoped to edition, authors, and file title (no publisher or library noise).
+    assert_eq!(
+        wipe_decider.states[0],
+        format!("Edition: ISBN {isbn}\nAuthors: Draft Author\nFile title: Draft Title")
+    );
+    // Publisher decision: includes finalized title and file publisher (no duplicate authors/titles).
+    assert_eq!(
+        wipe_decider.states[1],
+        format!(
+            "Edition: ISBN {isbn}\nTitle: Draft Title\nAuthors: Draft Author\nFile publisher: File Press"
+        )
+    );
     for st in &wipe_decider.states {
         assert!(
-            !st.contains("Existing library"),
+            !st.contains("Library"),
             "leaked library context in Wipe: {st}"
         );
-        assert!(st.contains("Ebook file title: Draft Title"), "{st}");
-        assert!(st.contains("Ebook file authors: Draft Author"), "{st}");
         assert!(!st.contains("Other Editor"));
-        assert!(st.contains("Ebook file publisher: File Press"), "{st}");
     }
 
     let mut merge_decider = CapturingDecider { states: Vec::new() };
@@ -2238,18 +2246,19 @@ fn decider_mode_wipe_omits_existing_library_context_from_state() {
         |_, _| {},
     )
     .unwrap();
-    assert!(!merge_decider.states.is_empty());
-    for st in &merge_decider.states {
-        assert!(
-            st.contains("Existing library authors: Draft Author, Wren & Finch"),
-            "{st}"
-        );
-        assert!(st.contains("Existing library title: Draft Title"), "{st}");
-        assert!(
-            st.contains("Existing library publisher: Stale Library Press"),
-            "{st}"
-        );
-    }
+    assert_eq!(merge_decider.states.len(), 2);
+    assert_eq!(
+        merge_decider.states[0],
+        format!(
+            "Edition: ISBN {isbn}\nAuthors: Draft Author\nLibrary authors: Draft Author, Wren & Finch\nFile & library title: Draft Title"
+        )
+    );
+    assert_eq!(
+        merge_decider.states[1],
+        format!(
+            "Edition: ISBN {isbn}\nTitle: Draft Title\nAuthors: Draft Author\nLibrary authors: Draft Author, Wren & Finch\nFile publisher: File Press\nLibrary publisher: Stale Library Press"
+        )
+    );
 
     let bare = bindery_catalogue::add_checked(
         &lib,
@@ -2280,12 +2289,9 @@ fn decider_mode_wipe_omits_existing_library_context_from_state() {
     .unwrap();
     assert_eq!(wipe_decider.states.len(), 2);
     for state in wipe_decider.states {
-        assert!(
-            state.contains(&format!("Verified ebook edition: ISBN {isbn}")),
-            "{state}"
-        );
-        assert!(state.contains("Selected authors: Draft Author"), "{state}");
-        assert!(!state.contains("Stale Library Press") && !state.contains("Ebook file"));
+        assert!(state.contains(&format!("Edition: ISBN {isbn}")), "{state}");
+        assert!(state.contains("Authors: Draft Author"), "{state}");
+        assert!(!state.contains("Stale Library Press") && !state.contains("File "));
     }
 
     // The publisher decision must see the title that Merge will actually keep.
@@ -2307,7 +2313,7 @@ fn decider_mode_wipe_omits_existing_library_context_from_state() {
     .unwrap();
     assert!(!preview[0].changes.contains_key("title"));
     assert_eq!(merge_decider.states.len(), 1);
-    assert!(merge_decider.states[0].contains("Selected title: Draft Title\n"));
+    assert!(merge_decider.states[0].contains("Title: Draft Title\n"));
 }
 
 #[test]
@@ -2679,10 +2685,7 @@ fn decider_offers_keep_existing_publisher_in_merge_mode_disagreements() {
         vec![
             ("Apple Books".into(), "Apple Press".into()),
             ("Google Books".into(), "Google Press".into()),
-            (
-                "Keep existing publisher".into(),
-                "The Libertarian Institute".into(),
-            ),
+            ("Library".into(), "The Libertarian Institute".into()),
         ]
     );
     assert!(!previews[0].changes.contains_key("publisher"));
