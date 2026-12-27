@@ -2,7 +2,7 @@
 use crate::{
     BookMetadata, Lookup, Providers,
     http::{FetchError, public_web_url},
-    listings::{parse_page, sel, text},
+    listings::{parse_page, sel, text, visible_text},
     metadata::isbn,
 };
 use regex::Regex;
@@ -173,7 +173,7 @@ impl Providers {
                             detail
                                 .select(&sel("[id]"))
                                 .find(|e| e.attr("id") == Some(target_id.as_str()))
-                                .map(text)
+                                .map(visible_text)
                                 .filter(|s| !s.is_empty())
                         })
                         .collect::<Vec<_>>()

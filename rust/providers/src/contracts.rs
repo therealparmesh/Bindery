@@ -2188,3 +2188,23 @@ fn amazon_comments_skip_descendant_noscript_and_script_and_fall_back_to_product_
         .unwrap();
     assert_eq!(m.values["comments"], "Real blurb.");
 }
+
+#[test]
+fn edelweiss_comments_skip_descendant_noscript_script_and_style() {
+    let html = br#"<section><div><div id="priority-SKU123" data-priority="1"></div></div><span id="title_SKU123">Clean Summary Book</span><span class="headerPublisher">Publisher A</span><span class="pev_shipDate">05/14/2024</span><span class="pev_sku">9780743273565</span><span class="pev_contributor" title="Jane Smith"></span></section>"#;
+    let detail = br#"<div id="desc_summarySKU123-content">Real summary.<noscript><img src="x"/></noscript><script>track()</script><style>.x{display:none}</style></div>"#;
+    let r = run(vec![ok(html), ok(detail)]);
+    std::fs::create_dir_all(&r.api.config).unwrap();
+    std::fs::write(
+        r.api.config.join("customize.py.json"),
+        br#"{"enabled_plugins":["Edelweiss"]}"#,
+    )
+    .unwrap();
+    let q = Lookup {
+        sources: vec!["Edelweiss".into()],
+        identifiers: BTreeMap::from([("edelweiss".into(), "SKU123".into())]),
+        ..Default::default()
+    };
+    let m = r.api.lookup_with_cover(&q, false).unwrap();
+    assert_eq!(m.values["comments"], "Real summary.");
+}

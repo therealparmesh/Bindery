@@ -89,7 +89,7 @@ fn collect_visible_text<'a>(node: ElementRef<'a>, out: &mut Vec<&'a str>) {
     }
 }
 
-fn visible_text(e: ElementRef<'_>) -> String {
+pub(crate) fn visible_text(e: ElementRef<'_>) -> String {
     let mut parts = Vec::new();
     collect_visible_text(e, &mut parts);
     parts.join(" ")
