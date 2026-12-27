@@ -2160,15 +2160,65 @@ fn load_user_categories_json(
         .cloned()
 }
 
+fn composite_string_contains(um: &serde_json::Value, rendered: &str, needle: &str) -> bool {
+    let is_multiple = crate::custom::is_multiple_value(&um["is_multiple"])
+        || crate::custom::is_multiple_value(&um["is_multiple2"]);
+    if !is_multiple {
+        return rendered == needle;
+    }
+    if um["display"]["is_names"] == true {
+        return crate::split_authors(rendered)
+            .iter()
+            .any(|item| item == needle);
+    }
+    let sep = um["is_multiple"]["cache_to_list"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            um["is_multiple"]["ui_to_list"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| um["is_multiple"].as_str().filter(|s| !s.is_empty()))
+        .or_else(|| {
+            um["is_multiple2"]["cache_to_list"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(",");
+    rendered
+        .split(sep)
+        .map(str::trim)
+        .any(|item| !item.is_empty() && item == needle)
+}
+
 fn metadata_field_contains_value(ctx: &Context<'_>, cat: &str, needle: &str) -> bool {
     let key = crate::links::CategoryTable::normalize_colname(cat);
+    let composite_meta = ctx.metadata["user_metadata"]
+        .get(&key)
+        .filter(|d| d["datatype"] == "composite");
     match ctx.value_normalized(&key) {
         serde_json::Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some(needle)),
-        serde_json::Value::String(s) => s == needle,
+        serde_json::Value::String(s) => {
+            if let Some(um) = composite_meta {
+                composite_string_contains(um, s, needle)
+            } else {
+                s == needle
+            }
+        }
         serde_json::Value::Number(n) => n.to_string() == needle,
         serde_json::Value::Bool(b) => {
             (*b && matches!(needle, "True" | "Yes" | "true"))
                 || (!*b && matches!(needle, "False" | "No" | "false"))
+        }
+        serde_json::Value::Null => {
+            let Some(um) = composite_meta else {
+                return false;
+            };
+            let Ok(rendered) = (ctx.field)(&key) else {
+                return false;
+            };
+            composite_string_contains(um, &rendered, needle)
         }
         _ => false,
     }
@@ -2298,6 +2348,91 @@ fn is_known_sort_field(columns: &[crate::custom::Column], field: &str) -> bool {
             .is_some_and(|base| columns.iter().any(|c| c.key == base && c.kind == "series"))
 }
 
+fn composite_sort_kind(col: &crate::custom::Column) -> Option<&str> {
+    (col.kind == "composite")
+        .then(|| col.display["composite_sort"].as_str())
+        .flatten()
+}
+
+fn date_sort_timestamp(val: &serde_json::Value) -> i64 {
+    val.as_str()
+        .and_then(crate::composite::parse_calibre_datetime)
+        .map_or(i64::MIN, |(dt, off)| {
+            let utc = match off {
+                Some(o) => dt - chrono::TimeDelta::seconds(i64::from(o.local_minus_utc())),
+                None => dt,
+            };
+            utc.and_utc().timestamp()
+        })
+}
+
+fn parse_composite_sort_number(val: &serde_json::Value) -> f64 {
+    if let Some(n) = val.as_f64().filter(|n| n.is_finite()) {
+        return n;
+    }
+    let Some(raw) = val.as_str() else {
+        return 0.0;
+    };
+    let mut s = raw.trim();
+    let mut mult = 1.0_f64;
+    if let Some(without_b) = s.strip_suffix('B') {
+        let suffix = without_b.chars().next_back().and_then(|c| {
+            let exp = match c {
+                'K' => 1_u32,
+                'M' => 2,
+                'G' => 3,
+                'T' => 4,
+                'P' => 5,
+                'E' => 6,
+                _ => return None,
+            };
+            Some((c, exp))
+        });
+        if let Some((c, exp)) = suffix {
+            mult = (1_u64 << (10 * exp)) as f64;
+            s = without_b.strip_suffix(c).unwrap_or(without_b).trim();
+        } else {
+            s = without_b.trim();
+        }
+    }
+    s.replace(',', "")
+        .parse::<f64>()
+        .ok()
+        .map(|n| n * mult)
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0)
+}
+
+fn parse_composite_sort_bool(val: &serde_json::Value) -> u8 {
+    // Calibre CompositeField.bool_sort_key uses force_to_bool + True < False < None (1 < 2 < 3).
+    match val {
+        serde_json::Value::Bool(true) => 1,
+        serde_json::Value::Bool(false) => 2,
+        serde_json::Value::Number(n) => {
+            if n.as_f64().is_some_and(|x| x != 0.0) {
+                1
+            } else {
+                2
+            }
+        }
+        serde_json::Value::String(s) => {
+            let lower = s.trim().to_ascii_lowercase();
+            if lower.is_empty() {
+                3
+            } else if matches!(lower.as_str(), "true" | "yes" | "checked") {
+                1
+            } else if matches!(lower.as_str(), "false" | "no" | "unchecked") {
+                2
+            } else if let Ok(n) = lower.parse::<i64>() {
+                if n != 0 { 1 } else { 2 }
+            } else {
+                3
+            }
+        }
+        _ => 3,
+    }
+}
+
 fn sort_key_for_field(
     meta: Option<&serde_json::Value>,
     columns: &[crate::custom::Column],
@@ -2317,16 +2452,27 @@ fn sort_key_for_field(
             "timestamp" | "pubdate" | "last_modified" => SortVal::Date(i64::MIN),
             "has_cover" | "cover" => SortVal::Bool(0),
             _ if custom_series_index
-                || custom_col
-                    .is_some_and(|c| matches!(c.kind.as_str(), "int" | "float" | "rating")) =>
+                || custom_col.is_some_and(|c| {
+                    matches!(c.kind.as_str(), "int" | "float" | "rating")
+                        || composite_sort_kind(c) == Some("number")
+                }) =>
             {
                 SortVal::Number(0.0)
             }
             _ if custom_col.is_some_and(|c| c.kind == "series") => {
                 SortVal::Series(String::new(), 0.0)
             }
-            _ if custom_col.is_some_and(|c| c.kind == "datetime") => SortVal::Date(i64::MIN),
-            _ if custom_col.is_some_and(|c| c.kind == "bool") => SortVal::Bool(3),
+            _ if custom_col.is_some_and(|c| {
+                c.kind == "datetime" || composite_sort_kind(c) == Some("date")
+            }) =>
+            {
+                SortVal::Date(i64::MIN)
+            }
+            _ if custom_col
+                .is_some_and(|c| c.kind == "bool" || composite_sort_kind(c) == Some("bool")) =>
+            {
+                SortVal::Bool(3)
+            }
             _ => SortVal::Text(String::new()),
         };
     };
@@ -2380,25 +2526,16 @@ fn sort_key_for_field(
             };
             SortVal::Number(n)
         }
-        "timestamp" | "pubdate" | "last_modified" => {
-            let ts = m[key]
-                .as_str()
-                .and_then(crate::composite::parse_calibre_datetime)
-                .map_or(i64::MIN, |(dt, off)| {
-                    let utc = match off {
-                        Some(o) => dt - chrono::TimeDelta::seconds(i64::from(o.local_minus_utc())),
-                        None => dt,
-                    };
-                    utc.and_utc().timestamp()
-                });
-            SortVal::Date(ts)
-        }
+        "timestamp" | "pubdate" | "last_modified" => SortVal::Date(date_sort_timestamp(&m[key])),
         "has_cover" | "cover" => {
             let rank = match &m["has_cover"] {
                 serde_json::Value::Bool(true) => 1,
                 _ => 0,
             };
             SortVal::Bool(rank)
+        }
+        _ if custom_col.is_some_and(|c| composite_sort_kind(c) == Some("number")) => {
+            SortVal::Number(parse_composite_sort_number(&m[key]))
         }
         _ if custom_series_index
             || custom_col
@@ -2415,18 +2552,13 @@ fn sort_key_for_field(
             };
             SortVal::Series(crate::title_sort(s), idx)
         }
-        _ if custom_col.is_some_and(|c| c.kind == "datetime") => {
-            let ts = m[key]
-                .as_str()
-                .and_then(crate::composite::parse_calibre_datetime)
-                .map_or(i64::MIN, |(dt, off)| {
-                    let utc = match off {
-                        Some(o) => dt - chrono::TimeDelta::seconds(i64::from(o.local_minus_utc())),
-                        None => dt,
-                    };
-                    utc.and_utc().timestamp()
-                });
-            SortVal::Date(ts)
+        _ if custom_col
+            .is_some_and(|c| c.kind == "datetime" || composite_sort_kind(c) == Some("date")) =>
+        {
+            SortVal::Date(date_sort_timestamp(&m[key]))
+        }
+        _ if custom_col.is_some_and(|c| composite_sort_kind(c) == Some("bool")) => {
+            SortVal::Bool(parse_composite_sort_bool(&m[key]))
         }
         _ if custom_col.is_some_and(|c| c.kind == "bool") => {
             // Calibre multisort orders True < False < None.

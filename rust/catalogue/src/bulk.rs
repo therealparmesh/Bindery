@@ -929,7 +929,22 @@ fn metadata_with_pending_fields(meta: &Value, fields: &BTreeMap<String, String>)
                 }
             }
             custom if custom.starts_with('#') => {
-                if let Some(sep) = field_list_separator(meta, custom) {
+                if let Some(base) = custom.strip_suffix("_index") {
+                    let trimmed = v.trim();
+                    let val = if trimmed.is_empty() {
+                        Value::Null
+                    } else if let Ok(n) = trimmed.parse::<f64>()
+                        && n.is_finite()
+                    {
+                        serde_json::json!(n)
+                    } else {
+                        Value::String(v.clone())
+                    };
+                    updated[custom] = val.clone();
+                    if updated["user_metadata"].get(base).is_some() {
+                        updated["user_metadata"][base]["#extra#"] = val;
+                    }
+                } else if let Some(sep) = field_list_separator(meta, custom) {
                     let items: Vec<Value> = if is_names_field(meta, custom) {
                         bindery_formats::split_authors(v)
                             .into_iter()
@@ -947,9 +962,74 @@ fn metadata_with_pending_fields(meta: &Value, fields: &BTreeMap<String, String>)
                         updated["user_metadata"][custom]["#value#"] = Value::Array(items);
                     }
                 } else {
-                    updated[custom] = Value::String(v.clone());
+                    let datatype = meta["user_metadata"]
+                        .get(custom)
+                        .and_then(|d| d.get("datatype"))
+                        .and_then(Value::as_str);
+                    let trimmed = v.trim();
+                    let val = match datatype {
+                        Some("bool") => {
+                            if trimmed.is_empty() {
+                                Value::Null
+                            } else {
+                                match trimmed.to_ascii_lowercase().as_str() {
+                                    "true" | "yes" | "1" => Value::Bool(true),
+                                    "false" | "no" | "0" => Value::Bool(false),
+                                    _ => Value::String(v.clone()),
+                                }
+                            }
+                        }
+                        Some("rating") => {
+                            if trimmed.is_empty() {
+                                Value::Null
+                            } else if let Ok(n) = trimmed.parse::<i64>() {
+                                serde_json::json!(n)
+                            } else if let Ok(n) = trimmed.parse::<f64>()
+                                && n.is_finite()
+                            {
+                                serde_json::json!(n)
+                            } else {
+                                Value::String(v.clone())
+                            }
+                        }
+                        Some("int") => {
+                            if trimmed.is_empty() {
+                                Value::Null
+                            } else if let Ok(n) = trimmed.parse::<i64>() {
+                                serde_json::json!(n)
+                            } else {
+                                Value::String(v.clone())
+                            }
+                        }
+                        Some("float") => {
+                            if trimmed.is_empty() {
+                                Value::Null
+                            } else if let Ok(n) = trimmed.parse::<f64>()
+                                && n.is_finite()
+                            {
+                                serde_json::json!(n)
+                            } else {
+                                Value::String(v.clone())
+                            }
+                        }
+                        Some("text" | "comments" | "enumeration" | "datetime" | "series") => {
+                            if trimmed.is_empty() {
+                                Value::Null
+                            } else {
+                                Value::String(v.clone())
+                            }
+                        }
+                        _ => {
+                            if trimmed.is_empty() {
+                                Value::Null
+                            } else {
+                                Value::String(v.clone())
+                            }
+                        }
+                    };
+                    updated[custom] = val.clone();
                     if updated["user_metadata"].get(custom).is_some() {
-                        updated["user_metadata"][custom]["#value#"] = Value::String(v.clone());
+                        updated["user_metadata"][custom]["#value#"] = val;
                     }
                 }
             }
@@ -5060,6 +5140,138 @@ mod tests {
         assert_eq!(
             crate::notes::get(&src_lib, "tags", "FreshTag").unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn pass10_bulk_pending_custom_fields_preserve_typed_json_for_template_sr() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        crate::custom::create(&lib, "read", "Read", "bool", false, serde_json::json!({})).unwrap();
+        crate::custom::create(
+            &lib,
+            "myrating",
+            "My Rating",
+            "rating",
+            false,
+            serde_json::json!({}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &lib,
+            "score",
+            "Score",
+            "int",
+            false,
+            serde_json::json!({"number_format": "{0:04d}"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &lib,
+            "ratio",
+            "Ratio",
+            "float",
+            false,
+            serde_json::json!({"number_format": "{0:.2f}"}),
+        )
+        .unwrap();
+        crate::custom::create(&lib, "note", "Note", "text", false, serde_json::json!({})).unwrap();
+        crate::custom::create(&lib, "arc", "Arc", "series", false, serde_json::json!({})).unwrap();
+        crate::custom::create(
+            &lib,
+            "summary",
+            "Summary",
+            "text",
+            false,
+            serde_json::json!({}),
+        )
+        .unwrap();
+
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Typed Bulk Book".into(),
+                authors: vec!["Ada".into()],
+                fields: BTreeMap::from([
+                    ("#note".into(), "Initial note".into()),
+                    ("#arc".into(), "Foundation".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let spec = BulkEdit {
+            custom: BTreeMap::from([
+                ("#read".into(), "true".into()),
+                ("#myrating".into(), "8".into()),
+                ("#score".into(), "42".into()),
+                ("#ratio".into(), "3.5".into()),
+                ("#note".into(), String::new()),
+                ("#arc_index".into(), "2.5".into()),
+            ]),
+            search_replace_steps: vec![SearchReplaceStep {
+                field: "{template}".into(),
+                destination: Some("#summary".into()),
+                template: Some(
+                    "program: strcat(check_yes_no('#read', 0, 0, 1), '|', field('#read'), '|', field('#myrating'), '|', raw_field('#note', 'MISSING'), '|', field('#score'), '|', field('#ratio'), '|', field('#arc_index'))".into(),
+                ),
+                search: r"^(.+)$".into(),
+                replace: r"\1".into(),
+                regex: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let preview = preview_search_replace_for_edit(&lib, &[id], &spec, 10).unwrap();
+        assert_eq!(
+            preview,
+            vec![(id, String::new(), "Yes|Yes|4|MISSING|0042|3.50|2.5".into())]
+        );
+
+        let report = apply(&lib, &[id], &spec).unwrap();
+        assert_eq!(report.updated, 1);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+
+        let m = metadata_with_definitions(&lib, id, true).unwrap();
+        assert_eq!(m["#summary"], "Yes|Yes|4|MISSING|0042|3.50|2.5");
+        assert_eq!(m["#read"], serde_json::json!(true));
+        assert_eq!(m["#myrating"], serde_json::json!(8));
+        assert_eq!(m["#score"], serde_json::json!(42));
+        assert_eq!(m["#note"], serde_json::Value::Null);
+        assert_eq!(m["#arc_index"], serde_json::json!(2.5));
+
+        // Verify direct metadata_with_pending_fields updates #extra# on custom series index.
+        let overlay = metadata_with_pending_fields(
+            &m,
+            &BTreeMap::from([
+                ("#read".into(), "NO".into()),
+                ("#arc_index".into(), "7.5".into()),
+            ]),
+        );
+        assert_eq!(overlay["#read"], serde_json::json!(false));
+        assert_eq!(
+            overlay["user_metadata"]["#read"]["#value#"],
+            serde_json::json!(false)
+        );
+        assert_eq!(overlay["#arc_index"], serde_json::json!(7.5));
+        assert_eq!(
+            overlay["user_metadata"]["#arc"]["#extra#"],
+            serde_json::json!(7.5)
+        );
+        let cleared = metadata_with_pending_fields(
+            &m,
+            &BTreeMap::from([("#arc_index".into(), String::new())]),
+        );
+        assert_eq!(cleared["#arc_index"], serde_json::Value::Null);
+        assert_eq!(
+            cleared["user_metadata"]["#arc"]["#extra#"],
+            serde_json::Value::Null
         );
     }
 }

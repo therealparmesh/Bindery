@@ -325,9 +325,19 @@ pub(crate) fn book_value(
                     .and_then(|v| v.parse::<f64>().ok())
             );
         }
+        let is_multiple = if c.multiple {
+            json!({
+                "ui_to_list": c.separator().trim(),
+                "list_to_ui": c.separator(),
+                "cache_to_list": c.cache_separator(),
+            })
+        } else {
+            json!({})
+        };
         data["user_metadata"][&c.key] = json!({
             "datatype": c.kind,
             "display": c.display,
+            "is_multiple": is_multiple,
         });
     }
     data
@@ -1462,6 +1472,101 @@ mod tests {
             )
             .unwrap()
             .matches(book)
+        );
+    }
+
+    #[test]
+    fn pass10_user_categories_matches_composite_columns_across_all_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, "hello").unwrap();
+
+        let id = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Golden Book".into(),
+                authors: vec!["Ada Lovelace".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Create #uc before #bucket and #multi_bucket so #uc evaluates while they are still unset.
+        crate::custom::create(
+            &root,
+            "uc",
+            "User Categories",
+            "composite",
+            false,
+            json!({"composite_template": "program: user_categories()"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "bucket",
+            "Bucket",
+            "composite",
+            false,
+            json!({"composite_template": "program: 'Gold'"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "multi_bucket",
+            "Multi Bucket",
+            "composite",
+            true,
+            json!({"composite_template": "program: 'Bronze, Platinum'"}),
+        )
+        .unwrap();
+
+        {
+            let db = crate::connect(&root).unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO preferences(key, val) VALUES ('user_categories', ?1)",
+                [json!({
+                    "Favorites": [["Gold", "#bucket", 0]],
+                    "TopTier": [["Platinum", "#multi_bucket", 0]],
+                    "Other": [["Silver", "#bucket", 0]],
+                })
+                .to_string()],
+            )
+            .unwrap();
+        }
+
+        let expected = "Favorites, TopTier";
+        let meta = crate::metadata(&root, id).unwrap();
+        let meta_defs = crate::metadata_with_definitions(&root, id, true).unwrap();
+        let lib = crate::library::Library::open(&root).unwrap();
+        let book = lib.books.iter().find(|b| b.id == id).unwrap();
+
+        assert_eq!(meta["#uc"], expected, "metadata()[#uc]");
+        assert_eq!(
+            meta_defs["#uc"], expected,
+            "metadata_with_definitions(true)[#uc]"
+        );
+        assert_eq!(
+            book.extra
+                .get("#uc")
+                .and_then(|v| v.first())
+                .map(String::as_str)
+                .unwrap_or(""),
+            expected,
+            "Library::open()[#uc]"
+        );
+
+        assert!(
+            lib.search_checked(r#"template:"program: user_categories()#@#:t:=Favorites, TopTier""#)
+                .unwrap()
+                .matches(book)
+        );
+        assert!(
+            lib.search_checked(r#"template:"{#uc}#@#:t:=Favorites, TopTier""#)
+                .unwrap()
+                .matches(book)
         );
     }
 }

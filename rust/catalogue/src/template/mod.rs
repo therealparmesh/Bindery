@@ -4192,4 +4192,194 @@ mod tests {
         );
         assert_eq!(eval_book(id_unset, "program: for x in '#read': x rof"), "");
     }
+
+    #[test]
+    fn pass10_sort_book_ids_respects_composite_sort_number_date_bool() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        crate::create(&root).unwrap();
+        crate::custom::create(
+            &root,
+            "raw_num",
+            "Raw Num",
+            "text",
+            false,
+            serde_json::json!({}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "raw_date",
+            "Raw Date",
+            "text",
+            false,
+            serde_json::json!({}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "raw_bool",
+            "Raw Bool",
+            "text",
+            false,
+            serde_json::json!({}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "c_num",
+            "Composite Num",
+            "composite",
+            false,
+            serde_json::json!({
+                "composite_template": "{#raw_num}",
+                "composite_sort": "number",
+            }),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "c_date",
+            "Composite Date",
+            "composite",
+            false,
+            serde_json::json!({
+                "composite_template": "{#raw_date}",
+                "composite_sort": "date",
+            }),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "c_bool",
+            "Composite Bool",
+            "composite",
+            false,
+            serde_json::json!({
+                "composite_template": "{#raw_bool}",
+                "composite_sort": "bool",
+            }),
+        )
+        .unwrap();
+
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, "hello").unwrap();
+
+        let b_ten = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Ten".into(),
+                authors: vec!["Ada".into()],
+                fields: std::collections::BTreeMap::from([
+                    ("#raw_num".into(), "10".into()),
+                    ("#raw_date".into(), "15 Feb 2024".into()),
+                    ("#raw_bool".into(), "".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let b_two = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Two".into(),
+                authors: vec!["Ada".into()],
+                fields: std::collections::BTreeMap::from([
+                    ("#raw_num".into(), "2".into()),
+                    ("#raw_date".into(), "05 Jan 2024".into()),
+                    ("#raw_bool".into(), "Yes".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let b_neg = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Neg".into(),
+                authors: vec!["Ada".into()],
+                fields: std::collections::BTreeMap::from([
+                    ("#raw_num".into(), "-1.5".into()),
+                    ("#raw_date".into(), "20 Dec 2023".into()),
+                    ("#raw_bool".into(), "false".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let stored = Stored::for_library(&root).unwrap();
+        let db = crate::connect_read(&root).unwrap();
+        let cols = crate::custom::columns(&db).unwrap();
+        let meta = crate::metadata_with_definitions(&root, b_ten, true).unwrap();
+        let lookup = |k: &str| {
+            crate::composite::format_metadata_field(&meta, &cols, Some(&stored), Some(&db), k)
+        };
+        let ctx = Context {
+            metadata: &meta,
+            stored: Some(&stored),
+            field: &lookup,
+        };
+        let ids = format!("{b_ten}, {b_two}, {b_neg}");
+        let missing_id = 999_999;
+
+        // Number sort: -1.5 < 2 < 10 (and missing book defaults to 0.0: -1.5 < 0.0 < 2 < 10).
+        assert_eq!(
+            ctx.render_with_db(
+                &format!("program: sort_book_ids('{ids}', '#c_num', 1)"),
+                Some(&db)
+            )
+            .unwrap(),
+            format!("{b_neg}, {b_two}, {b_ten}")
+        );
+        assert_eq!(
+            ctx.render_with_db(
+                &format!(
+                    "program: sort_book_ids('{b_ten}, {missing_id}, {b_two}, {b_neg}', '#c_num', 1)"
+                ),
+                Some(&db)
+            )
+            .unwrap(),
+            format!("{b_neg}, {missing_id}, {b_two}, {b_ten}")
+        );
+
+        // Date sort: 20 Dec 2023 < 05 Jan 2024 < 15 Feb 2024 (missing book has i64::MIN -> first).
+        assert_eq!(
+            ctx.render_with_db(
+                &format!("program: sort_book_ids('{ids}', '#c_date', 1)"),
+                Some(&db)
+            )
+            .unwrap(),
+            format!("{b_neg}, {b_two}, {b_ten}")
+        );
+        assert_eq!(
+            ctx.render_with_db(
+                &format!("program: sort_book_ids('{b_ten}, {missing_id}, {b_neg}', '#c_date', 1)"),
+                Some(&db)
+            )
+            .unwrap(),
+            format!("{missing_id}, {b_neg}, {b_ten}")
+        );
+
+        // Bool sort: True (Yes) < False (false) < None (empty/missing).
+        assert_eq!(
+            ctx.render_with_db(
+                &format!("program: sort_book_ids('{ids}', '#c_bool', 1)"),
+                Some(&db)
+            )
+            .unwrap(),
+            format!("{b_two}, {b_neg}, {b_ten}")
+        );
+        assert_eq!(
+            ctx.render_with_db(
+                &format!("program: sort_book_ids('{missing_id}, {b_neg}, {b_two}', '#c_bool', 1)"),
+                Some(&db)
+            )
+            .unwrap(),
+            format!("{b_two}, {b_neg}, {missing_id}")
+        );
+    }
 }
