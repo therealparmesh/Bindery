@@ -1275,3 +1275,190 @@ fn cover_art_picker_and_drop_target_accept_tif_extension() {
             .expect("dropped .tif draft must produce a decoded preview"),
     );
 }
+
+#[test]
+fn parse_valid_identifier_pairs_preserves_commas_in_values_and_roundtrips_lookup() {
+    let pairs = parse_valid_identifier_pairs("url:https://example.com/book,1, isbn:9780143127741");
+    assert_eq!(
+        pairs,
+        vec![
+            ("url".to_owned(), "https://example.com/book,1".to_owned()),
+            ("isbn".to_owned(), "9780143127741".to_owned()),
+        ]
+    );
+    assert_eq!(
+        parse_valid_identifier_pairs("garbage, url:https://example.com/book,1"),
+        vec![("url".to_owned(), "https://example.com/book,1".to_owned())]
+    );
+    assert!(parse_valid_identifier_pairs("not-an-id, still-bad").is_empty());
+
+    let query = LookupQuery {
+        title: "Book".into(),
+        authors: "Author".into(),
+        identifiers: "url:https://example.com/book,1".into(),
+        source: None,
+    };
+    let lookup_req = provider_query(&query);
+    assert_eq!(
+        lookup_req.identifiers.get("url").map(String::as_str),
+        Some("https://example.com/book,1")
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Lib");
+    bindery_catalogue::create(&root).unwrap();
+    let src = dir.path().join("book.txt");
+    fs::write(&src, "content").unwrap();
+    bindery_catalogue::add(
+        &root,
+        &src,
+        &bindery_catalogue::Import {
+            title: "Book".into(),
+            authors: vec!["Author".into()],
+            fields: BTreeMap::from([(
+                "identifiers".into(),
+                "url:https://example.com/book,1".into(),
+            )]),
+            cover: None,
+        },
+    )
+    .unwrap();
+
+    let mut state = State::default();
+    state.set_library(Library::open(&root).unwrap());
+    state.edit();
+    let book_id = state.editor.as_ref().unwrap().book_id;
+    state.received_lookup(
+        book_id,
+        query,
+        Downloaded {
+            values: BTreeMap::from([("identifiers".into(), "isbn:9780143127741".into())]),
+            ..Downloaded::default()
+        },
+    );
+    let merged = state.editor.as_ref().unwrap().value("identifiers");
+    assert_eq!(
+        bindery_formats::split_identifier_pairs(merged).unwrap(),
+        vec![
+            ("isbn".to_owned(), "9780143127741".to_owned()),
+            ("url".to_owned(), "https://example.com/book,1".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn swap_title_author_preserves_multi_authors_blank_authors_and_auto_sorts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Lib");
+    bindery_catalogue::create(&root).unwrap();
+    let src = dir.path().join("book.txt");
+    fs::write(&src, "content").unwrap();
+    bindery_catalogue::add(
+        &root,
+        &src,
+        &bindery_catalogue::Import {
+            title: "The Odyssey".into(),
+            authors: vec!["Alice".into(), "Bob".into()],
+            fields: BTreeMap::new(),
+            cover: None,
+        },
+    )
+    .unwrap();
+
+    let mut state = State::default();
+    state.set_library(Library::open(&root).unwrap());
+    state.edit();
+    let ed = state.editor.as_mut().unwrap();
+    let orig_title_sort = ed.value("title_sort").to_owned();
+    let orig_author_sort = ed.value("author_sort").to_owned();
+
+    // First swap turns authors into title and title into authors, refreshing auto-derived sorts.
+    ed.swap_title_author();
+    assert_eq!(ed.value("title"), "Alice & Bob");
+    assert_eq!(ed.value("authors"), "The Odyssey");
+    assert_eq!(ed.value("title_sort"), "Alice & Bob");
+    assert_eq!(ed.value("author_sort"), "Odyssey, The");
+
+    // Second swap restores both authors as separate entries (not collapsed with "&&") and sorts.
+    ed.swap_title_author();
+    assert_eq!(ed.value("title"), "The Odyssey");
+    assert_eq!(ed.value("authors"), "Alice & Bob");
+    assert_eq!(
+        bindery_formats::split_authors(ed.value("authors")),
+        vec!["Alice", "Bob"]
+    );
+    assert_eq!(ed.value("title_sort"), orig_title_sort);
+    assert_eq!(ed.value("author_sort"), orig_author_sort);
+
+    // Custom manual sort values are preserved on swap.
+    ed.set_field_text("title_sort", "Custom Title Sort".into());
+    ed.set_field_text("author_sort", "Custom Author Sort".into());
+    ed.swap_title_author();
+    assert_eq!(ed.value("title_sort"), "Custom Title Sort");
+    assert_eq!(ed.value("author_sort"), "Custom Author Sort");
+
+    // Swapping when authors is blank still moves title into authors.
+    ed.set_field_text("title", "Alice & Bob".into());
+    ed.set_field_text("authors", String::new());
+    ed.swap_title_author();
+    assert_eq!(ed.value("title"), "");
+    assert_eq!(
+        bindery_formats::split_authors(ed.value("authors")),
+        vec!["Alice", "Bob"]
+    );
+}
+
+#[test]
+fn unicode_case_folding_in_metadata_tags_completions_and_series() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Lib");
+    bindery_catalogue::create(&root).unwrap();
+    let src = dir.path().join("book.txt");
+    fs::write(&src, "content").unwrap();
+    bindery_catalogue::add(
+        &root,
+        &src,
+        &bindery_catalogue::Import {
+            title: "Germinal".into(),
+            authors: vec!["Émile Zola".into()],
+            fields: BTreeMap::from([
+                ("tags".into(), "Épopée".into()),
+                ("series".into(), "Épopée".into()),
+                ("series_index".into(), "2".into()),
+            ]),
+            cover: None,
+        },
+    )
+    .unwrap();
+
+    // rank_completions and merge_field_value match Unicode case-insensitively.
+    assert!(
+        rank_completions(
+            &["Épopée".into(), "Histoire".into()],
+            &["épopée".into()],
+            "",
+            8,
+        ) == vec!["Histoire"]
+    );
+    assert_eq!(
+        merge_field_value("tags", "Épopée", "épopée", false, false, false),
+        "Épopée"
+    );
+    assert_eq!(
+        merge_field_value("authors", "Émile Zola", "émile zola", false, true, false),
+        "Émile Zola"
+    );
+
+    let mut state = State::default();
+    state.set_library(Library::open(&root).unwrap());
+    state.edit();
+    let ed = state.editor.as_mut().unwrap();
+    assert!(ed.has_tag("épopée"));
+    assert!(ed.has_tag("ÉPOPÉE"));
+    ed.toggle_tag("épopée");
+    assert_eq!(ed.value("tags"), "");
+
+    // apply_choice does not clobber series_index when series differs only in Unicode case.
+    ed.apply_choice("series", "épopée", Some(9.0), false);
+    assert_eq!(ed.value("series_index"), "2");
+}

@@ -244,6 +244,11 @@ impl State {
         if n_files > 0 {
             // apply_loaded_prefs keeps unsaved edits in each dirty section.
             self.tools.prefs.loaded = false;
+            self.tag_browser_partition = crate::catalogue::TagBrowserPartitionConfig::load(
+                self.library
+                    .as_ref()
+                    .and_then(|l| l.tag_browser_dont_collapse.as_deref()),
+            );
             self.devices.invalidate_settings_if_idle();
             self.devices.refresh_reading_apps();
             self.reload_prefs();
@@ -2192,5 +2197,34 @@ mod tests {
             .find(|c| c.key == "#priority")
             .expect("created #priority column");
         assert_eq!(created.enum_values, vec!["High", "medium", "Low"]);
+    }
+
+    #[test]
+    fn calibre_migrated_reloads_tag_browser_partition() {
+        let Some(_) = crate::tests::run_isolated_config(
+            "tools::tests::calibre_migrated_reloads_tag_browser_partition",
+            false,
+        ) else {
+            return;
+        };
+        let cfg = bindery_catalogue::preferences::config_dir().unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            cfg.join("gui.json"),
+            r#"{"tags_browser_partition_method": "partition", "tags_browser_collapse_at": 17}"#,
+        )
+        .unwrap();
+
+        let mut s = State::default();
+        assert_eq!(s.tag_browser_partition.collapse_at, 100);
+        s.calibre_migrated(bindery_catalogue::preferences::MigrationReport {
+            files_migrated: vec!["gui.json".into()],
+            libraries_found: vec![],
+        });
+        assert_eq!(s.tag_browser_partition.collapse_at, 17);
+        assert_eq!(
+            s.tag_browser_partition.method,
+            crate::catalogue::PartitionMethod::Partition
+        );
     }
 }

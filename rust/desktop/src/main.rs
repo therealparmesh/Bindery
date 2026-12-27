@@ -1804,25 +1804,33 @@ impl State {
                 .bulk
                 .custom_clears
                 .retain(|k| valid_editable_custom.contains(k.as_str()));
+            let valid_sr_src_custom: BTreeSet<&str> = lib
+                .custom_columns
+                .iter()
+                .filter(|c| crate::bulk_edit::is_sr_source_custom(c))
+                .map(|c| c.key.as_str())
+                .collect();
             if self.tools.bulk.sr_field.starts_with('#')
-                && !valid_editable_custom.contains(self.tools.bulk.sr_field.as_str())
+                && !valid_sr_src_custom.contains(self.tools.bulk.sr_field.as_str())
             {
                 self.tools.bulk.sr_field = "title".into();
             }
+            let sr_field_readonly = self.tools.bulk.sr_field == crate::bulk_edit::SR_TEMPLATE_FIELD
+                || (self.tools.bulk.sr_field.starts_with('#')
+                    && !valid_editable_custom.contains(self.tools.bulk.sr_field.as_str()));
             if self
                 .tools
                 .bulk
                 .sr_dest
                 .as_deref()
                 .is_some_and(|d| d.starts_with('#') && !valid_editable_custom.contains(d))
+                || (sr_field_readonly && self.tools.bulk.sr_dest.is_none())
             {
-                self.tools.bulk.sr_dest = (self.tools.bulk.sr_field
-                    == crate::bulk_edit::SR_TEMPLATE_FIELD)
-                    .then(|| "title".into());
+                self.tools.bulk.sr_dest = sr_field_readonly.then(|| "title".into());
             }
             self.tools
                 .bulk
-                .retain_valid_sr_steps(&valid_editable_custom);
+                .retain_valid_sr_steps(&valid_sr_src_custom, &valid_editable_custom);
         }
         self.tools
             .bulk
@@ -3913,8 +3921,14 @@ fn main() {
             let wireless_changed = s.poll_devices();
             let job_changed = s.poll_job(tx);
             let bg_changed = s.poll_background_loads();
+            let repair_changed = s.poll_repair_progress();
             s.sync_window(tx);
-            zoom_changed || copy_changed || wireless_changed || job_changed || bg_changed
+            zoom_changed
+                || copy_changed
+                || wireless_changed
+                || job_changed
+                || bg_changed
+                || repair_changed
         }),
         ..AppSpec::new(APP_NAME, (1180.0, 760.0), State::init, ui::view)
     };

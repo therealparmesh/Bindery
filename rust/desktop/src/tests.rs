@@ -11776,7 +11776,7 @@ fn pass2_desktop_audit_and_calibre_v9_21_regressions() {
     assert!(rt.state.tools.bulk.sr_steps.is_empty());
     assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
 
-    // 5. set_library validates sr_field, sr_dest, and sr_steps against editable custom columns only.
+    // 5. set_library allows #comp as searchable sr_field, but keeps sr_dest and step destinations editable-only.
     rt.state.tools.bulk.sr_field = "#comp".into();
     rt.state.tools.bulk.sr_dest = Some("#comp".into());
     rt.state.tools.bulk.sr_steps = vec![
@@ -11792,16 +11792,27 @@ fn pass2_desktop_audit_and_calibre_v9_21_regressions() {
             ..Default::default()
         },
         bindery_catalogue::bulk::SearchReplaceStep {
+            field: "#comp".into(),
+            destination: Some("tags".into()),
+            search: "a".into(),
+            ..Default::default()
+        },
+        bindery_catalogue::bulk::SearchReplaceStep {
             field: "#mytag".into(),
             search: "a".into(),
             ..Default::default()
         },
     ];
     rt.state.set_library(Library::open(&lib).unwrap());
-    assert_eq!(rt.state.tools.bulk.sr_field, "title");
-    assert_eq!(rt.state.tools.bulk.sr_dest, None);
-    assert_eq!(rt.state.tools.bulk.sr_steps.len(), 1);
-    assert_eq!(rt.state.tools.bulk.sr_steps[0].field, "#mytag");
+    assert_eq!(rt.state.tools.bulk.sr_field, "#comp");
+    assert_eq!(rt.state.tools.bulk.sr_dest.as_deref(), Some("title"));
+    assert_eq!(rt.state.tools.bulk.sr_steps.len(), 2);
+    assert_eq!(rt.state.tools.bulk.sr_steps[0].field, "#comp");
+    assert_eq!(
+        rt.state.tools.bulk.sr_steps[0].destination.as_deref(),
+        Some("tags")
+    );
+    assert_eq!(rt.state.tools.bulk.sr_steps[1].field, "#mytag");
 }
 
 #[test]
@@ -12167,4 +12178,166 @@ fn pass4_calibre_url_hex_ids_virtual_library_sentinels_and_cross_library_errors(
         "expected cross-library show-note error to be preserved, got: {:?}",
         state.message
     );
+}
+
+#[test]
+fn pass6_bulk_transform_whitespace_sr_languages_composite_series_and_step_validation() {
+    let (_dir, lib) = make_library(2);
+    bindery_catalogue::custom::create(
+        &lib,
+        "comp",
+        "Composite",
+        "composite",
+        false,
+        serde_json::json!({"composite_template": "{title}"}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(&lib, "notes", "Notes", "text", false, serde_json::json!({}))
+        .unwrap();
+
+    let mut state = State::default();
+    state.set_library(Library::open(&lib).unwrap());
+    state.open_bulk_editor();
+
+    // Issue 8: Transform rules preserve whitespace for Has/NotHas/Matches/NotMatches,
+    // while trimming for OneOf/NotOneOf.
+    state.tools.bulk.tr_target = crate::bulk_edit::TransformTarget::Tags;
+    state.tools.bulk.tr_action = bindery_catalogue::bulk::TransformAction::Split;
+    state.tools.bulk.tr_match = bindery_catalogue::bulk::TransformMatch::Has;
+    state.tools.bulk.tr_query = TextEdit::new(" - ");
+    state.tools.bulk.tr_replace = TextEdit::new(" - ");
+    state.add_tr_rule();
+    assert_eq!(state.tools.bulk.tr_tags.len(), 1);
+    assert_eq!(state.tools.bulk.tr_tags[0].query, " - ");
+
+    state.tools.bulk.tr_action = bindery_catalogue::bulk::TransformAction::Lower;
+    state.tools.bulk.tr_match = bindery_catalogue::bulk::TransformMatch::Has;
+    state.tools.bulk.tr_query = TextEdit::new(" ");
+    state.add_tr_rule();
+    assert_eq!(state.tools.bulk.tr_tags.len(), 2);
+    assert_eq!(state.tools.bulk.tr_tags[1].query, " ");
+
+    state.tools.bulk.tr_match = bindery_catalogue::bulk::TransformMatch::OneOf;
+    state.tools.bulk.tr_query = TextEdit::new("   ");
+    state.add_tr_rule();
+    assert_eq!(state.tools.bulk.tr_tags.len(), 2);
+    assert_eq!(state.message_level, crate::theme::StatusLevel::Error);
+
+    state.tools.bulk.tr_query = TextEdit::new("  sci-fi  ");
+    state.add_tr_rule();
+    assert_eq!(state.tools.bulk.tr_tags.len(), 3);
+    assert_eq!(state.tools.bulk.tr_tags[2].query, "sci-fi");
+    state.tools.bulk.tr_tags.clear();
+
+    // Issue 9: languages is searchable/writable and #composite is searchable (not writable)
+    // without resetting saved Calibre presets targeting #composite as search_field.
+    state.tools.bulk.sr_saved_loaded = true;
+    state.tools.bulk.sr_saved_queries = vec![
+        bindery_catalogue::bulk::SavedSearchReplace {
+            name: "CompositeToNotes".into(),
+            step: bindery_catalogue::bulk::SearchReplaceStep {
+                field: "#comp".into(),
+                destination: Some("#notes".into()),
+                search: "Book".into(),
+                replace: "Volume".into(),
+                ..Default::default()
+            },
+        },
+        bindery_catalogue::bulk::SavedSearchReplace {
+            name: "LanguagesCleanup".into(),
+            step: bindery_catalogue::bulk::SearchReplaceStep {
+                field: "languages".into(),
+                destination: None,
+                search: "eng".into(),
+                replace: "fra".into(),
+                ..Default::default()
+            },
+        },
+    ];
+    state.load_sr_preset("CompositeToNotes");
+    assert_eq!(state.tools.bulk.sr_field, "#comp");
+    assert_eq!(state.tools.bulk.sr_dest.as_deref(), Some("#notes"));
+    assert!(
+        state.message.is_empty(),
+        "loading #composite source preset must not warn/reset: {}",
+        state.message
+    );
+    state.append_selected_sr_preset();
+    assert_eq!(state.tools.bulk.sr_steps.len(), 1);
+    assert_eq!(state.tools.bulk.sr_steps[0].field, "#comp");
+
+    // #composite as destination is rejected when adding a step.
+    state.tools.bulk.sr_steps.clear();
+    state.tools.bulk.sr_field = "#comp".into();
+    state.tools.bulk.sr_dest = None;
+    state.tools.bulk.sr_search = TextEdit::new("Book");
+    state.add_sr_step();
+    assert!(state.tools.bulk.sr_steps.is_empty());
+    assert_eq!(state.message_level, crate::theme::StatusLevel::Error);
+
+    // Issue 10: Invalid / negative series_start and series_step are rejected, not silently ignored.
+    state.tools.bulk.sr_field = "title".into();
+    state.tools.bulk.sr_search = TextEdit::new("");
+    state.tools.bulk.series = TextEdit::new("Foundation");
+    state.tools.bulk.auto_number_series = true;
+    for bad in ["abc", "NaN", "-1"] {
+        state.tools.bulk.series_start.edit_mut().text = bad.into();
+        state.tools.bulk.series_step.edit_mut().text = String::new();
+        state.preview_bulk_edit();
+        assert!(state.tools.bulk.confirm.is_none());
+        assert_eq!(
+            state.message_level,
+            crate::theme::StatusLevel::Error,
+            "series_start={bad:?} must error"
+        );
+    }
+    state.tools.bulk.series_start.edit_mut().text = "0".into();
+    for bad in ["xyz", "inf", "-0.5"] {
+        state.tools.bulk.series_step.edit_mut().text = bad.into();
+        state.preview_bulk_edit();
+        assert!(state.tools.bulk.confirm.is_none());
+        assert_eq!(
+            state.message_level,
+            crate::theme::StatusLevel::Error,
+            "series_step={bad:?} must error"
+        );
+    }
+    state.tools.bulk.series_step.edit_mut().text = "0".into();
+    state.preview_bulk_edit();
+    assert!(state.tools.bulk.confirm.is_some());
+    state.tools.bulk.confirm = None;
+    state.tools.bulk.series = TextEdit::new("");
+    state.tools.bulk.auto_number_series = false;
+
+    // Issue 11: validate_sr_step enforces regex syntax, template syntax, and identifier sub-keys.
+    state.tools.bulk.sr_field = "title".into();
+    state.tools.bulk.sr_dest = None;
+    state.tools.bulk.sr_regex = true;
+    state.tools.bulk.sr_search = TextEdit::new("[unclosed");
+    state.add_sr_step();
+    assert!(state.tools.bulk.sr_steps.is_empty());
+    assert_eq!(state.message_level, crate::theme::StatusLevel::Error);
+
+    state.tools.bulk.sr_field = crate::bulk_edit::SR_TEMPLATE_FIELD.into();
+    state.tools.bulk.sr_dest = Some("title".into());
+    state.tools.bulk.sr_template = TextEdit::new("{title");
+    state.tools.bulk.sr_regex = false;
+    state.tools.bulk.sr_search = TextEdit::new("a");
+    state.add_sr_step();
+    assert!(state.tools.bulk.sr_steps.is_empty());
+    assert_eq!(state.message_level, crate::theme::StatusLevel::Error);
+
+    state.tools.bulk.sr_field = "identifiers".into();
+    state.tools.bulk.sr_dest = None;
+    state.tools.bulk.sr_src_ident = TextEdit::new("isbn");
+    state.tools.bulk.sr_dst_ident = TextEdit::new("");
+    state.tools.bulk.sr_search = TextEdit::new("1");
+    state.add_sr_step();
+    assert!(state.tools.bulk.sr_steps.is_empty());
+    assert_eq!(state.message_level, crate::theme::StatusLevel::Error);
+
+    state.tools.bulk.sr_dst_ident = TextEdit::new("*");
+    state.add_sr_step();
+    assert!(state.tools.bulk.sr_steps.is_empty());
+    assert_eq!(state.message_level, crate::theme::StatusLevel::Error);
 }

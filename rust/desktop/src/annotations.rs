@@ -82,19 +82,38 @@ impl Pane {
 
 const MAX_SHOWN_ANNOTATIONS: usize = 500;
 
+fn matches_type_filter(ann: &Annotation, filter: &str) -> bool {
+    match filter {
+        "highlight" => {
+            ann.annot_type.eq_ignore_ascii_case("highlight")
+                || ann.annot_type.eq_ignore_ascii_case("underline")
+        }
+        "note" => ann.annot_type.eq_ignore_ascii_case("note") || !ann.notes.trim().is_empty(),
+        other => ann.annot_type.eq_ignore_ascii_case(other),
+    }
+}
+
+fn can_submit_new_annotation(pane: &Pane) -> bool {
+    if NEW_TYPE_KEYS[pane.new_type] == "bookmark" {
+        !pane.new_text.text.trim().is_empty()
+    } else {
+        !pane.new_text.text.trim().is_empty() || !pane.new_note.text.trim().is_empty()
+    }
+}
+
 fn load_annotations(
     root: &Path,
     filter: &ReloadFilter,
     limit: Option<usize>,
 ) -> crate::actions::Result<Vec<Annotation>> {
     let mut items = if filter.query.is_empty() {
-        bindery_catalogue::annotations::list(
-            root,
-            filter.book_id,
-            None,
-            filter.type_filter.as_deref(),
-        )
-        .map_err(|e| e.to_string())?
+        let sql_type = filter.type_filter.as_deref().filter(|t| *t == "bookmark");
+        let mut found = bindery_catalogue::annotations::list(root, filter.book_id, None, sql_type)
+            .map_err(|e| e.to_string())?;
+        if let Some(tf) = filter.type_filter.as_deref() {
+            found.retain(|a| matches_type_filter(a, tf));
+        }
+        found
     } else {
         let mut found = bindery_catalogue::annotations::search(
             root,
@@ -104,7 +123,7 @@ fn load_annotations(
         )
         .map_err(|e| e.to_string())?;
         if let Some(tf) = filter.type_filter.as_deref() {
-            found.retain(|a| a.annot_type.eq_ignore_ascii_case(tf));
+            found.retain(|a| matches_type_filter(a, tf));
         }
         found
     };
@@ -240,6 +259,14 @@ impl State {
         let raw_text = pane.new_text.text.trim().to_owned();
         let notes = pane.new_note.text.trim().to_owned();
         let location = pane.new_location.text.trim().to_owned();
+        if annot_type == "bookmark" && raw_text.is_empty() {
+            self.set_error("Enter a bookmark title.");
+            return;
+        }
+        if raw_text.is_empty() && notes.is_empty() {
+            self.set_error("Enter highlighted text or a note.");
+            return;
+        }
         let (title, highlighted_text) = if annot_type == "bookmark" {
             (raw_text, String::new())
         } else {
@@ -802,9 +829,7 @@ fn add_annotation_card(pane: &Pane, book: &crate::Book, ready: bool, p: Palette)
                     "ann-add-submit",
                     "Save annotation",
                     p,
-                    ready
-                        && (!pane.new_text.text.trim().is_empty()
-                            || !pane.new_note.text.trim().is_empty()),
+                    ready && can_submit_new_annotation(pane),
                     |s, _| s.add_annotation_entry(),
                 )),
         )
@@ -1222,5 +1247,173 @@ mod tests {
         // Atomic scope check: W3C export with scope_all (book_id = None) errors cleanly.
         let bad_w3c = dir.path().join("bad.jsonld");
         assert!(export_annotations_to_file(&lib, &filter_all, "w3c", &bad_w3c).is_err());
+    }
+
+    #[test]
+    fn type_filters_include_underlines_under_highlights_and_annotated_highlights_under_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
+        let f1 = dir.path().join("book1.txt");
+        std::fs::write(&f1, "Book one").unwrap();
+        let book_id = bindery_catalogue::add(
+            &lib,
+            &f1,
+            &bindery_catalogue::Import {
+                title: "Annotated Book".into(),
+                authors: vec!["Ada".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let batch = vec![
+            NewAnnotation {
+                book_id,
+                format: "TXT".into(),
+                annot_type: "highlight".into(),
+                highlighted_text: "sharedword plain highlight".into(),
+                ..Default::default()
+            },
+            NewAnnotation {
+                book_id,
+                format: "TXT".into(),
+                annot_type: "underline".into(),
+                highlighted_text: "sharedword decorated underline".into(),
+                ..Default::default()
+            },
+            NewAnnotation {
+                book_id,
+                format: "TXT".into(),
+                annot_type: "highlight".into(),
+                highlighted_text: "sharedword annotated highlight".into(),
+                notes: "Important margin note".into(),
+                ..Default::default()
+            },
+            NewAnnotation {
+                book_id,
+                format: "TXT".into(),
+                annot_type: "note".into(),
+                notes: "sharedword standalone note".into(),
+                ..Default::default()
+            },
+            NewAnnotation {
+                book_id,
+                format: "TXT".into(),
+                annot_type: "bookmark".into(),
+                title: "sharedword chapter mark".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            bindery_catalogue::annotations::add_many(&lib, &batch).unwrap(),
+            5
+        );
+
+        for query in ["", "sharedword"] {
+            let hl_filter = ReloadFilter {
+                book_id: Some(book_id),
+                query: query.to_owned(),
+                stemming: true,
+                type_filter: Some("highlight".into()),
+            };
+            let highlights = load_annotations(&lib, &hl_filter, None).unwrap();
+            assert_eq!(
+                highlights.len(),
+                3,
+                "Highlights filter (query={query:?}) must include both highlights and underline"
+            );
+            assert!(highlights.iter().any(|a| a.annot_type == "underline"));
+
+            let note_filter = ReloadFilter {
+                book_id: Some(book_id),
+                query: query.to_owned(),
+                stemming: true,
+                type_filter: Some("note".into()),
+            };
+            let notes = load_annotations(&lib, &note_filter, None).unwrap();
+            assert_eq!(
+                notes.len(),
+                2,
+                "Notes filter (query={query:?}) must include standalone notes and highlights with notes"
+            );
+            assert!(
+                notes
+                    .iter()
+                    .any(|a| a.annot_type == "highlight" && a.notes == "Important margin note")
+            );
+            assert!(notes.iter().any(|a| a.annot_type == "note"));
+
+            let bm_filter = ReloadFilter {
+                book_id: Some(book_id),
+                query: query.to_owned(),
+                stemming: true,
+                type_filter: Some("bookmark".into()),
+            };
+            let bookmarks = load_annotations(&lib, &bm_filter, None).unwrap();
+            assert_eq!(bookmarks.len(), 1);
+            assert_eq!(bookmarks[0].annot_type, "bookmark");
+        }
+    }
+
+    #[test]
+    fn blank_bookmark_title_disables_submit_and_is_rejected_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        bindery_catalogue::create(&lib).unwrap();
+        let f1 = dir.path().join("book1.txt");
+        std::fs::write(&f1, "Book one").unwrap();
+        let book_id = bindery_catalogue::add(
+            &lib,
+            &f1,
+            &bindery_catalogue::Import {
+                title: "Bookmarks Book".into(),
+                authors: vec!["Ada".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Seed an existing bookmark named "Bookmark" that would be overwritten on blank title.
+        bindery_catalogue::annotations::add(
+            &lib,
+            &NewAnnotation {
+                book_id,
+                format: "TXT".into(),
+                annot_type: "bookmark".into(),
+                title: "Bookmark".into(),
+                notes: "Keep original note".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut state = State::default();
+        state.set_library(crate::Library::open(&lib).unwrap());
+        state.select(Some(book_id));
+        state.open_annotations(Some(book_id));
+        crate::tests::drain_job(&mut state);
+
+        let pane = state.annotations.as_mut().unwrap();
+        pane.new_type = 1; // Bookmark
+        pane.new_text = TextEdit::new("   ");
+        pane.new_note = TextEdit::new("Attempted overwrite note");
+        assert!(
+            !can_submit_new_annotation(pane),
+            "Save must be disabled when bookmark title is blank even if note is non-empty"
+        );
+
+        state.add_annotation_entry();
+        assert!(!state.busy);
+        assert_eq!(state.message_level, theme::StatusLevel::Error);
+        assert!(
+            state.message.contains("bookmark title"),
+            "{}",
+            state.message
+        );
+
+        let stored = bindery_catalogue::annotations::list(&lib, Some(book_id), None, None).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].notes, "Keep original note");
     }
 }

@@ -50,7 +50,7 @@ impl Panel {
         )
     }
     pub(super) fn books(&self) -> &[CatalogueBook] {
-        self.live.as_ref().map_or(&[], |b| b.books.as_slice())
+        self.live.as_ref().map_or(&[], |b| b.all_books.as_slice())
     }
     pub(super) fn dismiss_inline_state(&mut self) -> bool {
         let had_remove = self
@@ -71,6 +71,7 @@ pub(crate) struct Browser {
     entries: Vec<Entry>,
     catalogue: bool,
     books: Vec<CatalogueBook>,
+    all_books: Vec<CatalogueBook>,
     catalogue_warning: Option<String>,
     selected: Option<usize>,
     pending_remove: Option<u64>,
@@ -199,7 +200,33 @@ impl Browser {
                 vec![]
             }
         };
+        self.all_books = collect_cached_books(&self.volumes, |id| self.device.cached_catalogue(id));
         Ok(Update::Mtp(Response::Page(self, status)))
+    }
+}
+
+fn collect_cached_books(
+    volumes: &[Volume],
+    mut cached_for_volume: impl FnMut(u64) -> Vec<CatalogueBook>,
+) -> Vec<CatalogueBook> {
+    let mut all = Vec::new();
+    for volume in volumes {
+        all.extend(cached_for_volume(volume.id));
+    }
+    all
+}
+
+fn complete_mtp_remove<T>(
+    remove_result: Result<(), String>,
+    removed_label: &str,
+    reload: impl FnOnce((String, StatusLevel)) -> Result<T, String>,
+) -> Result<T, String> {
+    match remove_result {
+        Ok(()) => reload((
+            format!("Removed “{removed_label}” from reader."),
+            StatusLevel::Success,
+        )),
+        Err(err) => reload((err.clone(), StatusLevel::Error)).or(Err(err)),
     }
 }
 
@@ -381,6 +408,7 @@ impl State {
                 .err()
                 .map(|e| format!("Reader catalogue: {e}"));
             let volumes = device.volumes().map_err(|e| e.to_string())?;
+            let all_books = collect_cached_books(&volumes, |id| device.cached_catalogue(id));
             Ok(Update::Mtp(Response::Page(
                 Browser {
                     device,
@@ -390,6 +418,7 @@ impl State {
                     entries: vec![],
                     catalogue: catalogue_warning.is_none(),
                     books: vec![],
+                    all_books,
                     catalogue_warning,
                     selected: None,
                     pending_remove: None,
@@ -1040,14 +1069,13 @@ fn confirm_remove_box(id: u64, display_name: &str, busy: bool, p: Palette) -> El
                         .find(|b| b.entry.id == entry.id)
                         .map(|b| b.folders.as_slice())
                         .unwrap_or(&browser.path);
-                    browser
+                    let remove_result = browser
                         .device
                         .remove(volume, folders, &entry)
-                        .map_err(|e| e.to_string())?;
-                    browser.reload_with_status(Some((
-                        format!("Removed “{removed_label}” from reader."),
-                        StatusLevel::Success,
-                    )))
+                        .map_err(|e| e.to_string());
+                    complete_mtp_remove(remove_result, &removed_label, |status| {
+                        browser.reload_with_status(Some(status))
+                    })
                 });
             },
         ),
@@ -1238,4 +1266,75 @@ fn sync_writable_volumes_updates_all_writable_volumes_and_sums_counts() {
         }
     });
     assert_eq!(err, Err("card full".to_owned()));
+}
+
+#[cfg(test)]
+#[test]
+fn collect_cached_books_aggregates_all_volumes_regardless_of_open_volume() {
+    let volumes = vec![
+        Volume {
+            id: 1,
+            label: "System ROM".into(),
+            writable: false,
+        },
+        Volume {
+            id: 2,
+            label: "Internal Storage".into(),
+            writable: true,
+        },
+        Volume {
+            id: 3,
+            label: "SD Card".into(),
+            writable: true,
+        },
+    ];
+    let mk_book = |id: u64, title: &str| CatalogueBook {
+        entry: Entry {
+            id,
+            name: format!("{title}.epub"),
+            folder: false,
+            size: 128,
+        },
+        folders: vec![],
+        filename: format!("{title}.epub"),
+        title: title.into(),
+        authors: vec!["Author".into()],
+        uuid: Some(format!("uuid-{id}")),
+        application_id: None,
+    };
+    let books = collect_cached_books(&volumes, |vid| match vid {
+        2 => vec![mk_book(10, "Internal Book")],
+        3 => vec![mk_book(20, "Card Book")],
+        _ => vec![],
+    });
+    let titles: Vec<&str> = books.iter().map(|b| b.title.as_str()).collect();
+    assert_eq!(titles, vec!["Internal Book", "Card Book"]);
+}
+
+#[cfg(test)]
+#[test]
+fn complete_mtp_remove_reloads_on_error_and_preserves_error_notice() {
+    let err_msg = "Book removed. Kindle cover cleanup was incomplete: busy".to_owned();
+    let mut reloaded = None;
+    let res = complete_mtp_remove(Err(err_msg.clone()), "Dune", |status| {
+        reloaded = Some(status.clone());
+        Ok(status)
+    });
+    assert_eq!(res, Ok((err_msg.clone(), StatusLevel::Error)));
+    assert_eq!(reloaded, Some((err_msg.clone(), StatusLevel::Error)));
+
+    // If reload itself fails (e.g. device disconnected), the original error is returned.
+    let res_disconnect: Result<(), String> =
+        complete_mtp_remove(Err(err_msg.clone()), "Dune", |_| Err("disconnected".into()));
+    assert_eq!(res_disconnect, Err(err_msg));
+
+    // On Ok(()), reload receives a success status.
+    let ok_res = complete_mtp_remove(Ok(()), "Dune", Ok);
+    assert_eq!(
+        ok_res,
+        Ok((
+            "Removed “Dune” from reader.".to_owned(),
+            StatusLevel::Success
+        ))
+    );
 }

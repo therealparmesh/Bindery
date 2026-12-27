@@ -52,6 +52,7 @@ pub(super) struct RepairTools {
     cover_loading: bool,
     cancel: Option<Arc<AtomicBool>>,
     progress: Option<(Arc<AtomicUsize>, usize)>,
+    progress_dirty: Arc<AtomicBool>,
 }
 impl Default for RepairTools {
     fn default() -> Self {
@@ -68,10 +69,14 @@ impl Default for RepairTools {
             cover_loading: false,
             cancel: None,
             progress: None,
+            progress_dirty: Arc::new(AtomicBool::new(false)),
         }
     }
 }
 impl RepairTools {
+    pub(super) fn take_progress_dirty(&self) -> bool {
+        self.progress_dirty.swap(false, Ordering::AcqRel)
+    }
     pub(super) fn cancel_model_download(&self) -> bool {
         if let Some(token) = self
             .settings
@@ -138,6 +143,9 @@ impl RepairTools {
     }
 }
 impl State {
+    pub(crate) fn poll_repair_progress(&self) -> bool {
+        self.tools.repair.take_progress_dirty()
+    }
     pub(crate) fn reset_repair(&mut self) {
         let has_checked = !self.selected_books.is_empty();
         self.repair_cover_loader.cancel();
@@ -202,6 +210,7 @@ impl State {
         let Some(path) = self.root() else {
             return;
         };
+        let dirty = self.tools.repair.progress_dirty.clone();
         let Some(settings) = self.tools.repair.settings.as_mut() else {
             return;
         };
@@ -218,6 +227,7 @@ impl State {
                 let mb = bytes_to_mb(bytes_done);
                 if last_mb != Some(mb) {
                     last_mb = Some(mb);
+                    dirty.store(true, Ordering::Release);
                     if let Some(w) = &waker {
                         w();
                     }
@@ -358,6 +368,7 @@ impl State {
         }
         let token = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicUsize::new(0));
+        let dirty = pane.progress_dirty.clone();
         let total = ids.len();
         let waker = self.devices.waker.clone();
         self.repair_cover_loader.cancel();
@@ -382,6 +393,7 @@ impl State {
                     &token,
                     move |n, _| {
                         done.store(n, Ordering::Relaxed);
+                        dirty.store(true, Ordering::Release);
                         if let Some(w) = &waker {
                             w();
                         }
@@ -2138,5 +2150,25 @@ mod tests {
         state.set_info("Unrelated library status.");
         state.received_repair(root_id, Ok(Vec::new()));
         assert_eq!(state.message, "Unrelated library status.");
+    }
+
+    #[test]
+    fn repair_progress_dirty_flag_triggers_repaint_once_per_update() {
+        let state = State::default();
+        assert!(!state.poll_repair_progress());
+
+        state
+            .tools
+            .repair
+            .progress_dirty
+            .store(true, Ordering::Release);
+        assert!(
+            state.poll_repair_progress(),
+            "first poll after progress update must request a repaint"
+        );
+        assert!(
+            !state.poll_repair_progress(),
+            "subsequent poll without new progress must not loop repaints"
+        );
     }
 }

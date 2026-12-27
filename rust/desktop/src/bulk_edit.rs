@@ -96,7 +96,7 @@ pub(crate) struct BulkState {
     pub(crate) clear_series: bool,
     pub(crate) auto_number_series: bool,
     pub(crate) series_start: NumberFieldState,
-    series_step: NumberFieldState,
+    pub(crate) series_step: NumberFieldState,
     pub(crate) rating: Option<u8>,
     pub(crate) languages: TextEdit,
     pub(crate) clear_languages: bool,
@@ -337,7 +337,11 @@ impl BulkState {
         TransformRule {
             action: self.tr_action,
             match_type: self.tr_match,
-            query: self.tr_query.text.trim().to_owned(),
+            query: if tr_query_trims(self.tr_match) {
+                self.tr_query.text.trim().to_owned()
+            } else {
+                self.tr_query.text.clone()
+            },
             replace: if matches!(
                 self.tr_action,
                 TransformAction::Replace | TransformAction::Split
@@ -351,7 +355,7 @@ impl BulkState {
 
     fn collect_tr_rules(&self, target: TransformTarget) -> Vec<TransformRule> {
         let mut rules = self.tr_rules_for(target).to_vec();
-        if target == self.tr_target && !self.tr_query.text.trim().is_empty() {
+        if target == self.tr_target && tr_query_has_input(self.tr_match, &self.tr_query.text) {
             rules.push(self.current_tr_rule());
         }
         rules
@@ -507,16 +511,22 @@ impl BulkState {
         self.clear_sr_preview();
     }
 
-    pub(crate) fn retain_valid_sr_steps(&mut self, valid_custom: &BTreeSet<&str>) {
+    pub(crate) fn retain_valid_sr_steps(
+        &mut self,
+        valid_src_custom: &BTreeSet<&str>,
+        valid_dest_custom: &BTreeSet<&str>,
+    ) {
         let mut next_editing = None;
         let mut kept = Vec::with_capacity(self.sr_steps.len());
         for (idx, step) in std::mem::take(&mut self.sr_steps).into_iter().enumerate() {
+            let eff_dest = step
+                .destination
+                .as_deref()
+                .filter(|d| !d.is_empty())
+                .unwrap_or(step.field.as_str());
             let valid = (!step.field.starts_with('#')
-                || valid_custom.contains(step.field.as_str()))
-                && step
-                    .destination
-                    .as_deref()
-                    .is_none_or(|d| !d.starts_with('#') || valid_custom.contains(d));
+                || valid_src_custom.contains(step.field.as_str()))
+                && (!eff_dest.starts_with('#') || valid_dest_custom.contains(eff_dest));
             if valid {
                 if self.sr_editing_step == Some(idx) {
                     next_editing = Some(kept.len());
@@ -601,6 +611,26 @@ impl BulkState {
         }
     }
 
+    pub(crate) fn validate_series_numbering(&self) -> Result<(), String> {
+        if self.clear_series || !self.auto_number_series || self.series.text.trim().is_empty() {
+            return Ok(());
+        }
+        let validate_non_neg = |raw: &str, label: &str| -> Result<(), String> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(());
+            }
+            match trimmed.parse::<f64>() {
+                Ok(n) if n.is_finite() && n >= 0.0 => Ok(()),
+                Ok(n) if n.is_finite() => Err(format!("{label} must be 0 or greater.")),
+                _ => Err(format!("Enter a valid number for {label}.")),
+            }
+        };
+        validate_non_neg(self.series_start.text(), "Start numbering at")?;
+        validate_non_neg(self.series_step.text(), "Increment by")?;
+        Ok(())
+    }
+
     pub(crate) fn build_spec_with_columns(
         &self,
         custom_cols: &[bindery_catalogue::library::CustomColumnSummary],
@@ -644,14 +674,14 @@ impl BulkState {
                     .trim()
                     .parse::<f64>()
                     .ok()
-                    .filter(|n| n.is_finite());
+                    .filter(|n| n.is_finite() && *n >= 0.0);
                 let explicit_step = self
                     .series_step
                     .text()
                     .trim()
                     .parse::<f64>()
                     .ok()
-                    .filter(|n| n.is_finite());
+                    .filter(|n| n.is_finite() && *n >= 0.0);
                 match (start, explicit_step) {
                     (Some(s), step) => {
                         let step = step.unwrap_or(1.0);
@@ -818,6 +848,22 @@ impl BulkState {
 
 pub(crate) const SR_TEMPLATE_FIELD: &str = "{template}";
 
+pub(crate) fn is_sr_source_custom(c: &bindery_catalogue::library::CustomColumnSummary) -> bool {
+    c.editable || c.kind == "composite"
+}
+
+fn is_sr_readonly_source(
+    field: &str,
+    custom_cols: &[bindery_catalogue::library::CustomColumnSummary],
+) -> bool {
+    field == SR_TEMPLATE_FIELD
+        || (field.starts_with('#')
+            && custom_cols
+                .iter()
+                .find(|c| c.key == field)
+                .is_some_and(|c| !c.editable))
+}
+
 const SR_BUILTIN_FIELDS: &[(&str, &str)] = &[
     ("title", "Title"),
     ("title_sort", "Title sort"),
@@ -826,6 +872,7 @@ const SR_BUILTIN_FIELDS: &[(&str, &str)] = &[
     ("series", "Series"),
     ("publisher", "Publisher"),
     ("tags", "Tags"),
+    ("languages", "Languages"),
     ("identifiers", "Identifiers"),
     ("comments", "Description"),
 ];
@@ -879,8 +926,20 @@ fn describe_tr_rule(rule: &TransformRule) -> String {
     }
 }
 
+fn tr_query_trims(match_type: TransformMatch) -> bool {
+    matches!(match_type, TransformMatch::OneOf | TransformMatch::NotOneOf)
+}
+
+fn tr_query_has_input(match_type: TransformMatch, query: &str) -> bool {
+    if tr_query_trims(match_type) {
+        !query.trim().is_empty()
+    } else {
+        !query.is_empty()
+    }
+}
+
 fn validate_tr_rule(rule: &TransformRule, target: TransformTarget) -> Result<(), String> {
-    if rule.query.trim().is_empty() {
+    if !tr_query_has_input(rule.match_type, &rule.query) {
         return Err("Enter a match value or pattern for the transform rule.".into());
     }
     if matches!(rule.action, TransformAction::Split) && rule.replace.is_empty() {
@@ -904,27 +963,26 @@ fn sr_step_has_pattern_or_transform(
     !search.is_empty() || (!regex && replace_func.is_some())
 }
 
-fn validate_sr_step(step: &SearchReplaceStep) -> Result<(), String> {
-    if !sr_step_has_pattern_or_transform(&step.search, step.regex, step.replace_func) {
-        return Err("Enter a search pattern.".into());
-    }
-    if step.field == SR_TEMPLATE_FIELD {
-        if step
-            .template
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(str::is_empty)
-        {
-            return Err("Enter a template when searching {template}.".into());
-        }
-        if step
-            .destination
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(|d| d.is_empty() || d == SR_TEMPLATE_FIELD)
-        {
-            return Err("Choose a destination field when searching {template}.".into());
-        }
+fn validate_sr_step_for_columns(
+    step: &SearchReplaceStep,
+    custom_cols: &[bindery_catalogue::library::CustomColumnSummary],
+) -> Result<(), String> {
+    bulk::validate_sr_step(step).map_err(|e| e.to_string())?;
+    let eff_dest = step
+        .destination
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .unwrap_or(step.field.as_str());
+    if eff_dest.starts_with('#')
+        && custom_cols
+            .iter()
+            .find(|c| c.key == eff_dest)
+            .is_some_and(|c| !c.editable)
+    {
+        return Err(
+            "Choose a writable destination field when searching a composite column.".into(),
+        );
     }
     Ok(())
 }
@@ -1060,8 +1118,12 @@ impl State {
     }
 
     pub(crate) fn add_sr_step(&mut self) {
+        let custom_cols = self
+            .library
+            .as_ref()
+            .map_or(&[][..], |l| l.custom_columns.as_slice());
         let step = self.tools.bulk.current_sr_step();
-        if let Err(err) = validate_sr_step(&step) {
+        if let Err(err) = validate_sr_step_for_columns(&step, custom_cols) {
             self.set_error(err);
             return;
         }
@@ -1089,7 +1151,18 @@ impl State {
         else {
             return;
         };
-        let valid_custom: BTreeSet<String> = self
+        let valid_src_custom: BTreeSet<String> = self
+            .library
+            .as_ref()
+            .map(|l| {
+                l.custom_columns
+                    .iter()
+                    .filter(|c| is_sr_source_custom(c))
+                    .map(|c| c.key.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let valid_dest_custom: BTreeSet<String> = self
             .library
             .as_ref()
             .map(|l| {
@@ -1102,18 +1175,27 @@ impl State {
             .unwrap_or_default();
         let mut step = found.step;
         let mut missing = Vec::new();
-        if step.field.starts_with('#') && !valid_custom.contains(&step.field) {
+        if step.field.starts_with('#') && !valid_src_custom.contains(&step.field) {
             missing.push(step.field.clone());
             step.field = "title".into();
         }
+        let field_readonly = step.field == SR_TEMPLATE_FIELD
+            || (step.field.starts_with('#') && !valid_dest_custom.contains(&step.field));
         if let Some(dest) = &step.destination
             && dest.starts_with('#')
-            && !valid_custom.contains(dest)
+            && !valid_dest_custom.contains(dest)
         {
             if !missing.contains(dest) {
                 missing.push(dest.clone());
             }
-            step.destination = (step.field == SR_TEMPLATE_FIELD).then(|| "title".into());
+            step.destination = field_readonly.then(|| "title".into());
+        } else if field_readonly
+            && step
+                .destination
+                .as_deref()
+                .is_none_or(|d| d.trim().is_empty())
+        {
+            step.destination = Some("title".into());
         }
         self.tools.bulk.sr_selected_preset = Some(found.name.clone());
         self.tools.bulk.sr_preset_name = TextEdit::new(&found.name);
@@ -1149,26 +1231,40 @@ impl State {
         else {
             return;
         };
-        let valid_custom: BTreeSet<&str> = self
+        let custom_cols = self
             .library
             .as_ref()
-            .map(|l| {
-                l.custom_columns
-                    .iter()
-                    .filter(|c| c.editable)
-                    .map(|c| c.key.as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
-        for field in std::iter::once(step.field.as_str()).chain(step.destination.as_deref()) {
-            if field.starts_with('#') && !valid_custom.contains(field) {
-                self.set_error(format!(
-                    "Preset “{name}” references custom column “{field}”, which does not exist in this library."
-                ));
-                return;
-            }
+            .map_or(&[][..], |l| l.custom_columns.as_slice());
+        let valid_src_custom: BTreeSet<&str> = custom_cols
+            .iter()
+            .filter(|c| is_sr_source_custom(c))
+            .map(|c| c.key.as_str())
+            .collect();
+        let valid_dest_custom: BTreeSet<&str> = custom_cols
+            .iter()
+            .filter(|c| c.editable)
+            .map(|c| c.key.as_str())
+            .collect();
+        if step.field.starts_with('#') && !valid_src_custom.contains(step.field.as_str()) {
+            self.set_error(format!(
+                "Preset “{name}” references custom column “{}”, which does not exist in this library.",
+                step.field
+            ));
+            return;
         }
-        if let Err(err) = validate_sr_step(&step) {
+        let eff_dest = step
+            .destination
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .unwrap_or(step.field.as_str());
+        if eff_dest.starts_with('#') && !valid_dest_custom.contains(eff_dest) {
+            self.set_error(format!(
+                "Preset “{name}” writes to custom column “{eff_dest}”, which is not editable in this library."
+            ));
+            return;
+        }
+        if let Err(err) = validate_sr_step_for_columns(&step, custom_cols) {
             self.set_error(err);
             return;
         }
@@ -1186,8 +1282,12 @@ impl State {
             self.set_error("Enter a name to save this search & replace preset.");
             return;
         }
+        let custom_cols = self
+            .library
+            .as_ref()
+            .map_or(&[][..], |l| l.custom_columns.as_slice());
         let step = self.tools.bulk.current_sr_step();
-        if let Err(err) = validate_sr_step(&step) {
+        if let Err(err) = validate_sr_step_for_columns(&step, custom_cols) {
             self.set_error(err);
             return;
         }
@@ -1243,6 +1343,15 @@ impl State {
             return;
         }
         let Some(root) = self.root() else { return };
+        if let Err(err) = self.tools.bulk.validate_series_numbering() {
+            self.tools.bulk.clear_sr_preview();
+            self.set_error(err);
+            return;
+        }
+        let custom_cols = self
+            .library
+            .as_ref()
+            .map_or(&[][..], |l| l.custom_columns.as_slice());
         let steps = self.tools.bulk.collect_sr_steps();
         if steps.is_empty() {
             self.tools.bulk.clear_sr_preview();
@@ -1250,7 +1359,7 @@ impl State {
             return;
         }
         for step in &steps {
-            if let Err(err) = validate_sr_step(step) {
+            if let Err(err) = validate_sr_step_for_columns(step, custom_cols) {
                 self.tools.bulk.clear_sr_preview();
                 self.set_error(err);
                 return;
@@ -1261,10 +1370,6 @@ impl State {
             self.set_error("Select or filter at least one book to preview changes.");
             return;
         }
-        let custom_cols = self
-            .library
-            .as_ref()
-            .map_or(&[][..], |l| l.custom_columns.as_slice());
         let (spec, _) = self.tools.bulk.build_spec_with_columns(custom_cols);
         let multi_step = spec.search_replace_steps.len() > 1;
         self.run("Previewing search & replace…", move || {
@@ -1284,6 +1389,10 @@ impl State {
         let (ids, _) = self.bulk_target_ids();
         if ids.is_empty() {
             self.set_error("Select or filter at least one book before reviewing changes.");
+            return;
+        }
+        if let Err(err) = self.tools.bulk.validate_series_numbering() {
+            self.set_error(err);
             return;
         }
         let custom_cols = self
@@ -1309,7 +1418,7 @@ impl State {
             }
         }
         for step in &spec.search_replace_steps {
-            if let Err(err) = validate_sr_step(step) {
+            if let Err(err) = validate_sr_step_for_columns(step, custom_cols) {
                 self.set_error(err);
                 return;
             }
@@ -2460,14 +2569,16 @@ fn sr_presets_panel(bulk: &BulkState, p: Palette, ready: bool, overlays: &mut Ve
 
 fn sr_fields_row(
     bulk: &BulkState,
-    base_fields: &[(String, String)],
+    src_fields: &[(String, String)],
+    dest_fields: &[(String, String)],
+    is_readonly_src: bool,
     p: Palette,
     ready: bool,
     overlays: &mut Vec<El>,
 ) -> (El, bool, bool) {
     let kit = theme::kit_ref(p);
-    let mut field_options = Vec::with_capacity(base_fields.len() + 1);
-    for (k, lbl) in base_fields {
+    let mut field_options = Vec::with_capacity(src_fields.len() + 1);
+    for (k, lbl) in src_fields {
         field_options.push(rune_kit::ComboboxOption::new(k.clone(), lbl.clone()));
     }
     field_options.push(rune_kit::ComboboxOption::new(
@@ -2475,12 +2586,11 @@ fn sr_fields_row(
         "Template ({template})",
     ));
 
-    let is_template_src = bulk.sr_field == SR_TEMPLATE_FIELD;
-    let mut dest_options = Vec::with_capacity(base_fields.len() + 1);
-    if !is_template_src {
+    let mut dest_options = Vec::with_capacity(dest_fields.len() + 1);
+    if !is_readonly_src {
         dest_options.push(rune_kit::ComboboxOption::new("__same__", "Same as search"));
     }
-    for (k, lbl) in base_fields {
+    for (k, lbl) in dest_fields {
         dest_options.push(rune_kit::ComboboxOption::new(k.clone(), lbl.clone()));
     }
 
@@ -2505,7 +2615,13 @@ fn sr_fields_row(
         |s: &mut State| &mut s.tools.bulk.sr_field_combo,
         |s: &mut State, picked: &str, _| {
             s.tools.bulk.sr_field = picked.to_owned();
-            if picked == SR_TEMPLATE_FIELD && s.tools.bulk.sr_dest.is_none() {
+            let readonly_src = picked == SR_TEMPLATE_FIELD
+                || s.library.as_ref().is_some_and(|l| {
+                    l.custom_columns
+                        .iter()
+                        .any(|c| c.key == picked && !c.editable)
+                });
+            if readonly_src && s.tools.bulk.sr_dest.as_deref().is_none_or(|d| d == picked) {
                 s.tools.bulk.sr_dest = Some("title".into());
             }
             s.tools.bulk.clear_sr_preview();
@@ -2513,7 +2629,7 @@ fn sr_fields_row(
         overlays,
     );
 
-    let dest_current = if is_template_src {
+    let dest_current = if is_readonly_src {
         bulk.sr_dest
             .as_deref()
             .filter(|d| !d.is_empty() && *d != SR_TEMPLATE_FIELD)
@@ -2573,7 +2689,7 @@ fn sr_fields_row(
         },
     ));
 
-    let effective_dest = if is_template_src {
+    let effective_dest = if is_readonly_src {
         dest_current
     } else {
         bulk.sr_dest.as_deref().unwrap_or(bulk.sr_field.as_str())
@@ -2778,19 +2894,31 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
         .library
         .as_ref()
         .map_or(&[][..], |l| l.custom_columns.as_slice());
-    let mut base_fields: Vec<(String, String)> = SR_BUILTIN_FIELDS
+    let mut src_fields: Vec<(String, String)> = SR_BUILTIN_FIELDS
         .iter()
         .map(|(k, l)| ((*k).to_owned(), (*l).to_owned()))
         .collect();
+    let mut dest_fields = src_fields.clone();
     for c in custom_cols {
+        if is_sr_source_custom(c) {
+            src_fields.push((c.key.clone(), c.name.clone()));
+        }
         if c.editable {
-            base_fields.push((c.key.clone(), c.name.clone()));
+            dest_fields.push((c.key.clone(), c.name.clone()));
         }
     }
 
     let is_template_src = bulk.sr_field == SR_TEMPLATE_FIELD;
-    let (fields_row, show_src_ident, show_dst_ident) =
-        sr_fields_row(bulk, &base_fields, p, ready, overlays);
+    let is_readonly_src = is_sr_readonly_source(&bulk.sr_field, custom_cols);
+    let (fields_row, show_src_ident, show_dst_ident) = sr_fields_row(
+        bulk,
+        &src_fields,
+        &dest_fields,
+        is_readonly_src,
+        p,
+        ready,
+        overlays,
+    );
 
     let func_options = title_case_select_options("none", "None");
     let func_current = title_case_option_id("none", bulk.sr_replace_func);
@@ -3247,7 +3375,7 @@ fn transform_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             "bulk-tr-add",
             "Add rule",
             p,
-            ready && !bulk.tr_query.text.trim().is_empty(),
+            ready && tr_query_has_input(bulk.tr_match, &bulk.tr_query.text),
             |s, _| s.add_tr_rule(),
         )));
 

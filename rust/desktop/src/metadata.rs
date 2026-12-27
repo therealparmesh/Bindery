@@ -449,13 +449,14 @@ fn rank_completions(
     limit: usize,
 ) -> Vec<String> {
     let q = query.trim().to_lowercase();
+    let existing_lower: Vec<String> = existing.iter().map(|e| e.to_lowercase()).collect();
     let mut prefix = Vec::new();
     let mut contains = Vec::new();
     for item in candidates {
-        if existing.iter().any(|e| e.eq_ignore_ascii_case(item)) {
+        let lower = item.to_lowercase();
+        if existing_lower.iter().any(|e| e == &lower) {
             continue;
         }
-        let lower = item.to_lowercase();
         if q.is_empty() {
             prefix.push(item.clone());
         } else if lower == q {
@@ -503,7 +504,8 @@ pub(crate) fn merge_field_value(
         } else {
             bindery_formats::split_authors(current)
         };
-        if !existing.iter().any(|e| e.eq_ignore_ascii_case(chosen)) {
+        let chosen_lower = chosen.to_lowercase();
+        if !existing.iter().any(|e| e.to_lowercase() == chosen_lower) {
             existing.push(chosen.to_owned());
         }
         bindery_formats::join_authors(&existing)
@@ -518,7 +520,8 @@ pub(crate) fn merge_field_value(
                 .map(str::to_owned)
                 .collect()
         };
-        if !existing.iter().any(|e| e.eq_ignore_ascii_case(chosen)) {
+        let chosen_lower = chosen.to_lowercase();
+        if !existing.iter().any(|e| e.to_lowercase() == chosen_lower) {
             existing.push(chosen.to_owned());
         }
         existing.join(", ")
@@ -635,7 +638,7 @@ impl Editor {
         self.set_field_text(key, next_value);
         if key == "series"
             && let Some(idx) = next_series
-            && !self.original["series"].eq_ignore_ascii_case(chosen)
+            && self.original["series"].to_lowercase() != chosen.to_lowercase()
         {
             self.set_field_text("series_index", idx.to_string());
         }
@@ -657,7 +660,8 @@ impl Editor {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .collect();
-        if let Some(pos) = tags.iter().position(|t| t.eq_ignore_ascii_case(tag)) {
+        let needle = tag.to_lowercase();
+        if let Some(pos) = tags.iter().position(|t| t.to_lowercase() == needle) {
             tags.remove(pos);
         } else {
             tags.push(tag.to_owned());
@@ -666,19 +670,45 @@ impl Editor {
     }
 
     pub(crate) fn has_tag(&self, tag: &str) -> bool {
+        let needle = tag.to_lowercase();
         self.value("tags")
             .split(',')
             .map(str::trim)
-            .any(|t| t.eq_ignore_ascii_case(tag))
+            .any(|t| t.to_lowercase() == needle)
     }
 
     pub(crate) fn swap_title_author(&mut self) {
         let title = self.value("title").to_owned();
         let authors = self.value("authors").to_owned();
-        if !authors.trim().is_empty() {
-            let unescaped_authors = bindery_formats::split_authors(&authors).join(" & ");
-            self.set_field_text("title", unescaped_authors);
-            self.set_field_text("authors", bindery_formats::join_authors([title.as_str()]));
+        if title.trim().is_empty() && authors.trim().is_empty() {
+            return;
+        }
+        let lang = self
+            .value("languages")
+            .split(',')
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(str::to_owned);
+        let old_authors = bindery_formats::split_authors(&authors);
+        let old_title_sort = bindery_catalogue::title_sort_for_language(&title, lang.as_deref());
+        let old_author_sort = bindery_catalogue::default_author_sort(&old_authors);
+        let refresh_title_sort = self.value("title_sort").trim().is_empty()
+            || self.value("title_sort") == old_title_sort;
+        let refresh_author_sort = self.value("author_sort").trim().is_empty()
+            || self.value("author_sort") == old_author_sort;
+
+        let new_title = old_authors.join(" & ");
+        let new_authors = bindery_formats::split_authors(&title);
+        self.set_field_text("title", new_title);
+        self.set_field_text("authors", bindery_formats::join_authors(&new_authors));
+        if refresh_title_sort {
+            self.compute_title_sort();
+        }
+        if refresh_author_sort {
+            self.set_field_text(
+                "author_sort",
+                bindery_catalogue::default_author_sort(&new_authors),
+            );
         }
     }
 
@@ -1018,17 +1048,26 @@ impl Editor {
 }
 
 fn parse_valid_identifier_pairs(raw: &str) -> Vec<(String, String)> {
-    raw.split(',')
-        .filter_map(|token| {
-            let trimmed = token.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            bindery_formats::split_identifier_pairs(trimmed)
-                .ok()
-                .and_then(|mut pairs| pairs.pop())
-        })
-        .collect()
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(pairs) = bindery_formats::split_identifier_pairs(trimmed) {
+        return pairs;
+    }
+    let mut offset = 0;
+    for seg in trimmed.split(',') {
+        let seg_trimmed = seg.trim();
+        if !seg_trimmed.is_empty()
+            && bindery_formats::split_identifier_pairs(seg_trimmed)
+                .is_ok_and(|pairs| !pairs.is_empty())
+            && let Ok(pairs) = bindery_formats::split_identifier_pairs(&trimmed[offset..])
+        {
+            return pairs;
+        }
+        offset += seg.len() + 1;
+    }
+    Vec::new()
 }
 
 fn provider_query(query: &LookupQuery) -> bindery_providers::Lookup {
