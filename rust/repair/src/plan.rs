@@ -667,7 +667,11 @@ pub(crate) fn fields<S: Sources>(
         ("series", "series", &SERIES_STORES[..]),
     ] {
         let book_authors = if name == "publisher" {
-            let mut all_authors = strings(&original["authors"]);
+            let mut all_authors = if wipe {
+                Vec::new()
+            } else {
+                strings(&original["authors"])
+            };
             all_authors.extend(e.authors.iter().cloned());
             for r in &rows {
                 all_authors.extend(r.authors.iter().cloned());

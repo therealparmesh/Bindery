@@ -2841,3 +2841,120 @@ fn decider_skipped_when_merge_mixed_case_guard_would_discard_title_choice() {
         previews[0].notes
     );
 }
+
+#[test]
+fn wipe_mode_ignores_stale_library_authors_when_filtering_publisher() {
+    struct OptionCapturingDecider {
+        seen_options: Vec<Vec<(String, String)>>,
+    }
+    impl Decider for OptionCapturingDecider {
+        fn choose(
+            &mut self,
+            _state: &str,
+            _question: &str,
+            options: &[(&str, &str)],
+        ) -> Result<Option<(usize, f32)>, String> {
+            self.seen_options.push(
+                options
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            );
+            Ok(Some((0, 0.95)))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Library");
+    bindery_catalogue::create(&lib).unwrap();
+    let epub = dir.path().join("stale_author_pub.epub");
+    let isbn = "9780156030304";
+    epub_with_copyright(&epub, &format!("eBook ISBN: {isbn}"));
+    // Stale library entry accidentally lists the imprint "Ace Press" as an author.
+    let id = bindery_catalogue::add(
+        &lib,
+        &epub,
+        &bindery_catalogue::Import {
+            title: "Draft Title".into(),
+            authors: vec!["Draft Author".into(), "Ace Press".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut apple = sample_edition("Apple Books", isbn, "Draft Title", "Draft Author");
+    apple.publisher = "Ace Press".into();
+    let mut google = sample_edition("Google Books", isbn, "Draft Title", "Draft Author");
+    google.publisher = "Other Press".into();
+    let mut sources = MockSources {
+        editions: BTreeMap::from([
+            (("Apple Books".into(), isbn.into()), vec![apple]),
+            (("Google Books".into(), isbn.into()), vec![google]),
+        ]),
+        covers: BTreeMap::new(),
+    };
+
+    // 1. Built-in precedence in Wipe mode must NOT drop "Ace Press" due to stale library authors.
+    let builtin = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Wipe,
+        &AtomicBool::new(false),
+        &mut sources,
+        None,
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(
+        builtin[0].changes.get("publisher").map(String::as_str),
+        Some("Ace Press")
+    );
+
+    // 2. Local-model resolution in Wipe mode must receive both store publishers as candidates.
+    let mut decider = OptionCapturingDecider {
+        seen_options: Vec::new(),
+    };
+    let with_model = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Wipe,
+        &AtomicBool::new(false),
+        &mut sources,
+        Some(&mut decider),
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(decider.seen_options.len(), 1);
+    assert_eq!(
+        decider.seen_options[0],
+        vec![
+            ("Apple Books".into(), "Ace Press".into()),
+            ("Google Books".into(), "Other Press".into()),
+        ]
+    );
+    assert_eq!(
+        with_model[0].changes.get("publisher").map(String::as_str),
+        Some("Ace Press")
+    );
+
+    // 3. Verified author-as-publisher is still filtered out in Wipe mode.
+    sources
+        .editions
+        .get_mut(&("Apple Books".into(), isbn.into()))
+        .unwrap()[0]
+        .publisher = "Draft Author".into();
+    let filtered = preview_with_decider(
+        &lib,
+        &[id],
+        Mode::Wipe,
+        &AtomicBool::new(false),
+        &mut sources,
+        None,
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(
+        filtered[0].changes.get("publisher").map(String::as_str),
+        Some("Other Press")
+    );
+}
