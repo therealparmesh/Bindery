@@ -144,15 +144,15 @@ fn save_cover(s: &mut State, tx: &mut Tx) {
     });
 }
 
+const COVER_IMAGE_EXTENSIONS: &[&str] =
+    &["jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff"];
+
 fn choose_cover(s: &mut State, tx: &mut Tx) {
     let Some(expected_book_id) = s.editor.as_ref().map(|e| e.book_id) else {
         return;
     };
     tx.open_file(
-        dialog("Choose a book cover").filter(
-            "Cover images",
-            &["jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff"],
-        ),
+        dialog("Choose a book cover").filter("Cover images", COVER_IMAGE_EXTENSIONS),
         move |s: &mut State, answer, _| {
             if s.busy
                 || s.editor
@@ -181,7 +181,7 @@ pub(super) fn card_view(editor: &Editor, p: Palette, ready: bool) -> El {
         .key("cover-drop-target")
         .w_full()
         .shrink_by(0.)
-        .accepts_extensions(&["jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff"])
+        .accepts_extensions(COVER_IMAGE_EXTENSIONS)
         .on_drop_hover(|s: &mut State, over, _| {
             if let Some(ed) = s.editor.as_mut() {
                 ed.drop_hover_cover = over;

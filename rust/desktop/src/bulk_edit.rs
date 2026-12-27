@@ -531,7 +531,7 @@ impl BulkState {
         self.sr_editing_step = next_editing;
     }
 
-    fn has_active_sr_input(&self) -> bool {
+    pub(crate) fn has_active_sr_input(&self) -> bool {
         sr_step_has_pattern_or_transform(&self.sr_search.text, self.sr_regex, self.sr_replace_func)
     }
 
@@ -1065,7 +1065,6 @@ impl State {
             self.set_error(err);
             return;
         }
-        let clear_func = step.search.is_empty();
         if let Some(idx) = self.tools.bulk.sr_editing_step
             && idx < self.tools.bulk.sr_steps.len()
         {
@@ -1074,11 +1073,7 @@ impl State {
             self.tools.bulk.sr_steps.push(step);
         }
         self.tools.bulk.sr_editing_step = None;
-        self.tools.bulk.sr_search = TextEdit::new("");
-        self.tools.bulk.sr_replace = TextEdit::new("");
-        if clear_func {
-            self.tools.bulk.sr_replace_func = None;
-        }
+        self.tools.bulk.clear_sr_draft_pattern();
         self.tools.bulk.clear_sr_preview();
         self.clear_message();
     }

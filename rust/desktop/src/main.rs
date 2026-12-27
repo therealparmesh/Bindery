@@ -1424,10 +1424,22 @@ impl State {
                 let value = match item {
                     CalibreNoteItem::Value(v) => v,
                     CalibreNoteItem::Id(item_id) => {
-                        self.set_error(format!(
-                            "Cannot resolve {field_label} item #{item_id} by numeric ID; open the note from the Tag Browser or use a val_/hex_ link."
-                        ));
-                        return;
+                        let root = lib.root.clone();
+                        match bindery_catalogue::notes::item_value(&root, &field, item_id) {
+                            Ok(Some(v)) => v,
+                            Ok(None) => {
+                                self.set_error(format!(
+                                    "{field_label} item #{item_id} was not found in this library."
+                                ));
+                                return;
+                            }
+                            Err(e) => {
+                                self.set_error(format!(
+                                    "Could not resolve {field_label} item #{item_id}: {e}"
+                                ));
+                                return;
+                            }
+                        }
                     }
                 };
                 self.leave_transient_screens();

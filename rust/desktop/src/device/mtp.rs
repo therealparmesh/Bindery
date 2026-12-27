@@ -406,23 +406,18 @@ impl State {
         ) else {
             return;
         };
-        let target_volume = browser
-            .volume
-            .as_ref()
-            .filter(|v| v.writable)
-            .or_else(|| browser.volumes.iter().find(|v| v.writable))
-            .cloned();
-        let Some(target_volume) = target_volume else {
+        if !browser.volumes.iter().any(|v| v.writable) {
             self.set_error("No writable storage volume is available on this reader.");
             return;
-        };
-        let volume_id = target_volume.id;
+        }
         let book_ids: Vec<i64> = library.books.iter().map(|b| b.id).collect();
         self.run("Syncing metadata to reader…", move || {
-            let updated = browser
-                .device
-                .update_metadata(volume_id, &root, &book_ids)
-                .map_err(|e| e.to_string())?;
+            let updated = sync_writable_volumes(&browser.volumes, |volume_id| {
+                browser
+                    .device
+                    .update_metadata(volume_id, &root, &book_ids)
+                    .map_err(|e| e.to_string())
+            })?;
             let notice = if updated > 0 {
                 (
                     format!(
@@ -484,6 +479,17 @@ impl State {
             },
         );
     }
+}
+
+fn sync_writable_volumes<F>(volumes: &[Volume], mut update: F) -> Result<usize, String>
+where
+    F: FnMut(u64) -> Result<usize, String>,
+{
+    let mut total = 0usize;
+    for volume in volumes.iter().filter(|v| v.writable) {
+        total += update(volume.id)?;
+    }
+    Ok(total)
 }
 
 fn mtp_usb_mount_rows(
@@ -1189,4 +1195,47 @@ fn read_only_volume_shows_default_send_when_sibling_volume_is_writable() {
     let rt = render(vec![ro.clone()], ro, false, true);
     assert!(rt.find("mtp-send").is_none());
     assert!(rt.find("mtp-send-selected").is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn sync_writable_volumes_updates_all_writable_volumes_and_sums_counts() {
+    let volumes = vec![
+        Volume {
+            id: 10,
+            label: "System ROM".into(),
+            writable: false,
+        },
+        Volume {
+            id: 20,
+            label: "Internal Storage".into(),
+            writable: true,
+        },
+        Volume {
+            id: 30,
+            label: "SD Card".into(),
+            writable: true,
+        },
+    ];
+    let mut visited = Vec::new();
+    let total = sync_writable_volumes(&volumes, |id| {
+        visited.push(id);
+        Ok(match id {
+            20 => 2,
+            30 => 3,
+            _ => 0,
+        })
+    })
+    .unwrap();
+    assert_eq!(visited, vec![20, 30]);
+    assert_eq!(total, 5);
+
+    let err = sync_writable_volumes(&volumes, |id| {
+        if id == 30 {
+            Err("card full".into())
+        } else {
+            Ok(1)
+        }
+    });
+    assert_eq!(err, Err("card full".to_owned()));
 }

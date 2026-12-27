@@ -11600,6 +11600,14 @@ fn pass2_desktop_audit_and_calibre_v9_21_regressions() {
     assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
 
     rt.state
+        .handle_calibre_url("calibre://show-note/_/authors/id_1");
+    drain_ui_job(&mut rt);
+    assert!(rt.state.category_meta_dialog.as_ref().is_some_and(|d| {
+        d.kind == crate::CategoryMetaKind::Note && d.field == "authors" && !d.value.is_empty()
+    }));
+    rt.state.category_meta_dialog = None;
+
+    rt.state
         .handle_calibre_url("calibre://show-note/_/tags/id_42");
     assert!(rt.state.category_meta_dialog.is_none());
     assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
@@ -11749,4 +11757,90 @@ fn pass2_desktop_audit_and_calibre_v9_21_regressions() {
     assert_eq!(rt.state.tools.bulk.sr_dest, None);
     assert_eq!(rt.state.tools.bulk.sr_steps.len(), 1);
     assert_eq!(rt.state.tools.bulk.sr_steps[0].field, "#mytag");
+}
+
+#[test]
+fn add_sr_step_non_empty_literal_with_case_func_clears_draft_without_phantom_step() {
+    let mut state = State::default();
+    state.tools.bulk.sr_field = "title".into();
+    state.tools.bulk.sr_search = TextEdit::new("foo");
+    state.tools.bulk.sr_replace = TextEdit::new("bar");
+    state.tools.bulk.sr_regex = false;
+    state.tools.bulk.sr_replace_func = Some(bindery_catalogue::bulk::TitleCase::Upper);
+
+    state.add_sr_step();
+
+    assert_eq!(state.tools.bulk.sr_steps.len(), 1);
+    assert_eq!(
+        state.tools.bulk.sr_steps[0].replace_func,
+        Some(bindery_catalogue::bulk::TitleCase::Upper)
+    );
+    assert!(state.tools.bulk.sr_replace_func.is_none());
+    assert!(!state.tools.bulk.has_active_sr_input());
+    assert_eq!(state.tools.bulk.collect_sr_steps().len(), 1);
+}
+
+#[test]
+fn tag_browser_custom_rating_omits_manage_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Lib");
+    bindery_catalogue::create(&lib).unwrap();
+    bindery_catalogue::custom::create(
+        &lib,
+        "crating",
+        "Custom Rating",
+        "rating",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(&lib, "genre", "Genre", "text", false, serde_json::json!({}))
+        .unwrap();
+    let src = dir.path().join("book.txt");
+    fs::write(&src, b"chapter one").unwrap();
+    bindery_catalogue::add(
+        &lib,
+        &src,
+        &bindery_catalogue::Import {
+            title: "Rated Book".into(),
+            authors: vec!["Author One".into()],
+            fields: BTreeMap::from([
+                ("tags".into(), "SciFi".into()),
+                ("#crating".into(), "4".into()),
+                ("#genre".into(), "Fiction".into()),
+            ]),
+            cover: None,
+        },
+    )
+    .unwrap();
+
+    let mut rt = test_runtime((1280., 900.));
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.tag_browser_open = true;
+    rt.state.tag_browser_expanded.insert("#crating".into());
+    rt.state.tag_browser_expanded.insert("#genre".into());
+    rt.state.tag_browser_expanded.insert("tags".into());
+    rt.invalidate();
+    rt.frame(0.5);
+
+    for (key, expect_link) in [
+        ("tb-item-#crating-0", false),
+        ("tb-item-#genre-0", true),
+        ("tb-item-tags-0", true),
+    ] {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing `{key}`"));
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.5);
+        let menu = rt
+            .popup_menu()
+            .unwrap_or_else(|| panic!("missing context menu for `{key}`"));
+        assert_eq!(
+            menu.find("manage-link").is_some(),
+            expect_link,
+            "`{key}` manage-link presence mismatch"
+        );
+        rt.resolve_popup(None).unwrap();
+        rt.frame(0.5);
+    }
 }

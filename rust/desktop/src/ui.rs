@@ -1279,11 +1279,7 @@ fn tag_browser_section(
 
     let manageable = matches!(field, "tags" | "authors" | "series" | "publisher");
     let custom_normalized = custom_col.is_some_and(|c| {
-        c.editable
-            && matches!(
-                c.kind.as_str(),
-                "text" | "series" | "enumeration" | "rating"
-            )
+        c.editable && matches!(c.kind.as_str(), "text" | "series" | "enumeration")
     });
     let linkable = manageable || custom_normalized;
     let notable = category_supports_notes(field, custom_col);

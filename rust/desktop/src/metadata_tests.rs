@@ -1217,3 +1217,61 @@ fn tiff_cover_draft_and_revert_produce_ready_preview() {
             .expect("reverted draft must produce a decoded preview"),
     );
 }
+
+#[test]
+fn cover_art_picker_and_drop_target_accept_tif_extension() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("TifCoverLib");
+    seed_library(work.path(), &root);
+
+    let tif_path = work.path().join("draft.tif");
+    image::RgbImage::from_pixel(32, 48, image::Rgb([40, 120, 200]))
+        .save_with_format(&tif_path, image::ImageFormat::Tiff)
+        .unwrap();
+
+    let mut state = State {
+        images: Some(rune::ImageCache::new(Arc::new(|| {}))),
+        ..State::default()
+    };
+    state.set_library(Library::open(&root).unwrap());
+    wait_cover(&mut state);
+    state.edit();
+    let mut rt = crate::tests::test_runtime_with(state, (1280., 960.));
+    rt.frame(0.5);
+
+    // 1. Cover picker dialog filter includes both "tif" and "tiff".
+    let (x, y) = rt
+        .find("replace-cover")
+        .expect("replace-cover button must be rendered");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.5);
+    let (_, opts) = rt
+        .file_dialog()
+        .expect("replace-cover must open file picker dialog");
+    let exts: Vec<&str> = opts
+        .filters
+        .iter()
+        .flat_map(|(_, exts)| exts.iter().map(String::as_str))
+        .collect();
+    assert!(exts.contains(&"tif"), "filter missing tif: {exts:?}");
+    assert!(exts.contains(&"tiff"), "filter missing tiff: {exts:?}");
+    rt.resolve_file_dialog(None).unwrap();
+    rt.frame(0.5);
+
+    // 2. Dropping a .tif image onto cover-drop-target sets the cover draft.
+    let drop_pos = rt
+        .find("cover-drop-target")
+        .expect("cover-drop-target must be rendered");
+    rt.drop_files(vec![tif_path.clone()], Some(drop_pos));
+    rt.frame(0.5);
+    let editor = rt.state.editor.as_ref().unwrap();
+    assert_eq!(editor.cover_path.as_deref(), Some(tif_path.as_path()));
+    assert_eq!(editor.cover_dims, Some((32, 48)));
+    check_preview(
+        editor
+            .preview
+            .as_ref()
+            .expect("dropped .tif draft must produce a decoded preview"),
+    );
+}
