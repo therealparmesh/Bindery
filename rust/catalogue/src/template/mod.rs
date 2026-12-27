@@ -755,6 +755,9 @@ impl State<'_, '_> {
                 self.iterate(var, items.into_iter(), body)?
             }
             Expr::With { book_id, body } => {
+                if let Some(stored) = self.ctx.stored {
+                    stored.check_database_access("with")?;
+                }
                 let _guard = TemplateDepthGuard::enter()?;
                 let raw_id = self.eval(book_id)?;
                 let id: i64 = raw_id
@@ -770,19 +773,21 @@ impl State<'_, '_> {
                 } else {
                     return Err("The function with statement can be used only in the GUI".into());
                 };
-                let target_meta = match crate::read_metadata_fields(conn, id, true) {
-                    Ok(meta) => meta,
-                    Err(e) => {
-                        let is_missing = e
-                            .downcast_ref::<rusqlite::Error>()
-                            .is_some_and(|re| matches!(re, rusqlite::Error::QueryReturnedNoRows));
-                        if is_missing {
-                            unknown_book_metadata(id)
-                        } else {
-                            return Err(e);
+                let target_meta =
+                    match crate::read_metadata_fields_with_composites(conn, id, true, false) {
+                        Ok(meta) => meta,
+                        Err(e) => {
+                            let is_missing =
+                                e.downcast_ref::<rusqlite::Error>().is_some_and(|re| {
+                                    matches!(re, rusqlite::Error::QueryReturnedNoRows)
+                                });
+                            if is_missing {
+                                unknown_book_metadata(id)
+                            } else {
+                                return Err(e);
+                            }
                         }
-                    }
-                };
+                    };
                 let columns = crate::custom::columns(conn)?;
                 let stored = self.ctx.stored;
                 let lookup = |k: &str| {
@@ -4644,5 +4649,97 @@ mod tests {
             .unwrap(),
             format!("{b1}, {b2}")
         );
+    }
+
+    #[test]
+    fn pass14_sort_book_ids_and_with_enforce_composite_guard_and_avoid_recursive_explosion() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let b1 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Zebra".into(),
+                authors: vec!["Ada".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let b2 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Alpha".into(),
+                authors: vec!["Ada".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let b3 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Middle".into(),
+                authors: vec!["Ada".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        crate::custom::create(
+            &root,
+            "sorted_ids",
+            "SortedIds",
+            "composite",
+            false,
+            serde_json::json!({
+                "composite_template": format!("program: sort_book_ids('{b1}, {b2}, {b3}', 'title', 1)")
+            }),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "other_title",
+            "OtherTitle",
+            "composite",
+            false,
+            serde_json::json!({
+                "composite_template": format!("program: with {b2}: $title htiw")
+            }),
+        )
+        .unwrap();
+
+        // 1. Under default tweaks, both sort_book_ids() and `with` are blocked in composites.
+        let m_default = crate::metadata(&root, b1).unwrap();
+        assert!(
+            m_default["#sorted_ids"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("cannot be used in a composite column"),
+            "sort_book_ids must be blocked in composite by default: {:?}",
+            m_default["#sorted_ids"]
+        );
+        assert!(
+            m_default["#other_title"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("cannot be used in a composite column"),
+            "with must be blocked in composite by default: {:?}",
+            m_default["#other_title"]
+        );
+
+        // 2. When allow_template_database_functions_in_composites is true, both evaluate cleanly
+        // in O(K) without exponential composite recursion.
+        let db = crate::connect_read(&root).unwrap();
+        let cols = crate::custom::columns(&db).unwrap();
+        let mut stored = Stored::read(&db).unwrap();
+        stored.allow_db_in_composite();
+        let mut data = crate::read_metadata_fields_with_composites(&db, b1, true, false).unwrap();
+        crate::composite::evaluate(&mut data, &cols, &stored, Some(&db));
+        assert_eq!(data["#sorted_ids"], format!("{b2}, {b3}, {b1}"));
+        assert_eq!(data["#other_title"], "Alpha");
     }
 }

@@ -63,12 +63,23 @@ impl Stored {
         copy.in_composite = true;
         copy
     }
-    pub(super) fn library(&self, name: &str) -> Result<&crate::library::Library> {
+    pub(super) fn is_in_composite(&self) -> bool {
+        self.in_composite
+    }
+    #[cfg(test)]
+    pub(super) fn allow_db_in_composite(&mut self) {
+        self.allow_database_in_composite = true;
+    }
+    pub(super) fn check_database_access(&self, name: &str) -> Result<()> {
         if self.in_composite && !self.allow_database_in_composite {
             return Err(
                 format!("The {name}() function cannot be used in a composite column").into(),
             );
         }
+        Ok(())
+    }
+    pub(super) fn library(&self, name: &str) -> Result<&crate::library::Library> {
+        self.check_database_access(name)?;
         self.library_snapshot()
     }
     pub(super) fn library_for_virtual_libraries(&self) -> Result<&crate::library::Library> {

@@ -1049,9 +1049,7 @@ fn metadata_with_pending_fields(meta: &Value, fields: &BTreeMap<String, String>)
         .and_then(|arr| arr.first())
         .and_then(Value::as_str)
         .map(str::to_owned);
-    if (fields.contains_key("title") || fields.contains_key("languages"))
-        && !fields.contains_key("title_sort")
-    {
+    if fields.contains_key("title") && !fields.contains_key("title_sort") {
         let title_str = updated["title"].as_str().unwrap_or_default();
         updated["title_sort"] = Value::String(crate::title_sort_for_language(
             title_str,
@@ -1219,6 +1217,24 @@ fn join_field_items(meta: &Value, field: &str, items: &[String]) -> String {
     }
 }
 
+fn read_pending_field(meta: &Value, fields: &BTreeMap<String, String>, field: &str) -> String {
+    if let Some(val) = fields.get(field) {
+        return val.clone();
+    }
+    let derived_pending = !fields.is_empty()
+        && (matches!(field, "title_sort" | "author_sort" | "series_sort")
+            || (field.starts_with('#')
+                && field
+                    .strip_suffix("_index")
+                    .is_some_and(|base| fields.contains_key(base))));
+    if derived_pending {
+        let overlay = metadata_with_pending_fields(meta, fields);
+        read_field_text(&overlay, field)
+    } else {
+        read_field_text(meta, field)
+    }
+}
+
 /// Evaluate a single Search & Replace step against one book's pending fields,
 /// returning `(dest_before, after)`.
 fn evaluate_sr_step(
@@ -1241,10 +1257,7 @@ fn evaluate_sr_step(
     if dest_is_composite {
         return Err(format!("Custom column '{dest}' is read-only.").into());
     }
-    let dest_before = fields
-        .get(dest)
-        .cloned()
-        .unwrap_or_else(|| read_field_text(meta, dest));
+    let dest_before = read_pending_field(meta, fields, dest);
     let dest_sep = field_list_separator(meta, dest);
     let src_ident = (step.field == "identifiers")
         .then(|| {
@@ -1470,19 +1483,7 @@ fn evaluate_sr_step(
         return Ok((dest_before, after));
     }
 
-    let src_val = fields.get(&step.field).cloned().unwrap_or_else(|| {
-        if !fields.is_empty()
-            && matches!(
-                step.field.as_str(),
-                "title_sort" | "author_sort" | "series_sort"
-            )
-        {
-            let overlay = metadata_with_pending_fields(meta, fields);
-            read_field_text(&overlay, &step.field)
-        } else {
-            read_field_text(meta, &step.field)
-        }
-    });
+    let src_val = read_pending_field(meta, fields, &step.field);
     let after = if should_apply(&src_val) {
         let produced = apply_sr_step_value(re, &src_val, step);
         finalize(apply_to_dest(&produced))
@@ -5745,5 +5746,94 @@ mod tests {
             "composite re-evaluation must keep in_composite=true guard, got: {:?}",
             db_preview
         );
+    }
+
+    #[test]
+    fn pass14_languages_only_preserves_title_sort_and_pending_dest_and_custom_series_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        crate::custom::create(&lib, "arc", "Arc", "series", false, serde_json::json!({})).unwrap();
+        crate::custom::create(&lib, "out", "Out", "text", false, serde_json::json!({})).unwrap();
+
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "The Old Book".into(),
+                authors: vec!["Ada Lovelace".into()],
+                fields: BTreeMap::from([
+                    ("languages".into(), "eng".into()),
+                    ("#arc".into(), "Foundation".into()),
+                    ("#arc_index".into(), "4.0".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Languages-only edit must NOT rewrite pending title_sort.
+        let lang_only_spec = BulkEdit {
+            languages: Some("fra".into()),
+            search_replace_steps: vec![SearchReplaceStep {
+                field: "title_sort".into(),
+                destination: Some("#out".into()),
+                search: r"^(.+)$".into(),
+                replace: r"\1".into(),
+                regex: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let lang_preview =
+            preview_search_replace_for_edit(&lib, &[id], &lang_only_spec, 10).unwrap();
+        assert_eq!(
+            lang_preview,
+            vec![(id, String::new(), "Old Book, The".into())]
+        );
+
+        // 2. Restoring old title_sort after title edit is not dropped as a no-op.
+        let restore_spec = BulkEdit {
+            search_replace_steps: vec![
+                SearchReplaceStep {
+                    field: "title".into(),
+                    search: "The Old Book".into(),
+                    replace: "The Dune".into(),
+                    ..Default::default()
+                },
+                SearchReplaceStep {
+                    field: "title_sort".into(),
+                    destination: Some("title_sort".into()),
+                    search: "Dune, The".into(),
+                    replace: "Old Book, The".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let report = apply(&lib, &[id], &restore_spec).unwrap();
+        assert_eq!(report.updated, 1);
+        let m = metadata_with_definitions(&lib, id, true).unwrap();
+        assert_eq!(m["title"], "The Dune");
+        assert_eq!(m["title_sort"], "Old Book, The");
+
+        // 3. Direct S&R on #arc_index sees cleared value after clearing #arc.
+        let clear_arc_spec = BulkEdit {
+            custom: BTreeMap::from([("#arc".into(), String::new())]),
+            search_replace_steps: vec![SearchReplaceStep {
+                field: "#arc_index".into(),
+                destination: Some("#out".into()),
+                search: r"^$".into(),
+                replace: "CLEARED".into(),
+                regex: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let clear_preview =
+            preview_search_replace_for_edit(&lib, &[id], &clear_arc_spec, 10).unwrap();
+        assert_eq!(clear_preview, vec![(id, String::new(), "CLEARED".into())]);
     }
 }

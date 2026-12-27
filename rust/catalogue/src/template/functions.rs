@@ -2685,6 +2685,9 @@ fn sort_book_ids(
     book_ids_str: &str,
     rest: &[&str],
 ) -> Result<String> {
+    if let Some(stored) = ctx.stored {
+        stored.check_database_access("sort_book_ids")?;
+    }
     if rest.len() < 2 {
         return Err("The sort_book_ids function requires at least 3 arguments".into());
     }
@@ -2712,6 +2715,7 @@ fn sort_book_ids(
             specs.push((*field, *asc == "1"));
         }
     }
+    let in_composite = ctx.stored.is_some_and(super::Stored::is_in_composite);
     let Some(sorted_ids) = with_db(ctx, db, |conn| -> Result<Vec<i64>> {
         let columns = crate::custom::columns(conn)?;
         for (field, _) in &specs {
@@ -2719,11 +2723,18 @@ fn sort_book_ids(
                 return Err(format!("sort_book_ids: unknown field '{field}'").into());
             }
         }
+        let needs_composites = !in_composite
+            && specs.iter().any(|(field, _)| {
+                let norm = normalize_sort_field(field);
+                columns
+                    .iter()
+                    .any(|c| c.key == norm && c.kind == "composite")
+            });
         let mut meta_map: HashMap<i64, Option<serde_json::Value>> = HashMap::new();
         for &id in &bids {
-            meta_map
-                .entry(id)
-                .or_insert_with(|| crate::read_metadata_fields(conn, id, false).ok());
+            meta_map.entry(id).or_insert_with(|| {
+                crate::read_metadata_fields_with_composites(conn, id, false, needs_composites).ok()
+            });
         }
         let col = collator();
         let keys: HashMap<i64, Vec<SortVal>> = meta_map
