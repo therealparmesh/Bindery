@@ -1909,3 +1909,58 @@ fn amazon_regional_detail_bullets_match_herausgeber_languages_and_jp_pubdate() {
         );
     }
 }
+
+#[test]
+fn amazon_details_parses_colonless_product_details_table_rows_with_colons_in_values() {
+    let html = br#"<html><head><link rel="canonical" href="https://www.amazon.com/dp/B0TBL00001" /></head><body>
+        <span id="productTitle">Table Details Book</span>
+        <div id="bylineInfo"><span class="author"><a class="a-link-normal">A. Author</a></span></div>
+        <table id="productDetails_detailBullets_sections1">
+            <tr><th>Publisher</th><td>Imprint: Division (25 August 2020)</td></tr>
+            <tr><th>ISBN-13</th><td>978-0316334754</td></tr>
+            <tr><th>Language</th><td>English</td></tr>
+        </table>
+    </body></html>"#;
+    let r = run(vec![ok(html)]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[("asin", "B0TBL00001")]), false)
+        .unwrap();
+    assert_eq!(m.values["publisher"], "Imprint: Division");
+    assert_eq!(m.values["pubdate"], "2020-08-25");
+    assert_eq!(m.identifiers["isbn"], "9780316334754");
+    assert_eq!(m.values["languages"], "eng");
+}
+
+#[test]
+fn amazon_details_keeps_authors_over_translators_and_falls_back_for_editor_anthologies() {
+    // (a) Book with Author + Translator keeps only the Author.
+    let author_and_translator = br#"<html><head><link rel="canonical" href="https://www.amazon.com/dp/B0AUTH0001" /></head><body>
+        <span id="productTitle">Translated Novel</span>
+        <div id="bylineInfo">
+            <span class="author"><a class="a-link-normal">Primary Author</a><span class="contribution">(Author)</span></span>
+            <span class="author"><a class="a-link-normal">Side Translator</a><span class="contribution">(Translator)</span></span>
+        </div>
+    </body></html>"#;
+    let r = run(vec![ok(author_and_translator)]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[("asin", "B0AUTH0001")]), false)
+        .unwrap();
+    assert_eq!(m.values["authors"], "Primary Author");
+
+    // (b) Editor-only anthology extracts the editors instead of returning empty authors.
+    let editor_only = br#"<html><head><link rel="canonical" href="https://www.amazon.com/dp/B0AUTH0002" /></head><body>
+        <span id="productTitle">Collected Stories</span>
+        <div id="bylineInfo">
+            <span class="author"><a class="a-link-normal">Jane Editor</a><span class="contribution">(Editor)</span></span>
+            <span class="author"><a class="a-link-normal">John Compiler</a><span class="contribution">(Compiler)</span></span>
+        </div>
+    </body></html>"#;
+    let r = run(vec![ok(editor_only)]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[("asin", "B0AUTH0002")]), false)
+        .unwrap();
+    assert_eq!(m.values["authors"], "Jane Editor & John Compiler");
+}

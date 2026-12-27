@@ -113,24 +113,25 @@ pub(crate) fn canonical_languages(s: &str) -> String {
 fn delocalized_month(lower: &str) -> Option<&'static str> {
     match lower {
         "januar" | "janvier" | "janv" | "enero" | "ene" | "janeiro" | "gennaio" | "gen"
-        | "genn" | "januari" | "jänner" | "jän" => Some("Jan"),
+        | "genn" | "enn" | "januari" | "jänner" | "jän" | "1月" => Some("Jan"),
         "februar" | "février" | "fevrier" | "févr" | "fevr" | "fév" | "fev" | "febrero"
-        | "fevereiro" | "febbraio" | "febb" | "februari" => Some("Feb"),
+        | "fevereiro" | "febbraio" | "febb" | "febbr" | "februari" | "2月" => Some("Feb"),
         "märz" | "maerz" | "marz" | "mär" | "maer" | "mrz" | "mars" | "marzo" | "março"
-        | "marco" | "maart" | "mrt" => Some("Mar"),
-        "avril" | "avr" | "abril" | "abr" | "aprile" => Some("Apr"),
-        "mai" | "mayo" | "maio" | "maggio" | "mag" | "maj" | "mei" => Some("May"),
-        "juni" | "juin" | "junio" | "junho" | "giugno" | "giu" => Some("Jun"),
-        "juli" | "juillet" | "juil" | "juill" | "julio" | "julho" | "luglio" | "lug" => Some("Jul"),
-        "août" | "aout" | "agosto" | "ago" | "augusti" | "augustus" => Some("Aug"),
-        "sept" | "septembre" | "septiembre" | "setiembre" | "setembro" | "settembre" | "set"
-        | "sett" => Some("Sep"),
-        "oktober" | "okt" | "octobre" | "octubre" | "outubro" | "out" | "ottobre" | "ott" => {
-            Some("Oct")
+        | "marco" | "maart" | "mrt" | "3月" => Some("Mar"),
+        "avril" | "avr" | "abril" | "abr" | "aprile" | "4月" => Some("Apr"),
+        "mai" | "mayo" | "maio" | "maggio" | "mag" | "magg" | "maj" | "mei" | "5月" => Some("May"),
+        "juni" | "juin" | "junio" | "junho" | "giugno" | "giu" | "6月" => Some("Jun"),
+        "juli" | "juillet" | "juil" | "juill" | "julio" | "julho" | "luglio" | "lug" | "7月" => {
+            Some("Jul")
         }
-        "novembre" | "noviembre" | "novembro" => Some("Nov"),
+        "août" | "aout" | "agosto" | "ago" | "ag" | "augusti" | "augustus" | "8月" => Some("Aug"),
+        "sept" | "septembre" | "septiembre" | "setiembre" | "setembro" | "settembre" | "set"
+        | "sett" | "9月" => Some("Sep"),
+        "oktober" | "okt" | "octobre" | "octubre" | "outubro" | "out" | "ottobre" | "ott"
+        | "10月" => Some("Oct"),
+        "novembre" | "noviembre" | "novembro" | "11月" => Some("Nov"),
         "dezember" | "dez" | "décembre" | "decembre" | "déc" | "diciembre" | "dic" | "dezembro"
-        | "dicembre" => Some("Dec"),
+        | "dicembre" | "12月" => Some("Dec"),
         _ => None,
     }
 }
@@ -280,8 +281,15 @@ mod date_tests {
             ("20 de outubro de 2020", "2020-10-20"),
             // Italian
             ("25 gennaio 2020", "2020-01-25"),
+            ("10 enn. 2020", "2020-01-10"),
+            ("15 febbr. 2020", "2020-02-15"),
             ("15 maggio 2020", "2020-05-15"),
+            ("10 magg. 2020", "2020-05-10"),
+            ("25 ag. 2020", "2020-08-25"),
+            ("12 sett. 2020", "2020-09-12"),
+            ("5 ott. 2020", "2020-10-05"),
             ("10 dicembre 2020", "2020-12-10"),
+            ("8 dic. 2020", "2020-12-08"),
             // Dutch
             ("25 maart 2020", "2020-03-25"),
             ("15 mei 2020", "2020-05-15"),

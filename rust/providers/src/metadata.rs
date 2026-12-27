@@ -1,8 +1,8 @@
 use crate::http::{FetchError, Providers, host_matches, public_web_url};
 use crate::listings::{
-    amazon_authors_from_dom, amazon_series_from_dom, amazon_suffix, amazon_title_series, asin,
-    attr, clean_amazon_publisher, dp_asin, first, is_amazon_language_label,
-    is_amazon_pubdate_label, is_amazon_publisher_label, parse_page, sel,
+    amazon_authors_from_dom, amazon_detail_entry, amazon_series_from_dom, amazon_suffix,
+    amazon_title_series, asin, attr, clean_amazon_publisher, dp_asin, first,
+    is_amazon_language_label, is_amazon_pubdate_label, is_amazon_publisher_label, parse_page, sel,
     strip_amazon_series_suffix, text, xml_child_texts, xml_children,
 };
 use regex::Regex;
@@ -720,7 +720,7 @@ impl Providers {
                 m.insert("series_index", idx.to_string());
             }
         }
-        m.insert("authors", join_authors(amazon_authors_from_dom(root)));
+        m.insert("authors", join_authors(amazon_authors_from_dom(root, true)));
         m.insert("comments",first(root,"#bookDescription_feature_div .a-expander-content, #bookDescription_feature_div, #productDescription"));
         m.insert(
             "publisher",
@@ -754,32 +754,32 @@ impl Providers {
             m.insert("rating", r);
         }
         m.insert("tags", amazon_tags(root));
-        for item in root.select(&sel("#detailBullets_feature_div li, #productDetailsTable li, #productDetails_detailBullets_sections1 tr")){
-            let s=text(item).replace(['\u{200e}','\u{200f}'],"");
-            let Some((raw_label, raw_value)) = s.split_once(':').or_else(|| s.split_once('：')) else {
-                continue;
-            };
-            let label = raw_label.trim().to_lowercase();
-            let value = raw_value.trim();
-            if label.starts_with("isbn")
-                && let Some(id) = value.rsplit([':', '：']).next().and_then(isbn)
-                && m.identifiers
-                    .get("isbn")
-                    .is_none_or(|existing| id.len() > existing.len())
-            {
-                m.identifiers.insert("isbn".into(), id);
-            }
-            if is_amazon_pubdate_label(&label)
-                && !m.values.contains_key("pubdate")
-                && let Some(date) = crate::parse_iso_date(value)
-            {
-                m.insert("pubdate", date);
-            }
-            if is_amazon_language_label(&label) && !m.values.contains_key("languages") {
-                m.insert("languages", value.to_owned());
-            }
-            if is_amazon_publisher_label(&label) {
-                let (clean_pub, embedded_date) = clean_amazon_publisher(value);
+        for (label, value) in root
+            .select(&sel(
+                "#detailBullets_feature_div li, #productDetailsTable li, #productDetails_detailBullets_sections1 tr",
+            ))
+            .filter_map(amazon_detail_entry)
+        {
+            if label.starts_with("isbn") {
+                if let Some(id) = value.rsplit([':', '：']).next().and_then(isbn)
+                    && m.identifiers
+                        .get("isbn")
+                        .is_none_or(|existing| id.len() > existing.len())
+                {
+                    m.identifiers.insert("isbn".into(), id);
+                }
+            } else if is_amazon_pubdate_label(&label) {
+                if !m.values.contains_key("pubdate")
+                    && let Some(date) = crate::parse_iso_date(&value)
+                {
+                    m.insert("pubdate", date);
+                }
+            } else if is_amazon_language_label(&label) {
+                if !m.values.contains_key("languages") {
+                    m.insert("languages", value);
+                }
+            } else if is_amazon_publisher_label(&label) {
+                let (clean_pub, embedded_date) = clean_amazon_publisher(&value);
                 if !m.values.contains_key("pubdate")
                     && let Some(date) = embedded_date
                 {

@@ -231,16 +231,66 @@ pub(crate) fn is_amazon_author_role(contribution: &str) -> bool {
         })
 }
 
-pub(crate) fn amazon_authors_from_dom(root: ElementRef<'_>) -> Vec<String> {
+fn strip_bidi(s: &str) -> String {
+    s.replace(['\u{200e}', '\u{200f}'], "")
+}
+
+fn detail_cell_pair(
+    label_el: ElementRef<'_>,
+    value_el: ElementRef<'_>,
+) -> Option<(String, String)> {
+    let raw_label = strip_bidi(&text(label_el));
+    let label = raw_label
+        .trim()
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '：'))
+        .to_lowercase();
+    let value = strip_bidi(&text(value_el)).trim().to_owned();
+    (!label.is_empty() && !value.is_empty()).then_some((label, value))
+}
+
+pub(crate) fn amazon_detail_entry(item: ElementRef<'_>) -> Option<(String, String)> {
+    if let (Some(th), Some(td)) = (
+        item.select(&sel("th")).next(),
+        item.select(&sel("td")).next(),
+    ) {
+        return detail_cell_pair(th, td);
+    }
+    if item.value().name().eq_ignore_ascii_case("tr") {
+        let td_sel = sel("td");
+        let mut tds = item.select(&td_sel);
+        if let (Some(label_el), Some(value_el)) = (tds.next(), tds.next()) {
+            return detail_cell_pair(label_el, value_el);
+        }
+    }
+    let s = strip_bidi(&text(item));
+    let (raw_label, raw_value) = s.split_once([':', '：'])?;
+    let label = raw_label.trim().to_lowercase();
+    let value = raw_value.trim().to_owned();
+    (!label.is_empty() && !value.is_empty()).then_some((label, value))
+}
+
+pub(crate) fn amazon_authors_from_dom(
+    root: ElementRef<'_>,
+    fallback_any_role: bool,
+) -> Vec<String> {
     let mut authors = Vec::new();
+    let mut fallback = Vec::new();
     for node in root.select(&sel("#byline .author, #bylineInfo .author")) {
+        let author = first(node, "a");
+        if author.is_empty() {
+            continue;
+        }
         let contribution = first(node, "[class*='contribution']");
         if contribution.is_empty() || is_amazon_author_role(&contribution) {
-            let author = first(node, "a");
-            if !author.is_empty() && !authors.contains(&author) {
+            if !authors.contains(&author) {
                 authors.push(author);
             }
+        } else if fallback_any_role && !fallback.contains(&author) {
+            fallback.push(author);
         }
+    }
+    if authors.is_empty() && fallback_any_role {
+        authors = fallback;
     }
     if authors.is_empty() {
         for link in root.select(&sel("#bylineInfo > a.a-link-normal")) {
