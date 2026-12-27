@@ -4466,4 +4466,106 @@ mod tests {
             format!("{missing_id}, {b_za}, {b_beta}")
         );
     }
+
+    #[test]
+    fn pass12_sort_book_ids_many_to_many_tags_languages_and_is_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        crate::custom::create(
+            &root,
+            "people",
+            "People",
+            "text",
+            true,
+            serde_json::json!({"is_names": true}),
+        )
+        .unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        // Book 1: tags ["Sci", "Z"], language German ("deu"), people ["John Adams", "Ada Lovelace"]
+        let b1 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "B1".into(),
+                authors: vec!["Ada".into()],
+                fields: std::collections::BTreeMap::from([
+                    ("tags".into(), "Sci, Z".into()),
+                    ("languages".into(), "deu".into()),
+                    ("#people".into(), "John Adams & Ada Lovelace".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Book 2: tags ["Sci-Fi"], language French ("fra"), people ["Zoe Baker"]
+        let b2 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "B2".into(),
+                authors: vec!["Ada".into()],
+                fields: std::collections::BTreeMap::from([
+                    ("tags".into(), "Sci-Fi".into()),
+                    ("languages".into(), "fra".into()),
+                    ("#people".into(), "Zoe Baker".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let stored = Stored::for_library(&root).unwrap();
+        let db = crate::connect_read(&root).unwrap();
+        let cols = crate::custom::columns(&db).unwrap();
+        let meta = crate::metadata_with_definitions(&root, b1, true).unwrap();
+        let lookup = |k: &str| {
+            crate::composite::format_metadata_field(&meta, &cols, Some(&stored), Some(&db), k)
+        };
+        let ctx = Context {
+            metadata: &meta,
+            stored: Some(&stored),
+            field: &lookup,
+        };
+        let missing_id = 999_999;
+
+        // Tags tuple sort: ("Sci", "Z") < ("Sci-Fi",), and missing () first.
+        assert_eq!(
+            ctx.render_with_db(
+                &format!("program: sort_book_ids('{b2}, {b1}', 'tags', 1)"),
+                Some(&db)
+            )
+            .unwrap(),
+            format!("{b1}, {b2}")
+        );
+        assert_eq!(
+            ctx.render_with_db(
+                &format!("program: sort_book_ids('{b2}, {missing_id}, {b1}', 'tags', 1)"),
+                Some(&db)
+            )
+            .unwrap(),
+            format!("{missing_id}, {b1}, {b2}")
+        );
+
+        // Languages sort by display name: "French" (fra) < "German" (deu).
+        assert_eq!(
+            ctx.render_with_db(
+                &format!("program: sort_book_ids('{b1}, {b2}', 'languages', 1)"),
+                Some(&db)
+            )
+            .unwrap(),
+            format!("{b2}, {b1}")
+        );
+
+        // is_names preserves order and uses author_sort: ("Adams, John", "Lovelace, Ada") < ("Baker, Zoe",).
+        assert_eq!(
+            ctx.render_with_db(
+                &format!("program: sort_book_ids('{b2}, {b1}', '#people', 1)"),
+                Some(&db)
+            )
+            .unwrap(),
+            format!("{b1}, {b2}")
+        );
+    }
 }

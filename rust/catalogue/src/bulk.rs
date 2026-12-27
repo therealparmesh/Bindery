@@ -1023,11 +1023,17 @@ fn metadata_with_pending_fields(meta: &Value, fields: &BTreeMap<String, String>)
                     updated[custom] = val.clone();
                     if updated["user_metadata"].get(custom).is_some() {
                         updated["user_metadata"][custom]["#value#"] = val;
-                        if datatype == Some("series") && trimmed.is_empty() {
+                        if datatype == Some("series") {
                             let idx_key = format!("{custom}_index");
                             if !fields.contains_key(&idx_key) {
-                                updated[&idx_key] = Value::Null;
-                                updated["user_metadata"][custom]["#extra#"] = Value::Null;
+                                if trimmed.is_empty() {
+                                    updated[&idx_key] = Value::Null;
+                                    updated["user_metadata"][custom]["#extra#"] = Value::Null;
+                                } else if updated.get(&idx_key).is_none_or(Value::is_null) {
+                                    updated[&idx_key] = serde_json::json!(1.0);
+                                    updated["user_metadata"][custom]["#extra#"] =
+                                        serde_json::json!(1.0);
+                                }
                             }
                         }
                     }
@@ -1037,6 +1043,18 @@ fn metadata_with_pending_fields(meta: &Value, fields: &BTreeMap<String, String>)
                 updated[other] = Value::String(v.clone());
             }
         }
+    }
+    if fields.contains_key("series") || fields.contains_key("languages") {
+        let series_name = updated["series"].as_str().unwrap_or_default().trim();
+        updated["series_sort"] = if series_name.is_empty() {
+            Value::String(String::new())
+        } else {
+            let first_lang = updated["languages"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str);
+            Value::String(crate::title_sort_for_language(series_name, first_lang))
+        };
     }
     // Invalidate pre-rendered composite columns so template S&R re-evaluates them against
     // the pending edits (matching Calibre's cache invalidation before bulk S&R runs).
@@ -1150,6 +1168,19 @@ fn read_field_items(
                 .filter_map(|(k, v)| Some(format!("{k}:{}", v.as_str()?)))
                 .collect(),
         ),
+        Value::String(raw) => {
+            if is_names {
+                Some(bindery_formats::split_authors(raw))
+            } else {
+                Some(
+                    raw.split(sep.trim())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                )
+            }
+        }
         _ => Some(Vec::new()),
     }
 }
@@ -1246,6 +1277,76 @@ fn evaluate_sr_step(
         let tmpl = step.template.as_deref().unwrap_or_default();
         let overlay = metadata_with_pending_fields(meta, fields);
         let src_val = crate::composite::render_book_template(&overlay, columns, stored, tmpl)?;
+        let after = if should_apply(&src_val) {
+            let produced = apply_sr_step_value(re, &src_val, step);
+            finalize(apply_to_dest(&produced))
+        } else {
+            dest_before.clone()
+        };
+        return Ok((dest_before, after));
+    }
+
+    let is_composite_src = meta["user_metadata"]
+        .get(&step.field)
+        .and_then(|d| d.get("datatype"))
+        .and_then(Value::as_str)
+        == Some("composite");
+    if is_composite_src {
+        let overlay = metadata_with_pending_fields(meta, fields);
+        let src_val = if !fields.is_empty() && !columns.is_empty() {
+            crate::composite::format_metadata_field(&overlay, columns, stored, None, &step.field)?
+        } else {
+            read_field_text(meta, &step.field)
+        };
+        if let Some(sep) = field_list_separator(meta, &step.field) {
+            let src_items: Vec<String> = if is_names_field(meta, &step.field) {
+                bindery_formats::split_authors(&src_val)
+            } else {
+                src_val
+                    .split(sep.trim())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            };
+            let mut any_matched = false;
+            let mut produced_items = Vec::new();
+            for item in &src_items {
+                if should_apply(item) {
+                    any_matched = true;
+                    let replaced = apply_sr_step_value(re, item, step);
+                    if dst_ident.is_some() {
+                        let trimmed = replaced.trim();
+                        if !trimmed.is_empty() {
+                            produced_items.push(trimmed.to_owned());
+                        }
+                    } else {
+                        produced_items.extend(split_produced_items(
+                            meta,
+                            dest,
+                            &replaced,
+                            step.split_result,
+                        ));
+                    }
+                }
+            }
+            let after = if any_matched {
+                if let Some(dk) = dst_ident {
+                    update_dst_ident(dk, &produced_items.join(", "))
+                } else {
+                    let produced = join_field_items(meta, dest, &produced_items);
+                    finalize(combine_sr_target(
+                        &dest_before,
+                        &produced,
+                        step.mode,
+                        dest_sep,
+                    ))
+                }
+            } else {
+                dest_before.clone()
+            };
+            return Ok((dest_before, after));
+        }
         let after = if should_apply(&src_val) {
             let produced = apply_sr_step_value(re, &src_val, step);
             finalize(apply_to_dest(&produced))
@@ -1876,7 +1977,7 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
         .collect::<Result<_>>()?;
     let needs_template_ctx = compiled_steps
         .iter()
-        .any(|(s, _)| s.field == TEMPLATE_SEARCH_FIELD);
+        .any(|(s, _)| s.field == TEMPLATE_SEARCH_FIELD || s.field.starts_with('#'));
     let needs_series_db = spec.series_start.is_none()
         && spec.auto_number_series
         && spec.series.as_deref().is_some_and(|s| !s.trim().is_empty());
@@ -5361,5 +5462,103 @@ mod tests {
         assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
         let m = metadata_with_definitions(&lib, id, true).unwrap();
         assert_eq!(m["#out"], "New Title||::New Title||::NONE");
+    }
+
+    #[test]
+    fn pass12_direct_composite_sr_sources_and_pending_series_sort_and_custom_series_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        crate::custom::create(&lib, "arc", "Arc", "series", false, serde_json::json!({})).unwrap();
+        crate::custom::create(
+            &lib,
+            "multi_comp",
+            "MultiComp",
+            "composite",
+            true,
+            serde_json::json!({"composite_template": "{tags}"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &lib,
+            "single_comp",
+            "SingleComp",
+            "composite",
+            false,
+            serde_json::json!({"composite_template": "{title}|{series_sort}|{#arc_index}"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &lib,
+            "out_tags",
+            "OutTags",
+            "text",
+            true,
+            serde_json::json!({}),
+        )
+        .unwrap();
+        crate::custom::create(&lib, "out", "Out", "text", false, serde_json::json!({})).unwrap();
+
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Old".into(),
+                authors: vec!["Ada".into()],
+                fields: BTreeMap::from([
+                    ("tags".into(), "Alpha, Beta".into()),
+                    ("series".into(), "The Expanse".into()),
+                    ("languages".into(), "eng".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Direct multi-valued composite source + direct single-valued composite source after
+        // pending title/series/custom-series edits.
+        let spec = BulkEdit {
+            series: Some("The Culture".into()),
+            custom: BTreeMap::from([("#arc".into(), "Orbit".into())]),
+            search_replace_steps: vec![
+                SearchReplaceStep {
+                    field: "title".into(),
+                    search: "Old".into(),
+                    replace: "New".into(),
+                    ..Default::default()
+                },
+                SearchReplaceStep {
+                    field: "#multi_comp".into(),
+                    destination: Some("#out_tags".into()),
+                    search: r"^(.+)$".into(),
+                    replace: r"tag-\1".into(),
+                    regex: true,
+                    ..Default::default()
+                },
+                SearchReplaceStep {
+                    field: "#single_comp".into(),
+                    destination: Some("#out".into()),
+                    search: r"^(.+)$".into(),
+                    replace: r"\1".into(),
+                    regex: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let report = apply(&lib, &[id], &spec).unwrap();
+        assert_eq!(report.updated, 1);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        let m = metadata_with_definitions(&lib, id, true).unwrap();
+        assert_eq!(m["#out_tags"], serde_json::json!(["tag-Alpha", "tag-Beta"]));
+        assert_eq!(m["#out"], "New|Culture, The|1");
+
+        // Clearing series clears pending series_sort as well.
+        let overlay =
+            metadata_with_pending_fields(&m, &BTreeMap::from([("series".into(), String::new())]));
+        assert_eq!(overlay["series_sort"], "");
     }
 }

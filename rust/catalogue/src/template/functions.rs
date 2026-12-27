@@ -2461,6 +2461,7 @@ fn sort_key_for_field(
             "series" => SortVal::Series(String::new(), 0.0),
             "timestamp" | "pubdate" | "last_modified" => SortVal::Date(i64::MIN),
             "has_cover" | "cover" => SortVal::Bool(0),
+            "tags" | "formats" | "languages" => SortVal::List(Vec::new()),
             _ if custom_series_index
                 || custom_col.is_some_and(|c| {
                     matches!(c.kind.as_str(), "int" | "float" | "rating")
@@ -2483,7 +2484,9 @@ fn sort_key_for_field(
             {
                 SortVal::Bool(3)
             }
-            _ if custom_col.is_some_and(|c| c.kind == "composite" && c.multiple) => {
+            _ if custom_col
+                .is_some_and(|c| (c.kind == "composite" || c.kind == "text") && c.multiple) =>
+            {
                 SortVal::List(Vec::new())
             }
             _ => SortVal::Text(String::new()),
@@ -2547,6 +2550,32 @@ fn sort_key_for_field(
             };
             SortVal::Bool(rank)
         }
+        "tags" | "formats" => {
+            let mut items: Vec<String> = m[key]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            items.sort_by(|a, b| compare_with(col, a, b));
+            SortVal::List(items)
+        }
+        "languages" => {
+            let mut items: Vec<String> = m["languages"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(language_display_name)
+                        .collect()
+                })
+                .unwrap_or_default();
+            items.sort_by(|a, b| compare_with(col, a, b));
+            SortVal::List(items)
+        }
         _ if custom_col.is_some_and(|c| composite_sort_kind(c) == Some("number")) => {
             SortVal::Number(parse_composite_sort_number(&m[key]))
         }
@@ -2596,6 +2625,30 @@ fn sort_key_for_field(
             };
             items.sort_by(|a, b| compare_with(col, a, b));
             SortVal::List(items)
+        }
+        _ if custom_col.is_some_and(|c| c.kind == "text" && c.multiple) => {
+            let col_def = custom_col.expect("checked above");
+            let raw_items: Vec<String> = m[key]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if col_def.display["is_names"] == true {
+                // Calibre fields.py: is_names preserves item order and compares author_to_author_sort.
+                let items = raw_items
+                    .into_iter()
+                    .map(|name| crate::default_author_sort(&[name]))
+                    .collect();
+                SortVal::List(items)
+            } else {
+                let mut items = raw_items;
+                items.sort_by(|a, b| compare_with(col, a, b));
+                SortVal::List(items)
+            }
         }
         _ => {
             let s = match &m[key] {
