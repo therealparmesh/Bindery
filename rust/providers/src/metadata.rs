@@ -17,6 +17,74 @@ use std::{
 use url::Url;
 
 static RATING_NUM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+(?:[.,]\d+)?)").unwrap());
+static TITLE_PARENS_KEYWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)[({\[](\d{4}|omnibus|anthology|hardcover|audiobook|audio\scd|paperback|turtleback|mass\s*market|edition|ed\.)[\])}]",
+    )
+    .unwrap()
+});
+static TITLE_PARENS_EDITION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)[({\[][^)}\]]*?(?:edition|ed\.)[^)}\]]*?[\])}]").unwrap());
+static NUMERIC_COMMA_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+),(\d+)").unwrap());
+static LEADING_HYPHEN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|\s)-+").unwrap());
+static TOKEN_SPLIT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"[:,;!@$%^&*(){}.`~"\s\[\]/《》「」“”]+"#).unwrap());
+
+fn is_query_joiner(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "a" | "and" | "the" | "&"
+    )
+}
+
+pub(crate) fn get_title_tokens(title: &str) -> Vec<String> {
+    let mut cleaned = TITLE_PARENS_KEYWORD_RE.replace_all(title, "").into_owned();
+    cleaned = TITLE_PARENS_EDITION_RE
+        .replace_all(&cleaned, "")
+        .into_owned();
+    loop {
+        let next = NUMERIC_COMMA_RE.replace_all(&cleaned, "${1}${2}");
+        if next == cleaned {
+            break;
+        }
+        cleaned = next.into_owned();
+    }
+    let cleaned = LEADING_HYPHEN_RE.replace_all(&cleaned, " ");
+    TOKEN_SPLIT_RE
+        .split(&cleaned)
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty() && !is_query_joiner(tok))
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn get_author_tokens(authors: &[String], only_first_author: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let iter = authors
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("unknown"));
+    for author in iter.take(if only_first_author { 1 } else { usize::MAX }) {
+        let normalized = normalize_query_author(author);
+        let cleaned = LEADING_HYPHEN_RE.replace_all(&normalized, " ");
+        let tokens: Vec<String> = TOKEN_SPLIT_RE
+            .split(&cleaned)
+            .map(str::trim)
+            .filter(|tok| !tok.is_empty() && !is_query_joiner(tok))
+            .map(str::to_owned)
+            .collect();
+        let is_ascii_initial = |t: &str| t.len() == 1 && t.as_bytes()[0].is_ascii_alphabetic();
+        let has_non_initial = tokens.iter().any(|t| !is_ascii_initial(t));
+        for tok in tokens {
+            if has_non_initial && is_ascii_initial(&tok) {
+                continue;
+            }
+            out.push(tok);
+        }
+    }
+    out
+}
 
 fn parse_amazon_rating(raw: &str) -> Option<String> {
     let slice = raw.split_once("うち").map_or(raw, |(_, after)| after);
@@ -379,18 +447,14 @@ fn google_search_url(q: &Lookup) -> Option<Url> {
     let terms = if let Some(id) = q.identifiers.get("isbn").and_then(|s| isbn(s)) {
         format!("isbn:{id}")
     } else {
-        let title = q
-            .title
-            .split_whitespace()
+        let title = get_title_tokens(&q.title)
+            .into_iter()
             .map(|v| format!("intitle:{v}"))
             .collect::<Vec<_>>()
             .join(" ");
-        let author = split_authors_escaped(&q.authors)
+        let authors = split_authors_escaped(&q.authors);
+        let author = get_author_tokens(&authors, true)
             .into_iter()
-            .next()
-            .map(|a| normalize_query_author(&a))
-            .unwrap_or_default()
-            .split_whitespace()
             .map(|v| format!("inauthor:{v}"))
             .collect::<Vec<_>>()
             .join(" ");
@@ -712,19 +776,26 @@ impl Providers {
             {
                 m.identifiers.insert("isbn".into(), id);
             }
-            if label.starts_with("publication date")
+            if (label.starts_with("publication date") || label.starts_with("発売日"))
                 && !m.values.contains_key("pubdate")
                 && let Some(date) = crate::parse_iso_date(value)
             {
                 m.insert("pubdate", date);
             }
-            if label.starts_with("language") && !m.values.contains_key("languages") {
+            if (label.starts_with("language")
+                || matches!(
+                    label.as_str(),
+                    "sprache" | "språk" | "lingua" | "idioma" | "langue" | "言語" | "taal" | "语种"
+                ))
+                && !m.values.contains_key("languages")
+            {
                 m.insert("languages", value.to_owned());
             }
             if matches!(
                 label.as_str(),
                 "publisher"
                     | "verlag"
+                    | "herausgeber"
                     | "editore"
                     | "éditeur"
                     | "editeur"
@@ -1259,20 +1330,23 @@ impl Providers {
         let html = String::from_utf8_lossy(&raw);
         let mut urls = Vec::new();
         for node in doc.select(&sel("[data-tbnid], [data-docid]")) {
+            use std::io::Read as _;
             let Some(id) = node.attr("data-tbnid").or_else(|| node.attr("data-docid")) else {
                 continue;
             };
-            let needle = format!("[{},", serde_json::to_string(id).unwrap());
+            let needle = format!("{},[", serde_json::to_string(id).unwrap());
             let Some(at) = html.find(&needle) else {
                 continue;
             };
-            let mut decoder = serde_json::Deserializer::from_str(&html[at..]).into_iter::<Value>();
+            let reader = b"[".chain(html[at..].as_bytes());
+            let mut decoder = serde_json::Deserializer::from_reader(reader).into_iter::<Value>();
             let Some(Ok(Value::Array(array))) = decoder.next() else {
                 continue;
             };
             if let Some(url) = array
                 .iter()
-                .filter_map(|v| v.as_array())
+                .filter_map(Value::as_array)
+                .filter(|a| a.len() == 3)
                 .filter_map(|a| a.first()?.as_str())
                 .filter_map(|s| Url::parse(s).ok())
                 .filter(public_web_url)
@@ -1328,7 +1402,7 @@ mod tests {
     }
 
     #[test]
-    fn google_search_url_unescapes_ampersands_in_first_author() {
+    fn google_search_url_tokenizes_title_and_first_author() {
         let q = Lookup {
             title: "Night Harbor".into(),
             authors: "Barnes && Noble & Second Author".into(),
@@ -1342,7 +1416,40 @@ mod tests {
             .unwrap();
         assert_eq!(
             query,
-            "intitle:Night intitle:Harbor+inauthor:Barnes inauthor:& inauthor:Noble"
+            "intitle:Night intitle:Harbor+inauthor:Barnes inauthor:Noble"
+        );
+
+        let complex = Lookup {
+            title: "The 1,000-Year Catch-22: A & The Guide (2024) [2nd Edition] - 《三体》".into(),
+            authors: "Le Guin, Ursula K. & Second Author".into(),
+            ..Default::default()
+        };
+        let complex_url = google_search_url(&complex).unwrap();
+        let complex_q = complex_url
+            .query_pairs()
+            .find(|(k, _)| k == "q")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
+        assert_eq!(
+            complex_q,
+            "intitle:1000-Year intitle:Catch-22 intitle:Guide intitle:三体+inauthor:Ursula inauthor:Le inauthor:Guin"
+        );
+
+        assert_eq!(
+            get_title_tokens("1,000,000 Stories (Hardcover) (Revised ed.)"),
+            vec!["1000000", "Stories"]
+        );
+        assert_eq!(
+            get_title_tokens("「吾輩は猫である」 “Classic”"),
+            vec!["吾輩は猫である", "Classic"]
+        );
+        assert_eq!(
+            get_author_tokens(&["Unknown".into()], true),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            get_author_tokens(&["J. R. R. Tolkien".into()], true),
+            vec!["Tolkien"]
         );
     }
 
@@ -1385,10 +1492,7 @@ mod tests {
             .find(|(k, _)| k == "q")
             .map(|(_, v)| v.into_owned())
             .unwrap();
-        assert_eq!(
-            google_q,
-            "intitle:The intitle:Talisman+inauthor:Stephen inauthor:King"
-        );
+        assert_eq!(google_q, "intitle:Talisman+inauthor:Stephen inauthor:King");
 
         let suffix_q = Lookup {
             title: "Stride Toward Freedom".into(),

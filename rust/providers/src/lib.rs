@@ -48,6 +48,23 @@ fn iso_639_2b(code: &str) -> Option<&'static str> {
     }
 }
 
+fn localized_language_name(lower: &str) -> Option<&'static str> {
+    match lower {
+        "deutsch" => Some("deu"),
+        "englisch" | "anglais" | "inglés" | "ingles" | "inglese" | "engels" | "engelska"
+        | "英語" | "英语" => Some("eng"),
+        "français" | "francais" | "französisch" => Some("fra"),
+        "español" | "espanol" | "spanisch" => Some("spa"),
+        "italiano" | "italienisch" => Some("ita"),
+        "português" | "portugues" => Some("por"),
+        "nederlands" => Some("nld"),
+        "svenska" => Some("swe"),
+        "日本語" => Some("jpn"),
+        "中文" | "简体中文" | "繁體中文" => Some("zho"),
+        _ => None,
+    }
+}
+
 pub(crate) fn canonical_language(s: &str, split_on: &[char]) -> Option<&'static str> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -58,13 +75,15 @@ pub(crate) fn canonical_language(s: &str, split_on: &[char]) -> Option<&'static 
         .next()
         .unwrap_or("")
         .trim()
-        .to_ascii_lowercase();
-    iso_639_2b(&code).or_else(|| {
-        isolang::Language::from_639_1(&code)
-            .or_else(|| isolang::Language::from_639_3(&code))
-            .or_else(|| isolang::Language::from_name_lowercase(&trimmed.to_ascii_lowercase()))
-            .map(|l| l.to_639_3())
-    })
+        .to_lowercase();
+    iso_639_2b(&code)
+        .or_else(|| localized_language_name(&trimmed.to_lowercase()))
+        .or_else(|| {
+            isolang::Language::from_639_1(&code)
+                .or_else(|| isolang::Language::from_639_3(&code))
+                .or_else(|| isolang::Language::from_name_lowercase(&trimmed.to_ascii_lowercase()))
+                .map(|l| l.to_639_3())
+        })
 }
 
 pub(crate) fn canonical_languages(s: &str) -> String {
@@ -145,6 +164,7 @@ pub(crate) fn parse_iso_date(raw: &str) -> Option<String> {
     for fmt in [
         "%Y-%m-%d",
         "%Y/%m/%d",
+        "%Y年%m月%d日",
         "%m/%d/%Y",
         "%m-%d-%Y",
         "%B %e, %Y",

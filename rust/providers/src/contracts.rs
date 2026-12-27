@@ -325,7 +325,7 @@ fn retry_after_date_and_redirect_scope() {
 }
 #[test]
 fn google_images_size_limit_and_candidates() {
-    let page=br#"<div data-tbnid="i"></div><div data-tbnid="j"></div><script>["i",["https://example.com/thumb",20,30],["https://example.com/image",800,1000]];["j",["https://example.com/thumb2",20,30],["https://example.com/image2",800,1000]]</script>"#;
+    let page = br#"<div data-tbnid="i"></div><div data-tbnid="j"></div><script>AF_initDataCallback({data:[1,[0,"i",["https://example.com/thumb",100,100],["https://example.com/not-a-tuple",1],["https://example.com/image",600,400],null,0,"rgb(1,2,3)"]],[1,[0,"j",["https://example.com/thumb2",100,100],["https://example.com/image2",800,1000]]]});</script>"#;
     let one = png_bytes(10, 15);
     let r = run(vec![ok(page), ok(&one)]);
     let q = query("Google Images", &[]);
@@ -335,10 +335,11 @@ fn google_images_size_limit_and_candidates() {
     let params = calls[0].query_pairs().collect::<BTreeMap<_, _>>();
     assert_eq!(params["imgsz"], "svga");
     assert_eq!(params["as_q"], "Night Harbor A. Reader");
+    assert_eq!(calls[1].as_str(), "https://example.com/image");
 }
 #[test]
 fn google_images_skips_failed_empty_or_non_image_first_urls_for_best_cover() {
-    let page=br#"<div data-tbnid="i"></div><div data-tbnid="j"></div><div data-tbnid="k"></div><div data-tbnid="l"></div><script>["i",["https://example.com/thumb",20,30],["https://example.com/missing",800,1000]];["j",["https://example.com/thumb2",20,30],["https://example.com/empty",800,1000]];["k",["https://example.com/thumb3",20,30],["https://example.com/html",800,1000]];["l",["https://example.com/thumb4",20,30],["https://example.com/valid",800,1000]]</script>"#;
+    let page = br#"<div data-tbnid="i"></div><div data-tbnid="j"></div><div data-tbnid="k"></div><div data-tbnid="l"></div><script>[1,[0,"i",["https://example.com/thumb",100,100],["https://example.com/missing",600,400]]];[1,[0,"j",["https://example.com/thumb2",100,100],["https://example.com/empty",600,400]]];[1,[0,"k",["https://example.com/thumb3",100,100],["https://example.com/html",600,400]]];[1,[0,"l",["https://example.com/thumb4",100,100],["https://example.com/valid",600,400]]]</script>"#;
     let good = png_bytes(120, 180);
     let r = run(vec![
         ok(page),
@@ -1648,7 +1649,7 @@ fn per_source_ignore_fields_skips_cover_and_identifiers() {
 
 #[test]
 fn google_images_continues_after_third_party_refusal_and_uses_resolved_metadata() {
-    let page = br#"<div data-tbnid="a"></div><div data-tbnid="b"></div><script>["a",["https://thumb.example/1",20,30],["https://blocked.example/cover.jpg",800,1000]];["b",["https://thumb.example/2",20,30],["https://good.example/cover.jpg",800,1000]]</script>"#;
+    let page = br#"<div data-tbnid="a"></div><div data-tbnid="b"></div><script>[1,[0,"a",["https://thumb.example/1",100,100],["https://blocked.example/cover.jpg",600,400]]];[1,[0,"b",["https://thumb.example/2",100,100],["https://good.example/cover.jpg",600,400]]]</script>"#;
     let cover = png_bytes(100, 150);
     // 1. Direct image_cover continues past 403/429/503 on first third-party host.
     let r = run(vec![ok(page), response(403, b"", None), ok(&cover)]);
@@ -1835,4 +1836,76 @@ fn kindle_covers_slugged_goodreads_and_limit_counts_valid_covers() {
         r.calls.lock().unwrap()[0].as_str(),
         "https://www.goodreads.com/book/show/12345-night-harbor"
     );
+}
+
+#[test]
+fn amazon_regional_detail_bullets_match_herausgeber_languages_and_jp_pubdate() {
+    // German Amazon: Herausgeber + Sprache
+    let de_html = br#"<html><head><link rel="canonical" href="https://www.amazon.de/dp/B077777771" /></head><body>
+        <span id="productTitle">Nachthafen</span>
+        <div id="bylineInfo"><span class="author"><a class="a-link-normal">A. Autor</a></span></div>
+        <div id="detailBullets_feature_div"><ul>
+            <li>Herausgeber : Fischer Verlag (25 Aug. 2020)</li>
+            <li>Sprache : Deutsch</li>
+        </ul></div>
+    </body></html>"#;
+    let r = run(vec![ok(de_html)]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[("amazon_de", "B077777771")]), false)
+        .unwrap();
+    assert_eq!(m.values["publisher"], "Fischer Verlag");
+    assert_eq!(m.values["pubdate"], "2020-08-25");
+    assert_eq!(m.values["languages"], "deu");
+
+    // Japanese Amazon: 発売日 + 言語 + 出版社
+    let jp_html = r#"<html><head><link rel="canonical" href="https://www.amazon.co.jp/dp/B077777772" /></head><body>
+        <span id="productTitle">夜の港</span>
+        <div id="bylineInfo"><span class="author"><a class="a-link-normal">山田太郎</a></span></div>
+        <div id="detailBullets_feature_div"><ul>
+            <li>出版社 : 新潮社</li>
+            <li>発売日 : 2024/5/14</li>
+            <li>言語 : 日本語</li>
+        </ul></div>
+    </body></html>"#
+        .as_bytes();
+    let r = run(vec![ok(jp_html)]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[("amazon_jp", "B077777772")]), false)
+        .unwrap();
+    assert_eq!(m.values["publisher"], "新潮社");
+    assert_eq!(m.values["pubdate"], "2024-05-14");
+    assert_eq!(m.values["languages"], "jpn");
+
+    // Localized language labels across all supported Amazon locales
+    for (region, suffix, label, value, expected) in [
+        ("se", "se", "Språk", "Svenska", "swe"),
+        ("it", "it", "Lingua", "Italiano", "ita"),
+        ("es", "es", "Idioma", "Español", "spa"),
+        ("fr", "fr", "Langue", "Français", "fra"),
+        ("nl", "nl", "Taal", "Nederlands", "nld"),
+        ("cn", "cn", "语种", "简体中文", "zho"),
+    ] {
+        let html = format!(
+            r#"<html><head><link rel="canonical" href="https://www.amazon.{suffix}/dp/B077777779" /></head><body>
+                <span id="productTitle">Book</span>
+                <div id="bylineInfo"><span class="author"><a class="a-link-normal">Author</a></span></div>
+                <div id="detailBullets_feature_div"><ul><li>{label} : {value}</li></ul></div>
+            </body></html>"#
+        );
+        let r = run(vec![ok(html.as_bytes())]);
+        let m = r
+            .api
+            .lookup_with_cover(
+                &query("Amazon.com", &[(&format!("amazon_{region}"), "B077777779")]),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            m.values.get("languages").map(String::as_str),
+            Some(expected),
+            "region={region} label={label}"
+        );
+    }
 }

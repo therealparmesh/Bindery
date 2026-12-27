@@ -399,7 +399,7 @@ impl<'a> PyParser<'a> {
         }
     }
 
-    fn skip_statement(&mut self) -> bool {
+    fn skip_statement(&mut self, stop_at_semicolon: bool) -> bool {
         let mut depth = 0usize;
         let mut saw_assignment = false;
         let mut prev = None;
@@ -431,7 +431,11 @@ impl<'a> PyParser<'a> {
                     self.pos += 3;
                     prev = None;
                 }
-                '\n' | ';' if depth == 0 => {
+                '\n' if depth == 0 => {
+                    self.bump();
+                    break;
+                }
+                ';' if depth == 0 && stop_at_semicolon => {
                     self.bump();
                     break;
                 }
@@ -858,7 +862,7 @@ fn parse_py_config(source: &str) -> ParsedPyConfig {
             break;
         }
         if indented {
-            if parser.skip_statement() {
+            if parser.skip_statement(false) {
                 had_unparsed_assignments = true;
             }
             at_line_start = parser.pos == 0 || parser.src.as_bytes()[parser.pos - 1] == b'\n';
@@ -866,7 +870,8 @@ fn parse_py_config(source: &str) -> ParsedPyConfig {
         }
         let stmt_start = parser.pos;
         let mut parsed_assignment = false;
-        if let Some(key) = parser.read_ident() {
+        let first_ident = parser.read_ident();
+        if let Some(key) = first_ident {
             parser.skip_ws(false);
             if parser.peek() == Some('=') && !parser.starts_with("==") {
                 parser.bump();
@@ -897,7 +902,25 @@ fn parse_py_config(source: &str) -> ParsedPyConfig {
         }
         if !parsed_assignment {
             parser.pos = stmt_start;
-            if parser.skip_statement() {
+            let is_compound = matches!(
+                first_ident,
+                Some(
+                    "if" | "elif"
+                        | "else"
+                        | "for"
+                        | "while"
+                        | "def"
+                        | "class"
+                        | "try"
+                        | "except"
+                        | "finally"
+                        | "with"
+                        | "match"
+                        | "case"
+                        | "async"
+                )
+            );
+            if parser.skip_statement(!is_compound) {
                 had_unparsed_assignments = true;
             }
             at_line_start = parser.pos == 0 || parser.src.as_bytes()[parser.pos - 1] == b'\n';
@@ -1209,6 +1232,37 @@ mod tests {
         assert_eq!(nested.values["top"], json!("keep"));
         assert_eq!(nested.values["after"], json!(true));
         assert!(!nested.values.contains_key("disabled_plugins"));
+
+        // Semicolon-separated trailing statements on indented lines must NOT leak to top-level.
+        let indented_semi = parse_py_config(concat!(
+            "top = 'keep'\n",
+            "if False:\n",
+            "    x = 1; disabled_plugins = ['Google']\n",
+            "after = True\n",
+        ));
+        assert!(indented_semi.had_unparsed_assignments);
+        assert_eq!(indented_semi.values["top"], json!("keep"));
+        assert_eq!(indented_semi.values["after"], json!(true));
+        assert!(!indented_semi.values.contains_key("disabled_plugins"));
+
+        // Single-line compound suites with semicolons must NOT leak to top-level.
+        let inline_suite = parse_py_config(concat!(
+            "top = 'keep'\n",
+            "if False: x = 1; disabled_plugins = ['Google']\n",
+            "def f(): y = 2; enabled_plugins = ['Edelweiss']\n",
+            "for _ in []: z = 3; top = 'bad'\n",
+            "after = True\n",
+        ));
+        assert!(inline_suite.had_unparsed_assignments);
+        assert_eq!(inline_suite.values["top"], json!("keep"));
+        assert_eq!(inline_suite.values["after"], json!(true));
+        assert!(!inline_suite.values.contains_key("disabled_plugins"));
+        assert!(!inline_suite.values.contains_key("enabled_plugins"));
+
+        // Top-level simple semicolon-separated statements continue to work.
+        let top_semi = parse_py_config("import os; flag = True\n");
+        assert!(!top_semi.had_unparsed_assignments);
+        assert_eq!(top_semi.values["flag"], json!(true));
     }
 
     #[test]
