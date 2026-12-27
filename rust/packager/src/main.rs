@@ -63,6 +63,7 @@ const MACOS_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 				<string>azw4</string>
 				<string>cbz</string>
 				<string>epub</string>
+				<string>epub3</string>
 				<string>fb2</string>
 				<string>fbz</string>
 				<string>htmlz</string>
@@ -1203,11 +1204,11 @@ mod tests {
             "MACOS_INFO_PLIST CFBundleShortVersionString must match desktop/Cargo.toml ({desktop_version})"
         );
         for ext in [
-            "adoc", "asciidoc", "azw", "azw3", "azw4", "cbz", "docm", "docx", "epub", "fb2", "fbz",
-            "htm", "html", "htmlz", "kepub", "kfx", "kfx-zip", "latex", "lit", "markdown", "md",
-            "mobi", "odt", "oeb", "oebzip", "opf", "org", "pdb", "pdf", "pmlz", "pobi", "pptx",
-            "prc", "rb", "rst", "rtf", "shtm", "shtml", "tcr", "tex", "text", "txt", "txtz", "typ",
-            "typst", "updb", "xhtm", "xhtml", "zip",
+            "adoc", "asciidoc", "azw", "azw3", "azw4", "cbz", "docm", "docx", "epub", "epub3",
+            "fb2", "fbz", "htm", "html", "htmlz", "kepub", "kfx", "kfx-zip", "latex", "lit",
+            "markdown", "md", "mobi", "odt", "oeb", "oebzip", "opf", "org", "pdb", "pdf", "pmlz",
+            "pobi", "pptx", "prc", "rb", "rst", "rtf", "shtm", "shtml", "tcr", "tex", "text",
+            "txt", "txtz", "typ", "typst", "updb", "xhtm", "xhtml", "zip",
         ] {
             let tag = format!("<string>{ext}</string>");
             assert_eq!(

@@ -2343,6 +2343,18 @@ fn metadata_opf_prefs_backup_and_embed_cover_parity() {
     );
 }
 
+#[test]
+fn full_text_indexes_epub3_without_changing_its_library_format() {
+    let (dir, lib) = new_library();
+    let src = dir.path().join("book.epub3");
+    build_stored_epub(&src);
+    let (id, _) = bindery_catalogue::import_file(&lib, &src).unwrap();
+    let result = full_text::search(&lib, "Hello", false).unwrap();
+    assert_eq!(result.hits.len(), 1);
+    assert_eq!(result.hits[0].book_id, id);
+    assert_eq!(result.hits[0].format, "EPUB3");
+}
+
 fn build_stored_epub(path: &Path) {
     fn crc32(data: &[u8]) -> u32 {
         let mut crc = 0xffff_ffffu32;
@@ -2571,8 +2583,22 @@ fn conversion_preserves_library_metadata_across_writable_formats_without_touchin
     let meta_before = bindery_catalogue::metadata_with_definitions(&lib, id, true).unwrap();
 
     for ext in [
-        "epub", "kepub", "azw3", "mobi", "pdf", "docx", "fb2", "odt", "rtf", "pdb", "htmlz",
-        "txtz", "oebzip", "kfx",
+        "epub",
+        "epub3",
+        "kepub",
+        "kepub.epub",
+        "azw3",
+        "mobi",
+        "pdf",
+        "docx",
+        "fb2",
+        "odt",
+        "rtf",
+        "pdb",
+        "htmlz",
+        "txtz",
+        "oebzip",
+        "kfx",
     ] {
         let dest = dir.path().join(format!("out.{ext}"));
         bindery_catalogue::conversion::convert(&lib, id, &src, &dest)
@@ -2594,7 +2620,10 @@ fn conversion_preserves_library_metadata_across_writable_formats_without_touchin
                 parsed.authors
             );
         }
-        if matches!(ext, "epub" | "kepub" | "htmlz" | "txtz" | "oebzip") {
+        if matches!(
+            ext,
+            "epub" | "epub3" | "kepub" | "kepub.epub" | "htmlz" | "txtz" | "oebzip"
+        ) {
             assert_eq!(
                 parsed.series.as_deref(),
                 Some("Analytical Engines"),
@@ -2605,7 +2634,7 @@ fn conversion_preserves_library_metadata_across_writable_formats_without_touchin
             assert!(parsed.tags.iter().any(|t| t == "Computing"), "{ext}");
             let archive = bindery_formats::ebook_rs::EpubArchive::open(&dest).unwrap();
             let files = archive.list_files();
-            if matches!(ext, "epub" | "kepub" | "oebzip") {
+            if matches!(ext, "epub" | "epub3" | "kepub" | "kepub.epub" | "oebzip") {
                 assert!(
                     !files.iter().any(|n| n.ends_with("cover_override.jpg")),
                     "{ext} must not leave a duplicate cover_override.jpg: {files:?}"

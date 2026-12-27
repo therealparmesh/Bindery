@@ -82,6 +82,8 @@ fn registries_exclude_legacy_lrf_topaz_and_include_pdf_and_are_sorted() {
     assert!(OUTPUT_FORMATS.contains(&"pdf"));
     assert!(INPUT_FORMATS.contains(&"pdf"));
     assert!(WRITABLE_METADATA.contains(&"pdf"));
+    assert!(INPUT_FORMATS.contains(&"epub3"));
+    assert!(WRITABLE_METADATA.contains(&"epub3"));
     for required in [
         "epub", "kepub", "azw3", "mobi", "kfx", "pdf", "docx", "odt", "fb2", "rtf", "htmlz",
         "txtz", "pdb", "pmlz", "rb", "tcr", "lit", "txt", "md", "oeb", "oebzip", "typ", "zip",
@@ -269,6 +271,156 @@ fn convert_with_options_supports_python_backrefs_and_literal_dollars() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn single_document_exports_link_to_the_right_chapter_and_fragment() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("links.epub");
+    write_epub(
+        &src,
+        r#"<package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+            <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Links</dc:title></metadata>
+            <manifest><item id="a" href="one.xhtml" media-type="application/xhtml+xml"/>
+            <item id="b" href="text/part%202.xhtml" media-type="application/xhtml+xml"/></manifest>
+            <spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#,
+        &[
+            ("one.xhtml", br##"<html><body><p id="note">First note</p>
+              <p><a href="text/part%202.xhtml#note">Jump</a> <a href="text/part%202.xhtml">Chapter</a>
+              <a href="https://example.org/one.xhtml#note">External</a></p></body></html>"##),
+            ("text/part 2.xhtml",br##"<html><body><h2>Chapter Two</h2><p id="note">Second note</p>
+              <p><a href="../one.xhtml#note">Back</a> <a href="#note">Local</a></p></body></html>"##),
+        ],
+    );
+    for ext in ["html", "htmlz", "zip", "md"] {
+        let dest = temp.path().join(format!("out.{ext}"));
+        convert(&src, &dest).unwrap();
+        let text = match ext {
+            "htmlz" | "zip" => read_zip_string(&dest, "index.html"),
+            _ => fs::read_to_string(&dest).unwrap(),
+        };
+        let target = |label: &str| {
+            let href = if ext == "md" {
+                text.split_once(&format!("[{label}]("))
+                    .unwrap()
+                    .1
+                    .split_once(')')
+                    .unwrap()
+                    .0
+            } else {
+                text.split_once(&format!(">{label}</a>"))
+                    .unwrap()
+                    .0
+                    .rsplit_once("href=\"")
+                    .unwrap()
+                    .1
+                    .trim_end_matches('"')
+            };
+            let id = href
+                .strip_prefix('#')
+                .unwrap_or_else(|| panic!("{ext}: {href}"));
+            let anchor = format!("id=\"{id}\"");
+            assert_eq!(text.matches(&anchor).count(), 1, "{ext}: {text}");
+            text.find(&anchor).unwrap()
+        };
+        assert!(target("Back") < text.find("First note").unwrap());
+        assert!(target("Chapter") < text.find("Chapter Two").unwrap());
+        assert!(target("Jump") > text.find("Chapter Two").unwrap());
+        assert!(target("Jump") < text.find("Second note").unwrap());
+        assert_eq!(target("Jump"), target("Local"));
+        assert!(text.contains("https://example.org/one.xhtml#note"));
+    }
+}
+
+#[test]
+fn kepub_text_is_escaped_once_and_search_runs_on_original_unicode() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("guide.epub");
+    write_epub(&src,
+        r#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Fish &amp; Chips</dc:title></metadata><manifest><item id="c" href="ch.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#,
+        &[("ch.xhtml",r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Literal &amp;amp;</title></head><body><p>Fish &amp; Chips. 6 &lt; 7 &gt; 3. Price &#163;4. &copy; İstanbul ẞ. Literal &amp;amp;.</p><p><a href="https://example.org/?a=1&amp;b=2">Click</a></p></body></html>"#.as_bytes())],
+    );
+    let out = dir.path().join("guide.kepub.epub");
+    convert(&src, &out).unwrap();
+    let expected = "Fish & Chips. 6 < 7 > 3. Price £4. © İstanbul ẞ. Literal &amp;.";
+    let markup = read_zip_string(&out, "OEBPS/sec_0.xhtml");
+    let doc = bindery_formats::parse_xml_dtd(&markup).unwrap();
+    let text = doc
+        .descendants()
+        .filter(|n| n.is_text())
+        .filter_map(|n| n.text())
+        .collect::<String>();
+    assert!(text.contains(expected), "{text}");
+    assert_eq!(
+        doc.descendants()
+            .find(|n| n.has_tag_name("title"))
+            .unwrap()
+            .text(),
+        Some("Literal &amp;")
+    );
+    assert_eq!(
+        doc.descendants()
+            .find(|n| n.tag_name().name() == "a")
+            .unwrap()
+            .attribute("href"),
+        Some("https://example.org/?a=1&b=2")
+    );
+    let repeat = dir.path().join("repeat.kepub");
+    convert_with_options(&out, &repeat, &Default::default()).unwrap();
+    assert!(searchable_text(&repeat).unwrap().contains(expected));
+    let opts = ConvertOptions {
+        search_replace: vec![
+            ("İstanbul".into(), "Byzantium".into()),
+            ("ẞ".into(), "SS".into()),
+        ],
+        ..Default::default()
+    };
+    for ext in ["epub", "kepub", "txt"] {
+        let path = dir.path().join(format!("search.{ext}"));
+        convert_with_options(&src, &path, &opts).unwrap();
+        let text = searchable_text(&path).unwrap();
+        assert!(text.contains("Byzantium SS"), "{ext}: {text}");
+    }
+}
+
+#[test]
+fn tex_comparisons_survive_indexing_and_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("math.tex");
+    fs::write(
+        &src,
+        r"\documentclass{article}
+\begin{document}
+The range is $x < 10$ and the limit is $y > 3$. Also $a<b$ and $c>d$. A \& B.
+
+\emph{Small < large}
+\begin{verbatim}
+x < y && z > w
+\end{verbatim}
+\end{document}",
+    )
+    .unwrap();
+    let check = |p: &Path| {
+        let text = searchable_text(p).unwrap();
+        assert!(
+            text.contains("$x < 10$ and the limit is $y > 3$. Also $a<b$ and $c>d$. A & B."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Small < large") && text.contains("x < y && z > w"),
+            "{text}"
+        );
+    };
+    check(&src);
+    for ext in ["txt", "epub", "kepub"] {
+        let out = dir.path().join(format!("out.{ext}"));
+        convert(&src, &out).unwrap();
+        if ext != "txt" {
+            let text = read_zip_string(&out, "OEBPS/sec_0.xhtml");
+            bindery_formats::parse_xml_dtd(&text).unwrap();
+        }
+        check(&out);
+    }
 }
 
 #[test]
@@ -2178,18 +2330,19 @@ fn htmlz_txtz_covers_epub_self_closing_crlf_txt_opf_safety_fb2_and_turkish_regre
     fs::create_dir_all(&opf_dir).unwrap();
     fs::write(opf_dir.join("secret.txt"), "do not bundle").unwrap();
     fs::write(
-        opf_dir.join("ch1.xhtml"),
+        opf_dir.join("ch%201.xhtml"),
         r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>1</title></head><body><p>OPF prose</p></body></html>"#,
     )
     .unwrap();
     let opf_file = opf_dir.join("book.opf");
     fs::write(
         &opf_file,
-        r#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Safe OPF</dc:title><dc:identifier id="u">urn:uuid:opf</dc:identifier></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#,
+        r#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Safe OPF</dc:title><dc:identifier id="u">urn:uuid:opf</dc:identifier></metadata><manifest><item id="c1" href="ch%25201.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#,
     )
     .unwrap();
     let opf_epub = dir.path().join("from_opf.epub");
     convert(&opf_file, &opf_epub).unwrap();
+    assert!(searchable_text(&opf_epub).unwrap().contains("OPF prose"));
     let oz = ZipArchive::new(fs::File::open(&opf_epub).unwrap()).unwrap();
     assert!(
         oz.index_for_name("secret.txt").is_none()
@@ -2211,6 +2364,7 @@ fn htmlz_txtz_covers_epub_self_closing_crlf_txt_opf_safety_fb2_and_turkish_regre
                 timestamp: None,
                 book_title: Some("Book Alpha".into()),
                 book_author: None,
+                calibre_highlight: None,
             },
             bindery_formats::annotations::ExtractedAnnotation {
                 kind: bindery_formats::annotations::AnnotationKind::Highlight,
@@ -2222,6 +2376,7 @@ fn htmlz_txtz_covers_epub_self_closing_crlf_txt_opf_safety_fb2_and_turkish_regre
                 timestamp: None,
                 book_title: Some("Book Beta".into()),
                 book_author: None,
+                calibre_highlight: None,
             },
         ],
     );

@@ -186,10 +186,7 @@ pub(crate) fn export_pdf_bytes(
     let mut toc_labels = BTreeMap::new();
     collect_toc_labels(book.toc(), &mut toc_labels);
 
-    for idx in 0..book.spine().len() {
-        let Ok(sec) = book.get_section(idx) else {
-            continue;
-        };
+    for (idx, sec) in book.sections().iter().enumerate() {
         if idx > 0 {
             blocks.push(PdfBlock::PageBreak);
         }
@@ -721,26 +718,19 @@ fn resolve_book_image(book: &Book, sec_dir: &str, raw_src: &str) -> Option<Vec<u
         }
         return None;
     }
-    let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    let decoded = percent_encoding::percent_decode_str(clean)
-        .decode_utf8()
-        .map(std::borrow::Cow::into_owned)
-        .unwrap_or_else(|_| clean.to_owned());
-    let normalized = normalize_rel_path(sec_dir, &decoded);
-    let mut candidates = vec![
+    let normalized = ebook_rs::archive::resolve_relative_path(sec_dir, trimmed);
+    let candidates = [
         normalized.clone(),
-        decoded.trim_start_matches('/').to_owned(),
+        ebook_rs::archive::resolve_relative_path("", trimmed),
+        format!("OEBPS/{normalized}"),
     ];
-    if !normalized.starts_with("OEBPS/") {
-        candidates.push(format!("OEBPS/{normalized}"));
-    }
     let archive = book.archive();
     for cand in &candidates {
         if let Ok(bytes) = archive.read_bytes(cand) {
             return Some(bytes);
         }
     }
-    // Case-insensitive basename fallback only if exact path wasn't found.
+    // Some packages use inconsistent case for image references.
     let target_lower = normalized.to_ascii_lowercase();
     for path in archive.list_files() {
         if path.to_ascii_lowercase() == target_lower
@@ -750,25 +740,6 @@ fn resolve_book_image(book: &Book, sec_dir: &str, raw_src: &str) -> Option<Vec<u
         }
     }
     None
-}
-
-fn normalize_rel_path(base_dir: &str, rel: &str) -> String {
-    let joined = if rel.starts_with('/') || base_dir.is_empty() {
-        rel.trim_start_matches('/').to_owned()
-    } else {
-        format!("{base_dir}/{rel}")
-    };
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in joined.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            s => parts.push(s),
-        }
-    }
-    parts.join("/")
 }
 
 fn image_to_pdf_jpeg(raw: &[u8]) -> Option<(Vec<u8>, u32, u32)> {

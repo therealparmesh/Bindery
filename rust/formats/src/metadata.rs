@@ -1640,7 +1640,7 @@ pub(crate) fn from_ebook_rs(book: &ebook_rs::Book, ext: &str) -> BookMetadata {
             .then(|| {
                 let first = book.sections().first()?;
                 let src = html_cover_src(&first.raw_html)?;
-                book.get_resource_bytes(&src).ok().map(|(bytes, _)| bytes)
+                book.resource_bytes(&src).ok().map(|(bytes, _)| bytes)
             })
             .flatten()
     });

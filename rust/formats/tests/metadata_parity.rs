@@ -2575,35 +2575,32 @@ fn kfx_writer_preserves_alt_encoding_syncs_258_updates_sha1_and_transcodes_webp(
         let vals = decode_stream(&raw_ent[skip..]).unwrap();
         if tid == 490 {
             saw_490 = true;
-            let groups = vals[0].get_field(491).unwrap().as_list().unwrap();
+            let groups = vals[0].field(491).unwrap().as_list().unwrap();
             assert_eq!(groups.len(), 2);
             assert_eq!(
-                groups[0].get_field(495).and_then(|v| v.as_str()),
+                groups[0].field(495).and_then(|v| v.as_str()),
                 Some("kindle_audit_metadata")
             );
-            let title_pairs = groups[1].get_field(492).unwrap().as_list().unwrap();
+            let title_pairs = groups[1].field(492).unwrap().as_list().unwrap();
             assert!(
                 title_pairs.iter().any(|p| {
-                    p.get_field(493).and_then(|v| v.as_str()) == Some("asset_id")
-                        && p.get_field(494).and_then(|v| v.as_str()) == Some("KEEP-ASSET-ID")
+                    p.field(493).and_then(|v| v.as_str()) == Some("asset_id")
+                        && p.field(494).and_then(|v| v.as_str()) == Some("KEEP-ASSET-ID")
                 }),
                 "must preserve non-edited pair and 492/493/494 encoding"
             );
         } else if tid == 258 {
             saw_258 = true;
             assert_eq!(
-                vals[0].get_field(153).and_then(|v| v.as_str()),
+                vals[0].field(153).and_then(|v| v.as_str()),
                 Some("New Alt Title")
             );
             assert_eq!(
-                vals[0].get_field(222).and_then(|v| v.as_str()),
+                vals[0].field(222).and_then(|v| v.as_str()),
                 Some("New Author")
             );
-            assert_eq!(
-                vals[0].get_field(232).and_then(|v| v.as_str()),
-                Some("New Pub")
-            );
-            assert_eq!(vals[0].get_field(10).and_then(|v| v.as_str()), Some("de"));
+            assert_eq!(vals[0].field(232).and_then(|v| v.as_str()), Some("New Pub"));
+            assert_eq!(vals[0].field(10).and_then(|v| v.as_str()), Some("de"));
         }
     }
     assert!(saw_490 && saw_258);
@@ -4730,8 +4727,8 @@ fn kfx_exif_rotated_webp_and_jpeg_covers_write_oriented_dimensions_and_pixels() 
     let info_off = u32::from_le_bytes(kfx_bytes[10..14].try_into().unwrap()) as usize;
     let info_len = u32::from_le_bytes(kfx_bytes[14..18].try_into().unwrap()) as usize;
     let info_vals = decode_stream(&kfx_bytes[info_off..info_off + info_len]).unwrap();
-    let idx_off = info_vals[0].get_field(413).unwrap().as_i64().unwrap() as usize;
-    let idx_len = info_vals[0].get_field(414).unwrap().as_i64().unwrap() as usize;
+    let idx_off = info_vals[0].field(413).unwrap().as_i64().unwrap() as usize;
+    let idx_len = info_vals[0].field(414).unwrap().as_i64().unwrap() as usize;
     let mut found_dims = None;
     for chunk in kfx_bytes[idx_off..idx_off + idx_len].as_chunks::<24>().0 {
         let type_id = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
@@ -4744,8 +4741,8 @@ fn kfx_exif_rotated_webp_and_jpeg_covers_write_oriented_dimensions_and_pixels() 
         let enty_hdr = u32::from_le_bytes(ent[6..10].try_into().unwrap()) as usize;
         for v in decode_stream(&ent[enty_hdr..]).unwrap() {
             if let (Some(w), Some(h)) = (
-                v.get_field(422).and_then(|x| x.as_i64()),
-                v.get_field(423).and_then(|x| x.as_i64()),
+                v.field(422).and_then(|x| x.as_i64()),
+                v.field(423).and_then(|x| x.as_i64()),
             ) {
                 found_dims = Some((w, h));
             }

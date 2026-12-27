@@ -4,9 +4,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use bindery_formats::WRITABLE_METADATA as WRITABLE;
 pub fn can_embed(path: &Path) -> bool {
-    path.extension()
-        .and_then(|v| v.to_str())
-        .is_some_and(|ext| WRITABLE.iter().any(|v| ext.eq_ignore_ascii_case(v)))
+    bindery_formats::format(path).is_ok_and(|ext| WRITABLE.contains(&ext.as_str()))
 }
 pub fn embed(root: &Path, id: i64, path: &Path) -> Result<()> {
     let m = metadata_with_definitions(root, id, true)?;
@@ -143,37 +141,25 @@ pub fn convert(root: &Path, id: i64, source: &Path, dest: &Path) -> Result<()> {
             );
         }
     }
-    let path_ext = |p: &Path| {
-        if p.file_name()
-            .and_then(|v| v.to_str())
-            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".kepub.epub"))
-        {
-            "kepub".to_owned()
-        } else {
-            p.extension()
-                .and_then(|v| v.to_str())
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_default()
-        }
-    };
-    let source_ext = path_ext(source);
-    let dest_ext = path_ext(dest);
-    let embed_output = can_embed(dest);
-    let staged =
-        if !embed_output && can_embed(source) && !matches!(source_ext.as_str(), "pdb" | "azw4") {
-            let tmp = tempfile::tempdir()?;
-            let path = tmp
-                .path()
-                .join(source.file_name().ok_or("Missing source filename")?);
-            if fs::copy(source, &path).is_ok() && embed_export(&m, &path, cover.as_deref()).is_ok()
-            {
-                Some((tmp, path))
-            } else {
-                None
-            }
+    let source_ext = bindery_formats::format(source)?;
+    let dest_ext = bindery_formats::format(dest)?;
+    let embed_output = WRITABLE.contains(&dest_ext.as_str());
+    let staged = if !embed_output
+        && WRITABLE.contains(&source_ext.as_str())
+        && !matches!(source_ext.as_str(), "pdb" | "azw4")
+    {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp
+            .path()
+            .join(source.file_name().ok_or("Missing source filename")?);
+        if fs::copy(source, &path).is_ok() && embed_export(&m, &path, cover.as_deref()).is_ok() {
+            Some((tmp, path))
         } else {
             None
-        };
+        }
+    } else {
+        None
+    };
     let convert_source = staged.as_ref().map_or(source, |(_, path)| path.as_path());
 
     let source_writes_authors = matches!(

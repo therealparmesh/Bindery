@@ -729,18 +729,7 @@ pub fn generate(
         return Err("Save the catalogue outside the managed library".into());
     }
     crate::journal::recover(&root)?;
-    let ext = if path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".kepub.epub"))
-    {
-        "kepub".to_owned()
-    } else {
-        path.extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase()
-    };
+    let ext = bindery_formats::format(path).unwrap_or_default();
     if !matches!(
         ext.as_str(),
         "csv" | "xml" | "bib" | "epub" | "kepub" | "azw3" | "mobi" | "pdf"
