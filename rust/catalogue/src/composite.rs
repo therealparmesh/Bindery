@@ -47,6 +47,7 @@ impl Evaluator<'_> {
             "date" => "timestamp",
             "format" => "formats",
             "language" => "languages",
+            "sort" => "title_sort",
             k => k,
         };
         let column = self.columns.iter().find(|c| c.key == key);
@@ -235,6 +236,7 @@ pub(crate) fn book_value(
         "tags": book.tags,
         "series": book.series,
         "series_sort": "",
+        "path": book.directory.to_string_lossy().replace('\\', "/"),
         "last_modified": book.modified,
         "formats": book.formats.iter().map(|f| &f.name).collect::<Vec<_>>(),
         "languages": [],
@@ -877,5 +879,145 @@ mod tests {
             render_book_template(&data, &[], None, "program: $$size & '/' & $$pages").unwrap(),
             "1024/320"
         );
+        assert_eq!(data["path"], "Ada/Spec (7)");
+    }
+
+    #[test]
+    fn pass6_composite_and_template_search_resolve_path_and_sort() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, "hello").unwrap();
+
+        let id1 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "The Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id2 = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "A Foundation".into(),
+                authors: vec!["Isaac Asimov".into()],
+                fields: BTreeMap::from([("title_sort".into(), "Custom Sort".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        crate::custom::create(
+            &root,
+            "comp_path",
+            "Comp Path",
+            "composite",
+            false,
+            json!({"composite_template": "{path}"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "comp_sort",
+            "Comp Sort",
+            "composite",
+            false,
+            json!({"composite_template": "{sort}"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "comp_gpm",
+            "Comp GPM",
+            "composite",
+            false,
+            json!({
+                "composite_template": "program: strcat(field('sort'), '|', raw_field('sort'), '|', field_exists('sort'), '|', field('path'), '|', raw_field('path'), '|', field_exists('path'))"
+            }),
+        )
+        .unwrap();
+
+        let meta1 = crate::metadata(&root, id1).unwrap();
+        let meta2 = crate::metadata(&root, id2).unwrap();
+        let path1 = meta1["path"].as_str().unwrap().to_owned();
+        let path2 = meta2["path"].as_str().unwrap().to_owned();
+        assert!(!path1.is_empty());
+        assert!(!path2.is_empty());
+
+        let expected_gpm1 = format!("Dune, The|Dune, The|1|{path1}|{path1}|1");
+        let expected_gpm2 = format!("Custom Sort|Custom Sort|1|{path2}|{path2}|1");
+        assert_eq!(meta1["#comp_path"], path1);
+        assert_eq!(meta1["#comp_sort"], "Dune, The");
+        assert_eq!(meta1["#comp_gpm"], expected_gpm1);
+        assert_eq!(meta2["#comp_path"], path2);
+        assert_eq!(meta2["#comp_sort"], "Custom Sort");
+        assert_eq!(meta2["#comp_gpm"], expected_gpm2);
+
+        let lib = crate::library::Library::open(&root).unwrap();
+        let b1 = lib.books.iter().find(|b| b.id == id1).unwrap();
+        let b2 = lib.books.iter().find(|b| b.id == id2).unwrap();
+
+        // Library::open() batch-evaluated composites resolve {path} and {sort} without TEMPLATE ERROR.
+        assert_eq!(b1.extra.get("#comp_path"), Some(&vec![path1.clone()]));
+        assert_eq!(b1.extra.get("#comp_sort"), Some(&vec!["Dune, The".into()]));
+        assert_eq!(b1.extra.get("#comp_gpm"), Some(&vec![expected_gpm1]));
+        assert_eq!(b2.extra.get("#comp_path"), Some(&vec![path2.clone()]));
+        assert_eq!(
+            b2.extra.get("#comp_sort"),
+            Some(&vec!["Custom Sort".into()])
+        );
+        assert_eq!(b2.extra.get("#comp_gpm"), Some(&vec![expected_gpm2]));
+
+        // template: searches resolve {path}, {sort}, raw_field, and field_exists cleanly.
+        let q_path1 = lib
+            .search_checked(&format!(r#"template:"{{path}}#@#:t:={path1}""#))
+            .unwrap();
+        assert!(q_path1.matches(b1));
+        assert!(!q_path1.matches(b2));
+
+        let q_sort1 = lib
+            .search_checked(r#"template:"{sort}#@#:t:=Dune, The""#)
+            .unwrap();
+        assert!(q_sort1.matches(b1));
+        assert!(!q_sort1.matches(b2));
+
+        let q_sort2 = lib
+            .search_checked(r#"template:"{sort}#@#:t:=Custom Sort""#)
+            .unwrap();
+        assert!(!q_sort2.matches(b1));
+        assert!(q_sort2.matches(b2));
+
+        let q_raw_path = lib
+            .search_checked(&format!(
+                r#"template:"program: raw_field('path')#@#:t:={path2}""#
+            ))
+            .unwrap();
+        assert!(!q_raw_path.matches(b1));
+        assert!(q_raw_path.matches(b2));
+
+        let q_raw_sort = lib
+            .search_checked(r#"template:"program: raw_field('sort')#@#:t:=Dune, The""#)
+            .unwrap();
+        assert!(q_raw_sort.matches(b1));
+        assert!(!q_raw_sort.matches(b2));
+
+        let q_exists = lib
+            .search_checked(
+                r#"template:"program: strcat(field_exists('path'), field_exists('sort'))#@#:t:=11""#,
+            )
+            .unwrap();
+        assert!(q_exists.matches(b1));
+        assert!(q_exists.matches(b2));
+
+        // Windows-style backslashes in book.directory normalize to forward slashes in book_value.
+        let mut win_book = b1.clone();
+        win_book.directory = std::path::PathBuf::from(r"Frank Herbert\The Dune (1)");
+        let win_data = book_value(&win_book, &[], true);
+        assert_eq!(win_data["path"], "Frank Herbert/The Dune (1)");
     }
 }

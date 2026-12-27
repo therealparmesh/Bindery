@@ -153,10 +153,10 @@ pub fn validate(template: &str) -> Result<()> {
 
 pub(super) fn normalize_field_key(key: &str) -> String {
     let key = key.trim().to_lowercase();
-    if key == "date" {
-        "timestamp".to_owned()
-    } else {
-        key
+    match key.as_str() {
+        "date" => "timestamp".to_owned(),
+        "sort" => "title_sort".to_owned(),
+        _ => key,
     }
 }
 
@@ -690,8 +690,13 @@ impl State<'_, '_> {
                     }
                 } else {
                     let value = self.eval(source)?;
-                    if self.ctx.has_book_field(&value) {
-                        field_items(&value)?
+                    let exact = if value == "sort" {
+                        "title_sort"
+                    } else {
+                        value.as_str()
+                    };
+                    if self.ctx.has_book_field(exact) {
+                        field_items(exact)?
                     } else {
                         split_list(&value)
                     }
@@ -3746,5 +3751,66 @@ mod tests {
                 .unwrap(),
             uuid1
         );
+    }
+
+    #[test]
+    fn pass6_sort_and_path_field_resolution_and_for_loop_case_sensitivity() {
+        let mut meta = serde_json::json!({
+            "title": "The Dune",
+            "title_sort": "Dune, The",
+            "path": "Frank Herbert/The Dune (1)",
+            "user_metadata": {}
+        });
+        let eval_on = |m: &Value, tmpl: &str| {
+            let lookup = |k: &str| crate::composite::format_metadata_field(m, &[], None, None, k);
+            let ctx = Context {
+                metadata: m,
+                stored: None,
+                field: &lookup,
+            };
+            ctx.render(tmpl).unwrap()
+        };
+
+        // {sort}, field('sort'), raw_field('sort'), field_exists('sort'), and path equivalents.
+        assert_eq!(eval_on(&meta, "{sort}"), "Dune, The");
+        assert_eq!(eval_on(&meta, "{path}"), "Frank Herbert/The Dune (1)");
+        assert_eq!(eval_on(&meta, "program: field('sort')"), "Dune, The");
+        assert_eq!(
+            eval_on(&meta, "program: field('path')"),
+            "Frank Herbert/The Dune (1)"
+        );
+        assert_eq!(eval_on(&meta, "program: raw_field('sort')"), "Dune, The");
+        assert_eq!(eval_on(&meta, "program: $$sort"), "Dune, The");
+        assert_eq!(
+            eval_on(&meta, "program: raw_field('path')"),
+            "Frank Herbert/The Dune (1)"
+        );
+        assert_eq!(
+            eval_on(&meta, "program: $$path"),
+            "Frank Herbert/The Dune (1)"
+        );
+        assert_eq!(eval_on(&meta, "program: field_exists('sort')"), "1");
+        assert_eq!(eval_on(&meta, "program: field_exists('path')"), "1");
+
+        // Expr::For: lowercase 'sort' and 'path' resolve as book fields.
+        assert_eq!(
+            eval_on(&meta, "program: for v in 'sort' separator ';': v rof"),
+            "Dune, The"
+        );
+        assert_eq!(
+            eval_on(&meta, "program: for v in sort separator ';': v rof"),
+            "Dune, The"
+        );
+        assert_eq!(
+            eval_on(&meta, "program: for v in 'path' separator ';': v rof"),
+            "Frank Herbert/The Dune (1)"
+        );
+
+        // Expr::For: capitalized 'Sort' and 'Path' stay literal strings, not book fields.
+        assert_eq!(eval_on(&meta, "program: for v in 'Sort': v rof"), "Sort");
+        assert_eq!(eval_on(&meta, "program: for v in 'Path': v rof"), "Path");
+
+        meta["title"] = serde_json::json!("Sort");
+        assert_eq!(eval_on(&meta, "program: for v in $title: v rof"), "Sort");
     }
 }

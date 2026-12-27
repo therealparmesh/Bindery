@@ -581,6 +581,12 @@ pub fn apply_transform_rules(
 
 const TEMPLATE_SEARCH_FIELD: &str = "{template}";
 
+/// Validate a Search & Replace step (template syntax, identifier sub-keys,
+/// required search pattern, and regex compilation) identically to execution.
+pub fn validate_sr_step(step: &SearchReplaceStep) -> Result<()> {
+    compile_sr_step(step).map(|_| ())
+}
+
 fn compile_sr_step(step: &SearchReplaceStep) -> Result<Option<Regex>> {
     if step.field == TEMPLATE_SEARCH_FIELD {
         let tmpl = step
