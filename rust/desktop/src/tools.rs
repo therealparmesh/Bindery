@@ -214,7 +214,6 @@ impl State {
         if self.tools.tab == Tab::Repair {
             self.reset_repair();
         }
-        self.focused_inputs.clear();
         self.clear_message();
         if !self.tools.prefs.loaded {
             self.reload_prefs();
@@ -1023,7 +1022,7 @@ fn duplicate_groups(
                             } else {
                                 s.close_tools();
                             }
-                            s.selected_books = ids.iter().copied().collect();
+                            s.set_selected_books(ids.iter().copied());
                             s.bulk_panel = Some(BulkPanel::Merge);
                         },
                     )),
@@ -1590,7 +1589,7 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
                 s.tools.kind = kind.to_owned();
                 s.tools.col_extra = TextEdit::new("");
             }
-            if kind != "text" {
+            if kind != "text" && kind != "composite" {
                 s.tools.multiple = false;
             }
         },
@@ -1665,10 +1664,15 @@ fn custom_columns_tab_view(s: &State, ready: bool, p: Palette, overlays: &mut Ve
         );
     }
     let mut create_actions = row().key("tools-col-actions").gap(8.).center_y();
-    if current_kind == "text" {
+    if current_kind == "text" || current_kind == "composite" {
+        let multi_label = if current_kind == "composite" {
+            "Behaves like tags (comma-separated)"
+        } else {
+            "Multiple text values"
+        };
         create_actions = create_actions.child(theme::switch_control(
             "multiple-values",
-            "Multiple text values",
+            multi_label,
             s.tools.multiple,
             p,
             ready,
@@ -1941,7 +1945,8 @@ fn manage_categories_tab_view(s: &State, ready: bool, p: Palette) -> Vec<El> {
 }
 
 fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool {
-    if s.shortcuts_open || s.popup_menu.is_some() || s.tools.has_open_popover(s.library.is_some()) {
+    if s.shortcuts_open || s.has_open_popup_menu() || s.tools.has_open_popover(s.library.is_some())
+    {
         return false;
     }
     if s.busy {
@@ -1998,13 +2003,11 @@ fn handle_tools_key(s: &mut State, k: &rune::KeyEvent, _: &mut rune::Tx) -> bool
             }
             Tab::Repair if s.library.is_some() && s.tools.repair.settings.is_some() => {
                 s.tools.repair.close_settings();
-                s.focused_inputs.clear();
                 return true;
             }
             _ => {}
         }
         s.close_tools();
-        s.focused_inputs.clear();
         return true;
     }
     false

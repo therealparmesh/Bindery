@@ -1150,12 +1150,9 @@ pub(crate) fn text_field(
     enabled: bool,
     on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
 ) -> El {
-    let key = key.into();
-    let focus_key = key.clone();
     text_input_control(edit, label, placeholder, p, enabled, on_edit)
-        .on_focus_change(move |s: &mut State, focused, _| s.set_input_focus(&focus_key, focused))
         .build(kit_ref(p))
-        .key(key)
+        .key(key.into())
 }
 
 /// Multi-line Outlined Text Area with OS spellcheck, Return-as-newline, and internal scroll bar
@@ -1168,8 +1165,6 @@ pub(crate) fn prose_field(
     enabled: bool,
     on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
 ) -> El {
-    let key = key.into();
-    let focus_key = key.clone();
     let area = TextArea::new(edit)
         .auto_grow(3, 8)
         .scroll_bar(true)
@@ -1178,9 +1173,8 @@ pub(crate) fn prose_field(
         .label(label)
         .spellcheck(true)
         .disabled(!enabled)
-        .on_edit(on_edit)
-        .on_focus_change(move |s: &mut State, focused, _| s.set_input_focus(&focus_key, focused));
-    area.build(kit_ref(p)).key(key)
+        .on_edit(on_edit);
+    area.build(kit_ref(p)).key(key.into())
 }
 
 /// Semantic severity for the bottom status banner and screen-reader announcements.

@@ -204,7 +204,6 @@ impl State {
 
     fn close_annotations(&mut self) {
         let dirty = self.annotations.take().is_some_and(|a| a.dirty);
-        self.focused_inputs.clear();
         if dirty {
             self.refresh();
         }

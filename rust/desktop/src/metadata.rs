@@ -151,6 +151,7 @@ struct CustomField {
     name: String,
     kind: String,
     is_series_index: bool,
+    allow_half_stars: bool,
     enum_values: Vec<String>,
     original: String,
     draft: TextEdit,
@@ -166,6 +167,7 @@ impl CustomField {
         name: String,
         kind: String,
         is_series_index: bool,
+        allow_half_stars: bool,
         enum_values: Vec<String>,
         original: String,
     ) -> Self {
@@ -183,6 +185,7 @@ impl CustomField {
             name,
             kind,
             is_series_index,
+            allow_half_stars,
             enum_values,
             original,
             draft,
@@ -323,6 +326,29 @@ pub(crate) struct Downloaded {
     from_edition_choice: bool,
 }
 
+#[cfg(test)]
+impl State {
+    pub(crate) fn test_apply_lookup_values(
+        &mut self,
+        book_id: i64,
+        values: BTreeMap<String, String>,
+    ) {
+        self.received_lookup(
+            book_id,
+            LookupQuery {
+                title: String::new(),
+                authors: String::new(),
+                identifiers: String::new(),
+                source: None,
+            },
+            Downloaded {
+                values,
+                ..Default::default()
+            },
+        );
+    }
+}
+
 fn details(book: &Book) -> Values {
     let first = |k: &str| {
         book.extra
@@ -362,11 +388,7 @@ fn details(book: &Book) -> Values {
         .unwrap_or_default();
     let values = [
         book.title.clone(),
-        book.authors
-            .iter()
-            .map(|author| author.replace('&', "&&"))
-            .collect::<Vec<_>>()
-            .join(" & "),
+        bindery_formats::join_authors(&book.authors),
         book.series.clone().unwrap_or_default(),
         index.to_string(),
         book.tags.join(", "),
@@ -386,25 +408,14 @@ fn details(book: &Book) -> Values {
         .collect()
 }
 
-fn split_authors_raw(text: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '&' {
-            if chars.peek() == Some(&'&') {
-                chars.next();
-                current.push('&');
-            } else {
-                parts.push(current.trim().to_owned());
-                current.clear();
-            }
-        } else {
-            current.push(c);
-        }
-    }
-    parts.push(current.trim().to_owned());
-    parts
+fn ends_with_unescaped_amp(text: &str) -> bool {
+    let trailing = text
+        .trim_end()
+        .chars()
+        .rev()
+        .take_while(|&c| c == '&')
+        .count();
+    trailing % 2 == 1
 }
 
 fn active_token_with_sep(
@@ -414,10 +425,13 @@ fn active_token_with_sep(
     is_names: bool,
 ) -> (Vec<String>, String) {
     if key == "authors" || (multi_comma && is_names) {
-        let mut parts = split_authors_raw(text);
-        let tail = parts.pop().unwrap_or_default();
-        let existing: Vec<String> = parts.into_iter().filter(|s| !s.is_empty()).collect();
-        (existing, tail)
+        let mut parts = bindery_formats::split_authors(text);
+        if ends_with_unescaped_amp(text) {
+            (parts, String::new())
+        } else {
+            let tail = parts.pop().unwrap_or_default();
+            (parts, tail)
+        }
     } else if key == "tags" || key == "languages" || multi_comma {
         let mut parts: Vec<String> = text.split(',').map(|s| s.trim().to_owned()).collect();
         let tail = parts.pop().unwrap_or_default();
@@ -487,19 +501,12 @@ pub(crate) fn merge_field_value(
         let mut existing = if replace_tail {
             active_token_with_sep(key, current, multi_comma, is_names).0
         } else {
-            split_authors_raw(current)
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect()
+            bindery_formats::split_authors(current)
         };
         if !existing.iter().any(|e| e.eq_ignore_ascii_case(chosen)) {
             existing.push(chosen.to_owned());
         }
-        existing
-            .into_iter()
-            .map(|a| a.replace('&', "&&"))
-            .collect::<Vec<_>>()
-            .join(" & ")
+        bindery_formats::join_authors(&existing)
     } else if key == "tags" || key == "languages" || multi_comma {
         let mut existing = if replace_tail {
             active_token_with_sep(key, current, multi_comma, false).0
@@ -669,13 +676,9 @@ impl Editor {
         let title = self.value("title").to_owned();
         let authors = self.value("authors").to_owned();
         if !authors.trim().is_empty() {
-            let unescaped_authors = split_authors_raw(&authors)
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" & ");
+            let unescaped_authors = bindery_formats::split_authors(&authors).join(" & ");
             self.set_field_text("title", unescaped_authors);
-            self.set_field_text("authors", title.replace('&', "&&"));
+            self.set_field_text("authors", bindery_formats::join_authors([title.as_str()]));
         }
     }
 
@@ -715,20 +718,31 @@ impl Editor {
             .iter()
             .filter_map(|f| Some((f.name.clone(), book.file(root, f).ok()?)))
             .collect();
+        let half_star_cols: BTreeSet<String> = if lib
+            .custom_columns
+            .iter()
+            .any(|c| c.editable && c.kind == "rating")
+        {
+            bindery_catalogue::custom::device_fields(root, None)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    (v["display"]["allow_half_stars"].as_bool() == Some(true)).then_some(k)
+                })
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         let mut custom = Vec::new();
         for c in lib.custom_columns.iter().filter(|c| c.editable) {
             let value = match book.extra.get(&c.key) {
-                Some(vals) if c.multiple => vals
-                    .iter()
-                    .map(|v| {
-                        if c.separator == " & " {
-                            v.replace('&', "&&")
-                        } else {
-                            v.clone()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(&c.separator),
+                Some(vals) if c.multiple => {
+                    if c.separator == " & " {
+                        bindery_formats::join_authors(vals)
+                    } else {
+                        vals.join(&c.separator)
+                    }
+                }
                 Some(vals) => {
                     let raw = vals.first().map(String::as_str).unwrap_or_default();
                     if c.kind == "bool" {
@@ -745,11 +759,13 @@ impl Editor {
                 }
                 None => String::new(),
             };
+            let allow_half_stars = c.kind == "rating" && half_star_cols.contains(&c.key);
             custom.push(CustomField::new(
                 c.key.clone(),
                 c.name.clone(),
                 c.kind.clone(),
                 false,
+                allow_half_stars,
                 c.enum_values.clone(),
                 value,
             ));
@@ -766,6 +782,7 @@ impl Editor {
                     format!("{} number", c.name),
                     "float".to_owned(),
                     true,
+                    false,
                     Vec::new(),
                     idx_val,
                 ));
@@ -908,6 +925,12 @@ impl Editor {
         self.scratch_dir().join(format!("cover-{gen_id}.jpg"))
     }
 
+    fn custom_series_parent_empty(&self, idx_key: &str) -> bool {
+        idx_key
+            .strip_suffix("_index")
+            .is_some_and(|parent| self.value(parent).trim().is_empty())
+    }
+
     pub(crate) fn changes(&self) -> Result<actions::MetadataChanges> {
         if self.value("title").trim().is_empty() {
             return Err("Enter a book title.".into());
@@ -960,6 +983,13 @@ impl Editor {
                     }
                     "float"
                         if c.is_series_index
+                            && trimmed.is_empty()
+                            && self.custom_series_parent_empty(&c.key) =>
+                    {
+                        continue;
+                    }
+                    "float"
+                        if c.is_series_index
                             && !trimmed.parse::<f64>().is_ok_and(f64::is_finite) =>
                     {
                         return Err(format!("{} must be a number.", c.name));
@@ -987,9 +1017,22 @@ impl Editor {
     }
 }
 
+fn parse_valid_identifier_pairs(raw: &str) -> Vec<(String, String)> {
+    raw.split(',')
+        .filter_map(|token| {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            bindery_formats::split_identifier_pairs(trimmed)
+                .ok()
+                .and_then(|mut pairs| pairs.pop())
+        })
+        .collect()
+}
+
 fn provider_query(query: &LookupQuery) -> bindery_providers::Lookup {
-    let identifiers = bindery_formats::split_identifier_pairs(&query.identifiers)
-        .unwrap_or_default()
+    let identifiers = parse_valid_identifier_pairs(&query.identifiers)
         .into_iter()
         .map(|(k, v)| (k.to_lowercase(), v))
         .collect();
@@ -1080,7 +1123,6 @@ impl State {
                 self.cover.clone(),
                 catalog,
             ));
-            self.focused_inputs.clear();
             self.clear_message();
         }
     }
@@ -1154,7 +1196,12 @@ impl State {
     }
 
     pub(crate) fn pick_metadata_choice(&mut self, key: &str, value: &str, append: bool) {
-        let next_series = if key == "series" {
+        let next_series = if key == "series"
+            && bindery_catalogue::preferences::read_tweaks()
+                .get("series_index_auto_increment")
+                .and_then(serde_json::Value::as_str)
+                != Some("no_change")
+        {
             self.library
                 .as_ref()
                 .map(|lib| lib.next_series_index(value))
@@ -1183,7 +1230,6 @@ impl State {
         };
         if changes.is_empty() {
             self.editor = None;
-            self.focused_inputs.clear();
             self.flush_pending_external_files();
             return;
         }
@@ -1241,10 +1287,7 @@ impl State {
             return;
         };
         let book_id = ed.book_id;
-        let authors: Vec<String> = split_authors_raw(ed.value("authors"))
-            .into_iter()
-            .filter(|a| !a.is_empty())
-            .collect();
+        let authors = bindery_formats::split_authors(ed.value("authors"));
         let root = self.root();
         self.run("Computing author sort…", move || {
             let sort = root
@@ -1356,13 +1399,7 @@ impl State {
             e.set_field_text("title", meta.title.trim().to_owned());
         }
         if !meta.authors.is_empty() {
-            let joined = meta
-                .authors
-                .iter()
-                .map(|a| a.replace('&', "&&"))
-                .collect::<Vec<_>>()
-                .join(" & ");
-            e.set_field_text("authors", joined);
+            e.set_field_text("authors", bindery_formats::join_authors(&meta.authors));
         }
         if let Some(s) = meta.title_sort.filter(|s| !s.trim().is_empty()) {
             e.set_field_text("title_sort", s);
@@ -1432,7 +1469,6 @@ impl State {
     fn discard_metadata(&mut self) {
         self.editor = None;
         self.pending_edit_book = None;
-        self.focused_inputs.clear();
         self.clear_message();
         self.flush_pending_external_files();
     }
@@ -1520,18 +1556,15 @@ impl State {
                     field.text.clone()
                 };
                 if *key == "identifiers" {
-                    let incoming: Vec<(String, String)> =
-                        bindery_formats::split_identifier_pairs(value)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter(|(k, _)| !is_identifier_ignored(&result.preferences.ignored, k))
-                            .collect();
+                    let incoming: Vec<(String, String)> = parse_valid_identifier_pairs(value)
+                        .into_iter()
+                        .filter(|(k, _)| !is_identifier_ignored(&result.preferences.ignored, k))
+                        .collect();
                     if incoming.is_empty() {
                         continue;
                     }
                     let mut ids = BTreeMap::new();
-                    for (k, v) in bindery_formats::split_identifier_pairs(&field.text)
-                        .unwrap_or_default()
+                    for (k, v) in parse_valid_identifier_pairs(&field.text)
                         .into_iter()
                         .chain(incoming)
                     {
@@ -2300,39 +2333,82 @@ fn custom_field_row(
         }
         "enumeration" => custom_choice(cf, i, p, ready, overlays),
         "rating" => {
-            let sel = cf
-                .draft
-                .text
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .map(|n| ((n / 2.0).round() as usize).clamp(0, 5))
-                .unwrap_or(0);
-            row().child(theme::rating_segmented(
-                field_key(),
-                name.clone(),
-                false,
-                sel,
-                p,
-                ready,
-                move |s, idx, _| {
-                    if let Some(row) = s.custom_field_mut(i) {
-                        let val = if idx == 0 {
-                            String::new()
-                        } else {
-                            (idx * 2).to_string()
-                        };
-                        row.draft = TextEdit::new(val);
-                    }
-                },
-            ))
+            let raw = cf.draft.text.trim();
+            let is_odd = |s: &str| {
+                s.parse::<i64>()
+                    .is_ok_and(|n| (1..=10).contains(&n) && n % 2 != 0)
+            };
+            if cf.allow_half_stars || is_odd(raw) || is_odd(cf.original.trim()) {
+                let options = [
+                    rune_kit::SelectOption::new("", "Off"),
+                    rune_kit::SelectOption::new("1", "0.5 ★"),
+                    rune_kit::SelectOption::new("2", "1 ★"),
+                    rune_kit::SelectOption::new("3", "1.5 ★"),
+                    rune_kit::SelectOption::new("4", "2 ★"),
+                    rune_kit::SelectOption::new("5", "2.5 ★"),
+                    rune_kit::SelectOption::new("6", "3 ★"),
+                    rune_kit::SelectOption::new("7", "3.5 ★"),
+                    rune_kit::SelectOption::new("8", "4 ★"),
+                    rune_kit::SelectOption::new("9", "4.5 ★"),
+                    rune_kit::SelectOption::new("10", "5 ★"),
+                ];
+                let current = if raw == "0" { "" } else { raw };
+                theme::field_select(
+                    theme::FieldSelectSpec {
+                        key: field_key(),
+                        label: name.clone(),
+                        current: Some(current),
+                        width: Some(140.),
+                        disabled: !ready,
+                        p,
+                    },
+                    options,
+                    cf.select_state,
+                    move |s: &mut State| {
+                        s.editor
+                            .as_mut()
+                            .and_then(|ed| ed.custom.get_mut(i))
+                            .map_or(&mut s.scratch_select, |row| &mut row.select_state)
+                    },
+                    move |s: &mut State, val: &str, _| {
+                        if let Some(row) = s.custom_field_mut(i) {
+                            row.draft = TextEdit::new(val);
+                        }
+                    },
+                    overlays,
+                )
+            } else {
+                let sel = raw
+                    .parse::<f64>()
+                    .ok()
+                    .map(|n| ((n / 2.0).round() as usize).clamp(0, 5))
+                    .unwrap_or(0);
+                row().child(theme::rating_segmented(
+                    field_key(),
+                    name.clone(),
+                    false,
+                    sel,
+                    p,
+                    ready,
+                    move |s, idx, _| {
+                        if let Some(row) = s.custom_field_mut(i) {
+                            let val = if idx == 0 {
+                                String::new()
+                            } else {
+                                (idx * 2).to_string()
+                            };
+                            row.draft = TextEdit::new(val);
+                        }
+                    },
+                ))
+            }
         }
         "comments" => {
             theme::prose_field(&cf.draft, field_key(), name.clone(), p, ready, move |s| {
                 s.custom_text_mut(i)
             })
         }
-        "int" | "float" => custom_number(cf, i, p, ready),
+        "int" | "float" => custom_number(editor, cf, i, p, ready),
         _ => {
             supports_suggestions = true;
             if let Some(picker) = value_picker_combobox(editor, key, name, p, ready, overlays) {
@@ -2422,7 +2498,7 @@ fn custom_choice(
     )
 }
 
-fn custom_number(cf: &CustomField, i: usize, p: Palette, ready: bool) -> El {
+fn custom_number(editor: &Editor, cf: &CustomField, i: usize, p: Palette, ready: bool) -> El {
     let kit = theme::kit_ref(p);
     let field_key = format!("custom-{}", cf.key);
     let is_int = cf.kind == "int";
@@ -2468,7 +2544,8 @@ fn custom_number(cf: &CustomField, i: usize, p: Palette, ready: bool) -> El {
     if is_int {
         nf = nf.integer();
     } else if is_series_index {
-        nf = nf.min(0.0).decimals(2).allow_empty(false);
+        let parent_empty = editor.custom_series_parent_empty(&cf.key);
+        nf = nf.min(0.0).decimals(2).allow_empty(parent_empty);
     }
     nf.build(kit).key(field_key)
 }
@@ -2553,7 +2630,7 @@ pub(crate) fn view(
         .h_full()
         .fill(p.surface)
         .key_layer(|s: &mut State, k, _| {
-            if s.busy || s.shortcuts_open || s.popup_menu.is_some() {
+            if s.busy || s.shortcuts_open || s.has_open_popup_menu() {
                 return false;
             }
             if crate::ui::is_plain_cmd(k, 's') {

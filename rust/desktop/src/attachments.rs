@@ -34,7 +34,6 @@ impl State {
     pub(crate) fn open_attachments(&mut self) {
         self.attachments = Some(Pane::default());
         self.convert_target_combo.close();
-        self.focused_inputs.clear();
         self.change_attachment("Loading attached files…", None, |_| Ok(()));
     }
     fn change_attachment(

@@ -35,6 +35,14 @@ pub(crate) fn find_element(rt: &rune::Runtime<State>, key: &str) -> Option<rune:
         .find(|e| e.key.as_deref() == Some(key))
 }
 
+fn focus_within(rt: &mut rune::Runtime<State>, key: &str) -> bool {
+    let mut within = false;
+    rt.update(|_, tx| {
+        within = tx.focus_within(key);
+    });
+    within
+}
+
 pub(crate) fn drain_job(state: &mut State) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut tx = rune::Tx::default();
@@ -191,13 +199,17 @@ fn parse_cli_args_collects_positional_files_and_queues_existing_startup_imports(
         )
     );
 
-    // End-to-end startup queueing: ignores non-existent/directory args and imports existing files.
+    // End-to-end startup queueing: ignores non-existent args and imports existing files & folders.
     let (dir, lib_path) = make_library(0);
     let book_a = dir.path().join("CliBook.txt");
     let dashed_book = dir.path().join("--DashedBook.txt");
+    let folder = dir.path().join("CliFolder");
+    fs::create_dir(&folder).unwrap();
+    let folder_book = folder.join("FolderBook.txt");
     let missing = dir.path().join("missing.epub");
     fs::write(&book_a, b"opened from cli").unwrap();
     fs::write(&dashed_book, b"dashed cli book").unwrap();
+    fs::write(&folder_book, b"folder cli book").unwrap();
 
     let (cli_lib, cli_files) = parse_cli_args(
         [
@@ -206,7 +218,7 @@ fn parse_cli_args_collects_positional_files_and_queues_existing_startup_imports(
             OsString::from("--ignored-flag"),
             book_a.as_os_str().to_owned(),
             missing.as_os_str().to_owned(),
-            dir.path().as_os_str().to_owned(),
+            folder.as_os_str().to_owned(),
             OsString::from("--"),
             dashed_book.as_os_str().to_owned(),
         ]
@@ -217,10 +229,13 @@ fn parse_cli_args_collects_positional_files_and_queues_existing_startup_imports(
     let mut state = State::default();
     state.set_library(Library::open(&lib_path).unwrap());
     state.queue_startup_files(cli_files);
-    assert_eq!(state.pending_external_files, vec![book_a, dashed_book]);
+    assert_eq!(
+        state.pending_external_files,
+        vec![book_a, folder, dashed_book]
+    );
     assert!(state.poll_background_loads());
     drain_job(&mut state);
-    assert_eq!(state.library.as_ref().unwrap().books.len(), 2);
+    assert_eq!(state.library.as_ref().unwrap().books.len(), 3);
 }
 
 #[test]
@@ -1378,7 +1393,7 @@ fn cover_grid_columns_tag_browser_shortcuts_and_bulk_tabs() {
     rt.key(rune::Key::Text("/".into()).into());
     rt.frame(0.5);
     assert!(
-        rt.state.focused_inputs.contains("search"),
+        focus_within(&mut rt, "search"),
         "`/` must focus the search TextInput"
     );
     rt.key(rune::Key::Text("title:01".into()).into());
@@ -1654,7 +1669,7 @@ fn global_shortcuts_do_not_hijack_library_inputs_and_reveal_collapsed_details() 
 
     // Focus Tag Browser filter and type shortcut letters, `/`, Cmd+A, and Backspace.
     click(&mut rt, "tb-filter");
-    assert!(rt.state.focused_inputs.contains("tb-filter"));
+    assert!(focus_within(&mut rt, "tb-filter"));
     for ch in ["e", "v", "c", "o", "m", "/"] {
         rt.key(rune::Key::Text(ch.into()).into());
         rt.frame(1. / 60.);
@@ -1669,7 +1684,7 @@ fn global_shortcuts_do_not_hijack_library_inputs_and_reveal_collapsed_details() 
         "`c` in tb-filter must not toggle conversion"
     );
     assert!(
-        !rt.state.focused_inputs.contains("search"),
+        !focus_within(&mut rt, "search"),
         "`/` in tb-filter must not steal focus to search"
     );
 
@@ -1966,17 +1981,17 @@ fn same_library_reload_preserves_search_focus_and_library_switch_clears_it() {
     // Focus `"search"` by clicking the search box.
     click(&mut rt, "search");
     assert!(
-        rt.state.focused_inputs.contains("search"),
+        focus_within(&mut rt, "search"),
         "clicking search input must focus `search`"
     );
 
-    // Same-library reload (e.g. Cmd+R refresh or wireless sync) must NOT clear focused_inputs.
+    // Same-library reload (e.g. Cmd+R refresh or wireless sync) must preserve Rune focus on `search`.
     rt.state.set_library(Library::open(&lib1).unwrap());
     rt.invalidate();
     rt.frame(0.5);
     assert!(
-        rt.state.focused_inputs.contains("search"),
-        "same-library reload must keep `search` in focused_inputs"
+        focus_within(&mut rt, "search"),
+        "same-library reload must keep Rune focus on `search`"
     );
 
     // Typing `e` into the still-focused search box must type into query, not open Metadata Editor.
@@ -1988,12 +2003,9 @@ fn same_library_reload_preserves_search_focus_and_library_switch_clears_it() {
         "`e` in still-focused search box after same-library reload must not open editor"
     );
 
-    // Switching to a different library DOES clear focused_inputs.
+    // Switching to a different library resets the query cleanly.
     rt.state.set_library(Library::open(&lib2).unwrap());
-    assert!(
-        !rt.state.focused_inputs.contains("search"),
-        "switching to a different library must clear focused_inputs"
-    );
+    assert!(rt.state.query.text.is_empty());
 }
 
 #[test]
@@ -2763,21 +2775,9 @@ fn wave4_desktop_regression_guards() {
     fs::write(&epub, b"hello world").unwrap();
     let (book_id, _) = bindery_catalogue::import_file(&lib_root, &epub).unwrap();
 
-    // 1. Non-library focused_inputs keys must not block library shortcuts.
+    // 1. Same-library reload preserves a dirty Metadata Editor instead of clobbering it.
     let mut s = State::default();
     s.set_library(Library::open(&lib_root).unwrap());
-    s.set_input_focus("field-0", true);
-    s.set_input_focus("tools-search-name", true);
-    assert!(
-        !s.has_focused_library_input(),
-        "stale input keys from other screens must not block library shortcuts"
-    );
-    s.set_input_focus("search", true);
-    assert!(s.has_focused_library_input());
-    s.leave_transient_screens();
-    assert!(s.focused_inputs.is_empty());
-
-    // 2. Same-library reload preserves a dirty Metadata Editor instead of clobbering it.
     s.select(Some(book_id));
     s.edit();
     assert!(s.editor.is_some());
@@ -2873,7 +2873,7 @@ fn pass2_audit_regressions() {
     });
     rt.frame(0.5);
     assert!(
-        !rt.state.focused_inputs.contains("search"),
+        !focus_within(&mut rt, "search"),
         "Cmd+Shift+F must not focus the library search box"
     );
     rt.key(rune::KeyEvent {
@@ -2895,12 +2895,12 @@ fn pass2_audit_regressions() {
     });
     rt.frame(0.5);
     assert!(
-        rt.state.focused_inputs.contains("search"),
+        focus_within(&mut rt, "search"),
         "plain Cmd+F must focus the library search box"
     );
 
     // 2a. set_library must NOT restore a dirty editor if the edited book was deleted.
-    rt.state.focused_inputs.clear();
+    rt.update(|_, tx| tx.blur());
     rt.state.select(Some(id1));
     rt.state.edit();
     rt.state
@@ -3027,7 +3027,6 @@ fn pass3_audit_regressions() {
         .as_mut()
         .unwrap()
         .set_field_text("title", "Unsaved".into());
-    rt.state.set_input_focus("field-0", true);
     rt.update(|st, tx| {
         assert!(crate::trigger_native_menu(st, "menu-open-library", tx));
     });
@@ -3037,7 +3036,7 @@ fn pass3_audit_regressions() {
     });
     assert!(rt.state.editor.as_ref().unwrap().is_dirty());
     discard_draft(&mut rt);
-    assert!(rt.state.focused_inputs.is_empty());
+    assert!(rt.state.editor.is_none());
 
     // 4. trash-restore-all reports StatusLevel::Error when a trashed item fails to restore.
     rt.state.open_tools();
@@ -3279,7 +3278,7 @@ fn pass3a_command_keys_escape_and_welcome_recent_libraries() {
         },
     });
     rt.frame(0.5);
-    assert!(!rt.state.focused_inputs.contains("search"));
+    assert!(!focus_within(&mut rt, "search"));
 
     rt.key(rune::KeyEvent {
         key: rune::Key::Command('f'),
@@ -3290,7 +3289,7 @@ fn pass3a_command_keys_escape_and_welcome_recent_libraries() {
     });
     rt.frame(0.5);
     assert!(
-        rt.state.focused_inputs.contains("search"),
+        focus_within(&mut rt, "search"),
         "Key::Command('f') must focus search input"
     );
 
@@ -3317,7 +3316,7 @@ fn pass3a_command_keys_escape_and_welcome_recent_libraries() {
     );
     // Move Rune focus out of the search TextInput before pressing Cmd+A.
     click(&mut rt, "toggle-details-pane");
-    assert!(!rt.state.focused_inputs.contains("search"));
+    assert!(!focus_within(&mut rt, "search"));
     rt.key(rune::KeyEvent {
         key: rune::Key::Command('a'),
         mods: rune::Mods {
@@ -4320,18 +4319,16 @@ fn round6_hidden_details_attachments_escape_and_format_switch() {
     rt.state.set_library(Library::open(&lib_path).unwrap());
     let book_id = rt.state.selected.unwrap();
 
-    // 1. open_attachments clears convert_target_combo and focused_inputs.
+    // 1. open_attachments closes convert_target_combo.
     rt.state.conversion_visible = true;
     rt.state
         .convert_target_combo
         .step(rune_kit::ComboboxEvent::Toggle { current: None });
     assert!(rt.state.convert_target_combo.is_open());
-    rt.state.set_input_focus("convert-target", true);
     rt.state.open_attachments();
     drain_job(&mut rt.state);
     assert!(rt.state.attachments.is_some());
     assert!(!rt.state.convert_target_combo.is_open());
-    assert!(!rt.state.has_focused_library_input());
 
     // 2. toggle_details_pane hiding Details clears confirming_removal,
     //    format_change, and attachments.confirm.
@@ -5696,7 +5693,6 @@ fn round11_stale_bulk_convert_panel_closes_when_selection_loses_convertibility()
     rt.frame(0.5);
     assert!(rt.find("bulk-convert-target").is_none());
     assert!(rt.find("bulk-edit-selected").is_some());
-    assert!(!rt.state.has_focused_library_input());
 
     // 3. set_library closes BulkPanel::Convert when the selected book loses its convertible format.
     rt.state.selected_books.clear();
@@ -5750,12 +5746,13 @@ fn round11_bulk_edit_clear_checkboxes_disable_picker_fields_and_close_popovers()
             .focusable
     };
     let can_focus_input = |rt: &mut rune::Runtime<State>, key: &str| {
-        rt.state.focused_inputs.clear();
+        rt.update(|_, tx| tx.blur());
+        rt.frame(0.5);
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.5);
-        rt.state.focused_inputs.contains(key)
+        focus_within(rt, key)
     };
     // Initially inputs and Pick… triggers are enabled, and remove_tags is in build_spec.
     for key in [
@@ -7658,13 +7655,11 @@ fn pass2_ui_audit_regressions() {
         .expect("djvu format");
     rt.state.format = 1 - djvu_idx;
     rt.state.conversion_visible = true;
-    rt.state.set_input_focus("convert-target", true);
     click(
         &mut rt,
         &format!("detail-formats/segments/#0/segment{djvu_idx}"),
     );
     assert!(!rt.state.conversion_visible);
-    assert!(!rt.state.has_focused_library_input());
 
     // 3. Tag Browser odd custom rating works when allow_half_stars is false (include & exclude)
     //    and retains half-star precision when allow_half_stars is true.
@@ -8312,8 +8307,24 @@ fn w3_calibre_919_parity_cli_bulk_autonumber_tag_browser_pages_identifiers_and_w
         rt.state.devices.visible,
         "Escape must dismiss wireless rename row before closing Devices pane"
     );
+    let current_gen = rt.state.devices.wireless_generation();
     rt.state.apply_update(
-        Ok(crate::Update::WirelessRenamed("Living Room Kobo".into())),
+        Ok(crate::Update::WirelessRenamed(
+            current_gen.wrapping_add(1),
+            "Stale Reader".into(),
+        )),
+        None,
+    );
+    assert_eq!(
+        rt.state.devices.reader.as_deref(),
+        Some("Old Reader"),
+        "stale WirelessRenamed generation must be ignored"
+    );
+    rt.state.apply_update(
+        Ok(crate::Update::WirelessRenamed(
+            current_gen,
+            "Living Room Kobo".into(),
+        )),
         None,
     );
     assert_eq!(rt.state.devices.reader.as_deref(), Some("Living Room Kobo"));
@@ -10664,12 +10675,36 @@ fn p2_category_meta_dialog_error_lifecycle_and_same_library_reload() {
         "inline Callout::danger must render inside category_meta_dialog on save error"
     );
 
-    // 3. Same-library reload (Cmd+R / menu-refresh) clears category_meta_dialog unconditionally.
+    // 3. Native menu actions (menu-refresh, menu-library-tools) are guarded while
+    //    category_meta_dialog is open so unsaved edits cannot be clobbered, and unrelated
+    //    job errors do not overwrite dlg.error.
     rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-refresh", tx)));
-    drain_ui_job(&mut rt);
+    assert!(
+        !rt.state.busy,
+        "menu-refresh must be blocked while category_meta_dialog is open"
+    );
+    assert!(
+        rt.state.category_meta_dialog.is_some(),
+        "menu-refresh must not close an open category_meta_dialog"
+    );
+    rt.state
+        .apply_update(Err("Unrelated background error".into()), None);
+    assert!(
+        rt.state
+            .category_meta_dialog
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("was not found")),
+        "unrelated job errors must not clobber category_meta_dialog.error"
+    );
+    // Clean same-library reload still clears a clean category_meta_dialog.
+    rt.state.category_meta_dialog.as_mut().unwrap().input = TextEdit::new("");
+    rt.state.set_library(Library::open(&lib).unwrap());
     assert!(
         rt.state.category_meta_dialog.is_none(),
-        "same-library reload must clear category_meta_dialog"
+        "same-library reload must clear an unmodified category_meta_dialog"
     );
 }
 
@@ -10941,4 +10976,520 @@ fn p2_bulk_transform_validation_and_single_value_comma_preservation() {
     let meta = bindery_catalogue::metadata(&lib, id).unwrap();
     assert_eq!(meta["publisher"], "Acme, Inc.");
     assert_eq!(meta["series"], "Second, Arc");
+}
+
+#[test]
+fn audit_worker_panic_clears_busy_and_sets_error() {
+    let mut s = State::default();
+    s.run(
+        "Panicking job…",
+        || -> crate::actions::Result<crate::Update> {
+            panic!("simulated background panic");
+        },
+    );
+    assert!(s.busy);
+    drain_job(&mut s);
+    assert!(!s.busy, "worker panic must not wedge State.busy = true");
+    assert_eq!(s.message_level, crate::theme::StatusLevel::Error);
+    assert_eq!(s.message, "Background task failed unexpectedly.");
+}
+
+#[test]
+fn audit_stale_closed_popup_menu_does_not_block_keys_and_shortcuts_guards_busy() {
+    let (_dir, lib_path) = make_library(2);
+    let mut rt = test_runtime((1180., 800.));
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.invalidate();
+    rt.frame(0.5);
+
+    // 1. Trigger a popup menu via tx.popup_menu and verify blur/dismissal clears is_open().
+    let mut rt_popup = rune::App::new(rune::AppSpec::new(
+        "test",
+        (1180.0, 800.0),
+        State::default,
+        ui::view,
+    ))
+    .in_window_popup_menus(true)
+    .on_popup_menu(|s: &mut State, req: rune::PopupMenuRequest, _| {
+        s.popup_menu = Some(req);
+    })
+    .headless_runtime((1180.0, 800.0), rune::Env::new(false, 1.0));
+    rt_popup
+        .state
+        .set_library(Library::open(&lib_path).unwrap());
+    rt_popup.frame(0.5);
+    rt_popup.update(|_, tx| {
+        let menu = rune::PopupMenu::new().item(rune::PopupItem::new("a", "Alpha"));
+        tx.popup_menu(menu, (40.0, 40.0), |_: &mut State, _, _| {});
+    });
+    rt_popup.frame(0.5);
+    assert!(rt_popup.state.has_open_popup_menu());
+    let rx_req = rt_popup.state.popup_menu.clone();
+    // Simulate Rune dismissing the menu (e.g. window blur) while State.popup_menu still holds Some(req).
+    rt_popup.update(|_, tx| tx.resolve_popup_menu(None));
+    rt_popup.frame(0.5);
+    rt_popup.state.popup_menu = rx_req;
+    assert!(rt_popup.state.popup_menu.is_some());
+    assert!(
+        !rt_popup.state.has_open_popup_menu(),
+        "closed PopupMenuRequest must not report has_open_popup_menu() == true"
+    );
+    // Keyboard shortcuts remain responsive despite stale Some(closed_req).
+    let first = rt_popup.state.selected;
+    rt_popup.key(rune::Key::Down.into());
+    rt_popup.frame(0.5);
+    assert_ne!(rt_popup.state.selected, first);
+
+    // 2. menu-shortcuts is guarded by !s.busy.
+    rt.state.busy = true;
+    rt.state.shortcuts_open = false;
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-shortcuts", tx)));
+    assert!(!rt.state.shortcuts_open);
+    rt.state.busy = false;
+    rt.update(|s, tx| assert!(crate::trigger_native_menu(s, "menu-shortcuts", tx)));
+    assert!(rt.state.shortcuts_open);
+
+    // 3. Shortcuts dialog mounts AFTER category_meta_dialog so it appears on top.
+    rt.state.category_meta_dialog = Some(crate::CategoryMetaDialog {
+        kind: crate::CategoryMetaKind::Link,
+        field: "tags".into(),
+        field_label: "Tags".into(),
+        value: "SciFi".into(),
+        input: TextEdit::new(""),
+        original: String::new(),
+        loaded: true,
+        error: None,
+    });
+    rt.invalidate();
+    rt.frame(0.5);
+    let els = rt.elements();
+    let cat_pos = els
+        .iter()
+        .position(|e| e.key.as_deref() == Some("category-meta-dialog"))
+        .expect("category-meta-dialog mounted");
+    let shortcuts_pos = els
+        .iter()
+        .position(|e| e.key.as_deref() == Some("shortcuts-overlay"))
+        .expect("shortcuts-overlay mounted");
+    assert!(
+        shortcuts_pos > cat_pos,
+        "shortcuts dialog must mount after other modals so it stacks on top"
+    );
+}
+
+#[test]
+fn audit_bulk_auto_number_series_tweak_tr_target_and_sr_preset_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Lib");
+    bindery_catalogue::create(&lib).unwrap();
+    let src = dir.path().join("book.txt");
+    fs::write(&src, b"hello").unwrap();
+    let id = bindery_catalogue::import_file(&lib, &src).unwrap().0;
+
+    let mut rt = test_runtime((1180., 800.));
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.selected_books.insert(id);
+    rt.state.open_bulk_editor();
+
+    // 1. Auto-number series leaves spec.series_step == None when both start & step are blank.
+    rt.state.tools.bulk.series = TextEdit::new("Cycle");
+    rt.state.tools.bulk.auto_number_series = true;
+    let (spec, _) = rt.state.tools.bulk.build_spec_with_columns(&[]);
+    assert_eq!(spec.series.as_deref(), Some("Cycle"));
+    assert!(spec.auto_number_series);
+    assert_eq!(spec.series_start, None);
+    assert_eq!(
+        spec.series_step, None,
+        "auto mode must leave series_step = None so Calibre series_index_auto_increment tweaks apply"
+    );
+
+    // 2. Switching Transform target clears tr_query and tr_replace.
+    rt.state.tools.bulk.tab = crate::bulk_edit::BulkTab::Transform;
+    rt.state.tools.bulk.tr_query = TextEdit::new("old-tag");
+    rt.state.tools.bulk.tr_replace = TextEdit::new("new-tag");
+    rt.invalidate();
+    rt.frame(0.5);
+    click(&mut rt, "bulk-tr-target/segment1");
+    assert_eq!(
+        rt.state.tools.bulk.tr_target,
+        crate::bulk_edit::TransformTarget::Authors
+    );
+    assert!(rt.state.tools.bulk.tr_query.text.is_empty());
+    assert!(rt.state.tools.bulk.tr_replace.text.is_empty());
+
+    // 3. Loading an S&R preset with a missing #custom_col resets it with a clear status note,
+    //    and append_selected_sr_preset rejects missing #custom_col.
+    rt.state.tools.bulk.sr_saved_queries = vec![bindery_catalogue::bulk::SavedSearchReplace {
+        name: "CustomPreset".into(),
+        step: bindery_catalogue::bulk::SearchReplaceStep {
+            field: "#missing_src".into(),
+            destination: Some("#missing_dst".into()),
+            mode: bindery_catalogue::bulk::ReplaceMode::Replace,
+            search: "foo".into(),
+            replace: "bar".into(),
+            regex: false,
+            case_sensitive: false,
+            template: None,
+            replace_func: None,
+            src_ident: None,
+            dst_ident: None,
+            split_result: false,
+        },
+    }];
+    rt.state.load_sr_preset("CustomPreset");
+    assert_eq!(rt.state.tools.bulk.sr_field, "title");
+    assert_eq!(rt.state.tools.bulk.sr_dest, None);
+    assert!(
+        rt.state.message.contains("#missing_src") && rt.state.message.contains("#missing_dst"),
+        "expected status note about missing custom columns, got: {}",
+        rt.state.message
+    );
+    rt.state.append_selected_sr_preset();
+    assert!(rt.state.tools.bulk.sr_steps.is_empty());
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Error);
+}
+
+#[test]
+fn audit_handle_library_key_respects_shift_sidebar_and_table_focus() {
+    let (_dir, lib_path) = make_library(4);
+    let mut rt = test_runtime((1280., 820.));
+    rt.state.set_library(Library::open(&lib_path).unwrap());
+    rt.state.tag_browser_open = true;
+    rt.invalidate();
+    rt.frame(0.5);
+    let first_id = rt.state.selected.unwrap();
+
+    // 1. Shift+Down must NOT be stolen by handle_library_key.
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Down,
+        mods: rune::Mods {
+            shift: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.5);
+    assert_eq!(
+        rt.state.selected,
+        Some(first_id),
+        "Shift+Down must not be intercepted by handle_library_key"
+    );
+
+    // 2. When focus is inside Tag Browser, Up/Down must not change book selection.
+    click(&mut rt, "tb-sort/segment1");
+    assert!(focus_within(&mut rt, "tag-browser"));
+    rt.key(rune::Key::Down.into());
+    rt.frame(0.5);
+    assert_eq!(
+        rt.state.selected,
+        Some(first_id),
+        "Down arrow inside tag-browser must not hijack book selection"
+    );
+
+    // 3. When focus is outside tag-browser/book-table, Down arrow still steps book selection.
+    rt.update(|_, tx| tx.blur());
+    rt.frame(0.5);
+    rt.key(rune::Key::Down.into());
+    rt.frame(0.5);
+    assert_ne!(rt.state.selected, Some(first_id));
+}
+
+#[test]
+fn audit_metadata_identifiers_half_star_rating_empty_custom_series_and_no_change_tweak() {
+    let Some(cfg_dir) = run_isolated_config(
+        "tests::audit_metadata_identifiers_half_star_rating_empty_custom_series_and_no_change_tweak",
+        false,
+    ) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Lib");
+    bindery_catalogue::create(&lib).unwrap();
+    bindery_catalogue::custom::create(
+        &lib,
+        "hrating",
+        "Half Rating",
+        "rating",
+        false,
+        serde_json::json!({"allow_half_stars": true}),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib,
+        "subseries",
+        "Subseries",
+        "series",
+        false,
+        serde_json::json!({}),
+    )
+    .unwrap();
+
+    let src1 = dir.path().join("a.txt");
+    let src2 = dir.path().join("b.txt");
+    fs::write(&src1, b"a").unwrap();
+    fs::write(&src2, b"b").unwrap();
+    let id1 = bindery_catalogue::add(
+        &lib,
+        &src1,
+        &bindery_catalogue::Import {
+            title: "Book A".into(),
+            authors: vec!["Author".into()],
+            fields: BTreeMap::from([
+                ("series".into(), "ExistingSeries".into()),
+                ("series_index".into(), "4".into()),
+                ("#hrating".into(), "7".into()),
+            ]),
+            cover: None,
+        },
+    )
+    .unwrap();
+    let id2 = bindery_catalogue::add(
+        &lib,
+        &src2,
+        &bindery_catalogue::Import {
+            title: "Book B".into(),
+            authors: vec!["Author".into()],
+            fields: BTreeMap::from([("series_index".into(), "3.5".into())]),
+            cover: None,
+        },
+    )
+    .unwrap();
+
+    // 1. Half-star custom rating column preserves 7 (3.5★) via half-star Select without rounding to 4★,
+    //    and empty custom series_index stays clean when parent custom series is empty.
+    let mut rt = test_runtime((1200., 900.));
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.select(Some(id1));
+    rt.state.edit();
+    rt.invalidate();
+    rt.frame(0.5);
+    assert_eq!(rt.state.editor.as_ref().unwrap().value("#hrating"), "7");
+    assert!(
+        rt.find("custom-#hrating-trigger").is_some(),
+        "half-star custom rating column must render half-star Select"
+    );
+    assert!(
+        !rt.state.editor.as_ref().unwrap().is_dirty(),
+        "empty custom series_index with empty parent custom series must not mark editor dirty"
+    );
+
+    // 2. apply_lookup preserves valid existing identifiers even when one draft token is malformed.
+    rt.state
+        .editor
+        .as_mut()
+        .unwrap()
+        .set_field_text("identifiers", "isbn:9780143127741, badtoken".into());
+    rt.state.test_apply_lookup_values(
+        id1,
+        BTreeMap::from([("identifiers".into(), "doi:10.1234/abc".into())]),
+    );
+    let merged_ids = rt.state.editor.as_ref().unwrap().value("identifiers");
+    assert!(
+        merged_ids.contains("isbn:9780143127741") && merged_ids.contains("doi:10.1234/abc"),
+        "valid existing identifiers must be preserved alongside incoming identifiers, got: {merged_ids}"
+    );
+
+    // 3. series_index_auto_increment = "no_change" leaves series_index untouched on pick_metadata_choice.
+    fs::write(
+        cfg_dir.join("tweaks.py"),
+        "series_index_auto_increment = 'no_change'\n",
+    )
+    .unwrap();
+    rt.state.select(Some(id2));
+    rt.state.edit();
+    rt.state
+        .pick_metadata_choice("series", "ExistingSeries", false);
+    assert_eq!(
+        rt.state.editor.as_ref().unwrap().value("series"),
+        "ExistingSeries"
+    );
+    assert_eq!(
+        rt.state.editor.as_ref().unwrap().value("series_index"),
+        "3.5",
+        "no_change tweak must leave existing series_index untouched"
+    );
+}
+
+#[test]
+fn audit_cover_lightbox_full_res_merge_order_bulk_reconvert_calibre_urls_and_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Lib");
+    bindery_catalogue::create(&lib).unwrap();
+    let src1 = dir.path().join("one.txt");
+    let src2 = dir.path().join("two.txt");
+    let src3 = dir.path().join("three.txt");
+    fs::write(&src1, b"book one").unwrap();
+    fs::write(&src2, b"book two").unwrap();
+    fs::write(&src3, b"book three").unwrap();
+    let cover_png = dir.path().join("big_cover.png");
+    image::RgbImage::from_pixel(900, 1200, image::Rgb([30, 80, 140]))
+        .save(&cover_png)
+        .unwrap();
+    let id1 = bindery_catalogue::add(
+        &lib,
+        &src1,
+        &bindery_catalogue::Import {
+            title: "Alpha".into(),
+            authors: vec!["A".into()],
+            fields: BTreeMap::from([("tags".into(), "SciFi".into())]),
+            cover: Some(fs::read(&cover_png).unwrap()),
+        },
+    )
+    .unwrap();
+    let id2 = bindery_catalogue::add(
+        &lib,
+        &src2,
+        &bindery_catalogue::Import {
+            title: "Beta".into(),
+            authors: vec!["B".into()],
+            fields: BTreeMap::new(),
+            cover: None,
+        },
+    )
+    .unwrap();
+    let id3 = bindery_catalogue::add(
+        &lib,
+        &src3,
+        &bindery_catalogue::Import {
+            title: "Gamma".into(),
+            authors: vec!["C".into()],
+            fields: BTreeMap::new(),
+            cover: None,
+        },
+    )
+    .unwrap();
+
+    let mut rt = test_runtime((1200., 800.));
+    rt.state.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    rt.state.set_library(Library::open(&lib).unwrap());
+    rt.state.select(Some(id1));
+    wait_cover(&mut rt.state);
+    assert!(rt.state.cover.is_some());
+    assert!(rt.state.cover_full.is_none());
+
+    // 1. Cover lightbox loads full-resolution cover image (distinct from scaled thumbnail) and clears on close.
+    rt.state.open_cover_lightbox();
+    assert!(rt.state.cover_lightbox);
+    let full = rt
+        .state
+        .cover_full
+        .as_ref()
+        .expect("cover_full must be loaded for lightbox");
+    assert_ne!(
+        full.id(),
+        rt.state.cover.as_ref().unwrap().id(),
+        "lightbox must use full-res image instead of scaled sidebar thumbnail"
+    );
+    rt.state.close_cover_lightbox();
+    assert!(!rt.state.cover_lightbox);
+    assert!(rt.state.cover_full.is_none());
+
+    // 2. reveal_library_book clears bulk_panel.
+    rt.state.bulk_panel = Some(BulkPanel::Remove);
+    rt.state.reveal_library_book(id2);
+    assert_eq!(rt.state.bulk_panel, None);
+
+    // 3. Selection order preserved for book merge (first selected = target, rest in order).
+    rt.state.clear_selection();
+    rt.state.toggle_book_checked(id3);
+    rt.state.toggle_book_checked(id1);
+    rt.state.toggle_book_checked(id2);
+    assert_eq!(rt.state.merge_target_id(), Some(id3));
+    assert_eq!(rt.state.selected_book_ids(), vec![id3, id1, id2]);
+    rt.state.toggle_book_checked(id3);
+    assert_eq!(rt.state.merge_target_id(), Some(id1));
+    assert_eq!(rt.state.selected_book_ids(), vec![id1, id2]);
+
+    // 4. calibre://view-book and calibre://show-note URL parsing & handling.
+    assert_eq!(
+        crate::parse_calibre_url("calibre://view-book/_/1/TXT").unwrap(),
+        crate::CalibreUrlAction::ViewBook {
+            library: None,
+            book_id: 1,
+            format: Some("TXT".into()),
+        }
+    );
+    assert_eq!(
+        crate::parse_calibre_url("calibre://show-note/_/tags/val_SciFi").unwrap(),
+        crate::CalibreUrlAction::ShowNote {
+            library: None,
+            category: "tags".into(),
+            value: "SciFi".into(),
+        }
+    );
+    assert_eq!(
+        crate::parse_calibre_url("calibre://show-note/_/tags/hex_5363694669").unwrap(),
+        crate::CalibreUrlAction::ShowNote {
+            library: None,
+            category: "tags".into(),
+            value: "SciFi".into(),
+        }
+    );
+    rt.state
+        .handle_calibre_url(&format!("calibre://view-book/_/{id1}/TXT"));
+    assert_eq!(rt.state.selected, Some(id1));
+    assert_eq!(rt.state.pending_view_book, Some(id1));
+    rt.state.pending_view_book = None;
+    rt.state
+        .handle_calibre_url("calibre://show-note/_/tags/val_SciFi");
+    drain_ui_job(&mut rt);
+    assert!(
+        rt.state
+            .category_meta_dialog
+            .as_ref()
+            .is_some_and(|d| d.kind == crate::CategoryMetaKind::Note
+                && d.field == "tags"
+                && d.value == "SciFi")
+    );
+    rt.state.category_meta_dialog = None;
+
+    // 5. Composite custom column allows multiple/tag-like toggle in Tools -> Columns.
+    rt.state.open_tools();
+    rt.state.set_tools_tab(crate::tools::Tab::Columns);
+    click(&mut rt, "col-type-trigger");
+    click(&mut rt, "col-type-option-composite");
+    assert!(
+        rt.find("multiple-values").is_some(),
+        "composite custom columns must expose multiple/tag-like switch"
+    );
+    rt.state.close_tools();
+
+    // 6. bulk_convert_and_add re-converts books that already have the target format (archiving original).
+    rt.state.clear_selection();
+    rt.state.toggle_book_checked(id1);
+    rt.state.bulk_convert_and_add("txt");
+    drain_ui_job(&mut rt);
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Success);
+    assert!(rt.state.message.contains("Converted 1 book to TXT"));
+
+    // 7. queue_startup_files accepts directory paths (matching handle_open_files).
+    let folder = dir.path().join("import_dir");
+    fs::create_dir(&folder).unwrap();
+    rt.state.pending_external_files.clear();
+    rt.state.queue_startup_files(vec![folder.clone()]);
+    assert_eq!(rt.state.pending_external_files, vec![folder]);
+
+    // 8. leave_transient_screens calls finish_duplicate_review() instead of dropping status silently.
+    let existing = dir.path().join("ExistingDup.txt");
+    fs::write(&existing, b"existing body").unwrap();
+    bindery_catalogue::import_file(&lib, &existing).unwrap();
+    let fresh = dir.path().join("fresh_dup_test.txt");
+    fs::write(&fresh, b"fresh body").unwrap();
+    let batch = crate::duplicates::Batch::read(&lib, vec![fresh, existing]);
+    rt.state.apply_update(
+        Ok(crate::Update::Duplicates(
+            Library::open(&lib).unwrap(),
+            batch,
+        )),
+        None,
+    );
+    assert!(rt.state.duplicate_review.is_some());
+    rt.state.clear_message();
+    rt.state.leave_transient_screens();
+    assert!(rt.state.duplicate_review.is_none());
+    assert_eq!(rt.state.message_level, crate::theme::StatusLevel::Success);
+    assert!(
+        rt.state.message.contains("Added 1 book") && rt.state.message.contains("Skipped 1"),
+        "leave_transient_screens must run finish_duplicate_review(), got: {}",
+        rt.state.message
+    );
 }

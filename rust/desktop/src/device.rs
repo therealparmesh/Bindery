@@ -297,8 +297,8 @@ impl Devices {
     pub(crate) fn close_driver_editor(&mut self) {
         self.driver_editor = None;
     }
-    pub(crate) fn apply_wireless_renamed(&mut self, name: String) -> bool {
-        if self.wireless.is_some() && self.reader.is_some() {
+    pub(crate) fn apply_wireless_renamed(&mut self, generation: u64, name: String) -> bool {
+        if self.generation == generation && self.wireless.is_some() && self.reader.is_some() {
             self.reader = Some(name);
             self.wireless_rename = None;
             true
@@ -310,6 +310,10 @@ impl Devices {
         if self.wireless.is_none() {
             self.loaded = false;
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn wireless_generation(&self) -> u64 {
+        self.generation
     }
     #[cfg(test)]
     pub(crate) fn has_conversion(&self) -> bool {
@@ -839,7 +843,6 @@ impl State {
     }
     pub(crate) fn show_devices(&mut self) {
         self.devices.visible = true;
-        self.focused_inputs.clear();
         self.clear_message();
         self.load_device_settings();
     }
@@ -1838,12 +1841,13 @@ fn wireless_rename_panel(busy: bool, edit: &TextEdit, p: Palette) -> El {
             if new_name.is_empty() {
                 return;
             }
+            let generation = s.devices.generation;
             let connection = w.connection.clone();
             s.run("Renaming wireless device…", move || {
                 connection
                     .rename_device(new_name.clone())
                     .map_err(|e| e.to_string())?;
-                Ok(Update::WirelessRenamed(new_name))
+                Ok(Update::WirelessRenamed(generation, new_name))
             });
         },
     )
@@ -1961,7 +1965,7 @@ fn wireless_active_body(s: &State, w: &Wireless, p: Palette) -> El {
             active = active.child(
                 crate::theme::confirmation(
                     format!("Remove “{}” from reader?", book.title),
-                    button("wireless-cancel-delete", "Cancel", p, true, |s, _| {
+                    button("wireless-cancel-delete", "Cancel", p, !s.busy, |s, _| {
                         s.devices.confirm_delete = false
                     }),
                     danger_button(
@@ -2943,16 +2947,14 @@ fn advanced_device_settings_card(s: &State, p: Palette) -> El {
 }
 
 fn handle_devices_key(s: &mut State, k: &rune::KeyEvent, _: &mut Tx) -> bool {
-    if s.busy || s.shortcuts_open || s.popup_menu.is_some() || s.devices.conversion.is_some() {
+    if s.busy || s.shortcuts_open || s.has_open_popup_menu() || s.devices.conversion.is_some() {
         return false;
     }
     if crate::ui::is_plain_escape(k) {
         if s.devices.dismiss_inline_state() {
-            s.focused_inputs.clear();
             return true;
         }
         s.close_devices();
-        s.focused_inputs.clear();
         return true;
     }
     false

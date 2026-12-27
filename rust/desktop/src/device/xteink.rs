@@ -91,12 +91,22 @@ impl Monitor {
                             None
                         } else {
                             reader = None;
-                            Some(Presence::Away(err.to_string()))
+                            let msg = err.to_string();
+                            previous_error = msg.clone();
+                            Some(Presence::Away(msg))
                         }
                     } else {
                         None
                     }
                 } else {
+                    let mut away_if_changed = |msg: String| {
+                        if previous_error == msg {
+                            None
+                        } else {
+                            previous_error = msg.clone();
+                            Some(Presence::Away(msg))
+                        }
+                    };
                     match Session::open(&endpoint) {
                         Ok(s) if ejected.as_ref() != Some(&s.reader.identity) => {
                             match Snapshot::load(s.clone(), "/".into()) {
@@ -106,7 +116,7 @@ impl Monitor {
                                     previous_error.clear();
                                     Some(Presence::Found(Box::new(snapshot)))
                                 }
-                                Err(e) => Some(Presence::Away(e.to_string())),
+                                Err(e) => away_if_changed(e.to_string()),
                             }
                         }
                         Ok(_) => None,
@@ -115,13 +125,7 @@ impl Monitor {
                                 previous_error.clear();
                                 Some(Presence::Released(id))
                             } else {
-                                let msg = e.to_string();
-                                if previous_error == msg {
-                                    None
-                                } else {
-                                    previous_error = msg.clone();
-                                    Some(Presence::Away(msg))
-                                }
+                                away_if_changed(e.to_string())
                             }
                         }
                     }

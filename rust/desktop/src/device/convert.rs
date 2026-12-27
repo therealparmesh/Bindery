@@ -215,7 +215,6 @@ impl State {
         if !self.devices.visible {
             self.close_tools();
             self.devices.visible = true;
-            self.focused_inputs.clear();
             self.set_info("Format conversion is required before sending to this reader.");
         } else {
             self.clear_message();

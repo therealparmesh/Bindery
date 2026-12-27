@@ -248,6 +248,12 @@ impl State {
             return;
         }
         if !self.tools_visible || self.tools.tab != Tab::Repair {
+            if self.message_level == crate::theme::StatusLevel::Info
+                && (self.message == "Downloading local decision model…"
+                    || self.message == "Canceling model download…")
+            {
+                self.clear_message();
+            }
             return;
         }
         let cancelled = token.is_none_or(|t| t.load(Ordering::Relaxed));
@@ -258,7 +264,9 @@ impl State {
             _ if cancelled => {
                 self.set_info("Model download canceled.");
             }
-            Ok(()) => self.set_success("Local decision model installed."),
+            Ok(()) => self.set_error(
+                "Model download finished, but the local decision model files were not found.",
+            ),
             Err(e) => self.set_error(e),
         }
     }
@@ -304,6 +312,11 @@ impl State {
             return;
         }
         if !self.tools_visible || self.tools.tab != Tab::Repair {
+            if self.message_level == crate::theme::StatusLevel::Info
+                && self.message == "Removing local decision model…"
+            {
+                self.clear_message();
+            }
             return;
         }
         match result {
@@ -381,7 +394,12 @@ impl State {
             return;
         }
         if !self.tools_visible || self.tools.tab != Tab::Repair {
-            self.clear_message();
+            if self.message_level == crate::theme::StatusLevel::Info
+                && (self.message == "Downloading local decision model…"
+                    || self.message == "Canceling model download…")
+            {
+                self.clear_message();
+            }
             return;
         }
         let cancelled = token.is_none_or(|t| t.load(Ordering::Relaxed));
@@ -2067,5 +2085,35 @@ mod tests {
         assert!(!rt.state.tools.repair.model_installed);
         assert!(!rt.state.tools.repair.use_local_model);
         assert!(rt.find("repair-resolver/segment1").is_none());
+    }
+
+    #[test]
+    fn model_download_ok_without_files_errors_and_clears_stale_off_tab_status() {
+        let work = tempfile::tempdir().unwrap();
+        let root = make_book_library(work.path(), "ModelEdgeLib", 1);
+        let mut state = State::default();
+        state.set_library(Library::open(&root).unwrap());
+        let root_id = state.root().unwrap();
+        state.open_tools();
+        state.tools.tab = Tab::Repair;
+        state.on_repair_settings_loaded(false, ModelStatus::NotInstalled);
+
+        // Ok(()) with ModelStatus::NotInstalled and an uncancelled token must report an error,
+        // never "Local decision model installed.".
+        state.tools.repair.settings.as_mut().unwrap().model_cancel =
+            Some(Arc::new(AtomicBool::new(false)));
+        state.on_repair_model_downloaded(root_id.clone(), Ok(()), ModelStatus::NotInstalled);
+        assert_eq!(state.message_level, crate::theme::StatusLevel::Error);
+        assert!(!state.message.contains("installed"));
+
+        // Off-tab completion clears stale "Downloading local decision model…" banner.
+        state.set_info("Downloading local decision model…");
+        state.tools.tab = Tab::Library;
+        state.on_repair_model_downloaded(root_id, Ok(()), ModelStatus::NotInstalled);
+        assert!(
+            state.message.is_empty(),
+            "stale download banner should clear off-tab, got: {}",
+            state.message
+        );
     }
 }

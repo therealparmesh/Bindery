@@ -862,6 +862,7 @@ impl State {
         self.leave_transient_screens();
         self.close_devices();
         self.close_tools();
+        self.bulk_panel = None;
         self.query = TextEdit::new("");
         self.tag_filters.clear();
         self.active_virtual_library = None;

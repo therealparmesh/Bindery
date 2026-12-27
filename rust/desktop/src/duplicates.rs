@@ -280,7 +280,7 @@ impl State {
             Ok(Update::Duplicates(Library::open(&root)?, batch))
         });
     }
-    fn finish_duplicate_review(&mut self) {
+    pub(crate) fn finish_duplicate_review(&mut self) {
         if let Some(mut b) = self.duplicate_review.take() {
             b.skipped += b.pending.len();
             self.set_status(b.summary(), b.status_level());

@@ -3,18 +3,25 @@ use crate::State;
 use rune::Tx;
 
 impl State {
+    fn can_run_menu_action(&self) -> bool {
+        !self.busy && self.category_meta_dialog.is_none()
+    }
+
+    fn can_leave_for_menu(&mut self) -> bool {
+        self.can_run_menu_action() && self.can_leave_editor()
+    }
+
     // Refresh and embed leave the current workspace in place.
     fn dismiss_editor(&mut self) -> bool {
-        if self.busy || !self.can_leave_editor() {
+        if !self.can_leave_for_menu() {
             return false;
         }
         self.editor = None;
-        self.focused_inputs.clear();
         true
     }
 
     fn return_to_catalogue(&mut self) -> bool {
-        if self.busy || !self.can_leave_editor() {
+        if !self.can_leave_for_menu() {
             return false;
         }
         self.leave_transient_screens();
@@ -59,7 +66,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Open Library…",
         Some("mod+o"),
         |s, tx| {
-            if !s.busy && s.can_leave_editor() {
+            if s.can_leave_for_menu() {
                 State::open(tx, false);
             }
         },
@@ -70,7 +77,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Create Library…",
         Some("mod+shift+n"),
         |s, tx| {
-            if !s.busy && s.can_leave_editor() {
+            if s.can_leave_for_menu() {
                 State::open(tx, true);
             }
         },
@@ -82,7 +89,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Add Books…",
         Some("mod+i"),
         |s, tx| {
-            if s.library.is_some() && !s.busy && s.can_leave_editor() {
+            if s.library.is_some() && s.can_leave_for_menu() {
                 State::choose_books(tx);
             }
         },
@@ -93,7 +100,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Add Books from Folder…",
         None,
         |s, tx| {
-            if s.library.is_some() && !s.busy && s.can_leave_editor() {
+            if s.library.is_some() && s.can_leave_for_menu() {
                 State::choose_book_folder(tx);
             }
         },
@@ -117,7 +124,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
     ),
     // Book menu
     menu_entry("Book", "menu-view-book", "Open Book", None, |s, tx| {
-        if !s.busy && s.selected.is_some() {
+        if s.can_run_menu_action() && s.selected.is_some() {
             s.view_book(tx);
         }
     }),
@@ -138,7 +145,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Bulk Edit Selected…",
         None,
         |s, _| {
-            if !s.busy && !s.selected_books.is_empty() && s.can_leave_editor() {
+            if !s.selected_books.is_empty() && s.can_leave_for_menu() {
                 s.leave_transient_screens();
                 s.open_bulk_editor();
             }
@@ -195,7 +202,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         },
     ),
     menu_entry("Book", "menu-save-disk", "Export Book…", None, |s, tx| {
-        if !s.busy && s.book().is_some_and(|b| !b.formats.is_empty()) {
+        if s.can_run_menu_action() && s.book().is_some_and(|b| !b.formats.is_empty()) {
             s.save_to_disk(tx);
         }
     }),
@@ -205,7 +212,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Show in Folder",
         None,
         |s, tx| {
-            if !s.busy && s.selected.is_some() {
+            if s.can_run_menu_action() && s.selected.is_some() {
                 s.open_book_folder(tx);
             }
         },
@@ -216,7 +223,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Copy Details",
         None,
         |s, tx| {
-            if !s.busy && s.selected.is_some() {
+            if s.can_run_menu_action() && s.selected.is_some() {
                 s.copy_book_metadata(tx);
             }
         },
@@ -311,14 +318,14 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Library Tools",
         None,
         |s, _| {
-            if !s.busy && s.can_leave_editor() {
+            if s.can_leave_for_menu() {
                 s.leave_transient_screens();
                 s.open_tools();
             }
         },
     ),
     menu_entry("Tools", "menu-devices", "Devices", None, |s, _| {
-        if !s.busy && s.can_leave_editor() {
+        if s.can_leave_for_menu() {
             s.leave_transient_screens();
             s.close_tools();
             s.show_devices();
@@ -331,7 +338,7 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Preferences…",
         Some("mod+comma"),
         |s, _| {
-            if !s.busy && s.can_leave_editor() {
+            if s.can_leave_for_menu() {
                 s.leave_transient_screens();
                 s.open_tools();
                 s.tools.select_preferences_tab();
@@ -345,7 +352,9 @@ const NATIVE_MENU_ENTRIES: &[NativeMenuEntry] = &[
         "Keyboard Shortcuts",
         Some("mod+slash"),
         |s, _| {
-            s.shortcuts_open = !s.shortcuts_open;
+            if !s.busy {
+                s.shortcuts_open = !s.shortcuts_open;
+            }
         },
     ),
 ];

@@ -27,7 +27,7 @@ pub(crate) enum BulkTab {
     Transform,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) enum TransformTarget {
     #[default]
     Tags,
@@ -175,7 +175,7 @@ impl Default for BulkState {
             clear_series: false,
             auto_number_series: false,
             series_start: NumberFieldState::empty(),
-            series_step: NumberFieldState::new(Some(1.0)),
+            series_step: NumberFieldState::empty(),
             rating: None,
             languages: TextEdit::new(""),
             clear_languages: false,
@@ -355,25 +355,12 @@ impl BulkState {
         rules
     }
 
-    fn move_tr_rule_up(&mut self, target: TransformTarget, idx: usize) {
-        let rules = self.tr_rules_for_mut(target);
-        if idx > 0 && idx < rules.len() {
-            rules.swap(idx - 1, idx);
-        }
-    }
-
-    fn move_tr_rule_down(&mut self, target: TransformTarget, idx: usize) {
-        let rules = self.tr_rules_for_mut(target);
-        if idx + 1 < rules.len() {
-            rules.swap(idx, idx + 1);
-        }
+    fn move_tr_rule(&mut self, target: TransformTarget, idx: usize, delta: isize) {
+        let _ = reorder_list_item(self.tr_rules_for_mut(target), idx, delta);
     }
 
     fn remove_tr_rule(&mut self, target: TransformTarget, idx: usize) {
-        let rules = self.tr_rules_for_mut(target);
-        if idx < rules.len() {
-            rules.remove(idx);
-        }
+        let _ = remove_list_item(self.tr_rules_for_mut(target), idx);
     }
 
     fn clear_tr_rules(&mut self, target: TransformTarget) {
@@ -478,33 +465,19 @@ impl BulkState {
         }
     }
 
-    fn move_sr_step_up(&mut self, idx: usize) {
-        if idx > 0 && idx < self.sr_steps.len() {
-            self.sr_steps.swap(idx - 1, idx);
-            if self.sr_editing_step == Some(idx) {
-                self.sr_editing_step = Some(idx - 1);
-            } else if self.sr_editing_step == Some(idx - 1) {
-                self.sr_editing_step = Some(idx);
-            }
-            self.clear_sr_preview();
-        }
-    }
-
-    fn move_sr_step_down(&mut self, idx: usize) {
-        if idx + 1 < self.sr_steps.len() {
-            self.sr_steps.swap(idx, idx + 1);
-            if self.sr_editing_step == Some(idx) {
-                self.sr_editing_step = Some(idx + 1);
-            } else if self.sr_editing_step == Some(idx + 1) {
-                self.sr_editing_step = Some(idx);
+    fn move_sr_step(&mut self, idx: usize, delta: isize) {
+        if let Some((a, b)) = reorder_list_item(&mut self.sr_steps, idx, delta) {
+            if self.sr_editing_step == Some(a) {
+                self.sr_editing_step = Some(b);
+            } else if self.sr_editing_step == Some(b) {
+                self.sr_editing_step = Some(a);
             }
             self.clear_sr_preview();
         }
     }
 
     fn remove_sr_step(&mut self, idx: usize) {
-        if idx < self.sr_steps.len() {
-            self.sr_steps.remove(idx);
+        if remove_list_item(&mut self.sr_steps, idx) {
             match self.sr_editing_step {
                 Some(ed) if ed == idx => {
                     self.sr_editing_step = None;
@@ -642,24 +615,35 @@ impl BulkState {
                     .parse::<f64>()
                     .ok()
                     .filter(|n| n.is_finite());
-                let step = self
+                let explicit_step = self
                     .series_step
                     .text()
                     .trim()
                     .parse::<f64>()
                     .ok()
-                    .filter(|n| n.is_finite())
-                    .unwrap_or(1.0);
-                match start {
-                    Some(s) => summary.push(format!(
-                        "Set series to {v} (numbered from {s}, step {step})"
-                    )),
-                    None => summary.push(format!(
-                        "Set series to {v} (auto-numbered from next index, step {step})"
-                    )),
+                    .filter(|n| n.is_finite());
+                match (start, explicit_step) {
+                    (Some(s), step) => {
+                        let step = step.unwrap_or(1.0);
+                        summary.push(format!(
+                            "Set series to {v} (numbered from {s}, step {step})"
+                        ));
+                        spec.series_start = Some(s);
+                        spec.series_step = Some(step);
+                    }
+                    (None, Some(step)) => {
+                        summary.push(format!(
+                            "Set series to {v} (auto-numbered from next index, step {step})"
+                        ));
+                        spec.series_start = None;
+                        spec.series_step = Some(step);
+                    }
+                    (None, None) => {
+                        summary.push(format!("Set series to {v} (auto-numbered from next index)"));
+                        spec.series_start = None;
+                        spec.series_step = None;
+                    }
                 }
-                spec.series_start = start;
-                spec.series_step = Some(step);
             } else {
                 summary.push(format!("Set series to {v}"));
             }
@@ -1048,6 +1032,63 @@ impl State {
         self.clear_message();
     }
 
+    pub(crate) fn load_sr_preset(&mut self, name: &str) {
+        let Some(found) = self
+            .tools
+            .bulk
+            .sr_saved_queries
+            .iter()
+            .find(|q| q.name == name)
+            .cloned()
+        else {
+            return;
+        };
+        let valid_custom: BTreeSet<String> = self
+            .library
+            .as_ref()
+            .map(|l| {
+                l.custom_columns
+                    .iter()
+                    .filter(|c| c.editable)
+                    .map(|c| c.key.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut step = found.step;
+        let mut missing = Vec::new();
+        if step.field.starts_with('#') && !valid_custom.contains(&step.field) {
+            missing.push(step.field.clone());
+            step.field = "title".into();
+        }
+        if let Some(dest) = &step.destination
+            && dest.starts_with('#')
+            && !valid_custom.contains(dest)
+        {
+            if !missing.contains(dest) {
+                missing.push(dest.clone());
+            }
+            step.destination = (step.field == SR_TEMPLATE_FIELD).then(|| "title".into());
+        }
+        self.tools.bulk.sr_selected_preset = Some(found.name.clone());
+        self.tools.bulk.sr_preset_name = TextEdit::new(&found.name);
+        self.tools.bulk.load_sr_step(&step);
+        if !missing.is_empty() {
+            self.set_info(format!(
+                "Loaded preset “{}”, but custom {} {} not available in this library and {} reset.",
+                found.name,
+                if missing.len() == 1 {
+                    "column"
+                } else {
+                    "columns"
+                },
+                missing.join(", "),
+                if missing.len() == 1 { "was" } else { "were" }
+            ));
+        } else {
+            self.clear_message();
+        }
+    }
+
     pub(crate) fn append_selected_sr_preset(&mut self) {
         let Some(name) = self.tools.bulk.sr_selected_preset.clone() else {
             return;
@@ -1062,6 +1103,25 @@ impl State {
         else {
             return;
         };
+        let valid_custom: BTreeSet<&str> = self
+            .library
+            .as_ref()
+            .map(|l| {
+                l.custom_columns
+                    .iter()
+                    .filter(|c| c.editable)
+                    .map(|c| c.key.as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for field in std::iter::once(step.field.as_str()).chain(step.destination.as_deref()) {
+            if field.starts_with('#') && !valid_custom.contains(field) {
+                self.set_error(format!(
+                    "Preset “{name}” references custom column “{field}”, which does not exist in this library."
+                ));
+                return;
+            }
+        }
         if let Err(err) = validate_sr_step(&step) {
             self.set_error(err);
             return;
@@ -1420,9 +1480,9 @@ fn basic_series_numbering_row(bulk: &BulkState, p: Palette, ready: bool) -> El {
                 .control(
                     NumberField::new(&bulk.series_step)
                         .label("Increment by")
-                        .placeholder("1")
+                        .placeholder("Auto (1)")
                         .min(0.0)
-                        .allow_empty(false)
+                        .allow_empty(true)
                         .step(1.0)
                         .stepper(true)
                         .width(None)
@@ -1550,6 +1610,61 @@ fn basic_clear_fields_drawer(bulk: &BulkState, p: Palette, ready: bool) -> El {
         .key("toggle-bulk-clear-fields")
 }
 
+fn reorder_list_item<T>(items: &mut [T], idx: usize, delta: isize) -> Option<(usize, usize)> {
+    let target = idx.checked_add_signed(delta)?;
+    if idx < items.len() && target < items.len() && idx != target {
+        items.swap(idx, target);
+        Some((idx, target))
+    } else {
+        None
+    }
+}
+
+fn remove_list_item<T>(items: &mut Vec<T>, idx: usize) -> bool {
+    if idx < items.len() {
+        items.remove(idx);
+        true
+    } else {
+        false
+    }
+}
+
+fn title_case_select_options(
+    none_id: &'static str,
+    none_label: &'static str,
+) -> [rune_kit::SelectOption; 6] {
+    [
+        rune_kit::SelectOption::new(none_id, none_label),
+        rune_kit::SelectOption::new("title", "Title case"),
+        rune_kit::SelectOption::new("sentence", "Capitalize"),
+        rune_kit::SelectOption::new("upper", "Upper case"),
+        rune_kit::SelectOption::new("lower", "Lower case"),
+        rune_kit::SelectOption::new("swap", "Swap case"),
+    ]
+}
+
+fn title_case_option_id(none_id: &'static str, func: Option<TitleCase>) -> &'static str {
+    match func {
+        None => none_id,
+        Some(TitleCase::Title) => "title",
+        Some(TitleCase::Sentence) => "sentence",
+        Some(TitleCase::Upper) => "upper",
+        Some(TitleCase::Lower) => "lower",
+        Some(TitleCase::SwapCase) => "swap",
+    }
+}
+
+fn parse_title_case_option(picked: &str) -> Option<TitleCase> {
+    match picked {
+        "title" => Some(TitleCase::Title),
+        "sentence" => Some(TitleCase::Sentence),
+        "upper" => Some(TitleCase::Upper),
+        "lower" => Some(TitleCase::Lower),
+        "swap" => Some(TitleCase::SwapCase),
+        _ => None,
+    }
+}
+
 fn basic_case_and_cover_row(
     bulk: &BulkState,
     p: Palette,
@@ -1557,22 +1672,8 @@ fn basic_case_and_cover_row(
     overlays: &mut Vec<El>,
 ) -> El {
     let kit = theme::kit_ref(p);
-    let case_options = [
-        rune_kit::SelectOption::new("keep", "Keep case"),
-        rune_kit::SelectOption::new("title", "Title case"),
-        rune_kit::SelectOption::new("sentence", "Capitalize"),
-        rune_kit::SelectOption::new("upper", "Upper case"),
-        rune_kit::SelectOption::new("lower", "Lower case"),
-        rune_kit::SelectOption::new("swap", "Swap case"),
-    ];
-    let case_current = match bulk.title_case {
-        None => "keep",
-        Some(TitleCase::Title) => "title",
-        Some(TitleCase::Sentence) => "sentence",
-        Some(TitleCase::Upper) => "upper",
-        Some(TitleCase::Lower) => "lower",
-        Some(TitleCase::SwapCase) => "swap",
-    };
+    let case_options = title_case_select_options("keep", "Keep case");
+    let case_current = title_case_option_id("keep", bulk.title_case);
     let case_row = row().child(theme::field_select(
         theme::FieldSelectSpec {
             key: "bulk-case".into(),
@@ -1586,14 +1687,7 @@ fn basic_case_and_cover_row(
         bulk.case_select,
         |s: &mut State| &mut s.tools.bulk.case_select,
         |s: &mut State, picked: &str, _| {
-            s.tools.bulk.title_case = match picked {
-                "title" => Some(TitleCase::Title),
-                "sentence" => Some(TitleCase::Sentence),
-                "upper" => Some(TitleCase::Upper),
-                "lower" => Some(TitleCase::Lower),
-                "swap" => Some(TitleCase::SwapCase),
-                _ => None,
-            };
+            s.tools.bulk.title_case = parse_title_case_option(picked);
         },
         overlays,
     ));
@@ -2205,18 +2299,7 @@ fn sr_presets_panel(bulk: &BulkState, p: Palette, ready: bool, overlays: &mut Ve
         &bulk.sr_preset_combo,
         |s: &mut State| &mut s.tools.bulk.sr_preset_combo,
         |s: &mut State, picked: &str, _| {
-            if let Some(found) = s
-                .tools
-                .bulk
-                .sr_saved_queries
-                .iter()
-                .find(|q| q.name == picked)
-                .cloned()
-            {
-                s.tools.bulk.sr_selected_preset = Some(found.name.clone());
-                s.tools.bulk.sr_preset_name = TextEdit::new(&found.name);
-                s.tools.bulk.load_sr_step(&found.step);
-            }
+            s.load_sr_preset(picked);
         },
         overlays,
     );
@@ -2491,14 +2574,14 @@ fn sr_sequence_panel(
                         "↑",
                         p,
                         ready && idx > 0,
-                        move |s, _| s.tools.bulk.move_sr_step_up(idx),
+                        move |s, _| s.tools.bulk.move_sr_step(idx, -1),
                     ))
                     .child(button(
                         &format!("bulk-sr-step-down-{idx}"),
                         "↓",
                         p,
                         ready && idx + 1 < step_count,
-                        move |s, _| s.tools.bulk.move_sr_step_down(idx),
+                        move |s, _| s.tools.bulk.move_sr_step(idx, 1),
                     ))
                     .child(button(
                         &format!("bulk-sr-step-load-{idx}"),
@@ -2613,22 +2696,8 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
     let (fields_row, show_src_ident, show_dst_ident) =
         sr_fields_row(bulk, &base_fields, p, ready, overlays);
 
-    let func_options = [
-        rune_kit::SelectOption::new("none", "None"),
-        rune_kit::SelectOption::new("lower", "Lower case"),
-        rune_kit::SelectOption::new("upper", "Upper case"),
-        rune_kit::SelectOption::new("title", "Title case"),
-        rune_kit::SelectOption::new("capitalize", "Capitalize"),
-        rune_kit::SelectOption::new("swap", "Swap case"),
-    ];
-    let func_current = match bulk.sr_replace_func {
-        None => "none",
-        Some(TitleCase::Lower) => "lower",
-        Some(TitleCase::Upper) => "upper",
-        Some(TitleCase::Title) => "title",
-        Some(TitleCase::Sentence) => "capitalize",
-        Some(TitleCase::SwapCase) => "swap",
-    };
+    let func_options = title_case_select_options("none", "None");
+    let func_current = title_case_option_id("none", bulk.sr_replace_func);
     let func_ctrl = row().child(theme::field_select(
         theme::FieldSelectSpec {
             key: "bulk-sr-func".into(),
@@ -2642,14 +2711,7 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
         bulk.sr_replace_func_select,
         |s: &mut State| &mut s.tools.bulk.sr_replace_func_select,
         |s: &mut State, picked: &str, _| {
-            s.tools.bulk.sr_replace_func = match picked {
-                "lower" => Some(TitleCase::Lower),
-                "upper" => Some(TitleCase::Upper),
-                "title" => Some(TitleCase::Title),
-                "capitalize" => Some(TitleCase::Sentence),
-                "swap" => Some(TitleCase::SwapCase),
-                _ => None,
-            };
+            s.tools.bulk.sr_replace_func = parse_title_case_option(picked);
             s.tools.bulk.clear_sr_preview();
         },
         overlays,
@@ -2902,7 +2964,12 @@ fn transform_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
         p,
         ready,
         |s, idx, _| {
-            s.tools.bulk.tr_target = TransformTarget::from_index(idx);
+            let next = TransformTarget::from_index(idx);
+            if s.tools.bulk.tr_target != next {
+                s.tools.bulk.tr_target = next;
+                s.tools.bulk.tr_query = TextEdit::new("");
+                s.tools.bulk.tr_replace = TextEdit::new("");
+            }
         },
     ));
 
@@ -3136,14 +3203,14 @@ fn transform_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                                 "↑",
                                 p,
                                 ready && idx > 0,
-                                move |s, _| s.tools.bulk.move_tr_rule_up(target, idx),
+                                move |s, _| s.tools.bulk.move_tr_rule(target, idx, -1),
                             ))
                             .child(button(
                                 &format!("bulk-tr-rule-down-{idx}"),
                                 "↓",
                                 p,
                                 ready && idx + 1 < count,
-                                move |s, _| s.tools.bulk.move_tr_rule_down(target, idx),
+                                move |s, _| s.tools.bulk.move_tr_rule(target, idx, 1),
                             ))
                             .child(button(
                                 &format!("bulk-tr-rule-del-{idx}"),

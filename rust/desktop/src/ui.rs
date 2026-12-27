@@ -24,19 +24,18 @@ fn mount_overlays(
     mut overlays: Vec<El>,
 ) -> El {
     let kit = theme::kit_ref(p);
-    if s.shortcuts_open {
-        mount_shortcuts_dialog(p, kit, &mut overlays);
-    }
     if let Some(dlg) = &s.category_meta_dialog {
         mount_category_meta_dialog(s, dlg, p, kit, &mut overlays);
     }
     if allow_cover_preview
         && s.cover_lightbox
-        && let (Some(cover), Some(book)) = (&s.cover, s.book())
+        && let (Some(cover), Some(book)) = (s.cover_full.as_ref().or(s.cover.as_ref()), s.book())
     {
         mount_cover_preview(s, cover, book, cx, p, kit, &mut overlays);
     }
-    if let Some(req) = &s.popup_menu {
+    if let Some(req) = &s.popup_menu
+        && req.is_open()
+    {
         let _ = rune_kit::Menu::from_popup_menu(
             "in-window-popup-menu",
             req,
@@ -46,6 +45,9 @@ fn mount_overlays(
             },
         )
         .build(kit, &mut overlays);
+    }
+    if s.shortcuts_open {
+        mount_shortcuts_dialog(p, kit, &mut overlays);
     }
     rune_kit::root(base, overlays)
 }
@@ -240,20 +242,17 @@ fn navigation_tabs(s: &State, p: Palette) -> El {
         nav_idx,
         p,
         ready,
-        |s, idx, _| {
-            s.focused_inputs.clear();
-            match idx {
-                0 => {
-                    s.close_tools();
-                    s.close_devices();
-                }
-                1 => {
-                    s.close_tools();
-                    s.show_devices();
-                }
-                _ => {
-                    s.open_tools();
-                }
+        |s, idx, _| match idx {
+            0 => {
+                s.close_tools();
+                s.close_devices();
+            }
+            1 => {
+                s.close_tools();
+                s.show_devices();
+            }
+            _ => {
+                s.open_tools();
             }
         },
     )
@@ -594,10 +593,10 @@ pub(crate) fn is_plain_cmd(k: &rune::KeyEvent, ch: char) -> bool {
 fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     // Let Rune's modal stack (Dialog, Menu, Preview) own keys while an overlay is open,
     // preserving Preview's two-stage Escape (zoom-to-fit, then close) and Menu cleanup.
-    if s.popup_menu.is_some()
+    if s.has_open_popup_menu()
         || s.shortcuts_open
         || s.category_meta_dialog.is_some()
-        || (s.cover_lightbox && s.cover.is_some() && s.book().is_some())
+        || (s.cover_lightbox && (s.cover_full.is_some() || s.cover.is_some()) && s.book().is_some())
         || (s.details_visible
             && s.conversion_visible
             && s.selected_format_convertible()
@@ -658,14 +657,14 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         }
         return false;
     }
-    if tx.text_focused() || s.has_focused_library_input() {
+    if tx.text_focused() {
         return false;
     }
     if is_plain_cmd(k, 'a') {
         s.select_all_matching();
         return true;
     }
-    if k.mods.ctrl || k.mods.alt || k.mods.cmd || k.mods.logo {
+    if k.mods.ctrl || k.mods.alt || k.mods.cmd || k.mods.logo || k.mods.shift {
         return false;
     }
     match &k.key {
@@ -674,11 +673,27 @@ fn handle_library_key(s: &mut State, k: &rune::KeyEvent, tx: &mut rune::Tx) -> b
             true
         }
         rune::Key::Up => {
+            if tx.focus_within("tag-browser") || (!s.cover_grid && tx.focus_within("book-table")) {
+                return false;
+            }
             s.step_selection(-1);
+            if !s.cover_grid
+                && let Some(id) = s.selected
+            {
+                tx.scroll_into_view_in("book-table", format!("book-{id}"));
+            }
             true
         }
         rune::Key::Down => {
+            if tx.focus_within("tag-browser") || (!s.cover_grid && tx.focus_within("book-table")) {
+                return false;
+            }
             s.step_selection(1);
+            if !s.cover_grid
+                && let Some(id) = s.selected
+            {
+                tx.scroll_into_view_in("book-table", format!("book-{id}"));
+            }
             true
         }
         rune::Key::Text(ch) if ch.eq_ignore_ascii_case("e") => {
@@ -1008,7 +1023,7 @@ fn mount_cover_preview(
     let authors = theme::display_authors(&book.authors);
     overlays.push(
         rune_kit::scrim("cover-lightbox-scrim", |s: &mut State| {
-            s.cover_lightbox = false
+            s.close_cover_lightbox()
         })
         .fill(kit.c.scrim),
     );
@@ -1045,7 +1060,7 @@ fn mount_cover_preview(
             image_el,
         )
         .leading(caption)
-        .on_close(|s: &mut State, _| s.cover_lightbox = false)
+        .on_close(|s: &mut State, _| s.close_cover_lightbox())
         .build(&s.cover_zoom, kit, window, reduced_motion),
     );
 }
@@ -1516,7 +1531,6 @@ fn tag_browser(s: &State, lib: &crate::Library, p: Palette) -> El {
         |s: &mut State| &mut s.tag_browser_filter,
         |s: &mut State, _| s.tag_browser_filter.replace_text(""),
     )
-    .on_focus_change(|s: &mut State, focused, _| s.set_input_focus("tb-filter", focused))
     .build(kit)
     .key("tb-filter");
 
@@ -2330,7 +2344,6 @@ fn catalogue_search(s: &State, p: Palette) -> El {
             s.filter();
         },
     )
-    .on_focus_change(|s: &mut State, focused, _| s.set_input_focus("search", focused))
     .on_change(|s: &mut State, _| s.filter())
     .build(kit)
     .key("search")
@@ -2734,10 +2747,7 @@ fn bulk_conversion(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
             }
         },
         overlays,
-    )
-    .on_focus_within_change(|s: &mut State, focused, _| {
-        s.set_input_focus("bulk-convert-target", focused)
-    });
+    );
     row()
         .key("bulk-convert-bar")
         .w_full()
@@ -3554,10 +3564,7 @@ fn details_formats_section(
                 overlays,
             )
             .w_full()
-            .min_w(0.)
-            .on_focus_within_change(|s: &mut State, focused, _| {
-                s.set_input_focus("convert-target", focused)
-            });
+            .min_w(0.);
             items.push(
                 theme::inset_panel(p)
                     .key("conversion-panel")

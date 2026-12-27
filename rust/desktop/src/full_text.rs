@@ -65,7 +65,6 @@ pub(crate) fn view(s: &State, pane: &Pane, insets: rune::ChromeInsets, p: Palett
             ready,
             |s, _| {
                 s.full_text = None;
-                s.focused_inputs.clear();
             },
         ));
 
@@ -290,7 +289,6 @@ pub(crate) fn view(s: &State, pane: &Pane, insets: rune::ChromeInsets, p: Palett
         .on_escape(|s: &mut State, _| {
             if !s.busy {
                 s.full_text = None;
-                s.focused_inputs.clear();
             }
         })
         .child(theme::top_bar_toolbar(bar, insets, p))
