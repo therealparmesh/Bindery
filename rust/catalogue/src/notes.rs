@@ -545,6 +545,26 @@ pub(crate) fn change_category(
     Ok(backups)
 }
 
+/// Resolve a category item's display value from its database row ID, returning `Ok(None)`
+/// if `field` is unsupported/rating or `item_id` does not exist.
+pub fn item_value(root: &Path, field: &str, item_id: i64) -> Result<Option<String>> {
+    crate::journal::recover(root)?;
+    let db = crate::connect_read(root)?;
+    let Some(cat) = CategoryTable::resolve_on_db(&db, field)?.filter(|c| !c.is_rating) else {
+        return Ok(None);
+    };
+    match item_name(&db, &cat, item_id) {
+        Ok(name) => Ok(Some(name)),
+        Err(e)
+            if e.downcast_ref::<rusqlite::Error>()
+                .is_some_and(|re| matches!(re, rusqlite::Error::QueryReturnedNoRows)) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Read the category note for `(field, value)` from `.calnotes/notes.db`.
 pub fn get(root: &Path, field: &str, value: &str) -> Result<Option<CategoryNote>> {
     crate::journal::recover(root)?;
@@ -1150,5 +1170,53 @@ mod tests {
         assert!(unattached.exists());
         assert!(corrupt.exists());
         assert_eq!(problems.len(), 1);
+    }
+
+    #[test]
+    fn item_value_resolves_by_id_and_handles_missing_or_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+        crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Dune".into(),
+                authors: vec!["Herbert, Frank".into()],
+                fields: BTreeMap::from([
+                    ("tags".into(), "SciFi".into()),
+                    ("rating".into(), "4".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let db = crate::connect_read(&lib).unwrap();
+        let tag_id: i64 = db
+            .query_row("SELECT id FROM tags WHERE name = 'SciFi'", [], |r| r.get(0))
+            .unwrap();
+        let author_id: i64 = db
+            .query_row("SELECT id FROM authors LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let rating_id: i64 = db
+            .query_row("SELECT id FROM ratings LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        drop(db);
+
+        assert_eq!(
+            item_value(&lib, "tags", tag_id).unwrap().as_deref(),
+            Some("SciFi")
+        );
+        assert_eq!(
+            item_value(&lib, "authors", author_id).unwrap().as_deref(),
+            Some("Herbert, Frank")
+        );
+        assert_eq!(item_value(&lib, "tags", 999_999).unwrap(), None);
+        assert_eq!(item_value(&lib, "rating", rating_id).unwrap(), None);
+        assert_eq!(item_value(&lib, "title", 1).unwrap(), None);
+        assert_eq!(item_value(&lib, "nonexistent", 1).unwrap(), None);
     }
 }

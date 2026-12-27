@@ -413,32 +413,34 @@ pub fn apply_transform_rules(
                 cr.match_regex.as_ref().is_none_or(|re| !re.is_match(val))
             }
             TransformMatch::Has => {
-                let needle = cr.rule.query.trim().to_lowercase();
+                let needle = cr.rule.query.to_lowercase();
                 !needle.is_empty() && low.contains(&needle)
             }
             TransformMatch::NotHas => {
-                let needle = cr.rule.query.trim().to_lowercase();
+                let needle = cr.rule.query.to_lowercase();
                 needle.is_empty() || !low.contains(&needle)
             }
         }
     }
 
     const MAX_TRANSFORM_DEPTH: usize = 20;
+    const MAX_TRANSFORM_ITERS: usize = 1000;
 
     fn apply_rules_to_item(
         val: String,
         compiled: &[CompiledRule<'_>],
         target: TransformTarget,
-        used_rules: &mut [bool],
         depth: usize,
+        remaining_iters: &mut usize,
         out: &mut Vec<String>,
     ) {
-        if depth >= MAX_TRANSFORM_DEPTH {
+        if depth >= MAX_TRANSFORM_DEPTH || *remaining_iters == 0 {
             out.push(val);
             return;
         }
-        for (idx, cr) in compiled.iter().enumerate() {
-            if used_rules[idx] || !matches_rule(&val, cr) {
+        *remaining_iters -= 1;
+        for cr in compiled {
+            if !matches_rule(&val, cr) {
                 continue;
             }
             match cr.rule.action {
@@ -472,20 +474,25 @@ pub fn apply_transform_rules(
                     if cr.rule.replace.is_empty() {
                         continue;
                     }
-                    used_rules[idx] = true;
-                    for part in val.split(&cr.rule.replace) {
-                        let trimmed = part.trim();
-                        if !trimmed.is_empty() {
-                            let mut child_used = used_rules.to_vec();
-                            apply_rules_to_item(
-                                trimmed.to_owned(),
-                                compiled,
-                                target,
-                                &mut child_used,
-                                depth + 1,
-                                out,
-                            );
-                        }
+                    let parts: Vec<String> = val
+                        .split(&cr.rule.replace)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    if parts.len() == 1 && parts[0] == val {
+                        out.push(val);
+                        return;
+                    }
+                    for part in parts {
+                        apply_rules_to_item(
+                            part,
+                            compiled,
+                            target,
+                            depth + 1,
+                            remaining_iters,
+                            out,
+                        );
                     }
                     return;
                 }
@@ -527,13 +534,12 @@ pub fn apply_transform_rules(
                         if part.to_lowercase() == val_lower {
                             out.push(part);
                         } else {
-                            let mut child_used = used_rules.to_vec();
                             apply_rules_to_item(
                                 part,
                                 compiled,
                                 target,
-                                &mut child_used,
                                 depth + 1,
+                                remaining_iters,
                                 out,
                             );
                         }
@@ -551,13 +557,13 @@ pub fn apply_transform_rules(
         if trimmed.is_empty() {
             continue;
         }
-        let mut used = vec![false; compiled.len()];
+        let mut remaining_iters = MAX_TRANSFORM_ITERS;
         apply_rules_to_item(
             trimmed.to_owned(),
             &compiled,
             target,
-            &mut used,
             0,
+            &mut remaining_iters,
             &mut raw_out,
         );
     }
@@ -960,7 +966,8 @@ fn split_produced_items(
         return Vec::new();
     }
     if !split_result {
-        if !is_names_field(meta, dest)
+        if dest != "identifiers"
+            && !is_names_field(meta, dest)
             && field_list_separator(meta, dest).is_some_and(|s| s.trim() == ",")
         {
             let stripped = trimmed.replace(',', "");
@@ -4800,5 +4807,147 @@ mod tests {
         .unwrap();
         let m = metadata(&lib, id).unwrap();
         assert_eq!(m["identifiers"]["url"], "https://example.com/a,b");
+    }
+
+    #[test]
+    fn pass3_transform_iter_cap_split_retrigger_whitespace_has_and_whole_ident_commas() {
+        // 1. Multiplying rule terminates immediately under the 1000-iteration budget.
+        let exploding_out = apply_transform_rules(
+            &["a".to_owned()],
+            &[TransformRule {
+                action: TransformAction::Replace,
+                match_type: TransformMatch::Matches,
+                query: "^a".into(),
+                replace: "aa, aa, aa".into(),
+            }],
+            TransformTarget::Tags,
+        )
+        .unwrap();
+        assert!(!exploding_out.is_empty());
+
+        // 1. Split with delimiter absent emits tag unchanged and stops before later rules.
+        let split_noop = apply_transform_rules(
+            &["foo".to_owned()],
+            &[
+                TransformRule {
+                    action: TransformAction::Split,
+                    match_type: TransformMatch::OneOf,
+                    query: "foo".into(),
+                    replace: "/".into(),
+                },
+                TransformRule {
+                    action: TransformAction::Upper,
+                    match_type: TransformMatch::OneOf,
+                    query: "foo".into(),
+                    replace: String::new(),
+                },
+            ],
+            TransformTarget::Tags,
+        )
+        .unwrap();
+        assert_eq!(split_noop, vec!["foo"]);
+
+        // 1. Split parts remain eligible for all rules, including the Split rule itself.
+        let split_retrigger = apply_transform_rules(
+            &["a/b".to_owned()],
+            &[
+                TransformRule {
+                    action: TransformAction::Split,
+                    match_type: TransformMatch::Has,
+                    query: "/".into(),
+                    replace: "/".into(),
+                },
+                TransformRule {
+                    action: TransformAction::Replace,
+                    match_type: TransformMatch::OneOf,
+                    query: "a".into(),
+                    replace: "x/y".into(),
+                },
+            ],
+            TransformTarget::Tags,
+        )
+        .unwrap();
+        assert_eq!(split_retrigger, vec!["x", "y", "b"]);
+
+        // 2. Has / NotHas preserve whitespace in rule.query (no .trim()).
+        let space_split = apply_transform_rules(
+            &["sci fi".to_owned(), "fantasy".to_owned()],
+            &[TransformRule {
+                action: TransformAction::Split,
+                match_type: TransformMatch::Has,
+                query: " ".into(),
+                replace: " ".into(),
+            }],
+            TransformTarget::Tags,
+        )
+        .unwrap();
+        assert_eq!(space_split, vec!["sci", "fi", "fantasy"]);
+
+        let spaced_dash = apply_transform_rules(
+            &["a - b".to_owned(), "a-b".to_owned()],
+            &[TransformRule {
+                action: TransformAction::Split,
+                match_type: TransformMatch::Has,
+                query: " - ".into(),
+                replace: " - ".into(),
+            }],
+            TransformTarget::Tags,
+        )
+        .unwrap();
+        assert_eq!(spaced_dash, vec!["a", "b", "a-b"]);
+
+        let not_has_space = apply_transform_rules(
+            &["sci fi".to_owned(), "fantasy".to_owned()],
+            &[TransformRule {
+                action: TransformAction::Upper,
+                match_type: TransformMatch::NotHas,
+                query: " ".into(),
+                replace: String::new(),
+            }],
+            TransformTarget::Tags,
+        )
+        .unwrap();
+        assert_eq!(not_has_space, vec!["sci fi", "FANTASY"]);
+
+        // 4. Whole-field in-place identifiers S&R preserves commas when split_result == false.
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Book".into(),
+                authors: vec!["Author".into()],
+                fields: BTreeMap::from([(
+                    "identifiers".into(),
+                    "isbn:9780143127741, url:https://example.com/a".into(),
+                )]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        apply(
+            &lib,
+            &[id],
+            &BulkEdit {
+                search_replace_steps: vec![SearchReplaceStep {
+                    field: "identifiers".into(),
+                    search: r"^url:(.+)$".into(),
+                    replace: r"url:\1,b".into(),
+                    destination: None,
+                    regex: true,
+                    split_result: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let m = metadata(&lib, id).unwrap();
+        assert_eq!(m["identifiers"]["url"], "https://example.com/a,b");
+        assert_eq!(m["identifiers"]["isbn"], "9780143127741");
     }
 }

@@ -690,9 +690,8 @@ impl State<'_, '_> {
                     }
                 } else {
                     let value = self.eval(source)?;
-                    let norm = normalize_field_key(&value);
-                    if self.ctx.has_book_field(&norm) {
-                        field_items(&norm)?
+                    if self.ctx.has_book_field(&value) {
+                        field_items(&value)?
                     } else {
                         split_list(&value)
                     }
@@ -3452,5 +3451,84 @@ mod tests {
         // 10. book_values('cover', ...) returns "0" (not "False") when no cover is present.
         assert_eq!(eval("book_values('cover', 'title:NoCover', ',', 0)"), "0");
         assert_eq!(eval("book_values('cover', 'title:WithCover', ',', 0)"), "1");
+    }
+
+    #[test]
+    fn pass3_for_loop_exact_case_sensitive_book_field_lookup() {
+        let mut meta = serde_json::json!({
+            "title": "Series",
+            "tags": ["SciFi", "Classic"],
+            "series": Value::Null,
+            "timestamp": "2024-06-15T10:00:00+00:00",
+            "user_metadata": {}
+        });
+        let eval_on = |m: &Value, p: &str| {
+            let lookup = |k: &str| {
+                Ok(m.get(k)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned())
+            };
+            let ctx = Context {
+                metadata: m,
+                stored: None,
+                field: &lookup,
+            };
+            ctx.render(&format!("program: {p}")).unwrap()
+        };
+
+        // Lowercase exact field names resolve as book fields.
+        assert_eq!(
+            eval_on(&meta, "out = 'empty'; for x in 'series': out = x rof; out"),
+            "empty"
+        );
+        assert_eq!(
+            eval_on(
+                &meta,
+                "out = ''; for x in 'tags': out = strcat(out, x, '|') rof; out"
+            ),
+            "SciFi|Classic|"
+        );
+
+        // Wrong-case literals ('Title', 'Date') and $title ("Series") stay literal list values.
+        assert_eq!(
+            eval_on(
+                &meta,
+                "out = ''; for x in 'Title': out = strcat(out, x, '|') rof; out"
+            ),
+            "Title|"
+        );
+        assert_eq!(
+            eval_on(
+                &meta,
+                "out = ''; for x in 'Date': out = strcat(out, x, '|') rof; out"
+            ),
+            "Date|"
+        );
+        assert_eq!(
+            eval_on(
+                &meta,
+                "out = ''; for x in $title: out = strcat(out, x, '|') rof; out"
+            ),
+            "Series|"
+        );
+
+        meta["series"] = serde_json::json!("Dune");
+        assert_eq!(
+            eval_on(
+                &meta,
+                "out = ''; for x in 'series': out = strcat(out, x, '|') rof; out"
+            ),
+            "Dune|"
+        );
+
+        meta["title"] = serde_json::json!("Date");
+        assert_eq!(
+            eval_on(
+                &meta,
+                "out = ''; for x in $title: out = strcat(out, x, '|') rof; out"
+            ),
+            "Date|"
+        );
     }
 }
