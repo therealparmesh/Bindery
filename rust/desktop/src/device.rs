@@ -39,24 +39,12 @@ enum DriverLayout {
 }
 
 impl DriverLayout {
-    fn from_prefs(prefs: &folder::DriverPreferences) -> (Self, String) {
-        let trimmed = prefs.save_template.trim();
-        let flat = !prefs.supports_subdirs || !prefs.use_subdirs;
-        if flat {
-            let leaf = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
-            if leaf == DRIVER_LAYOUT_PRESETS[1] {
-                return (Self::TitleAuthor, leaf.to_owned());
-            }
-            return (Self::Custom, leaf.to_owned());
+    fn from_template(template: &str) -> Self {
+        match template.trim() {
+            t if t == DRIVER_LAYOUT_PRESETS[0] => Self::AuthorTitle,
+            t if t == DRIVER_LAYOUT_PRESETS[1] => Self::TitleAuthor,
+            _ => Self::Custom,
         }
-        let layout = if trimmed == DRIVER_LAYOUT_PRESETS[0] {
-            Self::AuthorTitle
-        } else if trimmed == DRIVER_LAYOUT_PRESETS[1] {
-            Self::TitleAuthor
-        } else {
-            Self::Custom
-        };
-        (layout, prefs.save_template.clone())
     }
 
     fn index(self, supports_subdirs: bool) -> usize {
@@ -102,12 +90,18 @@ struct DriverEditor {
     available_formats: Vec<String>,
     selected_formats: std::collections::BTreeSet<String>,
     layout: DriverLayout,
-    layout_dirty: bool,
     template: TextEdit,
     kobo: Option<KoboTransferOptions>,
 }
 
 impl DriverEditor {
+    fn visible_template(prefs: &folder::DriverPreferences) -> &str {
+        crate::prefs_ui::visible_template(
+            &prefs.save_template,
+            !prefs.supports_subdirs || !prefs.use_subdirs,
+        )
+    }
+
     fn open(profile: &folder::Profile) -> std::io::Result<Self> {
         let prefs = profile.driver_preferences()?;
         let mut available_formats = Vec::new();
@@ -123,8 +117,9 @@ impl DriverEditor {
             .map(|f| f.trim().to_ascii_lowercase())
             .filter(|f| !f.is_empty())
             .collect();
-        let (layout, tpl) = DriverLayout::from_prefs(&prefs);
-        let template = TextEdit::new(&tpl);
+        let tpl = Self::visible_template(&prefs);
+        let layout = DriverLayout::from_template(tpl);
+        let template = TextEdit::new(tpl);
         let kobo = if profile.kobo() {
             let legacy = profile.config == "KOBO";
             let cover = bindery_devices::kobo_covers::Preferences::load(legacy)?;
@@ -145,18 +140,9 @@ impl DriverEditor {
             available_formats,
             selected_formats,
             layout,
-            layout_dirty: false,
             template,
             kobo,
         })
-    }
-
-    fn resolved_template(&self) -> String {
-        match self.layout {
-            DriverLayout::AuthorTitle => DRIVER_LAYOUT_PRESETS[0].to_owned(),
-            DriverLayout::TitleAuthor => DRIVER_LAYOUT_PRESETS[1].to_owned(),
-            DriverLayout::Custom => self.template.text.trim().to_owned(),
-        }
     }
 
     fn prepared(&self) -> (folder::DriverPreferences, Option<KoboTransferOptions>) {
@@ -175,8 +161,13 @@ impl DriverEditor {
             }
         }
         next.format_map = ordered;
-        if self.layout_dirty {
-            next.save_template = self.resolved_template();
+        let template = match self.layout {
+            DriverLayout::AuthorTitle => DRIVER_LAYOUT_PRESETS[0],
+            DriverLayout::TitleAuthor => DRIVER_LAYOUT_PRESETS[1],
+            DriverLayout::Custom => self.template.text.trim(),
+        };
+        if template != Self::visible_template(&self.prefs).trim() {
+            next.save_template = template.to_owned();
             if next.supports_subdirs {
                 next.use_subdirs = next.save_template.contains('/');
             }
@@ -2209,11 +2200,6 @@ fn folder_driver_settings(s: &State, p: Palette) -> El {
         move |s, idx, _| {
             if let Some(ed) = s.devices.driver_editor.as_mut() {
                 ed.layout = DriverLayout::from_index(idx, supports_subdirs);
-                ed.layout_dirty = true;
-                if ed.layout != DriverLayout::Custom {
-                    let next = ed.resolved_template();
-                    ed.template = TextEdit::new(next);
-                }
             }
         },
     );
@@ -2256,11 +2242,6 @@ fn folder_driver_settings(s: &State, p: Palette) -> El {
                             }
                         },
                     )
-                    .on_change(|s: &mut State, _| {
-                        if let Some(ed) = s.devices.driver_editor.as_mut() {
-                            ed.layout_dirty = true;
-                        }
-                    })
                     .build(kit)
                     .key("driver-template"),
                 )
@@ -3117,6 +3098,18 @@ mod reading_app_and_kobo_tests {
         let mut ui = test_runtime_with(state, (1280., 1600.));
         click(&mut ui, "driver-settings-open");
         click(&mut ui, "driver-template");
+        click(&mut ui, "driver-layout/segment0");
+        click(&mut ui, "driver-layout/segment2");
+        assert_eq!(
+            ui.state
+                .devices
+                .driver_editor
+                .as_ref()
+                .unwrap()
+                .template
+                .text,
+            "{title}"
+        );
         click(&mut ui, "driver-kobo-kepubify");
         click(&mut ui, "driver-kobo-covers");
         click(&mut ui, "driver-save");

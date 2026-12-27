@@ -1,5 +1,6 @@
 //! Calibre-compatible preferences for online metadata and cover download sources.
 use crate::Providers;
+pub use crate::listings::amazon_suffix;
 use crate::state::acquire_path_lock;
 use serde_json::{Map, Value, json};
 use std::{
@@ -42,16 +43,26 @@ pub(crate) fn is_plugin_enabled(config: &Value, name: &str) -> bool {
     contains("enabled_plugins") || (!contains("disabled_plugins") && is_default_enabled(name))
 }
 
+impl Default for MetadataSourcePrefs {
+    fn default() -> Self {
+        Self::from_config(&Value::Null, &Value::Null)
+    }
+}
+
 impl MetadataSourcePrefs {
     pub fn load(providers: &Providers) -> Self {
-        let customize = providers.prefs(Path::new("customize.py.json"));
+        Self::from_config(
+            &providers.prefs(Path::new("customize.py.json")),
+            &providers.prefs(Path::new("metadata_sources/Amazon.com.json")),
+        )
+    }
 
+    fn from_config(customize: &Value, amazon: &Value) -> Self {
         let mut sources = BTreeMap::new();
         for &name in SOURCES {
-            sources.insert(name.to_owned(), is_plugin_enabled(&customize, name));
+            sources.insert(name.to_owned(), is_plugin_enabled(customize, name));
         }
 
-        let amazon = providers.prefs(Path::new("metadata_sources/Amazon.com.json"));
         let amazon_domain = amazon["domain"]
             .as_str()
             .filter(|d| AMAZON_DOMAINS.contains(d))

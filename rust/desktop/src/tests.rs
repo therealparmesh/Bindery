@@ -1240,6 +1240,7 @@ fn preferences_tabs_adding_conversion_and_metadata_render_and_toggle() {
         .get("Edelweiss")
         .copied()
         .unwrap_or(false);
+    click(&mut rt, "pref-sources");
     click(&mut rt, "pref-source-Edelweiss");
     assert_eq!(
         rt.state.tools.prefs.metadata.sources.get("Edelweiss"),
@@ -1261,7 +1262,7 @@ fn preferences_tabs_adding_conversion_and_metadata_render_and_toggle() {
     click(&mut rt, "pref-export-layout/segment3");
     assert!(rt.find("pref-export-template").is_some());
     click(&mut rt, "pref-export-formats-mode/segment1");
-    assert!(rt.find("pref-export-fmt-epub").is_some());
+    assert!(rt.find("pref-export-fmt-txt").is_some());
     assert!(rt.find("pref-save-export").is_some());
 }
 

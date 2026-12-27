@@ -2120,13 +2120,14 @@ impl State {
                 });
             }
             Update::ExportPrefsSaved(template, single_dir, restored) => {
-                self.tools.prefs.export_original_template = template;
-                self.tools.prefs.export_single_dir = single_dir;
-                if self.tools.prefs.export_all_formats {
-                    self.tools.prefs.export_formats.clear();
+                let prefs = &mut self.tools.prefs;
+                prefs.export_original_template = template;
+                prefs.export_single_dir = single_dir;
+                if prefs.export_all_formats {
+                    prefs.export_formats.clear();
                 }
-                self.tools.prefs.export_layout_dirty = false;
-                self.tools.prefs.export_dirty = false;
+                prefs.export_saved_formats.clone_from(&prefs.export_formats);
+                prefs.export_dirty = false;
                 self.set_success(if restored {
                     "Restored default export preferences."
                 } else {

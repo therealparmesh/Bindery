@@ -9,7 +9,7 @@
 
 ## Metadata Editor Sources
 
-Configure enabled sources and your preferred Amazon marketplace in **Library tools → Preferences → Metadata download**.
+Choose your Amazon marketplace in **Library tools → Preferences → Metadata download**. Expand **Download sources** to change which services Bindery uses for lookups. Metadata repair uses its own store list and shares your Amazon region.
 
 | Source | Default | Capabilities |
 | --- | --- | --- |

@@ -50,7 +50,7 @@ pub(crate) fn parse_page(bytes: &[u8], host: &str) -> Result<Html, FetchError> {
     Ok(doc)
 }
 
-pub(crate) fn amazon_suffix(region: &str) -> Option<&str> {
+pub fn amazon_suffix(region: &str) -> Option<&str> {
     match region {
         "uk" => Some("co.uk"),
         "au" => Some("com.au"),
