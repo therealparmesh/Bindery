@@ -1,9 +1,10 @@
 use crate::http::{FetchError, Providers, host_matches, public_web_url};
 use crate::listings::{
-    amazon_authors_from_dom, amazon_detail_entry, amazon_series_from_dom, amazon_suffix,
-    amazon_title_series, asin, attr, clean_amazon_publisher, dp_asin, first,
-    is_amazon_language_label, is_amazon_pubdate_label, is_amazon_publisher_label, parse_page, sel,
-    strip_amazon_series_suffix, text, xml_child_texts, xml_children,
+    AMAZON_DETAIL_SELECTOR, amazon_authors_from_dom, amazon_detail_entry, amazon_series_from_dom,
+    amazon_suffix, amazon_title_series, asin, attr, clean_amazon_publisher, dp_asin, first,
+    first_of, first_text_of, is_amazon_language_label, is_amazon_pubdate_label,
+    is_amazon_publisher_label, parse_page, sel, strip_amazon_series_suffix, text,
+    text_excluding_class, xml_child_texts, xml_children,
 };
 use regex::Regex;
 use roxmltree::{Document, Node};
@@ -362,6 +363,25 @@ pub fn normalize_isbn(raw: &str) -> Option<String> {
     out.push(char::from_digit((10 - total % 10) % 10, 10)?);
     Some(out)
 }
+
+fn isbn_cache_keys(raw: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() {
+        keys.push(trimmed.to_owned());
+    }
+    if let Some(clean) = isbn(trimmed)
+        && !keys.contains(&clean)
+    {
+        keys.push(clean);
+    }
+    if let Some(norm) = normalize_isbn(trimmed)
+        && !keys.contains(&norm)
+    {
+        keys.push(norm);
+    }
+    keys
+}
 fn google_entry(n: Node<'_, '_>) -> (BookMetadata, String, bool) {
     let mut m = BookMetadata::default();
     let dc_titles: Vec<&str> = xml_children(n, "title")
@@ -497,12 +517,14 @@ impl Providers {
             )
             .map_err(|e| e.to_string())?;
         }
-        if let Some(isbn) = isbn {
-            tx.execute(
-                "INSERT OR REPLACE INTO provider_isbns VALUES(?1,?2,?3)",
-                params![source, isbn, id],
-            )
-            .map_err(|e| e.to_string())?;
+        if let Some(raw_isbn) = isbn {
+            for isbn_key in isbn_cache_keys(raw_isbn) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO provider_isbns VALUES(?1,?2,?3)",
+                    params![source, isbn_key, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
         tx.commit().map_err(|e| e.to_string().into())
     }
@@ -695,10 +717,17 @@ impl Providers {
         let bytes = self.get(url.clone())?;
         let doc = parse_page(&bytes, url.domain().unwrap_or_default())?;
         let root = doc.root_element();
-        let mut title = first(
+        let mut title = first_text_of(
             root,
-            "#productTitle, #ebooksProductTitle, h1#title, #btAsinTitle",
+            &["#productTitle", "#ebooksProductTitle", "#btAsinTitle"],
         );
+        if title.is_empty() {
+            title = root
+                .select(&sel("h1#title"))
+                .map(|h1| text_excluding_class(h1, "a-color-secondary"))
+                .find(|t| !t.is_empty())
+                .unwrap_or_default();
+        }
         if title.is_empty() {
             return Ok(None);
         }
@@ -721,7 +750,18 @@ impl Providers {
             }
         }
         m.insert("authors", join_authors(amazon_authors_from_dom(root, true)));
-        m.insert("comments",first(root,"#bookDescription_feature_div .a-expander-content, #bookDescription_feature_div, #productDescription"));
+        m.insert(
+            "comments",
+            first_text_of(
+                root,
+                &[
+                    "#bookDescription_feature_div .a-expander-content",
+                    "#bookDescription_feature_div noscript",
+                    "#bookDescription_feature_div",
+                    "#productDescription",
+                ],
+            ),
+        );
         m.insert(
             "publisher",
             first(
@@ -742,11 +782,18 @@ impl Providers {
         );
         let rating = [
             attr(root, "#acrPopover", "title"),
+            first_text_of(
+                root,
+                &[
+                    "#acrPopover .a-icon-alt",
+                    "#averageCustomerReviews .a-icon-alt",
+                    "span[data-hook='rating-out-of-text']",
+                ],
+            ),
             first(
                 root,
-                "#acrPopover .a-icon-alt, #averageCustomerReviews .a-icon-alt, span[data-hook='rating-out-of-text']",
+                "#averageCustomerReviews span.a-size-base.a-color-base",
             ),
-            first(root, "#averageCustomerReviews span.a-size-base.a-color-base"),
         ]
         .into_iter()
         .find_map(|raw| parse_amazon_rating(&raw));
@@ -755,9 +802,7 @@ impl Providers {
         }
         m.insert("tags", amazon_tags(root));
         for (label, value) in root
-            .select(&sel(
-                "#detailBullets_feature_div li, #productDetailsTable li, #productDetails_detailBullets_sections1 tr",
-            ))
+            .select(&sel(AMAZON_DETAIL_SELECTOR))
             .filter_map(amazon_detail_entry)
         {
             if label.starts_with("isbn") {
@@ -800,11 +845,15 @@ impl Providers {
         if dp_asin(&cn).is_some_and(|found| found != id) {
             return Ok(None);
         }
-        let img = root
-            .select(&sel(
-                "#imgBlkFront,#ebooksImgBlkFront,#main-image,#landingImage",
-            ))
-            .next();
+        let img = first_of(
+            root,
+            &[
+                "#imgBlkFront",
+                "#ebooksImgBlkFront",
+                "#main-image",
+                "#landingImage",
+            ],
+        );
         let image = img.and_then(|e| {
             e.attr("data-old-hires")
                 .map(str::trim)
@@ -970,16 +1019,7 @@ impl Providers {
             .find(|(k, _)| k.eq_ignore_ascii_case("isbn"))
             .map(|(_, v)| v)
         {
-            let mut isbn_keys = Vec::new();
-            if let Some(raw) = isbn(raw_isbn) {
-                isbn_keys.push(raw);
-            }
-            if let Some(norm) = normalize_isbn(raw_isbn)
-                && !isbn_keys.contains(&norm)
-            {
-                isbn_keys.push(norm);
-            }
-            for isbn_key in isbn_keys {
+            for isbn_key in isbn_cache_keys(raw_isbn) {
                 if let Some(mapped) = db
                     .query_row(
                         "SELECT identifier FROM provider_isbns WHERE source=?1 AND isbn=?2",

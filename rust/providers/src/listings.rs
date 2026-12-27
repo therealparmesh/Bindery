@@ -23,6 +23,8 @@ static AMAZON_TITLE_SERIES_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+pub(crate) const AMAZON_DETAIL_SELECTOR: &str = "#detailBullets_feature_div li, #productDetailsTable li, table[id*='productDetails'] tr, #productDetails_techSpec_sections tr, #bookDetails_container_div #nonHeroSection tr";
+
 pub(crate) fn sel(css: &str) -> Selector {
     static CACHE: LazyLock<RwLock<HashMap<String, Selector>>> =
         LazyLock::new(|| RwLock::new(HashMap::new()));
@@ -45,8 +47,59 @@ pub(crate) fn text(e: ElementRef<'_>) -> String {
         .join(" ")
 }
 
+fn collect_text_excluding_class(node: ElementRef<'_>, excluded_class: &str, out: &mut Vec<String>) {
+    for child in node.children() {
+        match child.value() {
+            scraper::Node::Text(t) => out.extend(t.split_whitespace().map(str::to_owned)),
+            scraper::Node::Element(_) => {
+                if let Some(el) = ElementRef::wrap(child)
+                    && !el.value().classes().any(|c| c == excluded_class)
+                {
+                    collect_text_excluding_class(el, excluded_class, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn text_excluding_class(e: ElementRef<'_>, excluded_class: &str) -> String {
+    let mut parts = Vec::new();
+    collect_text_excluding_class(e, excluded_class, &mut parts);
+    parts.join(" ")
+}
+
+fn element_text(e: ElementRef<'_>) -> String {
+    if e.value().name().eq_ignore_ascii_case("noscript")
+        && e.children().all(|c| !c.value().is_element())
+    {
+        let raw = text(e);
+        if raw.contains('<') && raw.contains('>') {
+            let frag = Html::parse_fragment(&raw);
+            return text(frag.root_element());
+        }
+        return raw;
+    }
+    text(e)
+}
+
 pub(crate) fn first(e: ElementRef<'_>, css: &str) -> String {
     e.select(&sel(css)).next().map(text).unwrap_or_default()
+}
+
+pub(crate) fn first_of<'a>(e: ElementRef<'a>, selectors: &[&str]) -> Option<ElementRef<'a>> {
+    selectors.iter().find_map(|css| e.select(&sel(css)).next())
+}
+
+pub(crate) fn first_text_of(e: ElementRef<'_>, selectors: &[&str]) -> String {
+    selectors
+        .iter()
+        .find_map(|css| {
+            e.select(&sel(css))
+                .map(element_text)
+                .find(|t| !t.is_empty())
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn attr(e: ElementRef<'_>, css: &str, key: &str) -> String {
@@ -260,6 +313,17 @@ pub(crate) fn amazon_detail_entry(item: ElementRef<'_>) -> Option<(String, Strin
         let mut tds = item.select(&td_sel);
         if let (Some(label_el), Some(value_el)) = (tds.next(), tds.next()) {
             return detail_cell_pair(label_el, value_el);
+        }
+    }
+    if let Some(list_item) = item.select(&sel(".a-list-item")).next() {
+        let mut spans = list_item
+            .children()
+            .filter_map(ElementRef::wrap)
+            .filter(|e| e.value().name().eq_ignore_ascii_case("span"));
+        if let (Some(label_el), Some(value_el)) = (spans.next(), spans.next())
+            && let Some(pair) = detail_cell_pair(label_el, value_el)
+        {
+            return Some(pair);
         }
     }
     let s = strip_bidi(&text(item));

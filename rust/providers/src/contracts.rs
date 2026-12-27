@@ -1964,3 +1964,109 @@ fn amazon_details_keeps_authors_over_translators_and_falls_back_for_editor_antho
         .unwrap();
     assert_eq!(m.values["authors"], "Jane Editor & John Compiler");
 }
+
+#[test]
+fn amazon_title_and_comments_respect_selector_priority_without_ancestor_shadowing() {
+    // 1. #productTitle inside h1#title wins over h1#title (dropping #productSubtitle).
+    let with_product_title = r#"<html><head><link rel="canonical" href="https://www.amazon.com/dp/B0PRIO0001" /></head><body>
+        <h1 id="title"><span id="productTitle">Night Harbor</span><span id="productSubtitle" class="a-color-secondary">Hardcover – August 25, 2020</span></h1>
+        <div id="bookDescription_feature_div"><div class="a-expander-content">Real blurb.</div><a class="a-expander-prompt">Read more</a></div>
+    </body></html>"#
+        .as_bytes();
+    let r = run(vec![ok(with_product_title)]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[("asin", "B0PRIO0001")]), false)
+        .unwrap();
+    assert_eq!(m.values["title"], "Night Harbor");
+    assert_eq!(m.values["comments"], "Real blurb.");
+
+    // 2. Fallback to h1#title without #productTitle excludes .a-color-secondary child nodes.
+    let h1_fallback = br#"<html><head><link rel="canonical" href="https://www.amazon.com/dp/B0PRIO0002" /></head><body>
+        <h1 id="title">Night Harbor <span class="a-color-secondary">Paperback</span></h1>
+        <div id="bookDescription_feature_div"><noscript><p>Noscript blurb.</p></noscript><a class="a-expander-prompt">Read more</a></div>
+    </body></html>"#;
+    let r = run(vec![ok(h1_fallback)]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[("asin", "B0PRIO0002")]), false)
+        .unwrap();
+    assert_eq!(m.values["title"], "Night Harbor");
+    assert_eq!(m.values["comments"], "Noscript blurb.");
+}
+
+#[test]
+fn amazon_details_parses_colonless_list_item_spans_and_tech_spec_table() {
+    // Colon-less .a-list-item span pairs in #detailBullets_feature_div li.
+    let bullets_html = br#"<html><head><link rel="canonical" href="https://www.amazon.com/dp/B0BUL00001" /></head><body>
+        <span id="productTitle">Bullet Details Book</span>
+        <div id="detailBullets_feature_div"><ul class="detail-bullet-list">
+            <li><span class="a-list-item"><span class="a-text-bold">Publisher</span><span>Imprint: Division (25 August 2020)</span></span></li>
+            <li><span class="a-list-item"><span class="a-text-bold">Language</span><span>English</span></span></li>
+        </ul></div>
+    </body></html>"#;
+    let r = run(vec![ok(bullets_html)]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[("asin", "B0BUL00001")]), false)
+        .unwrap();
+    assert_eq!(m.values["publisher"], "Imprint: Division");
+    assert_eq!(m.values["pubdate"], "2020-08-25");
+    assert_eq!(m.values["languages"], "eng");
+
+    // Technical specification productDetails table (productDetails_techSpec_section_1).
+    let tech_spec_html = br#"<html><head><link rel="canonical" href="https://www.amazon.com/dp/B0TECH0001" /></head><body>
+        <span id="productTitle">Tech Spec Book</span>
+        <table id="productDetails_techSpec_section_1">
+            <tr><th>Publisher</th><td>Harbor House (14 May 2024)</td></tr>
+            <tr><th>ISBN-13</th><td>978-0-7432-7356-5</td></tr>
+            <tr><th>Language</th><td>English</td></tr>
+        </table>
+    </body></html>"#;
+    let r = run(vec![ok(tech_spec_html)]);
+    let m = r
+        .api
+        .lookup_with_cover(&query("Amazon.com", &[("asin", "B0TECH0001")]), false)
+        .unwrap();
+    assert_eq!(m.values["publisher"], "Harbor House");
+    assert_eq!(m.values["pubdate"], "2024-05-14");
+    assert_eq!(m.identifiers["isbn"], "9780743273565");
+    assert_eq!(m.values["languages"], "eng");
+}
+
+#[test]
+fn remember_cover_and_cached_cover_normalize_isbn10_and_isbn13_symmetrically() {
+    let cover = png_bytes(120, 180);
+
+    // 1. Storing ISBN-10 hits when queried with ISBN-13.
+    let r1 = run(vec![ok(&cover)]);
+    r1.api
+        .remember_cover(
+            "Amazon.com",
+            "B0ISBN0001",
+            Some(&"0743273567".into()),
+            "https://images.example/isbn10.jpg",
+        )
+        .unwrap();
+    let ids1 = BTreeMap::from([("isbn".into(), "9780743273565".into())]);
+    assert_eq!(
+        r1.api.cached_cover("Amazon.com", &ids1).unwrap().as_deref(),
+        Some(cover.as_slice())
+    );
+
+    // 2. Storing hyphenated ISBN-13 hits when queried with ISBN-10.
+    let r2 = run(vec![ok(&cover)]);
+    r2.api
+        .remember_cover(
+            "Amazon.com",
+            "B0ISBN0002",
+            Some(&"978-0-7432-7356-5".into()),
+            "https://images.example/isbn13.jpg",
+        )
+        .unwrap();
+    let ids2 = BTreeMap::from([("isbn".into(), "0743273567".into())]);
+    assert_eq!(
+        r2.api.cached_cover("Amazon.com", &ids2).unwrap().as_deref(),
+        Some(cover.as_slice())
+    );
+}

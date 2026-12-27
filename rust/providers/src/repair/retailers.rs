@@ -1,9 +1,10 @@
 use super::{Batch, Edition, Failure, language, normalize_isbn, trusted};
 use crate::http::FetchError;
 use crate::listings::{
-    amazon_authors_from_dom, amazon_detail_entry, amazon_series_from_dom, asin,
-    clean_amazon_publisher, first, is_amazon_language_label, is_amazon_pubdate_label,
-    is_amazon_publisher_label, parse_page, sel, strip_amazon_series_suffix, text,
+    AMAZON_DETAIL_SELECTOR, amazon_authors_from_dom, amazon_detail_entry, amazon_series_from_dom,
+    asin, clean_amazon_publisher, first, first_of, is_amazon_language_label,
+    is_amazon_pubdate_label, is_amazon_publisher_label, parse_page, sel,
+    strip_amazon_series_suffix, text,
 };
 use regex::Regex;
 use scraper::Html;
@@ -142,9 +143,7 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
         return None;
     }
     let mut detail_entries: Vec<_> = doc
-        .select(&sel(
-            "#detailBullets_feature_div li, #productDetailsTable li, table[id*='productDetails'] tr",
-        ))
+        .select(&sel(AMAZON_DETAIL_SELECTOR))
         .filter_map(amazon_detail_entry)
         .collect();
     for n in doc.select(&sel("[data-rpi-attribute-name]")) {
@@ -176,10 +175,10 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
     if expected.is_some_and(|e| ids.len() != 1 || !ids.contains(e)) {
         return None;
     }
-    let mut title = text(
-        doc.select(&sel("#productTitle, #ebooksProductTitle"))
-            .next()?,
-    );
+    let mut title = text(first_of(
+        doc.root_element(),
+        &["#productTitle", "#ebooksProductTitle"],
+    )?);
     let authors = amazon_authors_from_dom(doc.root_element(), false);
     let (series_opt, number) = amazon_series_from_dom(doc.root_element());
     let series = series_opt.unwrap_or_default();
@@ -689,6 +688,23 @@ mod tests {
         assert!(ed.authors.is_empty());
         assert_eq!(ed.publisher, "Imprint: Division");
         assert_eq!(ed.pubdate, "2020-08-25");
+        assert_eq!(ed.listed_isbn, "9780316334754");
+    }
+
+    #[test]
+    fn amazon_detail_parses_colonless_list_item_span_pairs() {
+        let html = r#"<html><input name="ASIN" value="B0BUL00001"><strong id="binding">Kindle Edition</strong>
+            <h1 id="productTitle">Bullet Span Book</h1>
+            <div id="detailBullets_feature_div"><ul class="detail-bullet-list">
+                <li><span class="a-list-item"><span class="a-text-bold">Publisher</span><span>Imprint: Division (25 August 2020)</span></span></li>
+                <li><span class="a-list-item"><span class="a-text-bold">Language</span><span>English</span></span></li>
+                <li><span class="a-list-item"><span class="a-text-bold">ISBN-13</span><span>978-0316334754</span></span></li>
+            </ul></div></html>"#;
+        let doc = parse_page(html.as_bytes(), "Amazon").unwrap();
+        let ed = amazon_detail(&doc, "B0BUL00001", Some("9780316334754")).unwrap();
+        assert_eq!(ed.publisher, "Imprint: Division");
+        assert_eq!(ed.pubdate, "2020-08-25");
+        assert_eq!(ed.language, "eng");
         assert_eq!(ed.listed_isbn, "9780316334754");
     }
 }
