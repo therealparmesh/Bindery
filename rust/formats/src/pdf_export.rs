@@ -545,6 +545,20 @@ fn shape_text(
         if run.rtl {
             glyphs.reverse();
         }
+        // Every missing glyph maps to its whole source cluster. Keep one
+        // placeholder with the full advance so extraction neither repeats
+        // the text nor infers spaces from gaps between placeholders.
+        glyphs.dedup_by(|next, first| {
+            if first.glyph_id == 0
+                && next.glyph_id == 0
+                && (first.start, first.end) == (next.start, next.end)
+            {
+                first.w += next.w;
+                true
+            } else {
+                false
+            }
+        });
         out.push(ShapedLine {
             glyphs,
             line_height: run.line_height,
@@ -2665,6 +2679,27 @@ mod tests {
                 "Item detail",
             ]
         );
+    }
+
+    #[test]
+    fn missing_font_does_not_repeat_cluster_text() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../assets/Inter-Regular.ttf").to_vec());
+        let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let text = "नमस्ते दुनिया";
+        let mut page = PageLayout::default();
+        for line in shape_text(&mut fonts, text, 400.0, 12.0, 16.0, Weight::NORMAL) {
+            page.items.push(PageItem::Line {
+                x: 10.0,
+                baseline_y: 60.0,
+                glyphs: line.glyphs,
+            });
+        }
+        let pdf = build_pdf_document(&mut fonts, &[page], &[], 420.0, 80.0, "", "").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fallback.pdf");
+        std::fs::write(&path, pdf).unwrap();
+        assert_eq!(crate::searchable_text(&path).unwrap().trim(), text);
     }
 
     #[test]

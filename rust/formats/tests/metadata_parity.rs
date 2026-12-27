@@ -4049,9 +4049,12 @@ fn docx_921_clearing_spurious_app_case_insensitive_opc_and_cjk_keywords() {
     assert!(!core_after.contains("subject"), "{core_after}");
     assert!(!core_after.contains("language"), "{core_after}");
 
-    let z = ZipArchive::new(fs::File::open(&clear_doc).unwrap()).unwrap();
+    // Close the archive before the next atomic replacement on Windows.
     assert!(
-        z.index_for_name("docProps/app.xml").is_none(),
+        ZipArchive::new(fs::File::open(&clear_doc).unwrap())
+            .unwrap()
+            .index_for_name("docProps/app.xml")
+            .is_none(),
         "empty publisher must not create docProps/app.xml"
     );
     let types_after = read_zip_string(&clear_doc, "[Content_Types].xml");
@@ -4105,14 +4108,11 @@ fn docx_921_clearing_spurious_app_case_insensitive_opc_and_cjk_keywords() {
     )
     .unwrap();
     assert_eq!(read_metadata(&case_doc).unwrap().title, "Updated Case");
-    let z_case = ZipArchive::new(fs::File::open(&case_doc).unwrap()).unwrap();
-    let core_entries: Vec<String> = (0..z_case.len())
-        .filter_map(|i| {
-            let mut z2 = ZipArchive::new(fs::File::open(&case_doc).unwrap()).unwrap();
-            let name = z2.by_index(i).ok()?.name().ok()?.into_owned();
-            name.eq_ignore_ascii_case("docProps/core.xml")
-                .then_some(name)
-        })
+    let core_entries: Vec<_> = ZipArchive::new(fs::File::open(&case_doc).unwrap())
+        .unwrap()
+        .file_names()
+        .map(|name| name.unwrap().into_owned())
+        .filter(|name| name.eq_ignore_ascii_case("docProps/core.xml"))
         .collect();
     assert_eq!(
         core_entries,
