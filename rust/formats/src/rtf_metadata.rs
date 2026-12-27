@@ -143,89 +143,95 @@ fn structure<'a>(src: &'a [u8], codec: RtfCodec) -> impl Iterator<Item = (usize,
 
 fn get_document_info(src: &[u8], codec: RtfCodec) -> Option<(usize, usize)> {
     let (start, _, close) = find_top_tag_bytes(src, b"info", codec)?;
-    Some((start, close + 1))
+    Some((start, close? + 1))
 }
 
-fn header_slice(src: &[u8]) -> &[u8] {
-    let limit = src.len().min(4096);
-    let scan = &src[..limit];
-    for (pos, depth) in structure(scan, RtfCodec::Encoding(encoding_rs::WINDOWS_1252)) {
-        if depth != 1 {
-            continue;
-        }
-        let tail = &scan[pos..];
-        if (tail.starts_with(br"\sect") && tail.get(5).is_none_or(|b| !b.is_ascii_alphabetic()))
-            || (tail[0] == b'{'
-                && matches!(parse_group_header(scan, pos), Some((false, b"info", _))))
-        {
-            return &scan[..pos];
-        }
+fn get_document_info_for_read(src: &[u8], codec: RtfCodec) -> Option<(usize, usize)> {
+    let (start, _, close) = find_top_tag_bytes(src, b"info", codec)?;
+    Some((start, close.map_or(src.len(), |c| c + 1)))
+}
+
+fn parse_ansicpg_at(slice: &[u8], pos: usize) -> Option<RtfCodec> {
+    let tail = slice.get(pos..)?;
+    let rest = tail.strip_prefix(br"\ansicpg")?;
+    let digits_end = rest
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let num = std::str::from_utf8(&rest[..digits_end]).ok()?;
+    if num.is_empty() || num == "0" {
+        return None;
     }
-    scan
+    match num {
+        "65001" => return Some(RtfCodec::Encoding(encoding_rs::UTF_8)),
+        "932" | "10001" => return Some(RtfCodec::Encoding(encoding_rs::SHIFT_JIS)),
+        "936" | "10008" => return Some(RtfCodec::Encoding(encoding_rs::GBK)),
+        "949" | "10003" => return Some(RtfCodec::Encoding(encoding_rs::EUC_KR)),
+        "950" | "10002" => return Some(RtfCodec::Encoding(encoding_rs::BIG5)),
+        "10000" => return Some(RtfCodec::Encoding(encoding_rs::MACINTOSH)),
+        "10007" => return Some(RtfCodec::Encoding(encoding_rs::X_MAC_CYRILLIC)),
+        "20866" => return Some(RtfCodec::Encoding(encoding_rs::KOI8_R)),
+        "21866" => return Some(RtfCodec::Encoding(encoding_rs::KOI8_U)),
+        "437" => return Some(RtfCodec::Cp437),
+        "850" => return Some(RtfCodec::Cp850),
+        "1200" => return Some(RtfCodec::Encoding(encoding_rs::UTF_16LE)),
+        "1201" => return Some(RtfCodec::Encoding(encoding_rs::UTF_16BE)),
+        _ => {}
+    }
+    if let Ok(cpg) = num.parse::<u32>()
+        && (28591..=28605).contains(&cpg)
+        && let Some(enc) = Encoding::for_label(format!("iso-8859-{}", cpg - 28590).as_bytes())
+    {
+        return Some(RtfCodec::Encoding(enc));
+    }
+    Encoding::for_label(format!("cp{num}").as_bytes())
+        .or_else(|| Encoding::for_label(format!("windows-{num}").as_bytes()))
+        .or_else(|| Encoding::for_label(num.as_bytes()))
+        .map(RtfCodec::Encoding)
 }
 
 fn detect_codepage(src: &[u8]) -> RtfCodec {
-    let head = header_slice(src);
-    let needle = br"\ansicpg";
-    if let Some(idx) = head.windows(needle.len()).position(|w| w == needle) {
-        let digits_start = idx + needle.len();
-        let digits_end = head[digits_start..]
-            .iter()
-            .position(|b| !b.is_ascii_digit())
-            .map_or(head.len(), |n| digits_start + n);
-        if let Ok(num) = std::str::from_utf8(&head[digits_start..digits_end])
-            && !num.is_empty()
-            && num != "0"
+    let mut scan_limit = 16384usize;
+    let mut platform: Option<RtfCodec> = None;
+    let mut tokens = structure(src, RtfCodec::Encoding(encoding_rs::WINDOWS_1252));
+    while let Some((pos, depth)) = tokens.next() {
+        if depth != 1 {
+            continue;
+        }
+        if pos >= scan_limit {
+            break;
+        }
+        let tail = &src[pos..];
+        if tail[0] == b'}'
+            || (tail.starts_with(br"\sect") && tail.get(5).is_none_or(|b| !b.is_ascii_alphabetic()))
         {
-            match num {
-                "65001" => return RtfCodec::Encoding(encoding_rs::UTF_8),
-                "932" | "10001" => return RtfCodec::Encoding(encoding_rs::SHIFT_JIS),
-                "936" | "10008" => return RtfCodec::Encoding(encoding_rs::GBK),
-                "949" | "10003" => return RtfCodec::Encoding(encoding_rs::EUC_KR),
-                "950" | "10002" => return RtfCodec::Encoding(encoding_rs::BIG5),
-                "10000" => return RtfCodec::Encoding(encoding_rs::MACINTOSH),
-                "10007" => return RtfCodec::Encoding(encoding_rs::X_MAC_CYRILLIC),
-                "20866" => return RtfCodec::Encoding(encoding_rs::KOI8_R),
-                "21866" => return RtfCodec::Encoding(encoding_rs::KOI8_U),
-                "437" => return RtfCodec::Cp437,
-                "850" => return RtfCodec::Cp850,
-                "1200" => return RtfCodec::Encoding(encoding_rs::UTF_16LE),
-                "1201" => return RtfCodec::Encoding(encoding_rs::UTF_16BE),
-                _ => {}
-            }
-            if let Ok(cpg) = num.parse::<u32>()
-                && (28591..=28605).contains(&cpg)
-                && let Some(enc) =
-                    Encoding::for_label(format!("iso-8859-{}", cpg - 28590).as_bytes())
-            {
-                return RtfCodec::Encoding(enc);
-            }
-            if let Some(enc) = Encoding::for_label(format!("cp{num}").as_bytes())
-                .or_else(|| Encoding::for_label(format!("windows-{num}").as_bytes()))
-                .or_else(|| Encoding::for_label(num.as_bytes()))
-            {
-                return RtfCodec::Encoding(enc);
+            break;
+        }
+        if tail[0] == b'{' && matches!(parse_group_header(src, pos), Some((false, b"info", _))) {
+            // Skip inside {\info...} and continue scanning after it as fallback for \ansicpgNNNN.
+            let Some((close, _)) = tokens.find(|&(i, level)| level == 2 && src[i] == b'}') else {
+                break;
+            };
+            scan_limit = close.saturating_add(16385);
+            continue;
+        }
+        if let Some(codec) = parse_ansicpg_at(src, pos) {
+            return codec;
+        }
+        if platform.is_none() {
+            let is_word = |w: &[u8]| {
+                tail.starts_with(w) && tail.get(w.len()).is_none_or(|b| !b.is_ascii_alphabetic())
+            };
+            if is_word(br"\mac") {
+                platform = Some(RtfCodec::Encoding(encoding_rs::MACINTOSH));
+            } else if is_word(br"\pc") {
+                platform = Some(RtfCodec::Cp437);
+            } else if is_word(br"\pca") {
+                platform = Some(RtfCodec::Cp850);
             }
         }
     }
-    let has_word = |word: &[u8]| {
-        head.windows(word.len()).enumerate().any(|(pos, w)| {
-            w == word
-                && head
-                    .get(pos + word.len())
-                    .is_none_or(|b| !b.is_ascii_alphabetic())
-        })
-    };
-    if has_word(br"\mac") {
-        return RtfCodec::Encoding(encoding_rs::MACINTOSH);
-    }
-    if has_word(br"\pc") {
-        return RtfCodec::Cp437;
-    }
-    if has_word(br"\pca") {
-        return RtfCodec::Cp850;
-    }
-    RtfCodec::Encoding(encoding_rs::WINDOWS_1252)
+    platform.unwrap_or(RtfCodec::Encoding(encoding_rs::WINDOWS_1252))
 }
 
 fn detect_scope_uc(src: &[u8], initial_uc: usize, codec: RtfCodec) -> usize {
@@ -265,7 +271,7 @@ fn encode(value: &str, scope_uc: usize) -> String {
             _ => {
                 let mut units = [0u16; 2];
                 for u in c.encode_utf16(&mut units) {
-                    out.push_str(&format!("\\u{u}?"));
+                    out.push_str(&format!("\\u{}?", *u as i16));
                 }
             }
         }
@@ -745,7 +751,11 @@ fn find_info_insert_offset(raw: &[u8]) -> usize {
     pos
 }
 
-fn find_top_tag_bytes(src: &[u8], name: &[u8], codec: RtfCodec) -> Option<(usize, usize, usize)> {
+fn find_top_tag_bytes(
+    src: &[u8],
+    name: &[u8],
+    codec: RtfCodec,
+) -> Option<(usize, usize, Option<usize>)> {
     let mut tokens = structure(src, codec);
     while let Some((pos, depth)) = tokens.next() {
         if depth != 1 {
@@ -763,7 +773,9 @@ fn find_top_tag_bytes(src: &[u8], name: &[u8], codec: RtfCodec) -> Option<(usize
             && let Some((false, word, body_start)) = parse_group_header(src, pos)
             && word == name
         {
-            let (close, _) = tokens.find(|&(i, level)| level == 2 && src[i] == b'}')?;
+            let close = tokens
+                .find(|&(i, level)| level == 2 && src[i] == b'}')
+                .map(|(i, _)| i);
             return Some((pos, body_start, close));
         }
     }
@@ -892,7 +904,7 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
         return Ok(BookMetadata::default());
     }
     let codec = detect_codepage(&raw);
-    let Some((start, end)) = get_document_info(&raw, codec) else {
+    let Some((start, end)) = get_document_info_for_read(&raw, codec) else {
         return Ok(BookMetadata::default());
     };
     let info = &raw[start..end];
@@ -1268,5 +1280,43 @@ mod tests {
         let meta = read(&path).unwrap();
         assert_eq!(meta.title, "cooperate abc");
         assert_eq!(meta.comments.as_deref(), Some("éXYéZ\n！"));
+    }
+
+    #[test]
+    fn rtf_signed_utf16_post_info_ansicpg_and_truncated_info_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Writer emits signed 16-bit \u-NNNN? for Hangul (> 0x7FFF) and emoji surrogate pairs.
+        let signed = dir.path().join("signed.rtf");
+        fs::write(&signed, br"{\rtf1\ansi{\info{\title Old}}Body}").unwrap();
+        edit(&signed, &BTreeMap::from([("title".into(), "가😀".into())])).unwrap();
+        let raw = fs::read_to_string(&signed).unwrap();
+        assert!(raw.contains(r"\u-21504?"), "Hangul U+AC00 as i16: {raw}");
+        assert!(
+            raw.contains(r"\u-10179?\u-8704?"),
+            "Emoji U+1F600 surrogate pair as i16: {raw}"
+        );
+        assert_eq!(read(&signed).unwrap().title, "가😀");
+
+        // 2. Fallback \ansicpgNNNN declared after {\info...} is used when none precedes {\info}.
+        let post_cpg = dir.path().join("post_cpg.rtf");
+        fs::write(
+            &post_cpg,
+            br"{\rtf1\ansi{\info{\title \'cf\'f0\'e8\'e2\'e5\'f2}}\ansicpg1251\pard Body}",
+        )
+        .unwrap();
+        assert_eq!(read(&post_cpg).unwrap().title, "Привет");
+
+        // 3. Truncated/unclosed {\info recovers complete fields and skips trailing incomplete field.
+        let trunc = dir.path().join("truncated.rtf");
+        fs::write(
+            &trunc,
+            br"{\rtf1\ansi{\info{\title Complete Title}{\author Jane Doe}{\subject Cut off",
+        )
+        .unwrap();
+        let meta = read(&trunc).unwrap();
+        assert_eq!(meta.title, "Complete Title");
+        assert_eq!(meta.authors, vec!["Jane Doe"]);
+        assert_eq!(meta.comments, None);
     }
 }

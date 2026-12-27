@@ -582,19 +582,15 @@ fn select_main_title<'a>(metadata: Node<'a, 'a>, is_epub3: bool) -> Option<Node<
         })
         .collect();
     if is_epub3 {
-        if let Some(main) = titles.iter().copied().find(|n| {
-            crate::metadata::refined(metadata, *n, "title-type")
-                .is_some_and(|t| t.eq_ignore_ascii_case("main"))
-        }) {
-            return Some(main);
+        let mut best: Option<(u8, Node<'a, 'a>)> = None;
+        for title in titles {
+            let title_type = crate::metadata::refined(metadata, title, "title-type");
+            let rank = crate::metadata::epub3_title_rank(title_type.as_deref());
+            if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+                best = Some((rank, title));
+            }
         }
-        if let Some(unrefined) = titles
-            .iter()
-            .copied()
-            .find(|n| crate::metadata::refined(metadata, *n, "title-type").is_none())
-        {
-            return Some(unrefined);
-        }
+        return best.map(|(_, node)| node);
     }
     titles.into_iter().next()
 }

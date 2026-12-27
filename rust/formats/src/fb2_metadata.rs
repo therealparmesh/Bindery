@@ -253,11 +253,12 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
             m.languages.push(canon.to_owned());
         }
     }
-    if let Some(id) = first(&[pi], "isbn") {
-        let cleaned = id.split(',').next().unwrap_or_default().trim();
-        if !cleaned.is_empty() {
-            m.identifiers.insert("isbn".into(), cleaned.into());
-        }
+    if let Some(id) = first(&[pi], "isbn")
+        && let Some(isbn) = id
+            .split(',')
+            .find_map(crate::metadata::normalize_isbn_value)
+    {
+        m.identifiers.insert("isbn".into(), isbn);
     }
     for s in [ti, src].into_iter().flatten() {
         m.tags = named(s, "genre")
@@ -540,8 +541,9 @@ pub(crate) fn edit(
             "identifiers" => {
                 let isbn = crate::edit::split_identifier_pairs(val)?
                     .into_iter()
-                    .find(|(k, v)| k == "isbn" && !v.trim().is_empty())
-                    .map(|(_, v)| member("isbn", v.trim(), ns))
+                    .find(|(k, _)| k == "isbn")
+                    .and_then(|(_, v)| crate::metadata::normalize_isbn_value(&v))
+                    .map(|v| member("isbn", &v, ns))
                     .unwrap_or_default();
                 ("isbn", isbn, true)
             }
@@ -602,7 +604,7 @@ pub(crate) fn edit(
             }
         } else {
             ti_edits.replaced.push(element);
-            if element == "sequence" && pi.is_some() {
+            if element == "sequence" && new.is_empty() && pi.is_some() {
                 pi_edits.replaced.push("sequence");
             }
             if !new.is_empty() {
@@ -688,7 +690,14 @@ pub(crate) fn edit(
                     changes.edits.push((pos..pos, ti_xml));
                 }
                 if let Some(pi_xml) = new_pi {
-                    changes.add(d, &pi_xml)?;
+                    if let Some(after_pi) = d.children().find(|n| {
+                        n.is_element() && matches!(n.tag_name().name(), "custom-info" | "output")
+                    }) {
+                        let pos = after_pi.range().start;
+                        changes.edits.push((pos..pos, pi_xml));
+                    } else {
+                        changes.add(d, &pi_xml)?;
+                    }
                 }
             }
         }
@@ -890,7 +899,11 @@ fn html_tag_end(s: &str, lt_pos: usize) -> Option<usize> {
         let end = after_comment.find("-->")?;
         return Some(lt_pos + 4 + end + 3);
     }
-    if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("!doctype") {
+    if rest
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"!doctype"))
+    {
         let end = rest.find('>')?;
         return Some(lt_pos + 1 + end + 1);
     }
@@ -1236,5 +1249,115 @@ mod tests {
             read(&path).unwrap().comments.as_deref(),
             Some("First italic and bold.\nx < 10 & y > 20\nLine 2")
         );
+
+        // Multibyte UTF-8 text after '<' must not panic on byte slicing in html_tag_end.
+        for utf8_plain in ["x < глава 2", "<foo — bar>"] {
+            edit(
+                &path,
+                &BTreeMap::from([("comments".into(), utf8_plain.into())]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(read(&path).unwrap().comments.as_deref(), Some(utf8_plain));
+        }
+    }
+
+    #[test]
+    fn fb2_preserves_publish_sequence_normalizes_isbn_and_orders_publish_info_before_custom_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parity.fb2");
+        std::fs::write(
+            &path,
+            r#"<?xml version="1.0" encoding="utf-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><book-title>Book</book-title></title-info><document-info><id>1</id></document-info><custom-info info-type="note">Keep</custom-info><output mode="paid" include-all="allow"/></description><body><section><p>Hi</p></section></body></FictionBook>"#,
+        )
+        .unwrap();
+
+        // Newly created <publish-info> must be inserted before <custom-info> and <output>,
+        // and valid hyphenated ISBN is normalized while invalid ISBN is rejected.
+        edit(
+            &path,
+            &BTreeMap::from([
+                ("publisher".into(), "Press".into()),
+                (
+                    "identifiers".into(),
+                    "isbn:urn:isbn:978-0-14-044913-6".into(),
+                ),
+            ]),
+            None,
+        )
+        .unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        let pi_pos = after.find("<publish-info").unwrap();
+        let ci_pos = after.find("<custom-info").unwrap();
+        let out_pos = after.find("<output").unwrap();
+        assert!(pi_pos < ci_pos && ci_pos < out_pos, "{after}");
+        assert_eq!(
+            read(&path)
+                .unwrap()
+                .identifiers
+                .get("isbn")
+                .map(String::as_str),
+            Some("9780140449136")
+        );
+
+        // Invalid ISBN must not be written (and must be ignored on read).
+        edit(
+            &path,
+            &BTreeMap::from([("identifiers".into(), "isbn:not-a-valid-isbn".into())]),
+            None,
+        )
+        .unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("<isbn"));
+        assert!(!read(&path).unwrap().identifiers.contains_key("isbn"));
+
+        // Preserving <publish-info><sequence> on non-empty series edits; removing only on clear.
+        let seq_path = dir.path().join("pub_seq.fb2");
+        std::fs::write(
+            &seq_path,
+            r#"<?xml version="1.0" encoding="utf-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><book-title>Book</book-title></title-info><publish-info><isbn>978-0-306-40615-7</isbn><sequence name="PubSaga" number="2"/></publish-info></description><body><section><p>Hi</p></section></body></FictionBook>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read(&seq_path)
+                .unwrap()
+                .identifiers
+                .get("isbn")
+                .map(String::as_str),
+            Some("9780306406157")
+        );
+
+        edit(
+            &seq_path,
+            &BTreeMap::from([
+                ("series".into(), "NewSaga".into()),
+                ("series_index".into(), "4".into()),
+            ]),
+            None,
+        )
+        .unwrap();
+        let after_non_empty = std::fs::read_to_string(&seq_path).unwrap();
+        let doc = roxmltree::Document::parse(&after_non_empty).unwrap();
+        let pi = doc
+            .descendants()
+            .find(|n| n.tag_name().name() == "publish-info")
+            .unwrap();
+        assert!(
+            child(pi, "sequence").is_some(),
+            "<publish-info><sequence> must be preserved on non-empty series edit: {after_non_empty}"
+        );
+        let meta = read(&seq_path).unwrap();
+        assert_eq!(meta.series.as_deref(), Some("NewSaga"));
+        assert_eq!(meta.series_index, Some(4.0));
+
+        // Clearing series removes both <title-info><sequence> and <publish-info><sequence>.
+        edit(
+            &seq_path,
+            &BTreeMap::from([("series".into(), String::new())]),
+            None,
+        )
+        .unwrap();
+        let after_clear = std::fs::read_to_string(&seq_path).unwrap();
+        assert!(!after_clear.contains("<sequence"), "{after_clear}");
+        assert_eq!(read(&seq_path).unwrap().series, None);
     }
 }

@@ -103,11 +103,7 @@ fn read32(data: &[u8], at: usize) -> Result<u32, String> {
 }
 
 fn clean_isbn_for_exth(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let candidate = trimmed
-        .get(..9)
-        .filter(|p| p.eq_ignore_ascii_case("urn:isbn:"))
-        .map_or(trimmed, |_| trimmed[9..].trim());
+    let candidate = crate::metadata::strip_isbn_prefix(raw);
     crate::metadata::normalize_isbn(candidate).unwrap_or_else(|| {
         candidate
             .chars()
@@ -728,11 +724,8 @@ fn read_header_metadata(db: &mut Database, header: &Header) -> Result<BookMetada
     let mut identifiers = BTreeMap::new();
     if let Some(s) = first(104).filter(|s| !s.trim().is_empty()) {
         let trimmed = s.trim();
-        let candidate = trimmed
-            .get(..9)
-            .filter(|p| p.eq_ignore_ascii_case("urn:isbn:"))
-            .map_or(trimmed, |_| trimmed[9..].trim());
-        let val = crate::metadata::normalize_isbn(candidate).unwrap_or_else(|| trimmed.to_owned());
+        let val =
+            crate::metadata::normalize_isbn_value(trimmed).unwrap_or_else(|| trimmed.to_owned());
         identifiers.insert("isbn".into(), val);
     }
     if let Some(s) = header

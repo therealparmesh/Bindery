@@ -236,13 +236,12 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
                 meta.languages = vec![code];
             }
         }
-    }
-    if !meta.identifiers.contains_key("isbn")
-        && let Some(isbn) = user_defined.get("opf.isbn")
-    {
-        let cleaned = isbn.trim();
-        if !cleaned.is_empty() {
-            meta.identifiers.insert("isbn".into(), cleaned.to_owned());
+        if !meta.identifiers.contains_key("isbn")
+            && let Some(isbn) = user_defined
+                .get("opf.isbn")
+                .and_then(|raw| crate::metadata::normalize_isbn_value(raw))
+        {
+            meta.identifiers.insert("isbn".into(), isbn);
         }
     }
     let nocover = user_defined
@@ -468,37 +467,18 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
         }
     }
     if let Some(v) = fields.get("languages") {
-        let first = split_comma_tags(v)
-            .find(|raw| crate::metadata::canonical_language_opt(raw).as_deref() != Some("und"));
-        match first {
-            None => {
-                remove_tags.push((DCNS, "language"));
-                remove_um.push("opf.language");
-            }
-            Some(raw) => {
-                let lang = crate::metadata::canonical_language_opt(raw)
-                    .map(|iso3| {
-                        crate::languages::short_code(&iso3)
-                            .unwrap_or(&iso3)
-                            .to_owned()
-                    })
-                    .or_else(|| {
-                        let primary = raw
-                            .trim()
-                            .split(['-', '_'])
-                            .next()
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        ((primary.len() == 2 || primary.len() == 3)
-                            && primary.bytes().all(|b| b.is_ascii_alphabetic()))
-                        .then_some(primary)
-                    });
-                if let Some(lang) = lang {
-                    remove_tags.push((DCNS, "language"));
-                    remove_um.push("opf.language");
-                    added.push_str(&format!("<dc:language>{}</dc:language>", esc(&lang)));
-                }
-            }
+        let lang = split_comma_tags(v).find_map(|raw| {
+            let iso3 = crate::metadata::canonical_language_opt(raw)?;
+            (iso3 != "und").then(|| {
+                crate::languages::short_code(&iso3)
+                    .unwrap_or(&iso3)
+                    .to_owned()
+            })
+        });
+        remove_tags.push((DCNS, "language"));
+        remove_um.push("opf.language");
+        if let Some(lang) = lang {
+            added.push_str(&format!("<dc:language>{}</dc:language>", esc(&lang)));
         }
     }
     if let Some(v) = fields.get("pubdate") {
@@ -936,5 +916,62 @@ mod tests {
             lang_text.contains("<dc:language>fr</dc:language>"),
             "expected fr language after skipping und: {lang_text}"
         );
+
+        // Unrecognized first language token must not shadow a valid subsequent language.
+        let garbage_lang = update_meta_xml(
+            &raw,
+            &BTreeMap::from([("languages".into(), "xx-garbage, fr".into())]),
+        )
+        .unwrap();
+        let garbage_text = String::from_utf8(garbage_lang).unwrap();
+        assert!(
+            garbage_text.contains("<dc:language>fr</dc:language>"),
+            "expected fr after skipping xx-garbage: {garbage_text}"
+        );
+    }
+
+    #[test]
+    fn odt_gates_and_validates_opf_isbn() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_odt = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?><office:document-meta xmlns:office="{OFFICENS}" xmlns:meta="{METANS}" xmlns:dc="{DCNS}"><office:meta>{body}</office:meta></office:document-meta>"#
+            );
+            let mut z = ZipWriter::new(File::create(&p).unwrap());
+            z.start_file("meta.xml", SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(xml.as_bytes()).unwrap();
+            z.finish().unwrap();
+            p
+        };
+
+        // Without opf.metadata=true, opf.isbn must be ignored.
+        let ungated = write_odt(
+            "ungated.odt",
+            r#"<meta:user-defined meta:name="opf.isbn" meta:value-type="string">978-0-306-40615-7</meta:user-defined>"#,
+        );
+        assert!(!read(&ungated).unwrap().identifiers.contains_key("isbn"));
+
+        // With opf.metadata=true, valid hyphenated opf.isbn is normalized.
+        let valid = write_odt(
+            "valid.odt",
+            r#"<meta:user-defined meta:name="opf.metadata" meta:value-type="boolean">true</meta:user-defined><meta:user-defined meta:name="opf.isbn" meta:value-type="string">urn:isbn:978-0-306-40615-7</meta:user-defined>"#,
+        );
+        assert_eq!(
+            read(&valid)
+                .unwrap()
+                .identifiers
+                .get("isbn")
+                .map(String::as_str),
+            Some("9780306406157")
+        );
+
+        // With opf.metadata=true, invalid opf.isbn is ignored.
+        let invalid = write_odt(
+            "invalid.odt",
+            r#"<meta:user-defined meta:name="opf.metadata" meta:value-type="boolean">true</meta:user-defined><meta:user-defined meta:name="opf.isbn" meta:value-type="string">not-an-isbn</meta:user-defined>"#,
+        );
+        assert!(!read(&invalid).unwrap().identifiers.contains_key("isbn"));
     }
 }

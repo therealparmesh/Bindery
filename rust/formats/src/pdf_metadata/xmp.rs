@@ -41,6 +41,11 @@ fn get<'a>(doc: &'a Document<'a>, key: &str) -> Option<Node<'a, 'a>> {
     children(doc.root(), ns, name).next()
 }
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+const NITRO_BOM_PREFIX: &str = r"\376\377";
+
+fn is_nitro_corrupt(s: &str) -> bool {
+    s.starts_with(NITRO_BOM_PREFIX)
+}
 
 fn is_x_default(n: Node<'_, '_>) -> bool {
     n.attribute((XML_NS, "lang"))
@@ -48,7 +53,7 @@ fn is_x_default(n: Node<'_, '_>) -> bool {
         .is_some_and(|l| l.trim().eq_ignore_ascii_case("x-default"))
 }
 
-fn values_ns(doc: &Document<'_>, ns: &str, name: &str) -> Vec<String> {
+fn raw_values_ns(doc: &Document<'_>, ns: &str, name: &str) -> Vec<String> {
     let mut x_defaults = Vec::new();
     let mut regular = Vec::new();
     for n in children(doc.root(), ns, name) {
@@ -87,6 +92,13 @@ fn values_ns(doc: &Document<'_>, ns: &str, name: &str) -> Vec<String> {
     x_defaults
 }
 
+fn values_ns(doc: &Document<'_>, ns: &str, name: &str) -> Vec<String> {
+    raw_values_ns(doc, ns, name)
+        .into_iter()
+        .filter(|v| !is_nitro_corrupt(v))
+        .collect()
+}
+
 fn values(doc: &Document<'_>, key: &str) -> Vec<String> {
     let (ns, name) = prop(key);
     values_ns(doc, ns, name)
@@ -112,18 +124,26 @@ pub(super) fn read(data: &[u8], m: &mut BookMetadata) {
 fn field_value(n: Node<'_, '_>, ns: &str, name: &str) -> Option<String> {
     children(n, ns, name)
         .map(value)
-        .find(|v| !v.is_empty())
+        .find(|v| !v.is_empty() && !is_nitro_corrupt(v))
         .or_else(|| {
             n.descendants().find_map(|d| {
                 d.attribute((ns, name))
                     .map(str::trim)
-                    .filter(|v| !v.is_empty())
+                    .filter(|v| !v.is_empty() && !is_nitro_corrupt(v))
                     .map(str::to_owned)
             })
         })
 }
 
 fn read_doc(doc: &Document<'_>, m: &mut BookMetadata) {
+    // Nitro PDF writes literal octal `\376\377` UTF-16BE BOM escapes into XMP;
+    // reject packets whose dc:title starts with `\376\377` so we fall back to the PDF Info dict.
+    if raw_values_ns(doc, DC, "title")
+        .iter()
+        .any(|v| is_nitro_corrupt(v))
+    {
+        return;
+    }
     let first = |k| values(doc, k).into_iter().next();
     if let Some(v) = first("title") {
         m.title = v
@@ -199,12 +219,12 @@ fn read_doc(doc: &Document<'_>, m: &mut BookMetadata) {
             if !m.identifiers.contains_key(kind)
                 && let Some(v) = children(doc.root(), ns, kind)
                     .map(value)
-                    .find(|v| !v.is_empty())
+                    .find(|v| !v.is_empty() && !is_nitro_corrupt(v))
                     .or_else(|| {
                         children(doc.root(), RDF, "Description").find_map(|desc| {
                             desc.attribute((ns, kind))
                                 .map(str::trim)
-                                .filter(|v| !v.is_empty())
+                                .filter(|v| !v.is_empty() && !is_nitro_corrupt(v))
                                 .map(str::to_owned)
                         })
                     })
@@ -241,18 +261,15 @@ fn read_doc(doc: &Document<'_>, m: &mut BookMetadata) {
     }
     for raw in dc_ids {
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || is_nitro_corrupt(trimmed) {
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
-        if let Some(rest) = lower
-            .strip_prefix("urn:isbn:")
-            .map(|_| trimmed[9..].trim())
-            .or_else(|| lower.strip_prefix("isbn:").map(|_| trimmed[5..].trim()))
-        {
+        if lower.starts_with("urn:isbn:") || lower.starts_with("isbn:") {
+            let rest = crate::metadata::strip_isbn_prefix(trimmed);
             if !rest.is_empty() {
-                let normalized =
-                    crate::metadata::normalize_isbn(rest).unwrap_or_else(|| rest.to_owned());
+                let normalized = crate::metadata::normalize_isbn_value(trimmed)
+                    .unwrap_or_else(|| rest.to_owned());
                 m.identifiers.entry("isbn".to_owned()).or_insert(normalized);
             }
         } else if let Some(rest) = lower
@@ -269,7 +286,7 @@ fn read_doc(doc: &Document<'_>, m: &mut BookMetadata) {
             m.identifiers
                 .entry("doi".to_owned())
                 .or_insert_with(|| trimmed.to_owned());
-        } else if let Some(isbn) = crate::metadata::normalize_isbn(trimmed) {
+        } else if let Some(isbn) = crate::metadata::normalize_isbn_value(trimmed) {
             m.identifiers.entry("isbn".to_owned()).or_insert(isbn);
         }
     }
@@ -844,5 +861,45 @@ mod tests {
         let mut meta = BookMetadata::default();
         read(xml.as_bytes(), &mut meta);
         assert_eq!(meta.authors, vec!["Alice", "Bob", "Carol", "Dave"]);
+    }
+
+    #[test]
+    fn xmp_nitro_octal_bom_rejects_packet_on_title_and_strips_corrupt_elements() {
+        // When dc:title starts with literal `\376\377`, the whole XMP packet is rejected
+        // so existing PDF Info dictionary fields are preserved.
+        let bad_title_xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title><rdf:Alt><rdf:li xml:lang="x-default">\376\377\000B\000a\000d</rdf:li></rdf:Alt></dc:title>
+                    <dc:creator><rdf:Seq><rdf:li>XMP Author</rdf:li></rdf:Seq></dc:creator>
+                </rdf:Description>
+            </rdf:RDF>
+        </x:xmpmeta>"#;
+        let mut from_info = BookMetadata {
+            title: "Info Title".into(),
+            authors: vec!["Info Author".into()],
+            ..Default::default()
+        };
+        read(bad_title_xmp.as_bytes(), &mut from_info);
+        assert_eq!(from_info.title, "Info Title");
+        assert_eq!(from_info.authors, vec!["Info Author"]);
+
+        // When dc:title is clean, corrupt `\376\377` elements in other fields are stripped.
+        let partial_corrupt = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Clean Title</rdf:li></rdf:Alt></dc:title>
+                    <dc:creator><rdf:Seq><rdf:li>\376\377Junk</rdf:li><rdf:li>Real Author</rdf:li></rdf:Seq></dc:creator>
+                    <dc:subject><rdf:Bag><rdf:li>\376\377BadTag</rdf:li><rdf:li>GoodTag</rdf:li></rdf:Bag></dc:subject>
+                    <dc:description><rdf:Alt><rdf:li xml:lang="x-default">\376\377BadDesc</rdf:li></rdf:Alt></dc:description>
+                </rdf:Description>
+            </rdf:RDF>
+        </x:xmpmeta>"#;
+        let mut meta = BookMetadata::default();
+        read(partial_corrupt.as_bytes(), &mut meta);
+        assert_eq!(meta.title, "Clean Title");
+        assert_eq!(meta.authors, vec!["Real Author"]);
+        assert_eq!(meta.tags, vec!["GoodTag"]);
+        assert_eq!(meta.comments, None);
     }
 }

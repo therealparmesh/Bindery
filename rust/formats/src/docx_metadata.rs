@@ -387,6 +387,8 @@ fn styles_default_language(
     None
 }
 
+const KEYWORD_SEPARATORS: [char; 4] = [',', ';', '\u{FF0C}', '\u{FF1B}'];
+
 pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
     let mut z =
         ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -409,18 +411,21 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
         }
         m.comments = properties(&d, DC, "description").map(|s| unescape_ooxml_cr(&s));
         let mut tags = Vec::new();
-        for raw in properties(&d, CP, "keywords")
-            .into_iter()
-            .chain(properties(&d, DC, "subject"))
-        {
+        if let Some(raw) = properties(&d, CP, "keywords") {
             for tag in raw
-                .split([',', ';', ':', '\u{FF0C}', '\u{FF1B}'])
+                .split(KEYWORD_SEPARATORS)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
                 if !tags.iter().any(|t: &String| t == tag) {
                     tags.push(tag.to_owned());
                 }
+            }
+        }
+        if let Some(subject) = properties(&d, DC, "subject") {
+            let tag = subject.trim();
+            if !tag.is_empty() && !tags.iter().any(|t: &String| t == tag) {
+                tags.push(tag.to_owned());
             }
         }
         m.tags = tags;
@@ -473,7 +478,7 @@ fn format_docx_keywords<'a>(tags: impl IntoIterator<Item = &'a str>) -> String {
     tags.into_iter()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|t| t.replace(',', "_"))
+        .map(|t| t.replace(KEYWORD_SEPARATORS, "_"))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -516,8 +521,7 @@ pub(crate) fn edit(
             }
             "languages" => {
                 let normalized = metadata::split_comma_tags(value)
-                    .find(|s| metadata::canonical_language_opt(s).as_deref() != Some("und"))
-                    .and_then(|v| {
+                    .find_map(|v| {
                         let iso3 = metadata::canonical_language_opt(v)?;
                         (iso3 != "und").then(|| {
                             crate::languages::bcp47(v).unwrap_or_else(|| {
@@ -947,5 +951,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read(&path).unwrap().languages, vec!["fra"]);
+
+        // Unrecognized first language token must not shadow a valid subsequent language.
+        edit(
+            &path,
+            &BTreeMap::from([("languages".into(), "xx-garbage, de".into())]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(read(&path).unwrap().languages, vec!["deu"]);
+    }
+
+    #[test]
+    fn docx_keywords_preserve_colons_escape_all_four_separators_and_keep_subject_unsplit() {
+        assert_eq!(
+            format_docx_keywords(["a:b", "c;d", "e，f", "g；h", "i,j"]),
+            "a:b, c_d, e_f, g_h, i_j"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tags.docx");
+        {
+            let mut z = ZipWriter::new(File::create(&path).unwrap());
+            let o = SimpleFileOptions::default();
+            z.start_file(TYPES, o).unwrap();
+            z.write_all(
+                br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
+            )
+            .unwrap();
+            z.start_file(RELS, o).unwrap();
+            z.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#).unwrap();
+            z.start_file("docProps/core.xml", o).unwrap();
+            z.write_all(
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><cp:keywords>Genre:SciFi; Space，Opera；Classic</cp:keywords><dc:subject>History, Modern: Europe</dc:subject></cp:coreProperties>"#.as_bytes(),
+            )
+            .unwrap();
+            z.finish().unwrap();
+        }
+        assert_eq!(
+            read(&path).unwrap().tags,
+            vec![
+                "Genre:SciFi",
+                "Space",
+                "Opera",
+                "Classic",
+                "History, Modern: Europe"
+            ]
+        );
+
+        edit(
+            &path,
+            &BTreeMap::from([(
+                "tags".into(),
+                "Genre:SciFi, Semi;Tag, Full，Width；Tag".into(),
+            )]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            read(&path).unwrap().tags,
+            vec!["Genre:SciFi", "Semi_Tag", "Full_Width_Tag"]
+        );
     }
 }

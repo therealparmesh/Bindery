@@ -547,6 +547,49 @@ pub fn normalize_isbn(raw: &str) -> Option<String> {
     }
 }
 
+/// Strip an optional leading `urn:isbn:` or `isbn:` prefix (case-insensitive) and trim.
+pub(crate) fn strip_isbn_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(prefix) = trimmed.as_bytes().get(..9)
+        && prefix.eq_ignore_ascii_case(b"urn:isbn:")
+    {
+        return trimmed[9..].trim();
+    }
+    if let Some(prefix) = trimmed.as_bytes().get(..5)
+        && prefix.eq_ignore_ascii_case(b"isbn:")
+    {
+        return trimmed[5..].trim();
+    }
+    trimmed
+}
+
+/// Strip an optional `urn:isbn:` / `isbn:` prefix and validate/normalize as ISBN-10/13.
+pub(crate) fn normalize_isbn_value(raw: &str) -> Option<String> {
+    normalize_isbn(strip_isbn_prefix(raw))
+}
+
+/// Collapse `isbn*` identifier schemes (e.g. `ISBN-13`, `ISBN10`) to `"isbn"`.
+pub(crate) fn canonical_identifier_scheme(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.starts_with("isbn") {
+        "isbn".to_owned()
+    } else {
+        lower
+    }
+}
+
+/// Rank an EPUB 3 `dc:title` by its `title-type` refinement (higher is preferred):
+/// `main` > untyped > `expanded` > other > `subtitle`.
+pub(crate) fn epub3_title_rank(title_type: Option<&str>) -> u8 {
+    match title_type.map(str::trim) {
+        Some(t) if t.eq_ignore_ascii_case("main") => 4,
+        None | Some("") => 3,
+        Some(t) if t.eq_ignore_ascii_case("expanded") => 2,
+        Some(t) if t.eq_ignore_ascii_case("subtitle") || t.eq_ignore_ascii_case("sub-title") => 0,
+        Some(_) => 1,
+    }
+}
+
 /// Split a comma-separated tag list into trimmed, non-empty slices.
 pub(crate) fn split_comma_tags(raw: &str) -> impl Iterator<Item = &str> {
     raw.split(',').map(str::trim).filter(|s| !s.is_empty())
@@ -576,31 +619,52 @@ pub(crate) fn identifier(result: &mut BTreeMap<String, String>, scheme: Option<&
     }
     let format_value = |key: &str, v: &str| {
         if key == "isbn" {
-            normalize_isbn(v).unwrap_or_else(|| v.to_owned())
+            normalize_isbn_value(v).unwrap_or_else(|| strip_isbn_prefix(v).to_owned())
         } else {
             v.to_owned()
         }
     };
     if let Some(sc) = scheme.map(str::trim).filter(|s| !s.is_empty()) {
-        let lower_sc = sc.to_ascii_lowercase();
-        let urn_prefix = format!("urn:{lower_sc}:");
+        let raw_lower_sc = sc.to_ascii_lowercase();
+        let urn_prefix = format!("urn:{raw_lower_sc}:");
+        let scheme_prefix = format!("{raw_lower_sc}:");
         let v = val
+            .as_bytes()
             .get(..urn_prefix.len())
-            .filter(|p| p.eq_ignore_ascii_case(&urn_prefix))
-            .map_or(val, |_| val[urn_prefix.len()..].trim());
-        if !v.is_empty() && !matches!(lower_sc.as_str(), "uuid" | "calibre") {
-            let formatted = format_value(&lower_sc, v);
-            result.entry(lower_sc).or_insert(formatted);
+            .filter(|p| p.eq_ignore_ascii_case(urn_prefix.as_bytes()))
+            .map(|_| val[urn_prefix.len()..].trim())
+            .or_else(|| {
+                val.as_bytes()
+                    .get(..scheme_prefix.len())
+                    .filter(|p| p.eq_ignore_ascii_case(scheme_prefix.as_bytes()))
+                    .map(|_| val[scheme_prefix.len()..].trim())
+            })
+            .unwrap_or(val);
+        let key = canonical_identifier_scheme(&raw_lower_sc);
+        let v = if key == "isbn" {
+            strip_isbn_prefix(v)
+        } else {
+            v
+        };
+        if !v.is_empty() && !matches!(key.as_str(), "uuid" | "calibre") {
+            let formatted = format_value(&key, v);
+            result.entry(key).or_insert(formatted);
         }
         return;
     }
     let urn = val
+        .as_bytes()
         .get(..4)
-        .filter(|s| s.eq_ignore_ascii_case("urn:"))
+        .filter(|s| s.eq_ignore_ascii_case(b"urn:"))
         .and_then(|_| val[4..].split_once(':'));
     if let Some((key, v)) = urn.or_else(|| parse_bare_identifier(val)) {
-        let key = key.trim().to_ascii_lowercase();
+        let key = canonical_identifier_scheme(key);
         let v = v.trim();
+        let v = if key == "isbn" {
+            strip_isbn_prefix(v)
+        } else {
+            v
+        };
         if !key.is_empty() && !v.is_empty() && !matches!(key.as_str(), "uuid" | "calibre") {
             let formatted = format_value(&key, v);
             result.entry(key).or_insert(formatted);
@@ -677,11 +741,7 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                         first_subtitle = Some((n.range(), val.clone()));
                     }
                     let rank = if epub3 {
-                        match title_type.as_deref() {
-                            Some(t) if t.eq_ignore_ascii_case("main") => 2,
-                            None => 1,
-                            Some(_) => 0,
-                        }
+                        epub3_title_rank(title_type.as_deref())
                     } else {
                         0
                     };
@@ -2159,5 +2219,147 @@ mod tests {
         let m2 = crate::read_metadata(&without_title).unwrap();
         assert_eq!(m2.title, "CBI Title");
         assert_eq!(m2.series.as_deref(), Some("CI Series"));
+    }
+
+    #[test]
+    fn shared_isbn_helper_and_epub3_identifiers_and_title_ranking() {
+        assert_eq!(
+            normalize_isbn_value("  URN:ISBN: 978-0-14-044913-6 ").as_deref(),
+            Some("9780140449136")
+        );
+        assert_eq!(
+            normalize_isbn_value("isbn:0-306-40615-2").as_deref(),
+            Some("0306406152")
+        );
+        assert_eq!(normalize_isbn_value("urn:isbn:not-valid"), None);
+
+        // 1. Collapse isbn* schemes (ISBN-13, ISBN10) and strip <scheme>: prefix before normalizing.
+        let mut ids = BTreeMap::new();
+        identifier(&mut ids, Some("ISBN-13"), "ISBN-13:978-0-14-044913-6");
+        identifier(&mut ids, Some("DOI"), "doi:10.1000/xyz");
+        assert_eq!(ids.get("isbn").map(String::as_str), Some("9780140449136"));
+        assert_eq!(ids.get("doi").map(String::as_str), Some("10.1000/xyz"));
+
+        let mut ids10 = BTreeMap::new();
+        identifier(&mut ids10, Some("ISBN10"), "0-306-40615-2");
+        assert_eq!(ids10.get("isbn").map(String::as_str), Some("0306406152"));
+
+        // 2. EPUB 3 title fallback ranking: main > untyped > expanded > other > subtitle.
+        assert!(epub3_title_rank(Some("main")) > epub3_title_rank(None));
+        assert!(epub3_title_rank(None) > epub3_title_rank(Some("expanded")));
+        assert!(epub3_title_rank(Some("expanded")) > epub3_title_rank(Some("short")));
+        assert!(epub3_title_rank(Some("short")) > epub3_title_rank(Some("subtitle")));
+
+        let epub3_titles = r##"<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:title id="t1">Sub</dc:title><meta refines="#t1" property="title-type">subtitle</meta>
+            <dc:title id="t2">Short</dc:title><meta refines="#t2" property="title-type">short</meta>
+            <dc:title id="t3">Expanded</dc:title><meta refines="#t3" property="title-type">expanded</meta>
+          </metadata>
+        </package>"##;
+        assert_eq!(parse_opf_meta(epub3_titles).title, "Expanded: Sub");
+
+        // 3. EPUB 3 edit preserves package unique-identifier untouched, drops duplicate non-package
+        //    uuid/calibre identifiers, and targets the highest-ranked fallback title (expanded > short > subtitle).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("epub3_ids.epub");
+        {
+            let mut z = ZipWriter::new(File::create(&path).unwrap());
+            let opts = SimpleFileOptions::default();
+            z.start_file("META-INF/container.xml", opts).unwrap();
+            z.write_all(br#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("content.opf", opts).unwrap();
+            z.write_all(
+                br##"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="pkg-id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:title id="t1">Sub</dc:title><meta refines="#t1" property="title-type">subtitle</meta>
+    <dc:title id="t2">Short</dc:title><meta refines="#t2" property="title-type">short</meta>
+    <dc:title id="t3">Expanded</dc:title><meta refines="#t3" property="title-type">expanded</meta>
+    <dc:identifier id="pkg-id">urn:uuid:1111-2222</dc:identifier>
+    <dc:identifier>urn:uuid:1111-2222</dc:identifier>
+    <dc:identifier opf:scheme="ISBN-13">ISBN-13:978-0-14-044913-6</dc:identifier>
+  </metadata>
+  <manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"##,
+            )
+            .unwrap();
+            z.start_file("c1.xhtml", opts).unwrap();
+            z.write_all(b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>Hi</body></html>")
+                .unwrap();
+            z.finish().unwrap();
+        }
+        crate::edit_metadata(
+            &path,
+            &BTreeMap::from([
+                ("title".into(), "Edited Expanded".into()),
+                ("identifiers".into(), "isbn:978-0-306-40615-7".into()),
+            ]),
+            None,
+        )
+        .unwrap();
+        let mut z = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let opf_after = xml(&mut z, "content.opf").unwrap();
+        assert_eq!(
+            opf_after.matches("urn:uuid:1111-2222").count(),
+            1,
+            "duplicate non-package uuid must be removed while keeping package id: {opf_after}"
+        );
+        assert!(
+            opf_after.contains(r#"<dc:identifier id="pkg-id">urn:uuid:1111-2222</dc:identifier>"#)
+        );
+        assert!(opf_after.contains(r#"<dc:title id="t3">Edited Expanded</dc:title>"#));
+        assert!(opf_after.contains(r#"<dc:title id="t2">Short</dc:title>"#));
+        assert_eq!(
+            crate::read_metadata(&path)
+                .unwrap()
+                .identifiers
+                .get("isbn")
+                .map(String::as_str),
+            Some("9780306406157")
+        );
+
+        // Package unique-identifier holding an ISBN is never mutated or deleted when editing isbn.
+        let pkg_isbn = dir.path().join("pkg_isbn.epub");
+        {
+            let mut z = ZipWriter::new(File::create(&pkg_isbn).unwrap());
+            let opts = SimpleFileOptions::default();
+            z.start_file("META-INF/container.xml", opts).unwrap();
+            z.write_all(br#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("content.opf", opts).unwrap();
+            z.write_all(
+                br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="pkg-isbn">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Book</dc:title>
+    <dc:identifier id="pkg-isbn">urn:isbn:9780140449136</dc:identifier>
+  </metadata>
+  <manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#,
+            )
+            .unwrap();
+            z.start_file("c1.xhtml", opts).unwrap();
+            z.write_all(b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>Hi</body></html>")
+                .unwrap();
+            z.finish().unwrap();
+        }
+        crate::edit_metadata(
+            &pkg_isbn,
+            &BTreeMap::from([("isbn".into(), "978-0-306-40615-7".into())]),
+            None,
+        )
+        .unwrap();
+        let mut z2 = ZipArchive::new(File::open(&pkg_isbn).unwrap()).unwrap();
+        let opf2 = xml(&mut z2, "content.opf").unwrap();
+        assert!(
+            opf2.contains(r#"<dc:identifier id="pkg-isbn">urn:isbn:9780140449136</dc:identifier>"#),
+            "package unique-identifier must never be mutated or deleted: {opf2}"
+        );
+        assert!(
+            opf2.contains("urn:isbn:9780306406157"),
+            "new isbn identifier must be inserted alongside package id: {opf2}"
+        );
     }
 }

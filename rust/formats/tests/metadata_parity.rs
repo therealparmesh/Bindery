@@ -557,7 +557,7 @@ fn rtf_unsigned_utf16_raw_bytes_delimiter_backslash_parity_and_rejection() {
     );
     assert!(err.is_err());
 
-    // Edit title with U+FF01 (65281, > 32767) so unsigned \u65281? is required
+    // Edit title with U+FF01 (65281, > 32767) so signed 16-bit \u-255? is emitted per RTF 1.9.1.
     edit_metadata(
         &path,
         &BTreeMap::from([("title".into(), "Hi\u{FF01}".into())]),
@@ -566,8 +566,9 @@ fn rtf_unsigned_utf16_raw_bytes_delimiter_backslash_parity_and_rejection() {
     .unwrap();
 
     let after = fs::read(&path).unwrap();
-    assert!(after.windows(8).any(|w| w == br"\u65281?"));
-    assert!(!after.windows(3).any(|w| w == br"\u-"));
+    assert!(after.windows(7).any(|w| w == br"\u-255?"));
+    assert!(!after.windows(8).any(|w| w == br"\u65281?"));
+    assert_eq!(read_metadata(&path).unwrap().title, "Hi\u{FF01}");
     assert!(
         after
             .windows(br"{\titled Keep}".len())
@@ -5200,5 +5201,74 @@ fn epub2_and_opf12_backwards_compatibility_regressions() {
     assert!(
         !opf_removed.contains(r#"name="cover""#),
         "stale <meta name=\"cover\"/> remained in sibling <x-metadata>: {opf_removed}"
+    );
+}
+
+#[test]
+fn device_send_apply_null_false_preserves_embedded_metadata_across_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_txt = dir.path().join("src.txt");
+    fs::write(&src_txt, "Hello world chapter body.").unwrap();
+
+    let blank_send = || {
+        BTreeMap::from([
+            ("title".into(), "Device Title".into()),
+            ("authors".into(), String::new()),
+            ("publisher".into(), "   ".into()),
+            ("comments".into(), String::new()),
+            ("tags".into(), String::new()),
+            ("languages".into(), String::new()),
+            ("identifiers".into(), "{}".into()),
+            ("isbn".into(), String::new()),
+            ("series".into(), String::new()),
+            ("pubdate".into(), String::new()),
+            ("user_metadata".into(), "{}".into()),
+        ])
+    };
+
+    for ext in ["epub", "fb2", "odt", "docx", "rtf", "pdf", "pdb"] {
+        let book = dir.path().join(format!("dev.{ext}"));
+        convert(&src_txt, &book).unwrap();
+
+        let seed = BTreeMap::from([
+            ("title".into(), "Embedded Title".into()),
+            ("authors".into(), "Embedded Author".into()),
+            ("publisher".into(), "Embedded Press".into()),
+            ("comments".into(), "Embedded summary".into()),
+            ("tags".into(), "SciFi, Classic".into()),
+            ("languages".into(), "fra".into()),
+            ("identifiers".into(), "isbn:9780140449136".into()),
+        ]);
+        edit_library_metadata(&book, seed, None, MetadataTarget::Library).unwrap();
+        let before = read_metadata(&book).unwrap();
+
+        edit_library_metadata(&book, blank_send(), None, MetadataTarget::Device).unwrap();
+        let after = read_metadata(&book).unwrap();
+
+        assert_eq!(after.title, "Device Title", "format={ext}");
+        assert_eq!(after.authors, before.authors, "format={ext}");
+        assert_eq!(after.publisher, before.publisher, "format={ext}");
+        assert_eq!(after.comments, before.comments, "format={ext}");
+        assert_eq!(after.tags, before.tags, "format={ext}");
+        assert_eq!(after.languages, before.languages, "format={ext}");
+        assert_eq!(after.identifiers, before.identifiers, "format={ext}");
+    }
+
+    // FB2 device send with only non-ISBN identifiers must also preserve embedded <isbn>.
+    let fb2 = dir.path().join("dev.fb2");
+    edit_library_metadata(
+        &fb2,
+        BTreeMap::from([("identifiers".into(), "goodreads:42".into())]),
+        None,
+        MetadataTarget::Device,
+    )
+    .unwrap();
+    assert_eq!(
+        read_metadata(&fb2)
+            .unwrap()
+            .identifiers
+            .get("isbn")
+            .map(String::as_str),
+        Some("9780140449136")
     );
 }

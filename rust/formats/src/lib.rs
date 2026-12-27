@@ -2138,6 +2138,30 @@ pub enum MetadataTarget {
     Device,
 }
 
+/// Drop empty values (and empty JSON/identifier payloads) on device sends (`apply_null=False`)
+/// so blank library fields never wipe existing embedded metadata.
+fn retain_non_empty_for_device(fields: &mut BTreeMap<String, String>) {
+    fields.retain(|k, v| {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if k == "identifiers"
+            && edit::split_identifier_pairs(trimmed)
+                .is_ok_and(|pairs| pairs.iter().all(|(_, val)| val.is_empty()))
+        {
+            return false;
+        }
+        if k == "user_metadata"
+            && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(trimmed)
+                .is_ok_and(|m| m.is_empty())
+        {
+            return false;
+        }
+        true
+    });
+}
+
 /// Restrict a full catalogue snapshot to the metadata the target can represent.
 pub fn edit_library_metadata(
     path: &Path,
@@ -2204,6 +2228,16 @@ pub fn edit_library_metadata(
         fields.retain(|k, _| pdf_metadata::FIELDS.contains(&k.as_str()));
     } else if matches!(ext.as_str(), "fb2" | "fbz") {
         fields.retain(|k, _| fb2_metadata::FIELDS.contains(&k.as_str()));
+        if for_device
+            && let Some(ids) = fields.get("identifiers")
+            && edit::split_identifier_pairs(ids).is_ok_and(|pairs| {
+                !pairs
+                    .iter()
+                    .any(|(k, v)| k == "isbn" && metadata::normalize_isbn_value(v).is_some())
+            })
+        {
+            fields.remove("identifiers");
+        }
     } else if ext == "odt" {
         fields.retain(|k, _| odt_metadata::FIELDS.contains(&k.as_str()));
     } else if ext == "rtf" {
@@ -2224,6 +2258,7 @@ pub fn edit_library_metadata(
             )
         });
         if for_device {
+            retain_non_empty_for_device(&mut fields);
             return docx_metadata::edit(path, &fields, None);
         }
     } else if matches!(ext.as_str(), "epub" | "kepub" | "htmlz" | "txtz" | "oebzip") {
@@ -2247,6 +2282,9 @@ pub fn edit_library_metadata(
                     | "user_metadata"
             )
         });
+    }
+    if for_device {
+        retain_non_empty_for_device(&mut fields);
     }
     edit_metadata(path, &fields, cover)
 }

@@ -5,8 +5,9 @@ use super::{
     write_epub2_authors, write_epub3_authors, xml_escape,
 };
 use crate::metadata::{
-    is_dc_ns, is_epub3_version, is_series_collection, node_text, normalize_isbn,
-    parse_bare_identifier, refined, split_comma_tags,
+    canonical_identifier_scheme, is_dc_ns, is_epub3_version, is_series_collection, node_text,
+    normalize_isbn, normalize_isbn_value, parse_bare_identifier, refined, split_comma_tags,
+    strip_isbn_prefix,
 };
 use roxmltree::Node;
 use std::collections::{BTreeMap, BTreeSet};
@@ -421,19 +422,66 @@ impl<'a> FieldEditor<'a> {
         let normalize_id_value = |kind: &str, raw: &str| -> String {
             let trimmed = raw.trim();
             if kind == "isbn" {
-                let stripped = trimmed
-                    .get(..9)
-                    .filter(|p| p.eq_ignore_ascii_case("urn:isbn:"))
-                    .map_or(trimmed, |_| trimmed[9..].trim());
-                normalize_isbn(stripped).unwrap_or_else(|| stripped.to_owned())
+                normalize_isbn_value(trimmed)
+                    .unwrap_or_else(|| strip_isbn_prefix(trimmed).to_owned())
             } else {
                 trimmed.to_owned()
             }
+        };
+        let parse_node_id = |node: Node<'_, '_>| -> (String, String, bool, bool) {
+            let text = node_text(node);
+            let text = text.as_str();
+            let scheme = opf_attr(node, "scheme")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let urn = text
+                .as_bytes()
+                .get(..4)
+                .filter(|s| s.eq_ignore_ascii_case(b"urn:"))
+                .and_then(|_| text[4..].split_once(':'));
+            let bare = if scheme.is_none() && urn.is_none() {
+                parse_bare_identifier(text)
+            } else {
+                None
+            };
+            let bare_isbn = scheme.is_none()
+                && urn.is_none()
+                && bare.is_none()
+                && normalize_isbn(text).is_some();
+            let raw_kind = scheme
+                .or_else(|| urn.map(|(s, _)| s))
+                .or_else(|| bare.map(|(s, _)| s))
+                .or(bare_isbn.then_some("isbn"))
+                .unwrap_or("uri");
+            let kind = canonical_identifier_scheme(raw_kind);
+            let raw_val = if let Some(sc) = scheme {
+                let raw_sc = sc.to_ascii_lowercase();
+                let urn_p = format!("urn:{raw_sc}:");
+                let sc_p = format!("{raw_sc}:");
+                text.as_bytes()
+                    .get(..urn_p.len())
+                    .filter(|p| p.eq_ignore_ascii_case(urn_p.as_bytes()))
+                    .map(|_| text[urn_p.len()..].trim())
+                    .or_else(|| {
+                        text.as_bytes()
+                            .get(..sc_p.len())
+                            .filter(|p| p.eq_ignore_ascii_case(sc_p.as_bytes()))
+                            .map(|_| text[sc_p.len()..].trim())
+                    })
+                    .unwrap_or(text)
+            } else if let Some((_, v)) = urn.or(bare) {
+                v.trim()
+            } else {
+                text
+            };
+            let norm_val = normalize_id_value(&kind, raw_val);
+            (kind, norm_val, urn.is_some(), bare.is_some())
         };
         let mut values = BTreeMap::new();
         if let Some(raw) = fields.get("identifiers") {
             for (kind, val) in split_identifier_pairs(raw.trim())? {
                 if !val.trim().is_empty() {
+                    let kind = canonical_identifier_scheme(&kind);
                     let norm = normalize_id_value(&kind, &val);
                     values.insert(kind, norm);
                 }
@@ -449,46 +497,49 @@ impl<'a> FieldEditor<'a> {
         let doc = self.metadata.document();
         let unique = doc.root_element().attribute("unique-identifier");
         let prefix = self.metadata.lookup_prefix(OPF);
-        for node in metadata_items(self.metadata).into_iter().filter(|n| {
-            is_dc_ns(n.tag_name().namespace())
-                && n.tag_name().name().eq_ignore_ascii_case("identifier")
-        }) {
-            let text = node_text(node);
-            let text = text.as_str();
-            let scheme = opf_attr(node, "scheme");
-            let urn = text
-                .get(..4)
-                .filter(|s| s.eq_ignore_ascii_case("urn:"))
-                .and_then(|_| text[4..].split_once(':'));
-            let bare = if scheme.is_none() && urn.is_none() {
-                parse_bare_identifier(text)
-            } else {
-                None
-            };
-            let bare_isbn = scheme.is_none()
-                && urn.is_none()
-                && bare.is_none()
-                && normalize_isbn(text).is_some();
-            let kind = scheme
-                .or_else(|| urn.map(|(s, _)| s))
-                .or_else(|| bare.map(|(s, _)| s))
-                .or(bare_isbn.then_some("isbn"))
-                .unwrap_or("uri")
-                .to_lowercase();
+        let id_nodes: Vec<Node<'_, '_>> = metadata_items(self.metadata)
+            .into_iter()
+            .filter(|n| {
+                is_dc_ns(n.tag_name().namespace())
+                    && n.tag_name().name().eq_ignore_ascii_case("identifier")
+            })
+            .collect();
+        let is_pkg_node = |n: Node<'_, '_>| unique.is_some() && n.attribute("id") == unique;
+        let pkg_id: Option<(String, String)> =
+            id_nodes.iter().copied().find(|&n| is_pkg_node(n)).map(|n| {
+                let (kind, val, _, _) = parse_node_id(n);
+                (kind, val)
+            });
+        // Never mutate or delete the package unique-identifier; if it already holds
+        // the exact requested value for its scheme, skip emitting a duplicate.
+        if let Some((pk, pv)) = &pkg_id
+            && values.get(pk).is_some_and(|v| v == pv)
+        {
+            values.remove(pk);
+        }
+        for node in id_nodes {
+            if is_pkg_node(node) {
+                continue;
+            }
+            let (kind, val, is_urn, is_bare) = parse_node_id(node);
             if !fields.contains_key("identifiers") && kind != "isbn" {
                 continue;
             }
+            let duplicates_pkg_uuid_or_calibre = matches!(kind.as_str(), "uuid" | "calibre")
+                && pkg_id.as_ref().is_some_and(|(pk, pv)| {
+                    (pk == &kind || pk == "uri") && pv.eq_ignore_ascii_case(&val)
+                });
             let Some(new) = values.remove(&kind) else {
-                let preserve = (node.attribute("id").is_some() && node.attribute("id") == unique)
-                    || matches!(kind.as_str(), "calibre" | "uuid");
+                let preserve =
+                    matches!(kind.as_str(), "calibre" | "uuid") && !duplicates_pkg_uuid_or_calibre;
                 if !preserve {
                     remove(&mut self.edits, node, self.metadata);
                 }
                 continue;
             };
-            let replacement = if urn.is_some() {
+            let replacement = if is_urn {
                 as_urn(&kind, &new)
-            } else if bare.is_some() {
+            } else if is_bare {
                 format!("{kind}:{new}")
             } else {
                 new.clone()
