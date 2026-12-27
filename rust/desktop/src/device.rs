@@ -331,6 +331,10 @@ impl Devices {
         self.xteink.has_confirm()
     }
     #[cfg(test)]
+    pub(crate) fn xteink_settings(&self) -> (&str, &str) {
+        self.xteink.settings_values()
+    }
+    #[cfg(test)]
     pub(crate) fn settings_loaded(&self) -> bool {
         self.loaded
     }

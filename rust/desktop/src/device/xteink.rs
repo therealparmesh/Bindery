@@ -203,6 +203,10 @@ impl Panel {
     pub(super) fn has_confirm(&self) -> bool {
         self.confirm.is_some()
     }
+    #[cfg(test)]
+    pub(super) fn settings_values(&self) -> (&str, &str) {
+        (&self.address.text, &self.directory.text)
+    }
 }
 impl Default for Panel {
     fn default() -> Self {
@@ -246,6 +250,33 @@ impl State {
             Err(e) => x.status = e.to_string(),
         }
         if let Some(wake) = self.devices.waker.clone() {
+            x.monitor = Some(Monitor::start(
+                x.saved.endpoint.clone(),
+                wake,
+                Arc::clone(&x.activity),
+            ));
+        }
+    }
+    pub(crate) fn reload_xteink_if_idle(&mut self) {
+        let x = &mut self.devices.xteink;
+        if x.state.is_some()
+            || x.address.text != x.saved.endpoint
+            || x.directory.text != x.saved.directory
+        {
+            return;
+        }
+        let Ok(prefs) = Settings::load() else {
+            return;
+        };
+        let endpoint_changed = x.saved.endpoint != prefs.endpoint;
+        if !endpoint_changed && x.saved.directory == prefs.directory {
+            return;
+        }
+        x.address = TextEdit::new(&prefs.endpoint);
+        x.directory = TextEdit::new(&prefs.directory);
+        x.saved = prefs;
+        x.ejected_identity = None;
+        if endpoint_changed && let Some(wake) = self.devices.waker.clone() {
             x.monitor = Some(Monitor::start(
                 x.saved.endpoint.clone(),
                 wake,

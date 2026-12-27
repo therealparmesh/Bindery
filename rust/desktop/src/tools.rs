@@ -249,8 +249,11 @@ impl State {
                     .as_ref()
                     .and_then(|l| l.tag_browser_dont_collapse.as_deref()),
             );
+            self.tools.bulk.sr_saved_loaded = false;
+            self.tools.bulk.reload_sr_presets();
             self.devices.invalidate_settings_if_idle();
             self.devices.refresh_reading_apps();
+            self.reload_xteink_if_idle();
             self.reload_prefs();
         }
         let msg = match (n_files, n_libs) {
@@ -2226,5 +2229,91 @@ mod tests {
             s.tag_browser_partition.method,
             crate::catalogue::PartitionMethod::Partition
         );
+    }
+
+    #[test]
+    fn calibre_migrated_reloads_bulk_sr_presets_and_preserves_them_on_save() {
+        let Some(_) = crate::tests::run_isolated_config(
+            "tools::tests::calibre_migrated_reloads_bulk_sr_presets_and_preserves_them_on_save",
+            false,
+        ) else {
+            return;
+        };
+        let cfg = bindery_catalogue::preferences::config_dir().unwrap();
+        std::fs::create_dir_all(cfg.join("plugins")).unwrap();
+
+        let mut s = State::default();
+        // Opening Bulk S&R before migration populates the preset cache as empty.
+        s.set_tools_tab(Tab::Bulk);
+        assert!(s.tools.bulk.sr_saved_loaded);
+        assert!(s.tools.bulk.sr_saved_queries.is_empty());
+
+        // Simulate Calibre migration writing search_replace_queries.json and X4 plugin settings.
+        std::fs::write(
+            cfg.join("search_replace_queries.json"),
+            serde_json::json!({
+                "MigratedPreset": {
+                    "name": "MigratedPreset",
+                    "search_field": "title",
+                    "search_mode": "Character match",
+                    "search_for": "old",
+                    "replace_with": "new",
+                    "destination_field": "title",
+                    "replace_mode": "Replace field"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            cfg.join("plugins/xteink_wifi.json"),
+            serde_json::json!({
+                "endpoint": "http://192.168.1.44",
+                "directory": "/Books"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        s.calibre_migrated(bindery_catalogue::preferences::MigrationReport {
+            files_migrated: vec![
+                "search_replace_queries.json".into(),
+                "plugins/xteink_wifi.json".into(),
+            ],
+            libraries_found: vec![],
+        });
+
+        assert!(s.tools.bulk.sr_saved_loaded);
+        assert_eq!(s.tools.bulk.sr_saved_queries.len(), 1);
+        assert_eq!(s.tools.bulk.sr_saved_queries[0].name, "MigratedPreset");
+        assert_eq!(s.tools.bulk.sr_saved_queries[0].step.search, "old");
+        assert_eq!(s.tools.bulk.sr_saved_queries[0].step.replace, "new");
+        assert_eq!(
+            s.devices.xteink_settings(),
+            ("http://192.168.1.44", "/Books")
+        );
+
+        // Saving a new preset must merge with and preserve the migrated preset.
+        s.tools.bulk.sr_preset_name = TextEdit::new("LocalPreset");
+        s.tools.bulk.sr_field = "title".into();
+        s.tools.bulk.sr_search = TextEdit::new("foo");
+        s.tools.bulk.sr_replace = TextEdit::new("bar");
+        s.save_sr_preset();
+        crate::tests::drain_job(&mut s);
+
+        let mem_names: Vec<&str> = s
+            .tools
+            .bulk
+            .sr_saved_queries
+            .iter()
+            .map(|q| q.name.as_str())
+            .collect();
+        assert_eq!(mem_names, vec!["LocalPreset", "MigratedPreset"]);
+
+        let disk_names: Vec<String> = bindery_catalogue::bulk::load_search_replace_queries()
+            .into_iter()
+            .map(|q| q.name)
+            .collect();
+        assert_eq!(disk_names, vec!["LocalPreset", "MigratedPreset"]);
     }
 }
