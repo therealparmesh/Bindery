@@ -1373,4 +1373,95 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn pass9_raw_field_empty_composite_never_returns_none_or_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, "hello").unwrap();
+
+        let id = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Empty Composite Book".into(),
+                authors: vec!["Ada Lovelace".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        crate::custom::create(&root, "unset_text", "Unset Text", "text", false, json!({})).unwrap();
+        crate::custom::create(
+            &root,
+            "empty",
+            "Empty Composite",
+            "composite",
+            false,
+            json!({"composite_template": "program: ''"}),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "check",
+            "Check Empty Composite",
+            "composite",
+            false,
+            json!({
+                "composite_template": "program: strcat(raw_field('#empty'), '|', $$#empty, '|', raw_field('#empty', 'MISSING'))"
+            }),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "check_unset",
+            "Check Unset Text",
+            "composite",
+            false,
+            json!({
+                "composite_template": "program: strcat(raw_field('#unset_text'), '|', $$#unset_text, '|', raw_field('#unset_text', 'MISSING'))"
+            }),
+        )
+        .unwrap();
+
+        let meta = crate::metadata(&root, id).unwrap();
+        let meta_defs = crate::metadata_with_definitions(&root, id, true).unwrap();
+        let lib = crate::library::Library::open(&root).unwrap();
+        let book = lib.books.iter().find(|b| b.id == id).unwrap();
+
+        for (key, expected) in [("#check", "||"), ("#check_unset", "None|None|MISSING")] {
+            assert_eq!(meta[key], expected, "metadata()[{key}]");
+            assert_eq!(
+                meta_defs[key], expected,
+                "metadata_with_definitions(true)[{key}]"
+            );
+            assert_eq!(
+                book.extra
+                    .get(key)
+                    .and_then(|v| v.first())
+                    .map(String::as_str)
+                    .unwrap_or(""),
+                expected,
+                "Library::open()[{key}]"
+            );
+        }
+
+        // template: search agrees identically for both empty composite and unset non-composite.
+        assert!(
+            lib.search_checked(
+                r#"template:"program: strcat(raw_field('#empty'), '|', $$#empty, '|', raw_field('#empty', 'MISSING'))#@#:t:=||""#,
+            )
+            .unwrap()
+            .matches(book)
+        );
+        assert!(
+            lib.search_checked(
+                r#"template:"program: strcat(raw_field('#unset_text'), '|', $$#unset_text, '|', raw_field('#unset_text', 'MISSING'))#@#:t:=None|None|MISSING""#,
+            )
+            .unwrap()
+            .matches(book)
+        );
+    }
 }

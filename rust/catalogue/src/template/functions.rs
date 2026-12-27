@@ -499,6 +499,10 @@ fn search_library(ctx: &Context<'_>, query: &str, values: Option<(&str, &str)>) 
         return Ok(books.count().to_string());
     };
     let column = column.trim().to_lowercase();
+    let is_custom_bool = library
+        .custom_columns
+        .iter()
+        .any(|c| c.key == column && c.kind == "bool");
     let mut result = BTreeSet::new();
     for b in books {
         match column.as_str() {
@@ -556,6 +560,13 @@ fn search_library(ctx: &Context<'_>, query: &str, values: Option<(&str, &str)>) 
                     result.insert(path);
                 }
             }
+            field if is_custom_bool => result.extend(
+                b.extra
+                    .get(field)
+                    .into_iter()
+                    .flatten()
+                    .map(|v| if v == "0" { "False" } else { "True" }.to_owned()),
+            ),
             field => result.extend(b.extra.get(field).into_iter().flatten().cloned()),
         }
     }

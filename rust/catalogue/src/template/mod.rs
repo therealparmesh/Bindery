@@ -235,11 +235,13 @@ impl Context<'_> {
                 .unwrap_or_else(|| default.unwrap_or("None").into());
         }
         match self.value_normalized(key) {
-            Value::Null if key.starts_with('#') && self.metadata.get(key).is_some() => {
-                (self.field)(key)
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or_else(|| default.unwrap_or("None").into())
+            Value::Null
+                if key.starts_with('#')
+                    && self.metadata["user_metadata"]
+                        .get(key)
+                        .is_some_and(|d| d["datatype"] == "composite") =>
+            {
+                (self.field)(key).unwrap_or_default()
             }
             Value::Null => default.unwrap_or("None").into(),
             Value::String(s)
@@ -4085,5 +4087,109 @@ mod tests {
             eval_on(&book_with_isbn, "program: for x in 'series_index': x rof"),
             "2.5"
         );
+    }
+
+    #[test]
+    fn pass9_book_values_custom_bool_formats_true_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        crate::create(&root).unwrap();
+        crate::custom::create(&root, "read", "Read", "bool", false, serde_json::json!({})).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, "hello").unwrap();
+
+        let id_true = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "ReadTrue".into(),
+                authors: vec!["Ada Lovelace".into()],
+                fields: std::collections::BTreeMap::from([("#read".into(), "true".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id_false = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "ReadFalse".into(),
+                authors: vec!["Ada Lovelace".into()],
+                fields: std::collections::BTreeMap::from([("#read".into(), "false".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id_unset = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "ReadUnset".into(),
+                authors: vec!["Ada Lovelace".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let stored = Stored::for_library(&root).unwrap();
+        let db = crate::connect_read(&root).unwrap();
+        let cols = crate::custom::columns(&db).unwrap();
+
+        let eval_book = |id: i64, tmpl: &str| {
+            let meta = crate::metadata_with_definitions(&root, id, true).unwrap();
+            let lookup = |k: &str| {
+                crate::composite::format_metadata_field(&meta, &cols, Some(&stored), Some(&db), k)
+            };
+            let ctx = Context {
+                metadata: &meta,
+                stored: Some(&stored),
+                field: &lookup,
+            };
+            ctx.render_with_db(tmpl, Some(&db)).unwrap()
+        };
+
+        assert_eq!(
+            eval_book(id_true, "program: book_values('#read', '', ', ', 0)"),
+            "False, True"
+        );
+        assert_eq!(
+            eval_book(id_true, "program: book_values('#read', '', ',', 0)"),
+            "False,True"
+        );
+        assert_eq!(
+            eval_book(
+                id_true,
+                "program: book_values('#read', 'title:ReadTrue', ',', 0)"
+            ),
+            "True"
+        );
+        assert_eq!(
+            eval_book(
+                id_true,
+                "program: book_values('#read', 'title:ReadFalse', ',', 0)"
+            ),
+            "False"
+        );
+        assert_eq!(
+            eval_book(
+                id_true,
+                "program: book_values('#read', 'title:ReadUnset', ',', 0)"
+            ),
+            ""
+        );
+
+        // Consistency with raw_field('#read') and `for x in '#read'`.
+        assert_eq!(eval_book(id_true, "program: raw_field('#read')"), "True");
+        assert_eq!(eval_book(id_false, "program: raw_field('#read')"), "False");
+        assert_eq!(eval_book(id_unset, "program: raw_field('#read')"), "None");
+        assert_eq!(
+            eval_book(id_true, "program: for x in '#read': x rof"),
+            "True"
+        );
+        assert_eq!(
+            eval_book(id_false, "program: for x in '#read': x rof"),
+            "False"
+        );
+        assert_eq!(eval_book(id_unset, "program: for x in '#read': x rof"), "");
     }
 }
