@@ -168,35 +168,42 @@ pub fn synchronize_inventory(
         .iter()
         .any(|key| device[key].as_str().is_some_and(|s| !s.is_empty()));
     journal::recover(root)?;
-    let _lock;
-    let mut db = if writing {
-        _lock = journal::LibraryLock::take(root)?;
-        connect(root)?
-    } else {
-        crate::connect_read(root)?
-    };
-    let tx = db.transaction_with_behavior(if writing {
-        TransactionBehavior::Immediate
-    } else {
-        TransactionBehavior::Deferred
-    })?;
-    if let Some(expected) = expected_library {
-        let actual: String =
-            tx.query_row("SELECT uuid FROM library_id LIMIT 1", [], |r| r.get(0))?;
-        if actual != expected {
-            return Err("The wireless connection’s library has changed".into());
+    let mut pruned = crate::notes::PrunedItems::default();
+    let decisions = {
+        let _lock;
+        let mut db = if writing {
+            _lock = journal::LibraryLock::take(root)?;
+            connect(root)?
+        } else {
+            crate::connect_read(root)?
+        };
+        let tx = db.transaction_with_behavior(if writing {
+            TransactionBehavior::Immediate
+        } else {
+            TransactionBehavior::Deferred
+        })?;
+        if let Some(expected) = expected_library {
+            let actual: String =
+                tx.query_row("SELECT uuid FROM library_id LIMIT 1", [], |r| r.get(0))?;
+            if actual != expected {
+                return Err("The wireless connection’s library has changed".into());
+            }
         }
-    }
-    let columns = if writing {
-        custom::columns(&tx)?
-    } else {
-        Vec::new()
+        let columns = if writing {
+            custom::columns(&tx)?
+        } else {
+            Vec::new()
+        };
+        let decisions = books
+            .iter()
+            .map(|book| decide(root, &tx, &columns, device, book, now, &mut pruned))
+            .collect::<Result<Vec<_>>>()?;
+        tx.commit()?;
+        decisions
     };
-    let decisions = books
-        .iter()
-        .map(|book| decide(root, &tx, &columns, device, book, now))
-        .collect::<Result<Vec<_>>>()?;
-    tx.commit()?;
+    if !pruned.is_empty() {
+        pruned.cleanup(root)?;
+    }
     Ok(decisions)
 }
 
@@ -207,6 +214,7 @@ fn decide(
     device: &Value,
     book: &Value,
     now: DateTime<Utc>,
+    pruned: &mut crate::notes::PrunedItems,
 ) -> Result<Decision> {
     let mut result = Decision::default();
     let Some(uuid) = book["uuid"].as_str().filter(|s| !s.is_empty()) else {
@@ -313,7 +321,7 @@ fn decide(
             }
         }
         if !writes.is_empty() {
-            crate::metadata::apply(tx, id, &writes)?;
+            crate::metadata::apply(tx, id, &writes, pruned)?;
             result.changed = true;
         }
     }

@@ -2412,103 +2412,108 @@ fn copy_book(
     let source_first = (src_root < dst_root)
         .then(|| LibraryLock::take(src_root))
         .transpose()?;
-    let (lock, new_id, copied_formats) = crate::journal::write_book(dst_root, |db, next| {
-        let lock = match source_first {
-            Some(lock) => lock,
-            None => LibraryLock::take(src_root)?,
-        };
-        let mut source = crate::connect_read(src_root)?;
-        let source = source.transaction()?;
-        let meta = crate::read_metadata(&source, id)?;
-        let directory = Path::new(meta["path"].as_str().ok_or("Missing book path")?);
-        let title = meta["title"].as_str().ok_or("Missing book title")?;
-        let mut formats = Vec::new();
-        let mut copied_formats = Vec::new();
-        let mut stmt = source.prepare("SELECT format,name FROM data WHERE book=?")?;
-        for row in stmt.query_map([id], |row| {
-            Ok(crate::library::Format {
-                name: row.get(0)?,
-                stem: row.get(1)?,
-            })
-        })? {
-            let fmt = row?;
-            formats.push(crate::library::format_file(
-                src_root, directory, title, &fmt,
-            )?);
-            copied_formats.push(fmt.name);
-        }
-        let dir = crate::journal::path_inside(src_root, directory)?;
-        if dst_root.starts_with(&dir) {
-            return Err("Destination library is inside the source book folder".into());
-        }
-        let import = copy_metadata(&dir, title, &meta)?;
-        let authors = new_author_sorts(&source, db, id)?;
-        let (new_id, dest) = crate::metadata::insert_book(
-            db,
-            next,
-            &import.title,
-            &import,
-            formats.iter().map(|p| p.as_path()),
-        )?;
-        if preserve_uuid && let Some(uuid) = meta["uuid"].as_str().filter(|s| !s.is_empty()) {
-            // Never create duplicate UUIDs in the destination (e.g. move -> restore from
-            // source trash -> move again), which would make wireless/device UUID sync ambiguous.
-            let already_taken: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM books WHERE uuid=? COLLATE NOCASE AND id<>?)",
-                rusqlite::params![uuid, new_id],
-                |r| r.get(0),
+    let (lock, new_id, copied_formats, pruned) =
+        crate::journal::write_book(dst_root, |db, next| {
+            let lock = match source_first {
+                Some(lock) => lock,
+                None => LibraryLock::take(src_root)?,
+            };
+            let mut source = crate::connect_read(src_root)?;
+            let source = source.transaction()?;
+            let meta = crate::read_metadata(&source, id)?;
+            let directory = Path::new(meta["path"].as_str().ok_or("Missing book path")?);
+            let title = meta["title"].as_str().ok_or("Missing book title")?;
+            let mut formats = Vec::new();
+            let mut copied_formats = Vec::new();
+            let mut stmt = source.prepare("SELECT format,name FROM data WHERE book=?")?;
+            for row in stmt.query_map([id], |row| {
+                Ok(crate::library::Format {
+                    name: row.get(0)?,
+                    stem: row.get(1)?,
+                })
+            })? {
+                let fmt = row?;
+                formats.push(crate::library::format_file(
+                    src_root, directory, title, &fmt,
+                )?);
+                copied_formats.push(fmt.name);
+            }
+            let dir = crate::journal::path_inside(src_root, directory)?;
+            if dst_root.starts_with(&dir) {
+                return Err("Destination library is inside the source book folder".into());
+            }
+            let import = copy_metadata(&dir, title, &meta)?;
+            let authors = new_author_sorts(&source, db, id)?;
+            let mut pruned = crate::notes::PrunedItems::default();
+            let (new_id, dest) = crate::metadata::insert_book(
+                db,
+                next,
+                &import.title,
+                &import,
+                formats.iter().map(|p| p.as_path()),
+                &mut pruned,
             )?;
-            if !already_taken {
-                db.execute(
-                    "UPDATE books SET uuid=? WHERE id=?",
+            if preserve_uuid && let Some(uuid) = meta["uuid"].as_str().filter(|s| !s.is_empty()) {
+                // Never create duplicate UUIDs in the destination (e.g. move -> restore from
+                // source trash -> move again), which would make wireless/device UUID sync ambiguous.
+                let already_taken: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM books WHERE uuid=? COLLATE NOCASE AND id<>?)",
                     rusqlite::params![uuid, new_id],
+                    |r| r.get(0),
+                )?;
+                if !already_taken {
+                    db.execute(
+                        "UPDATE books SET uuid=? WHERE id=?",
+                        rusqlite::params![uuid, new_id],
+                    )?;
+                }
+            }
+            if let Some(ts) = meta["timestamp"]
+                .as_str()
+                .filter(|ts| !crate::is_undefined_datetime(ts))
+            {
+                db.execute(
+                    "UPDATE books SET timestamp=? WHERE id=?",
+                    rusqlite::params![ts, new_id],
                 )?;
             }
-        }
-        if let Some(ts) = meta["timestamp"]
-            .as_str()
-            .filter(|ts| !crate::is_undefined_datetime(ts))
-        {
-            db.execute(
-                "UPDATE books SET timestamp=? WHERE id=?",
-                rusqlite::params![ts, new_id],
-            )?;
-        }
-        let identifiers = serde_json::from_value(meta["identifiers"].clone())?;
-        crate::metadata::replace_identifiers(db, new_id, &identifiers)?;
-        for (name, sort) in authors {
-            db.execute(
-                "UPDATE authors SET sort=? WHERE name=?",
-                rusqlite::params![sort, name],
-            )?;
-        }
-        let src_columns = crate::custom::columns(&source)?;
-        let mut dst_columns = crate::custom::columns(db)?;
-        // Apply the same compatibility rules to values and their category URLs.
-        dst_columns.retain(|col| {
-            col.editable
-                && src_columns
-                    .iter()
-                    .any(|sc| sc.key == col.key && sc.kind == col.kind)
-        });
-        for col in &dst_columns {
-            col.restore(
-                db,
-                new_id,
-                &meta[&col.key],
-                &meta[format!("{}_index", col.key)],
-            )?;
-        }
-        let maps = crate::links::read(&source, id, &src_columns)?;
-        crate::links::fill_missing(db, &dst_columns, &maps, true)?;
-        if dir.try_exists()? {
-            copy_extras(&dir, next, &formats, true)?;
-        }
-        crate::annotations::copy_into(&source, id, db, new_id)?;
-        copy_book_settings(&source, id, db, new_id)?;
-        crate::opf::save(db, new_id, next)?;
-        Ok(((lock, new_id, copied_formats), None, dest))
-    })?;
+            let identifiers = serde_json::from_value(meta["identifiers"].clone())?;
+            crate::metadata::replace_identifiers(db, new_id, &identifiers)?;
+            for (name, sort) in authors {
+                db.execute(
+                    "UPDATE authors SET sort=? WHERE name=?",
+                    rusqlite::params![sort, name],
+                )?;
+            }
+            let src_columns = crate::custom::columns(&source)?;
+            let mut dst_columns = crate::custom::columns(db)?;
+            // Apply the same compatibility rules to values and their category URLs.
+            dst_columns.retain(|col| {
+                col.editable
+                    && src_columns
+                        .iter()
+                        .any(|sc| sc.key == col.key && sc.kind == col.kind)
+            });
+            for col in &dst_columns {
+                let deleted = col.restore(
+                    db,
+                    new_id,
+                    &meta[&col.key],
+                    &meta[format!("{}_index", col.key)],
+                )?;
+                pruned.record(&col.key, deleted);
+            }
+            let maps = crate::links::read(&source, id, &src_columns)?;
+            crate::links::fill_missing(db, &dst_columns, &maps, true)?;
+            if dir.try_exists()? {
+                copy_extras(&dir, next, &formats, true)?;
+            }
+            crate::annotations::copy_into(&source, id, db, new_id)?;
+            copy_book_settings(&source, id, db, new_id)?;
+            crate::opf::save(db, new_id, next)?;
+            Ok(((lock, new_id, copied_formats, pruned), None, dest))
+        })?;
+    pruned.cleanup(dst_root)?;
     for fmt in &copied_formats {
         crate::full_text::notify_calibre_fts(dst_root, new_id, Some(fmt));
     }
@@ -2793,7 +2798,7 @@ pub fn rename_category(
         return Ok(0);
     }
 
-    let (affected_ids, is_authors): (Vec<i64>, bool) = {
+    let (affected_ids, is_authors, extra_pruned) = {
         crate::journal::recover(root)?;
         let _lock = crate::journal::LibraryLock::take(root)?;
         let mut db = crate::connect(root)?;
@@ -2996,7 +3001,8 @@ pub fn rename_category(
                 [book_id],
             )?;
         }
-        crate::metadata::prune_unreferenced(&tx, &cat.table, &cat.link_table, cat.fk_col)?;
+        let extra_pruned =
+            crate::metadata::prune_unreferenced(&tx, &cat.table, &cat.link_table, cat.fk_col)?;
         let prefs_changed = update_user_categories_on_rename(&tx, &cat.colname, old, replacement)?;
         let backups = crate::notes::change_category(&tx, root, &cat, &source_ids, target)?;
         tx.commit()?;
@@ -3004,8 +3010,17 @@ pub fn rename_category(
         if prefs_changed {
             crate::recovery::backup_settings(&db, root)?;
         }
-        (book_ids.into_iter().collect(), cat.colname == "authors")
+        let extra = (!extra_pruned.is_empty() && !cat.is_rating)
+            .then_some((cat.colname.clone(), extra_pruned));
+        (
+            book_ids.into_iter().collect::<Vec<_>>(),
+            cat.colname == "authors",
+            extra,
+        )
     };
+    if let Some((colname, ids)) = extra_pruned {
+        crate::notes::delete_items(root, &colname, &ids)?;
+    }
 
     // Refresh OPF sidecars (and move author folders + rename format stems when authors changed)
     // without disturbing preserved category IDs, links, or notes.

@@ -121,37 +121,48 @@ fn attach_notes(db: &Connection, root: &Path, create: bool) -> Result<bool> {
     Ok(true)
 }
 
-fn ensure_writable_fts(db: &Connection) -> Result<()> {
+fn ensure_writable_fts_in(db: &Connection, prefix: &str) -> Result<()> {
     let compatible: bool = db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM notes_db.sqlite_master
-            WHERE type='table' AND name='notes_fts'
-              AND sql LIKE '%unicode61%' AND sql NOT LIKE '%porter%' AND sql NOT LIKE '%calibre%'
-        ) AND EXISTS(
-            SELECT 1 FROM notes_db.sqlite_master
-            WHERE type='table' AND name='notes_fts_stemmed'
-              AND sql LIKE '%porter%' AND sql LIKE '%unicode61%' AND sql NOT LIKE '%calibre%'
-        )",
+        &format!(
+            "SELECT EXISTS(
+                SELECT 1 FROM {prefix}sqlite_master
+                WHERE type='table' AND name='notes_fts'
+                  AND sql LIKE '%unicode61%' AND sql NOT LIKE '%porter%' AND sql NOT LIKE '%calibre%'
+            ) AND EXISTS(
+                SELECT 1 FROM {prefix}sqlite_master
+                WHERE type='table' AND name='notes_fts_stemmed'
+                  AND sql LIKE '%porter%' AND sql LIKE '%unicode61%' AND sql NOT LIKE '%calibre%'
+            )"
+        ),
         [],
         |r| r.get(0),
     )?;
     if !compatible {
-        db.execute_batch(
+        db.execute_batch(&format!(
             "
-            DROP TRIGGER IF EXISTS notes_db.notes_fts_insert_trg;
-            DROP TRIGGER IF EXISTS notes_db.notes_db_notes_delete_trg;
-            DROP TRIGGER IF EXISTS notes_db.notes_fts_update_trg;
-            DROP TABLE IF EXISTS notes_db.notes_fts;
-            DROP TABLE IF EXISTS notes_db.notes_fts_stemmed;",
-        )?;
-        db.execute_batch(NOTES_FTS_SQL)?;
-        db.execute_batch(
+            DROP TRIGGER IF EXISTS {prefix}notes_fts_insert_trg;
+            DROP TRIGGER IF EXISTS {prefix}notes_db_notes_delete_trg;
+            DROP TRIGGER IF EXISTS {prefix}notes_fts_update_trg;
+            DROP TABLE IF EXISTS {prefix}notes_fts;
+            DROP TABLE IF EXISTS {prefix}notes_fts_stemmed;"
+        ))?;
+        let fts_sql = if prefix == "notes_db." {
+            NOTES_FTS_SQL.to_owned()
+        } else {
+            NOTES_FTS_SQL.replace("notes_db.", prefix)
+        };
+        db.execute_batch(&fts_sql)?;
+        db.execute_batch(&format!(
             "
-            INSERT INTO notes_db.notes_fts(notes_fts) VALUES('rebuild');
-            INSERT INTO notes_db.notes_fts_stemmed(notes_fts_stemmed) VALUES('rebuild');",
-        )?;
+            INSERT INTO {prefix}notes_fts(notes_fts) VALUES('rebuild');
+            INSERT INTO {prefix}notes_fts_stemmed(notes_fts_stemmed) VALUES('rebuild');"
+        ))?;
     }
     Ok(())
+}
+
+fn ensure_writable_fts(db: &Connection) -> Result<()> {
+    ensure_writable_fts_in(db, "notes_db.")
 }
 
 fn collect_plain_text(el_ref: scraper::ElementRef<'_>, out: &mut String) {
@@ -423,6 +434,40 @@ fn backup_path(root: &Path, colname: &str, id: i64) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn resource_paths(root: &Path, hash: &str) -> Option<(PathBuf, PathBuf)> {
+    let (alg, digest) = hash.split_once(':')?;
+    let alg = alg.trim();
+    let digest = digest.trim();
+    if alg.is_empty() || digest.len() < 2 {
+        return None;
+    }
+    let prefix: String = digest.chars().take(2).collect();
+    let base = Path::new(".calnotes/resources").join(&prefix);
+    let data_path =
+        crate::journal::path_inside(root, &base.join(format!("{alg}-{digest}"))).ok()?;
+    let meta_path =
+        crate::journal::path_inside(root, &base.join(format!("{alg}-{digest}.metadata"))).ok()?;
+    Some((data_path, meta_path))
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<()> {
+    if let Err(e) = fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+fn remove_dir_if_exists(path: &Path) -> Result<()> {
+    if let Err(e) = fs::remove_dir_all(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 impl Backups {
     fn stage(
         &mut self,
@@ -455,14 +500,192 @@ impl Backups {
             file.persist(path)?;
         }
         for path in self.removed {
-            if let Err(e) = fs::remove_file(path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
+            remove_file_if_exists(&path)?;
         }
         Ok(())
     }
+}
+
+/// Category item IDs deleted during a `metadata.db` write transaction whose
+/// `.calnotes/notes.db` rows and `.calnotes/backup/` files must be removed
+/// once the transaction commits.
+#[derive(Default, Debug)]
+pub(crate) struct PrunedItems(BTreeMap<String, BTreeSet<i64>>);
+
+impl PrunedItems {
+    pub(crate) fn record(&mut self, colname: &str, ids: impl IntoIterator<Item = i64>) {
+        let mut iter = ids.into_iter().peekable();
+        if iter.peek().is_some() {
+            self.0
+                .entry(CategoryTable::normalize_colname(colname))
+                .or_default()
+                .extend(iter);
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn cleanup(self, root: &Path) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        delete_items_map(root, &self.0)
+    }
+}
+
+fn delete_note_ids_in_tx(
+    tx: &Connection,
+    root: &Path,
+    note_ids: &[i64],
+    removed_files: &mut Vec<PathBuf>,
+) -> Result<()> {
+    if note_ids.is_empty() {
+        return Ok(());
+    }
+    ensure_writable_fts_in(tx, "")?;
+    let has_links = tx.table_exists(None, "notes_resources_link")?;
+    let has_resources = tx.table_exists(None, "resources")?;
+    let mut old_resources = BTreeSet::new();
+    if has_links {
+        let mut res_stmt =
+            tx.prepare("SELECT resource FROM notes_resources_link WHERE note = ?1")?;
+        for &note_id in note_ids {
+            for r in res_stmt.query_map([note_id], |row| row.get::<_, String>(0))? {
+                old_resources.insert(r?);
+            }
+        }
+        let mut del_link = tx.prepare("DELETE FROM notes_resources_link WHERE note = ?1")?;
+        for &note_id in note_ids {
+            del_link.execute([note_id])?;
+        }
+    }
+    {
+        let mut del_note = tx.prepare("DELETE FROM notes WHERE id = ?1")?;
+        for &note_id in note_ids {
+            del_note.execute([note_id])?;
+        }
+    }
+    if has_links && has_resources && !old_resources.is_empty() {
+        let mut still_used =
+            tx.prepare("SELECT EXISTS(SELECT 1 FROM notes_resources_link WHERE resource = ?1)")?;
+        let mut del_res = tx.prepare("DELETE FROM resources WHERE hash = ?1")?;
+        for hash in old_resources {
+            let referenced: bool = still_used.query_row([&hash], |r| r.get(0))?;
+            if !referenced {
+                del_res.execute([&hash])?;
+                if let Some((data_path, meta_path)) = resource_paths(root, &hash) {
+                    removed_files.push(data_path);
+                    removed_files.push(meta_path);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn delete_items_map(root: &Path, pruned: &BTreeMap<String, BTreeSet<i64>>) -> Result<()> {
+    if pruned.is_empty() {
+        return Ok(());
+    }
+    let calnotes = crate::journal::path_inside(root, Path::new(".calnotes"))?;
+    if !calnotes.try_exists()? {
+        return Ok(());
+    }
+    let _lock = crate::journal::LibraryLock::take(root)?;
+    let mut removed_files = Vec::new();
+    let db_path = notes_db_path(root)?;
+    if db_path.try_exists()? {
+        let mut db = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.table_exists(None, "notes")? {
+            let mut note_ids = Vec::new();
+            {
+                let mut find = tx.prepare(
+                    "SELECT id FROM notes WHERE colname = ?1 COLLATE NOCASE AND item = ?2",
+                )?;
+                for (colname, ids) in pruned {
+                    for &id in ids {
+                        if let Some(note_id) = find
+                            .query_row(params![colname, id], |r| r.get(0))
+                            .optional()?
+                        {
+                            note_ids.push(note_id);
+                        }
+                    }
+                }
+            }
+            delete_note_ids_in_tx(&tx, root, &note_ids, &mut removed_files)?;
+            tx.commit()?;
+        }
+    }
+    for (colname, ids) in pruned {
+        for &id in ids {
+            let path = backup_path(root, colname, id)?;
+            remove_file_if_exists(&path)?;
+        }
+    }
+    for path in removed_files {
+        remove_file_if_exists(&path)?;
+    }
+    Ok(())
+}
+
+/// Remove orphaned category notes and backup files for deleted item IDs in `field`.
+/// Safe to call after `metadata.db` commits; never creates `.calnotes/`.
+pub(crate) fn delete_items(root: &Path, field: &str, ids: &[i64]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut pruned = PrunedItems::default();
+    pruned.record(field, ids.iter().copied());
+    pruned.cleanup(root)
+}
+
+/// Remove all category notes, unreferenced resources, and backup files for a deleted field
+/// (e.g. a deleted custom column `#genre`). Never creates `.calnotes/`.
+pub(crate) fn delete_field(root: &Path, field: &str) -> Result<()> {
+    let colname = CategoryTable::normalize_colname(field);
+    if colname.is_empty() {
+        return Ok(());
+    }
+    let calnotes = crate::journal::path_inside(root, Path::new(".calnotes"))?;
+    if !calnotes.try_exists()? {
+        return Ok(());
+    }
+    let _lock = crate::journal::LibraryLock::take(root)?;
+    let mut removed_files = Vec::new();
+    let db_path = notes_db_path(root)?;
+    if db_path.try_exists()? {
+        let mut db = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.table_exists(None, "notes")? {
+            let note_ids: Vec<i64> = {
+                let mut find =
+                    tx.prepare("SELECT id FROM notes WHERE colname = ?1 COLLATE NOCASE")?;
+                find.query_map([&colname], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            delete_note_ids_in_tx(&tx, root, &note_ids, &mut removed_files)?;
+            tx.commit()?;
+        }
+    }
+    let backup_dir =
+        crate::journal::path_inside(root, &Path::new(".calnotes/backup").join(&colname))?;
+    if backup_dir.try_exists()? {
+        if backup_dir.is_dir() {
+            remove_dir_if_exists(&backup_dir)?;
+        } else {
+            remove_file_if_exists(&backup_dir)?;
+        }
+    }
+    for path in removed_files {
+        remove_file_if_exists(&path)?;
+    }
+    Ok(())
 }
 
 fn item_name(db: &Connection, cat: &CategoryTable, id: i64) -> Result<String> {
@@ -487,10 +710,19 @@ pub(crate) fn change_category(
     target: Option<i64>,
 ) -> Result<Backups> {
     let mut backups = Backups::default();
+    let field = &cat.colname;
+    let backup_root = crate::journal::path_inside(root, Path::new(".calnotes/backup"))?;
+    let has_backup_root = backup_root.try_exists()?;
     if !attach_notes(db, root, false)? {
+        if has_backup_root {
+            for &src in sources {
+                if Some(src) != target {
+                    backups.removed.push(backup_path(root, field, src)?);
+                }
+            }
+        }
         return Ok(backups);
     }
-    let field = &cat.colname;
     let mut destination = if let Some(id) = target {
         let occupied: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM notes_db.notes WHERE colname=?1 AND item=?2 AND doc <> '')",
@@ -501,21 +733,28 @@ pub(crate) fn change_category(
     } else {
         None
     };
+    let mut deleted_resources = BTreeSet::new();
     for &src in sources {
-        let Some((doc, text)) = db
+        if Some(src) != target && has_backup_root {
+            backups.removed.push(backup_path(root, field, src)?);
+        }
+        let Some((note_id, doc, text)) = db
             .query_row(
-                "SELECT doc, searchable_text FROM notes_db.notes WHERE colname=?1 AND item=?2",
+                "SELECT id, doc, searchable_text FROM notes_db.notes WHERE colname=?1 AND item=?2",
                 params![field, src],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
             )
             .optional()?
         else {
             continue;
         };
         ensure_writable_fts(db)?;
-        if Some(src) != target {
-            backups.removed.push(backup_path(root, field, src)?);
-        }
         if !doc.is_empty()
             && let Some(id) = destination.take()
         {
@@ -536,10 +775,37 @@ pub(crate) fn change_category(
             )?;
             backups.stage(db, root, field, id, &name)?;
         } else {
+            if db.table_exists(Some("notes_db"), "notes_resources_link")? {
+                let mut res_stmt = db.prepare(
+                    "SELECT resource FROM notes_db.notes_resources_link WHERE note = ?1",
+                )?;
+                for r in res_stmt.query_map([note_id], |row| row.get::<_, String>(0))? {
+                    deleted_resources.insert(r?);
+                }
+            }
             db.execute(
                 "DELETE FROM notes_db.notes WHERE colname=?1 AND item=?2",
                 params![field, src],
             )?;
+        }
+    }
+    if !deleted_resources.is_empty()
+        && db.table_exists(Some("notes_db"), "notes_resources_link")?
+        && db.table_exists(Some("notes_db"), "resources")?
+    {
+        let mut still_used = db.prepare(
+            "SELECT EXISTS(SELECT 1 FROM notes_db.notes_resources_link WHERE resource = ?1)",
+        )?;
+        let mut del_res = db.prepare("DELETE FROM notes_db.resources WHERE hash = ?1")?;
+        for hash in deleted_resources {
+            let referenced: bool = still_used.query_row([&hash], |r| r.get(0))?;
+            if !referenced {
+                del_res.execute([&hash])?;
+                if let Some((data_path, meta_path)) = resource_paths(root, &hash) {
+                    backups.removed.push(data_path);
+                    backups.removed.push(meta_path);
+                }
+            }
         }
     }
     Ok(backups)
@@ -1218,5 +1484,252 @@ mod tests {
         assert_eq!(item_value(&lib, "rating", rating_id).unwrap(), None);
         assert_eq!(item_value(&lib, "title", 1).unwrap(), None);
         assert_eq!(item_value(&lib, "nonexistent", 1).unwrap(), None);
+    }
+
+    #[test]
+    fn deleted_category_item_does_not_leak_note_on_rowid_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+
+        // Removing a book from a library without `.calnotes/` must never create `.calnotes/`.
+        let temp_id = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "NoNotes".into(),
+                authors: vec!["Author".into()],
+                fields: BTreeMap::from([("tags".into(), "TempTag".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::remove(&lib, temp_id).unwrap();
+        assert!(!lib.join(".calnotes").exists());
+
+        // Add book with tag "SciFi" (tags.id = 1) and attach a note.
+        let id1 = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                fields: BTreeMap::from([("tags".into(), "SciFi".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        {
+            let db = crate::connect_read(&lib).unwrap();
+            let tag_id: i64 = db
+                .query_row("SELECT id FROM tags WHERE name = 'SciFi'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(tag_id, 1);
+        }
+        assert!(set(&lib, "tags", "SciFi", "<p>SciFi notes</p>", None).unwrap());
+        let backup1 = lib.join(".calnotes/backup/tags/1");
+        assert!(backup1.is_file());
+
+        // A failing edit that prunes "SciFi" before rolling back must NOT delete the note.
+        let bad_fields = BTreeMap::from([
+            ("tags".to_owned(), String::new()),
+            ("series_index".to_owned(), "not-a-number".to_owned()),
+        ]);
+        assert!(crate::edit(&lib, id1, &bad_fields, None).is_err());
+        assert_eq!(
+            get(&lib, "tags", "SciFi").unwrap().unwrap().html,
+            "<p>SciFi notes</p>"
+        );
+        assert!(backup1.is_file());
+
+        // Deleting the last book with tag "SciFi" must purge its note and backup.
+        crate::remove(&lib, id1).unwrap();
+        assert!(!backup1.exists());
+
+        // Adding a new book with tag "Cooking" reuses tags.id = 1 and must NOT inherit the note.
+        let id2 = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Salt Fat Acid Heat".into(),
+                authors: vec!["Samin Nosrat".into()],
+                fields: BTreeMap::from([("tags".into(), "Cooking".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        {
+            let db = crate::connect_read(&lib).unwrap();
+            let cooking_id: i64 = db
+                .query_row("SELECT id FROM tags WHERE name = 'Cooking'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(cooking_id, 1);
+        }
+        assert_eq!(get(&lib, "tags", "Cooking").unwrap(), None);
+        assert!(!backup1.exists());
+        let opened = crate::library::Library::open(&lib).unwrap();
+        let has_note_search = opened.search("has_note:tags");
+        assert_eq!(
+            opened
+                .books
+                .iter()
+                .filter(|b| has_note_search.matches(b))
+                .count(),
+            0
+        );
+
+        // Editing the last book's tags to clear "Cooking" also purges its note & backup.
+        assert!(set(&lib, "tags", "Cooking", "<p>Cooking notes</p>", None).unwrap());
+        assert!(backup1.is_file());
+        crate::edit(
+            &lib,
+            id2,
+            &BTreeMap::from([("tags".to_owned(), String::new())]),
+            None,
+        )
+        .unwrap();
+        assert!(!backup1.exists());
+        crate::edit(
+            &lib,
+            id2,
+            &BTreeMap::from([("tags".to_owned(), "Baking".to_owned())]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(get(&lib, "tags", "Baking").unwrap(), None);
+        let ndb = Connection::open(notes_db_path(&lib).unwrap()).unwrap();
+        ndb.execute(
+            "INSERT INTO notes_fts(notes_fts, rank) VALUES('integrity-check', 1)",
+            [],
+        )
+        .unwrap();
+        ndb.execute(
+            "INSERT INTO notes_fts_stemmed(notes_fts_stemmed, rank) VALUES('integrity-check', 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn deleted_custom_column_does_not_leak_note_on_recreate_or_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+
+        crate::custom::create(&lib, "genre", "Genre", "text", true, serde_json::json!({})).unwrap();
+        let id = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                fields: BTreeMap::from([
+                    ("tags".into(), "Classic".into()),
+                    ("#genre".into(), "SpaceOpera".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(set(&lib, "tags", "Classic", "<p>Keep me</p>", None).unwrap());
+        assert!(set(&lib, "#genre", "SpaceOpera", "<p>Old genre note</p>", None).unwrap());
+        let genre_backup_dir = lib.join(".calnotes/backup/#genre");
+        assert!(genre_backup_dir.join("1").is_file());
+
+        // Seed one resource exclusive to #genre and one shared with tags/Classic.
+        {
+            let res_dir = lib.join(".calnotes/resources/aa");
+            fs::create_dir_all(&res_dir).unwrap();
+            fs::write(res_dir.join("xxh64-aa11"), b"only-genre").unwrap();
+            fs::write(res_dir.join("xxh64-aa11.metadata"), br#"{"name":"g.png"}"#).unwrap();
+            fs::write(res_dir.join("xxh64-aa22"), b"shared").unwrap();
+            fs::write(res_dir.join("xxh64-aa22.metadata"), br#"{"name":"s.png"}"#).unwrap();
+            let ndb = Connection::open(notes_db_path(&lib).unwrap()).unwrap();
+            ndb.execute(
+                "INSERT INTO resources(hash, name) VALUES ('xxh64:aa11', 'g.png'), ('xxh64:aa22', 's.png')",
+                [],
+            )
+            .unwrap();
+            let genre_note_id: i64 = ndb
+                .query_row("SELECT id FROM notes WHERE colname='#genre'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let tag_note_id: i64 = ndb
+                .query_row("SELECT id FROM notes WHERE colname='tags'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            ndb.execute(
+                "INSERT INTO notes_resources_link(note, resource) VALUES (?1, 'xxh64:aa11'), (?1, 'xxh64:aa22'), (?2, 'xxh64:aa22')",
+                params![genre_note_id, tag_note_id],
+            )
+            .unwrap();
+        }
+
+        // Delete #genre: notes, backup dir, and unreferenced exclusive resource are removed;
+        // shared resource and tag note remain intact.
+        crate::custom::delete(&lib, "genre").unwrap();
+        assert!(!genre_backup_dir.exists());
+        assert!(!lib.join(".calnotes/resources/aa/xxh64-aa11").exists());
+        assert!(
+            !lib.join(".calnotes/resources/aa/xxh64-aa11.metadata")
+                .exists()
+        );
+        assert!(lib.join(".calnotes/resources/aa/xxh64-aa22").is_file());
+        assert_eq!(
+            get(&lib, "tags", "Classic").unwrap().unwrap().html,
+            "<p>Keep me</p>"
+        );
+
+        // Recreate #genre and add a new item (reusing item id = 1): must NOT inherit old note.
+        crate::custom::create(&lib, "genre", "Genre", "text", true, serde_json::json!({})).unwrap();
+        crate::edit(
+            &lib,
+            id,
+            &BTreeMap::from([("#genre".to_owned(), "History".to_owned())]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(get(&lib, "#genre", "History").unwrap(), None);
+        let opened = crate::library::Library::open(&lib).unwrap();
+        let has_note_genre = opened.search("has_note:#genre");
+        assert_eq!(
+            opened
+                .books
+                .iter()
+                .filter(|b| has_note_genre.matches(b))
+                .count(),
+            0
+        );
+
+        // Purging a `mark_for_delete = 1` custom column inside `custom::create` also purges notes.
+        assert!(set(&lib, "#genre", "History", "<p>History note</p>", None).unwrap());
+        assert!(genre_backup_dir.join("1").is_file());
+        {
+            let db = crate::connect(&lib).unwrap();
+            db.execute(
+                "UPDATE custom_columns SET mark_for_delete = 1 WHERE label = 'genre'",
+                [],
+            )
+            .unwrap();
+        }
+        crate::custom::create(&lib, "genre", "Genre", "text", true, serde_json::json!({})).unwrap();
+        assert!(!genre_backup_dir.exists());
+        crate::edit(
+            &lib,
+            id,
+            &BTreeMap::from([("#genre".to_owned(), "Biography".to_owned())]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(get(&lib, "#genre", "Biography").unwrap(), None);
     }
 }

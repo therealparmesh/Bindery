@@ -254,6 +254,7 @@ pub(crate) fn restore_trash_links(
     dir: &Path,
     id: i64,
     restored_custom: &std::collections::HashSet<String>,
+    pruned: &mut crate::notes::PrunedItems,
 ) -> Result<()> {
     let mut book = read_sidecar(root, dir.to_owned(), id)?;
     book.fields.retain(|key, _| {
@@ -268,14 +269,15 @@ pub(crate) fn restore_trash_links(
             [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-    metadata::apply(db, id, &book.fields)?;
+    metadata::apply(db, id, &book.fields, pruned)?;
     let columns = custom::columns(db)?;
     for col in &columns {
         if (col.normalized || !restored_custom.contains(&format!("custom_column_{}", col.id)))
             && let Some(v) = book.custom.get(&col.key)
             && v["datatype"].as_str() == Some(col.kind.as_str())
+            && let Ok(deleted) = col.restore(db, id, &v["#value#"], &v["#extra#"])
         {
-            let _ = col.restore(db, id, &v["#value#"], &v["#extra#"]);
+            pruned.record(&col.key, deleted);
         }
     }
     crate::links::fill_missing(db, &columns, &book.links, true)?;
@@ -291,10 +293,11 @@ pub(crate) fn restore_trash_entry(
     db: &Connection,
     dir: &Path,
     id: i64,
+    pruned: &mut crate::notes::PrunedItems,
 ) -> Result<PathBuf> {
     let book = read_sidecar(root, dir.to_owned(), id)?;
     let columns = custom::columns(db)?;
-    restore_book(root, db, &book, &columns, true, None)?;
+    restore_book(root, db, &book, &columns, true, None, pruned)?;
     let title = book
         .fields
         .get("title")
@@ -321,6 +324,7 @@ fn restore_book(
     columns: &[custom::Column],
     from_trash: bool,
     mut problems: Option<&mut Vec<String>>,
+    pruned: &mut crate::notes::PrunedItems,
 ) -> Result<()> {
     let dir = journal::path_inside(root, &book.dir)?;
     let title = book
@@ -344,7 +348,7 @@ fn restore_book(
     fields
         .entry("authors".into())
         .or_insert_with(|| "Unknown".into());
-    metadata::apply(db, book.id, &fields)?;
+    metadata::apply(db, book.id, &fields, pruned)?;
     if !book.identifiers.is_empty() {
         metadata::replace_identifiers(db, book.id, &book.identifiers)?;
     }
@@ -356,10 +360,15 @@ fn restore_book(
     for col in columns {
         if let Some(v) = book.custom.get(&col.key)
             && v["datatype"].as_str() == Some(col.kind.as_str())
-            && let Err(e) = col.restore(db, book.id, &v["#value#"], &v["#extra#"])
-            && let Some(problems) = problems.as_deref_mut()
         {
-            problems.push(format!("{}: skipped {}: {e}", book.dir.display(), col.key));
+            match col.restore(db, book.id, &v["#value#"], &v["#extra#"]) {
+                Ok(deleted) => pruned.record(&col.key, deleted),
+                Err(e) => {
+                    if let Some(problems) = problems.as_deref_mut() {
+                        problems.push(format!("{}: skipped {}: {e}", book.dir.display(), col.key));
+                    }
+                }
+            }
         }
     }
     if from_trash {
@@ -521,7 +530,16 @@ pub fn restore(root: &Path) -> Result<Recovery> {
     for book in &books {
         let tx = db.transaction()?;
         let mut book_warnings = Vec::new();
-        match restore_book(&root, &tx, book, &columns, false, Some(&mut book_warnings)) {
+        let mut ignored_pruned = crate::notes::PrunedItems::default();
+        match restore_book(
+            &root,
+            &tx,
+            book,
+            &columns,
+            false,
+            Some(&mut book_warnings),
+            &mut ignored_pruned,
+        ) {
             Ok(()) => {
                 tx.commit()?;
                 report.books += 1;

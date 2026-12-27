@@ -205,7 +205,7 @@ impl Column {
             _ => return Err(format!("Cannot edit custom column type {}", self.kind).into()),
         })
     }
-    pub(crate) fn set(&self, db: &Connection, book: i64, input: &str) -> Result<()> {
+    pub(crate) fn set(&self, db: &Connection, book: i64, input: &str) -> Result<Vec<i64>> {
         if !self.editable {
             return Err(format!("{} is read-only", self.name).into());
         }
@@ -253,7 +253,7 @@ impl Column {
         book: i64,
         value: &Value,
         extra: &Value,
-    ) -> Result<()> {
+    ) -> Result<Vec<i64>> {
         let is_unset = |v: &Value| {
             v.is_null()
                 || v.as_str().is_some_and(|s| {
@@ -262,11 +262,11 @@ impl Column {
                 })
         };
         if self.kind == "composite" || is_unset(value) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let value = value.get("__value__").unwrap_or(value);
         if is_unset(value) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let text;
         let values = if self.multiple
@@ -306,7 +306,7 @@ impl Column {
             };
             vec![text.as_str()]
         };
-        self.write_values(db, book, values)?;
+        let deleted = self.write_values(db, book, values)?;
         if self.kind == "series"
             && let Some(index) = extra.as_f64()
             && index.is_finite()
@@ -319,9 +319,9 @@ impl Column {
                 params![index, book],
             )?;
         }
-        Ok(())
+        Ok(deleted)
     }
-    fn write_values(&self, db: &Connection, book: i64, values: Vec<&str>) -> Result<()> {
+    fn write_values(&self, db: &Connection, book: i64, values: Vec<&str>) -> Result<Vec<i64>> {
         let parsed: Vec<Sql> = values
             .into_iter()
             .filter(|s| !s.is_empty())
@@ -385,7 +385,12 @@ impl Column {
                     )?;
                 }
             }
-            crate::metadata::prune_unreferenced(db, &table, &links, "value")?;
+            let deleted = crate::metadata::prune_unreferenced(db, &table, &links, "value")?;
+            Ok(if self.kind == "rating" {
+                Vec::new()
+            } else {
+                deleted
+            })
         } else {
             db.execute(&format!("DELETE FROM {table} WHERE book=?"), [book])?;
             if let Some(v) = parsed.into_iter().next() {
@@ -394,8 +399,8 @@ impl Column {
                     params![book, v],
                 )?;
             }
+            Ok(Vec::new())
         }
-        Ok(())
     }
 }
 
@@ -430,17 +435,19 @@ pub fn create(
         "bool" => ("BOOL", false),
         _ => return Err(format!("Unknown custom column type {kind}").into()),
     };
-    crate::annotations::with_write_tx(root, |tx| {
-        if let Some(old_id) = tx
+    let (id, purged_field) = crate::annotations::with_write_tx(root, |tx| {
+        let mut purged_field = None;
+        if let Some((old_id, old_label)) = tx
             .query_row(
-                "SELECT id FROM custom_columns WHERE label = ?1 COLLATE NOCASE AND mark_for_delete != 0",
+                "SELECT id, label FROM custom_columns WHERE label = ?1 COLLATE NOCASE AND mark_for_delete != 0",
                 [label],
-                |r| r.get::<_, i64>(0),
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?
         {
             purge_column_objects(tx, old_id)?;
             tx.execute("DELETE FROM custom_columns WHERE id = ?1", [old_id])?;
+            purged_field = Some(format!("#{}", old_label.to_ascii_lowercase()));
         }
         tx.execute("INSERT INTO custom_columns(label,name,datatype,is_multiple,editable,display,normalized) VALUES(?,?,?,?,?,?,?)",params![label,name,kind,multiple && matches!(kind,"text"|"composite"),true,display.to_string(),linked])?;
         let id = tx.last_insert_rowid();
@@ -469,8 +476,12 @@ pub fn create(
         tx.execute_batch(&sql)?;
         tx.execute("INSERT OR REPLACE INTO preferences(key,val) VALUES('update_all_last_mod_dates_on_start','true')",[])?;
         crate::recovery::backup_settings(tx, root)?;
-        Ok(id)
-    })
+        Ok((id, purged_field))
+    })?;
+    if let Some(field) = purged_field {
+        crate::notes::delete_field(root, &field)?;
+    }
+    Ok(id)
 }
 
 fn purge_column_objects(tx: &Connection, id: i64) -> Result<()> {
@@ -488,15 +499,15 @@ pub fn delete(root: &std::path::Path, label: &str) -> Result<()> {
     if clean.is_empty() {
         return Err("Provide a custom column lookup name.".into());
     }
-    crate::annotations::with_write_tx(root, |tx| {
-        let row: Option<i64> = tx
+    let deleted_field = crate::annotations::with_write_tx(root, |tx| {
+        let row: Option<(i64, String)> = tx
             .query_row(
-                "SELECT id FROM custom_columns WHERE label = ?1 COLLATE NOCASE",
+                "SELECT id, label FROM custom_columns WHERE label = ?1 COLLATE NOCASE",
                 [clean],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(id) = row else {
+        let Some((id, stored_label)) = row else {
             return Err(format!("Custom column #{clean} was not found.").into());
         };
         purge_column_objects(tx, id)?;
@@ -510,8 +521,10 @@ pub fn delete(root: &std::path::Path, label: &str) -> Result<()> {
             [],
         )?;
         crate::recovery::backup_settings(tx, root)?;
-        Ok(())
-    })
+        Ok(format!("#{}", stored_label.to_ascii_lowercase()))
+    })?;
+    crate::notes::delete_field(root, &deleted_field)?;
+    Ok(())
 }
 
 pub(crate) fn series_index_metadata(key: &str) -> Value {

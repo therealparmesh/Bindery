@@ -3531,4 +3531,111 @@ mod tests {
             "Date|"
         );
     }
+
+    #[test]
+    fn pass4_book_values_rating_uses_raw_0_to_10_scale() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        crate::create(&root).unwrap();
+        crate::custom::create(
+            &root,
+            "myrating",
+            "My Rating",
+            "rating",
+            false,
+            serde_json::json!({}),
+        )
+        .unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, "hello").unwrap();
+
+        crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                fields: std::collections::BTreeMap::from([
+                    ("rating".into(), "4".into()),
+                    ("#myrating".into(), "8".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "HalfStar".into(),
+                authors: vec!["Frank Herbert".into()],
+                fields: std::collections::BTreeMap::from([("rating".into(), "3.5".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Unrated".into(),
+                authors: vec!["Frank Herbert".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let stored = Stored::for_library(&root).unwrap();
+        let meta = serde_json::json!({"title": "Dune", "user_metadata": {}});
+        let lookup = |_: &str| Ok(String::new());
+        let ctx = Context {
+            metadata: &meta,
+            field: &lookup,
+            stored: Some(&stored),
+        };
+
+        assert_eq!(
+            ctx.render("program: book_values('rating', 'title:Dune', ',', 0)")
+                .unwrap(),
+            "8"
+        );
+        assert_eq!(
+            ctx.render(
+                "program: rating_to_stars(book_values('rating', 'title:Dune', ',', 0) / 2, 0)"
+            )
+            .unwrap(),
+            "★★★★"
+        );
+        assert_eq!(
+            ctx.render("program: book_values('rating', 'title:HalfStar', ',', 0)")
+                .unwrap(),
+            "7"
+        );
+        assert_eq!(
+            ctx.render(
+                "program: rating_to_stars(book_values('rating', 'title:HalfStar', ',', 0) / 2, 1)"
+            )
+            .unwrap(),
+            "★★★⯨"
+        );
+        assert_eq!(
+            ctx.render("program: book_values('rating', 'title:Unrated', ',', 0)")
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            ctx.render("program: book_values('rating', 'authors:Herbert', ',', 0)")
+                .unwrap(),
+            "7,8"
+        );
+        assert_eq!(
+            ctx.render("program: book_values('#myrating', 'title:Dune', ',', 0)")
+                .unwrap(),
+            "8"
+        );
+        assert_eq!(
+            ctx.render("program: book_count('rating:4', 0)").unwrap(),
+            "1"
+        );
+    }
 }

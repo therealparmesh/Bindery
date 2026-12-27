@@ -516,6 +516,15 @@ fn search_library(ctx: &Context<'_>, query: &str, values: Option<(&str, &str)>) 
                     result.extend(b.extra.get("series_index").into_iter().flatten().cloned());
                 }
             }
+            "rating" => result.extend(
+                b.extra
+                    .get("rating")
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| ((v * 2.0).round() as i64).to_string()),
+            ),
             "formats" => result.extend(b.formats.iter().map(|f| f.name.clone())),
             "pages" => result.extend(
                 b.extra

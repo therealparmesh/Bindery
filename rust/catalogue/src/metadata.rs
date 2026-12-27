@@ -107,12 +107,14 @@ pub(crate) fn prune_unreferenced(
     table: &str,
     link_table: &str,
     fk: &str,
-) -> Result<()> {
-    db.execute(
-        &format!("DELETE FROM {table} WHERE id NOT IN (SELECT {fk} FROM {link_table})"),
-        [],
-    )?;
-    Ok(())
+) -> Result<Vec<i64>> {
+    let mut stmt = db.prepare(&format!(
+        "DELETE FROM {table} WHERE id NOT IN (SELECT {fk} FROM {link_table}) RETURNING id"
+    ))?;
+    let deleted = stmt
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(deleted)
 }
 
 pub(crate) fn refresh_author_sort(db: &Connection, id: i64) -> Result<()> {
@@ -140,7 +142,13 @@ fn recompute_title_sort(db: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-fn replace_links(db: &Connection, id: i64, kind: &str, values: &[String]) -> Result<()> {
+fn replace_links(
+    db: &Connection,
+    id: i64,
+    kind: &str,
+    values: &[String],
+    pruned: &mut crate::notes::PrunedItems,
+) -> Result<()> {
     let cat = crate::links::CategoryTable::resolve(&[], kind).ok_or("Unknown metadata relation")?;
     let (table, col, fk, links) = (&cat.table, cat.value_col, cat.fk_col, &cat.link_table);
     db.execute(&format!("DELETE FROM {links} WHERE book=?"), [id])?;
@@ -191,13 +199,21 @@ fn replace_links(db: &Connection, id: i64, kind: &str, values: &[String]) -> Res
             )?;
         }
     }
-    prune_unreferenced(db, table, links, fk)?;
+    let deleted = prune_unreferenced(db, table, links, fk)?;
+    if !cat.is_rating {
+        pruned.record(&cat.colname, deleted);
+    }
     if cat.colname == "authors" {
         refresh_author_sort(db, id)?;
     }
     Ok(())
 }
-pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>) -> Result<()> {
+pub(crate) fn apply(
+    db: &Connection,
+    id: i64,
+    fields: &BTreeMap<String, String>,
+    pruned: &mut crate::notes::PrunedItems,
+) -> Result<()> {
     for (k, v) in fields {
         match k.as_str() {
             "title" => {
@@ -211,9 +227,15 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
                 if a.is_empty() {
                     a.push("Unknown".into())
                 }
-                replace_links(db, id, k, &a)?;
+                replace_links(db, id, k, &a, pruned)?;
             }
-            "tags" => replace_links(db, id, k, &csv(v).map(String::from).collect::<Vec<_>>())?,
+            "tags" => replace_links(
+                db,
+                id,
+                k,
+                &csv(v).map(String::from).collect::<Vec<_>>(),
+                pruned,
+            )?,
             "series" | "publisher" => replace_links(
                 db,
                 id,
@@ -222,6 +244,7 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
                     .into_iter()
                     .filter(|v| !v.is_empty())
                     .collect::<Vec<_>>(),
+                pruned,
             )?,
             "series_index" => {
                 let n: f64 = v.parse()?;
@@ -236,7 +259,7 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
             "rating" => {
                 let trimmed = v.trim();
                 if trimmed.is_empty() {
-                    replace_links(db, id, k, &[])?;
+                    replace_links(db, id, k, &[], pruned)?;
                 } else {
                     let n: f64 = trimmed.parse()?;
                     if !(0.0..=5.0).contains(&n) {
@@ -251,6 +274,7 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
                             .into_iter()
                             .filter(|_| n != 0)
                             .collect::<Vec<_>>(),
+                        pruned,
                     )?;
                 }
             }
@@ -263,7 +287,7 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
                         codes.push(code.to_owned());
                     }
                 }
-                replace_links(db, id, k, &codes)?;
+                replace_links(db, id, k, &codes, pruned)?;
             }
             "comments" => {
                 db.execute("DELETE FROM comments WHERE book=?", [id])?;
@@ -314,7 +338,8 @@ pub(crate) fn apply(db: &Connection, id: i64, fields: &BTreeMap<String, String>)
             k if k.starts_with('#') => {
                 let cols = crate::custom::columns(db)?;
                 if let Some(col) = cols.iter().find(|c| c.key == k) {
-                    col.set(db, id, v)?;
+                    let deleted = col.set(db, id, v)?;
+                    pruned.record(&col.key, deleted);
                 } else if let Some(base) = k.strip_suffix("_index")
                     && let Some(col) = cols.iter().find(|c| c.key == base && c.kind == "series")
                 {
@@ -703,7 +728,12 @@ pub(super) fn format_change(
             write_cover(db, id, next, Some(bytes))?;
         }
         if !is_restore || existing.is_some() {
-            apply(db, id, &BTreeMap::new())?;
+            apply(
+                db,
+                id,
+                &BTreeMap::new(),
+                &mut crate::notes::PrunedItems::default(),
+            )?;
         }
         crate::opf::save(db, id, next)?;
         Ok((true, Some(old.clone()), old))
@@ -913,13 +943,15 @@ fn add_with_policy(
                 }
             }
         }
-        let (id, dest) = insert_book(db, next, title, mi, src)?;
+        let mut pruned = crate::notes::PrunedItems::default();
+        let (id, dest) = insert_book(db, next, title, mi, src, &mut pruned)?;
         crate::opf::save(db, id, next)?;
-        Ok((id, None, dest))
+        Ok(((id, pruned), None, dest))
     });
     let added_fmt = src.and_then(|p| extension(p).ok());
     match result {
-        Ok(id) => {
+        Ok((id, pruned)) => {
+            pruned.cleanup(root)?;
             if let Some(fmt) = added_fmt {
                 crate::full_text::notify_calibre_fts(root, id, Some(&fmt.to_ascii_uppercase()));
             }
@@ -938,6 +970,7 @@ pub(crate) fn insert_book<'a>(
     title: &str,
     mi: &Import,
     formats: impl IntoIterator<Item = &'a Path>,
+    pruned: &mut crate::notes::PrunedItems,
 ) -> Result<(i64, PathBuf)> {
     // Calibre `use_series_auto_increment_tweak_when_importing`: only applies when a series
     // is set without an explicit `series_index` on import.
@@ -971,8 +1004,8 @@ pub(crate) fn insert_book<'a>(
     } else {
         mi.authors.clone()
     };
-    replace_links(db, id, "authors", &authors)?;
-    apply(db, id, &mi.fields)?;
+    replace_links(db, id, "authors", &authors, pruned)?;
+    apply(db, id, &mi.fields, pruned)?;
     if let Some(idx) = auto_series_index {
         db.execute(
             "UPDATE books SET series_index=? WHERE id=?",
@@ -1068,7 +1101,7 @@ pub(crate) fn edit_validated(
     validate: impl FnOnce(&Connection, &Path) -> Result<()>,
     finish: impl FnOnce(&Connection, &Path) -> Result<()>,
 ) -> Result<()> {
-    journal::write_book(root, |db, next| {
+    let pruned = journal::write_book(root, |db, next| {
         let old: PathBuf = PathBuf::from(db.query_row::<String, _, _>(
             "SELECT path FROM books WHERE id=?",
             [id],
@@ -1076,7 +1109,8 @@ pub(crate) fn edit_validated(
         )?);
         validate(db, &old)?;
         journal::stage(root, &old, next)?;
-        apply(db, id, fields)?;
+        let mut pruned = crate::notes::PrunedItems::default();
+        apply(db, id, fields, &mut pruned)?;
         if let Some(c) = cover {
             write_cover(db, id, next, c)?;
         }
@@ -1115,8 +1149,10 @@ pub(crate) fn edit_validated(
         }
         finish(db, next)?;
         crate::opf::save(db, id, next)?;
-        Ok(((), Some(old), dest))
-    })
+        Ok((pruned, Some(old), dest))
+    })?;
+    pruned.cleanup(root)?;
+    Ok(())
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1210,7 +1246,7 @@ pub fn remove(root: &Path, id: i64) -> Result<()> {
 }
 
 pub(crate) fn remove_locked(root: &Path, id: i64, lock: journal::LibraryLock) -> Result<()> {
-    journal::write_book_replacing(root, lock, |db, next| {
+    let pruned = journal::write_book_replacing(root, lock, |db, next| {
         let old = PathBuf::from(db.query_row::<String, _, _>(
             "SELECT path FROM books WHERE id=?",
             [id],
@@ -1235,6 +1271,7 @@ pub(crate) fn remove_locked(root: &Path, id: i64, lock: journal::LibraryLock) ->
             )?;
         }
         db.execute("DELETE FROM books WHERE id=?", [id])?;
+        let mut pruned = crate::notes::PrunedItems::default();
         let custom_cols = crate::custom::columns(db)?;
         for field in [
             "authors",
@@ -1245,22 +1282,29 @@ pub(crate) fn remove_locked(root: &Path, id: i64, lock: journal::LibraryLock) ->
             "languages",
         ] {
             if let Some(cat) = crate::links::CategoryTable::resolve(&custom_cols, field) {
-                prune_unreferenced(db, &cat.table, &cat.link_table, cat.fk_col)?;
+                let deleted = prune_unreferenced(db, &cat.table, &cat.link_table, cat.fk_col)?;
+                if !cat.is_rating {
+                    pruned.record(&cat.colname, deleted);
+                }
             }
         }
         for col in &custom_cols {
             if let Some(cat) = crate::links::CategoryTable::resolve(&custom_cols, &col.key) {
-                prune_unreferenced(db, &cat.table, &cat.link_table, cat.fk_col)?;
+                let deleted = prune_unreferenced(db, &cat.table, &cat.link_table, cat.fk_col)?;
+                if !cat.is_rating {
+                    pruned.record(&cat.colname, deleted);
+                }
             }
         }
         let trash_rel = PathBuf::from(format!(".caltrash/b/{id}"));
-        Ok(((), Some(old), trash_rel))
+        Ok((pruned, Some(old), trash_rel))
     })?;
+    pruned.cleanup(root)?;
     crate::full_text::remove_from_calibre_fts(root, id, None);
     Ok(())
 }
 pub fn restore_book(root: &Path, id: i64) -> Result<()> {
-    let restored_formats = journal::write_book(root, |db, next| {
+    let (restored_formats, pruned) = journal::write_book(root, |db, next| {
         let old = PathBuf::from(format!(".caltrash/b/{id}"));
         journal::stage(root, &old, next)?;
         if db.query_row("SELECT EXISTS(SELECT 1 FROM books WHERE id=?)", [id], |r| {
@@ -1301,8 +1345,9 @@ pub fn restore_book(root: &Path, id: i64) -> Result<()> {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(formats)
         };
+        let mut pruned = crate::notes::PrunedItems::default();
         let Some((dest, snapshot)) = saved else {
-            let dest = crate::recovery::restore_trash_entry(root, db, &old, id)?;
+            let dest = crate::recovery::restore_trash_entry(root, db, &old, id, &mut pruned)?;
             for entry in fs::read_dir(next)? {
                 let entry = entry?;
                 if entry.file_type()?.is_file()
@@ -1311,7 +1356,7 @@ pub fn restore_book(root: &Path, id: i64) -> Result<()> {
                     fs::remove_file(entry.path())?;
                 }
             }
-            return Ok((read_formats(db)?, Some(old), dest));
+            return Ok(((read_formats(db)?, pruned), Some(old), dest));
         };
         let valid = tables_for_book(db)?;
         let mut restored_custom = std::collections::HashSet::new();
@@ -1391,9 +1436,10 @@ pub fn restore_book(root: &Path, id: i64) -> Result<()> {
                 }
             }
         }
-        crate::recovery::restore_trash_links(root, db, &old, id, &restored_custom)?;
-        Ok((read_formats(db)?, Some(old), PathBuf::from(dest)))
+        crate::recovery::restore_trash_links(root, db, &old, id, &restored_custom, &mut pruned)?;
+        Ok(((read_formats(db)?, pruned), Some(old), PathBuf::from(dest)))
     })?;
+    pruned.cleanup(root)?;
     for fmt in &restored_formats {
         crate::full_text::notify_calibre_fts(root, id, Some(fmt));
     }
