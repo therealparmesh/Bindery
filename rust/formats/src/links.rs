@@ -30,15 +30,19 @@ pub(super) fn flatten(book: &mut Book, markdown: bool) {
         targets.insert((i, String::new()), start);
         for node in body.descendants().filter(|n| n.is_element()) {
             let anchor = node.tag_name().name().eq_ignore_ascii_case("a");
-            let pos = anchor_pos(&sec.raw_html, start, node, markdown);
-            if let Some(id) = node.attribute("id") {
-                targets.insert((i, id.to_owned()), pos);
+            let id_attr = node.attribute("id");
+            let name_attr = anchor.then(|| node.attribute("name")).flatten();
+            if id_attr.is_some() || name_attr.is_some() {
+                let pos = anchor_pos(&sec.raw_html, start, node, markdown);
+                if let Some(id) = id_attr {
+                    targets.insert((i, id.to_owned()), pos);
+                }
+                if let Some(name) = name_attr {
+                    targets.insert((i, name.to_owned()), pos);
+                }
             }
             if !anchor {
                 continue;
-            }
-            if let Some(name) = node.attribute("name") {
-                targets.insert((i, name.to_owned()), pos);
             }
             let Some(attr) = node.attribute_node("href") else {
                 continue;
