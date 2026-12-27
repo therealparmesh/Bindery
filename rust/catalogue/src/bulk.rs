@@ -1910,6 +1910,49 @@ fn pending_fields_before_sr(
     Ok(fields)
 }
 
+fn apply_post_sr_auto_sorts(
+    root: &Path,
+    meta: &Value,
+    spec: &BulkEdit,
+    fields: &mut BTreeMap<String, String>,
+) {
+    if spec.auto_title_sort && !fields.contains_key("title_sort") {
+        let title = fields
+            .get("title")
+            .cloned()
+            .unwrap_or_else(|| read_field_text(meta, "title"));
+        let lang_text = fields
+            .get("languages")
+            .cloned()
+            .unwrap_or_else(|| read_field_text(meta, "languages"));
+        let lang = lang_text
+            .split(',')
+            .map(str::trim)
+            .filter_map(crate::languages::canonical)
+            .find(|c| !matches!(*c, "und" | "zxx" | "mis" | "mul"));
+        fields.insert(
+            "title_sort".into(),
+            crate::title_order::TitleOrder::for_language(lang).sort(&title),
+        );
+    }
+    if spec.auto_author_sort && spec.author_sort.is_none() && !fields.contains_key("author_sort") {
+        let authors_vec: Vec<String> = if let Some(raw) = fields.get("authors") {
+            bindery_formats::split_authors(raw)
+        } else {
+            meta["authors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        };
+        let computed = crate::metadata::sort_authors(root, &authors_vec)
+            .unwrap_or_else(|_| crate::default_author_sort(&authors_vec));
+        fields.insert("author_sort".into(), computed);
+    }
+}
+
 fn evaluate_sr_preview(
     root: &Path,
     ids: &[i64],
@@ -1963,6 +2006,7 @@ fn evaluate_sr_preview(
                 fields.insert(dest.to_owned(), after);
             }
         }
+        apply_post_sr_auto_sorts(root, &meta, spec, &mut fields);
         for dest in &touched_fields {
             let stored_before = read_field_text(&meta, dest);
             let final_after = read_pending_field(&meta, &fields, dest);
@@ -2096,44 +2140,7 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
         if sr_failed {
             continue;
         }
-        if spec.auto_title_sort && !fields.contains_key("title_sort") {
-            let title = fields
-                .get("title")
-                .cloned()
-                .unwrap_or_else(|| read_field_text(&meta, "title"));
-            let lang_text = fields
-                .get("languages")
-                .cloned()
-                .unwrap_or_else(|| read_field_text(&meta, "languages"));
-            let lang = lang_text
-                .split(',')
-                .map(str::trim)
-                .filter_map(crate::languages::canonical)
-                .find(|c| !matches!(*c, "und" | "zxx" | "mis" | "mul"));
-            fields.insert(
-                "title_sort".into(),
-                crate::title_order::TitleOrder::for_language(lang).sort(&title),
-            );
-        }
-        if spec.auto_author_sort
-            && spec.author_sort.is_none()
-            && !fields.contains_key("author_sort")
-        {
-            let authors_vec: Vec<String> = if let Some(raw) = fields.get("authors") {
-                bindery_formats::split_authors(raw)
-            } else {
-                meta["authors"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            };
-            let computed = crate::metadata::sort_authors(root, &authors_vec)
-                .unwrap_or_else(|_| crate::default_author_sort(&authors_vec));
-            fields.insert("author_sort".into(), computed);
-        }
+        apply_post_sr_auto_sorts(root, &meta, spec, &mut fields);
 
         let cover_bytes = match spec.cover {
             Some(CoverAction::Remove) => Some(None),
@@ -5874,5 +5881,53 @@ mod tests {
         let arc_preview =
             preview_search_replace_for_edit(&lib, &[id], &non_matching_arc_idx, 10).unwrap();
         assert_eq!(arc_preview, vec![(id, "4.0".into(), String::new())]);
+
+        // 5. Preview mirrors apply()'s post-S&R auto_title_sort / auto_author_sort recomputation.
+        let id2 = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Le Monde".into(),
+                authors: vec!["Ada Lovelace".into()],
+                fields: BTreeMap::from([
+                    ("languages".into(), "eng".into()),
+                    ("title_sort".into(), "Le Monde".into()),
+                    ("author_sort".into(), "Custom Sort".into()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let auto_ts_spec = BulkEdit {
+            languages: Some("fra".into()),
+            auto_title_sort: true,
+            search_replace_steps: vec![SearchReplaceStep {
+                field: "title_sort".into(),
+                destination: Some("title_sort".into()),
+                search: "NO_SUCH_MATCH".into(),
+                replace: "X".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            preview_search_replace_for_edit(&lib, &[id2], &auto_ts_spec, 10).unwrap(),
+            vec![(id2, "Le Monde".into(), "Monde, Le".into())]
+        );
+        let auto_as_spec = BulkEdit {
+            auto_author_sort: true,
+            search_replace_steps: vec![SearchReplaceStep {
+                field: "author_sort".into(),
+                destination: Some("author_sort".into()),
+                search: "NO_SUCH_MATCH".into(),
+                replace: "X".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            preview_search_replace_for_edit(&lib, &[id2], &auto_as_spec, 10).unwrap(),
+            vec![(id2, "Custom Sort".into(), "Lovelace, Ada".into())]
+        );
     }
 }
