@@ -6667,8 +6667,6 @@ fn calibre_919_gpm_template_parity_and_new_functions() {
         "Hi, Ada"
     );
     assert_eq!(eval("strcmpcase('a', 'A', 'lt', 'eq', 'gt')"), "lt");
-    assert_eq!(eval("fractional_part('3.14')"), "0.14");
-    assert_eq!(eval("fractional_part('3')"), "0.0");
     assert_eq!(
         eval("format_duration('176420', '[w][d][h][M][s]')"),
         "2d 1h 0m 20s"
@@ -7140,12 +7138,13 @@ fn gpm_range_ceiling_date_arithmetic_query_string_make_url_extended_and_fraction
         "https://example.com/"
     );
 
-    // Bug #6: fractional_part handles scientific-notation floats cleanly.
-    assert_eq!(eval("fractional_part('3.14')"), "0.14");
+    // Calibre uses the signed fractional part of the binary float.
+    assert_eq!(eval("fractional_part('3.14')"), "0.14000000000000012");
+    assert_eq!(eval("fractional_part('-2')"), "-0.0");
     assert_eq!(eval("fractional_part('3')"), "0.0");
     assert_eq!(eval("fractional_part('0.00001')"), "1e-05");
     assert_eq!(eval("fractional_part('0.000015')"), "1.5e-05");
-    assert_eq!(eval("fractional_part('-0.000015')"), "1.5e-05");
+    assert_eq!(eval("fractional_part('-0.000015')"), "-1.5e-05");
     assert_eq!(eval("fractional_part('1.5e20')"), "0.0");
 }
 

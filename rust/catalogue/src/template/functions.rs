@@ -3046,19 +3046,8 @@ pub(super) fn apply(
         ("round", [x]) => fmt_num(number(x)?.round_ties_even()),
         ("fractional_part", [x]) => {
             let n = number(x)?;
-            if !n.is_finite() {
-                String::new()
-            } else {
-                let s = float_text(n.abs());
-                if s.contains(['e', 'E']) {
-                    float_text(n.abs().fract())
-                } else {
-                    match s.split_once('.') {
-                        Some((_, frac)) => format!("0.{frac}"),
-                        None => "0.0".to_owned(),
-                    }
-                }
-            }
+            // Calibre uses math.modf, including signed zero for negative integers.
+            float_text(if n.is_infinite() { 0.0 } else { n.fract() }.copysign(n))
         }
         ("mod", [a, b]) => modulo(a, b)?,
         _ => return Err(format!("Unsupported template function or argument count: {name}").into()),
