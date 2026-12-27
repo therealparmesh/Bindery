@@ -30,9 +30,22 @@ pub struct BookMetadata {
 }
 
 pub(crate) const DC: &str = "http://purl.org/dc/elements/1.1/";
+const DC10: &str = "http://purl.org/dc/elements/1.0/";
+const DC_OEB: &str = "http://purl.org/metadata/dublin_core";
 pub(crate) const OPF: &str = "http://www.idpf.org/2007/opf";
 const OPF12: &str = "http://openebook.org/namespaces/oeb-package/1.0/";
 const XML_LIMIT: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn is_dc_ns(ns: Option<&str>) -> bool {
+    matches!(ns, Some(DC | DC10 | DC_OEB))
+}
+
+pub(crate) fn is_epub3_version(doc: &Document<'_>) -> bool {
+    doc.root_element()
+        .attribute("version")
+        .and_then(|v| v.split('.').next()?.trim().parse::<u32>().ok())
+        .is_some_and(|major| major >= 3)
+}
 
 pub(crate) fn entry(z: &mut ZipArchive<File>, name: &str, limit: u64) -> Result<Vec<u8>, String> {
     let file = z.by_name(name).map_err(|e| format!("{name}: {e}"))?;
@@ -378,10 +391,9 @@ fn collect_epub3_authors(metadata: Node<'_, '_>) -> Vec<Epub3AuthorRow> {
     let mut editors = Vec::new();
     let mut editor_positions = BTreeMap::new();
     let normalized = |v: &str| v.split_whitespace().collect::<Vec<_>>().join(" ");
-    for n in metadata
-        .children()
-        .filter(|n| n.has_tag_name((DC, "creator")))
-    {
+    for n in metadata.children().filter(|n| {
+        is_dc_ns(n.tag_name().namespace()) && n.tag_name().name().eq_ignore_ascii_case("creator")
+    }) {
         let raw_name = node_text(n);
         if raw_name.is_empty() {
             continue;
@@ -469,10 +481,14 @@ pub(crate) fn parse_bare_identifier(val: &str) -> Option<(&str, &str)> {
     if scheme.is_empty()
         || rest.is_empty()
         || rest.starts_with("//")
-        || matches!(scheme, "http" | "https" | "ftp" | "mailto" | "file")
+        || scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+        || scheme.eq_ignore_ascii_case("ftp")
+        || scheme.eq_ignore_ascii_case("mailto")
+        || scheme.eq_ignore_ascii_case("file")
         || !scheme
             .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
         return None;
     }
@@ -558,6 +574,13 @@ pub(crate) fn identifier(result: &mut BTreeMap<String, String>, scheme: Option<&
     if val.is_empty() {
         return;
     }
+    let format_value = |key: &str, v: &str| {
+        if key == "isbn" {
+            normalize_isbn(v).unwrap_or_else(|| v.to_owned())
+        } else {
+            v.to_owned()
+        }
+    };
     if let Some(sc) = scheme.map(str::trim).filter(|s| !s.is_empty()) {
         let lower_sc = sc.to_ascii_lowercase();
         let urn_prefix = format!("urn:{lower_sc}:");
@@ -566,7 +589,8 @@ pub(crate) fn identifier(result: &mut BTreeMap<String, String>, scheme: Option<&
             .filter(|p| p.eq_ignore_ascii_case(&urn_prefix))
             .map_or(val, |_| val[urn_prefix.len()..].trim());
         if !v.is_empty() && !matches!(lower_sc.as_str(), "uuid" | "calibre") {
-            result.entry(lower_sc).or_insert_with(|| v.to_owned());
+            let formatted = format_value(&lower_sc, v);
+            result.entry(lower_sc).or_insert(formatted);
         }
         return;
     }
@@ -578,7 +602,8 @@ pub(crate) fn identifier(result: &mut BTreeMap<String, String>, scheme: Option<&
         let key = key.trim().to_ascii_lowercase();
         let v = v.trim();
         if !key.is_empty() && !v.is_empty() && !matches!(key.as_str(), "uuid" | "calibre") {
-            result.entry(key).or_insert_with(|| v.to_owned());
+            let formatted = format_value(&key, v);
+            result.entry(key).or_insert(formatted);
         }
         return;
     }
@@ -621,12 +646,7 @@ pub(crate) fn language(code: &str) -> String {
 
 /// Read an OPF metadata element without opening external cover resources.
 pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
-    let epub3 = node
-        .document()
-        .root_element()
-        .attribute("version")
-        .and_then(|v| v.split('.').next()?.trim().parse::<i32>().ok())
-        .is_some_and(|major| major >= 3);
+    let epub3 = is_epub3_version(node.document());
     let mut m = BookMetadata::default();
     let mut best_title_rank: Option<u8> = None;
     let mut main_title_range: Option<std::ops::Range<usize>> = None;
@@ -639,7 +659,7 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
     let mut legacy_series_index: Option<f64> = None;
     for n in metadata_items(node) {
         let val = node_text(n);
-        if n.tag_name().namespace() == Some(DC) && !val.is_empty() {
+        if is_dc_ns(n.tag_name().namespace()) && !val.is_empty() {
             match n.tag_name().name().to_ascii_lowercase().as_str() {
                 "title" => {
                     let title_type = if epub3 {
@@ -1310,13 +1330,19 @@ pub fn read_metadata(path: &Path) -> Result<BookMetadata, String> {
     Ok(meta)
 }
 
-fn apply_cbz_comic_info_xml(xml_text: &str, meta: &mut BookMetadata) -> bool {
+#[derive(Default)]
+struct ComicInfoResult {
+    present: bool,
+    has_title: bool,
+}
+
+fn apply_cbz_comic_info_xml(xml_text: &str, meta: &mut BookMetadata) -> ComicInfoResult {
     let Ok(doc) = parse_xml_dtd(xml_text) else {
-        return false;
+        return ComicInfoResult::default();
     };
     let root = doc.root_element();
     if !root.tag_name().name().eq_ignore_ascii_case("ComicInfo") {
-        return false;
+        return ComicInfoResult::default();
     }
     // Clear synthetic CBZ defaults added by ebook-rs (e.g. "eng", "Comics", "Comic Book Archive").
     meta.languages.clear();
@@ -1335,9 +1361,12 @@ fn apply_cbz_comic_info_xml(xml_text: &str, meta: &mut BookMetadata) -> bool {
             .map(node_text)
             .filter(|s| !s.is_empty())
     };
-    if let Some(title) = field("Title") {
+    let has_title = if let Some(title) = field("Title") {
         meta.title = title;
-    }
+        true
+    } else {
+        false
+    };
     if let Some(series) = field("Series") {
         meta.series = Some(series);
     }
@@ -1420,7 +1449,10 @@ fn apply_cbz_comic_info_xml(xml_text: &str, meta: &mut BookMetadata) -> bool {
             meta.authors = all_credits;
         }
     }
-    true
+    ComicInfoResult {
+        present: true,
+        has_title,
+    }
 }
 
 fn apply_cbz_comic_book_info(path: &Path, meta: &mut BookMetadata) {
@@ -1441,14 +1473,16 @@ fn apply_cbz_comic_book_info(path: &Path, meta: &mut BookMetadata) {
             (norm == "comicinfo.xml" || norm.ends_with("/comicinfo.xml")).then_some(name)
         })
         .min_by_key(|name| name.len());
-    let has_comic_info_xml = if let Some(ci_name) = comic_info_entry {
+    let comic_info = if let Some(ci_name) = comic_info_entry {
         entry(&mut archive, &ci_name, XML_LIMIT)
             .ok()
             .and_then(|bytes| decode_xml(&bytes, &ci_name).ok())
-            .is_some_and(|(xml_text, _)| apply_cbz_comic_info_xml(&xml_text, meta))
+            .map(|(xml_text, _)| apply_cbz_comic_info_xml(&xml_text, meta))
+            .unwrap_or_default()
     } else {
-        false
+        ComicInfoResult::default()
     };
+    let has_comic_info_xml = comic_info.present;
     let comment = archive.comment().to_vec();
     if comment.is_empty() {
         return;
@@ -1469,7 +1503,9 @@ fn apply_cbz_comic_book_info(path: &Path, meta: &mut BookMetadata) {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
-    if let Some(title) = str_field("title") {
+    if !comic_info.has_title
+        && let Some(title) = str_field("title")
+    {
         meta.title = title;
     }
     if meta.series.is_none()
@@ -1951,5 +1987,177 @@ mod tests {
         assert_eq!(meta.series_index, Some(3.5));
         assert_eq!(meta.rating, Some(8.0));
         assert_eq!(meta.title_sort.as_deref(), Some("OPF 1.2, Sibling"));
+    }
+
+    #[test]
+    fn opf_uppercase_bare_identifiers_and_isbn_hyphen_normalization() {
+        let meta = parse_opf_meta(
+            r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+                    <dc:title>Identifiers</dc:title>
+                    <dc:identifier>ISBN:978-0-14-044913-6</dc:identifier>
+                    <dc:identifier>DOI:10.1234/abc</dc:identifier>
+                    <dc:identifier>ASIN:B001234567</dc:identifier>
+                    <dc:identifier>HTTPS://example.com/book</dc:identifier>
+                </metadata>
+            </package>"#,
+        );
+        assert_eq!(
+            meta.identifiers.get("isbn").map(String::as_str),
+            Some("9780140449136")
+        );
+        assert_eq!(
+            meta.identifiers.get("doi").map(String::as_str),
+            Some("10.1234/abc")
+        );
+        assert_eq!(
+            meta.identifiers.get("asin").map(String::as_str),
+            Some("B001234567")
+        );
+        assert_eq!(
+            meta.identifiers.get("uri").map(String::as_str),
+            Some("HTTPS://example.com/book")
+        );
+
+        let via_scheme = parse_opf_meta(
+            r#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+                <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+                    <dc:title>Scheme ISBN</dc:title>
+                    <dc:identifier opf:scheme="ISBN">978-0-14-044913-6</dc:identifier>
+                </metadata>
+            </package>"#,
+        );
+        assert_eq!(
+            via_scheme.identifiers.get("isbn").map(String::as_str),
+            Some("9780140449136")
+        );
+
+        let via_urn = parse_opf_meta(
+            r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>URN ISBN</dc:title>
+                    <dc:identifier>urn:isbn:978-0-306-40615-7</dc:identifier>
+                </metadata>
+            </package>"#,
+        );
+        assert_eq!(
+            via_urn.identifiers.get("isbn").map(String::as_str),
+            Some("9780306406157")
+        );
+
+        let invalid_isbn = parse_opf_meta(
+            r#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+                <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+                    <dc:title>Fallback ISBN</dc:title>
+                    <dc:identifier opf:scheme="ISBN">not-a-valid-isbn</dc:identifier>
+                </metadata>
+            </package>"#,
+        );
+        assert_eq!(
+            invalid_isbn.identifiers.get("isbn").map(String::as_str),
+            Some("not-a-valid-isbn")
+        );
+    }
+
+    #[test]
+    fn opf12_legacy_dc_namespaces_read_and_edit() {
+        for ns in [
+            "http://purl.org/metadata/dublin_core",
+            "http://purl.org/dc/elements/1.0/",
+        ] {
+            let xml = format!(
+                r#"<package xmlns="http://openebook.org/namespaces/oeb-package/1.0/" unique-identifier="uid">
+                    <metadata>
+                        <dc-metadata xmlns:dc="{ns}">
+                            <dc:Title>Legacy DC Title</dc:Title>
+                            <dc:Creator>Ada Lovelace</dc:Creator>
+                            <dc:Subject>History</dc:Subject>
+                            <dc:Identifier>ISBN:978-0-14-044913-6</dc:Identifier>
+                        </dc-metadata>
+                    </metadata>
+                </package>"#
+            );
+            let meta = parse_opf_meta(&xml);
+            assert_eq!(meta.title, "Legacy DC Title", "ns={ns}");
+            assert_eq!(meta.authors, vec!["Ada Lovelace"], "ns={ns}");
+            assert_eq!(meta.tags, vec!["History"], "ns={ns}");
+            assert_eq!(
+                meta.identifiers.get("isbn").map(String::as_str),
+                Some("9780140449136"),
+                "ns={ns}"
+            );
+        }
+
+        // Editing an EPUB with legacy DC namespace + uppercase bare ISBN updates in place cleanly.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy_dc.epub");
+        {
+            let mut z = ZipWriter::new(File::create(&path).unwrap());
+            let opts = SimpleFileOptions::default();
+            z.start_file("META-INF/container.xml", opts).unwrap();
+            z.write_all(br#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("content.opf", opts).unwrap();
+            z.write_all(br#"<package xmlns="http://openebook.org/namespaces/oeb-package/1.0/" unique-identifier="uid"><metadata><dc-metadata xmlns:dc="http://purl.org/metadata/dublin_core"><dc:title>Old Legacy</dc:title><dc:creator>Old Author</dc:creator><dc:identifier>ISBN:978-0-14-044913-6</dc:identifier></dc-metadata></metadata><manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#).unwrap();
+            z.start_file("c1.xhtml", opts).unwrap();
+            z.write_all(b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>Hi</body></html>")
+                .unwrap();
+            z.finish().unwrap();
+        }
+        crate::edit_metadata(
+            &path,
+            &BTreeMap::from([
+                ("title".into(), "Updated Legacy".into()),
+                ("authors".into(), "New Author".into()),
+                ("isbn".into(), "978-0-306-40615-7".into()),
+            ]),
+            None,
+        )
+        .unwrap();
+        let after = crate::read_metadata(&path).unwrap();
+        assert_eq!(after.title, "Updated Legacy");
+        assert_eq!(after.authors, vec!["New Author"]);
+        assert_eq!(
+            after.identifiers.get("isbn").map(String::as_str),
+            Some("9780306406157")
+        );
+    }
+
+    #[test]
+    fn cbz_comic_book_info_does_not_overwrite_comic_info_xml_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3])))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        let write_cbz = |name: &str, comic_info: &str| {
+            let path = dir.path().join(name);
+            let mut z = ZipWriter::new(File::create(&path).unwrap());
+            z.set_comment(r#"{"ComicBookInfo/1.0":{"title":"CBI Title","series":"CBI Series"}}"#)
+                .unwrap();
+            let opts = SimpleFileOptions::default();
+            z.start_file("ComicInfo.xml", opts).unwrap();
+            z.write_all(comic_info.as_bytes()).unwrap();
+            z.start_file("01.png", opts).unwrap();
+            z.write_all(&png).unwrap();
+            z.finish().unwrap();
+            path
+        };
+
+        let with_title = write_cbz(
+            "with_title.cbz",
+            "<ComicInfo><Title>ComicInfo Title</Title><Series>CI Series</Series></ComicInfo>",
+        );
+        let m1 = crate::read_metadata(&with_title).unwrap();
+        assert_eq!(m1.title, "ComicInfo Title");
+        assert_eq!(m1.series.as_deref(), Some("CI Series"));
+
+        let without_title = write_cbz(
+            "without_title.cbz",
+            "<ComicInfo><Series>CI Series</Series></ComicInfo>",
+        );
+        let m2 = crate::read_metadata(&without_title).unwrap();
+        assert_eq!(m2.title, "CBI Title");
+        assert_eq!(m2.series.as_deref(), Some("CI Series"));
     }
 }

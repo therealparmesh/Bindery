@@ -743,6 +743,265 @@ pub(crate) fn edit(
     })
 }
 
+/// Return `true` when `name` is a recognized HTML tag name.
+fn is_html_tag(name: &str) -> bool {
+    let lower = name.rsplit(':').next().unwrap_or(name).to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "a" | "abbr"
+            | "acronym"
+            | "address"
+            | "article"
+            | "aside"
+            | "audio"
+            | "b"
+            | "bdi"
+            | "bdo"
+            | "big"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "button"
+            | "canvas"
+            | "caption"
+            | "center"
+            | "cite"
+            | "code"
+            | "col"
+            | "colgroup"
+            | "data"
+            | "dd"
+            | "del"
+            | "details"
+            | "dfn"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "embed"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "font"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "header"
+            | "hr"
+            | "html"
+            | "i"
+            | "iframe"
+            | "img"
+            | "input"
+            | "ins"
+            | "kbd"
+            | "label"
+            | "legend"
+            | "li"
+            | "link"
+            | "main"
+            | "mark"
+            | "meta"
+            | "nav"
+            | "nobr"
+            | "noscript"
+            | "object"
+            | "ol"
+            | "option"
+            | "p"
+            | "picture"
+            | "pre"
+            | "q"
+            | "rp"
+            | "rt"
+            | "ruby"
+            | "s"
+            | "samp"
+            | "script"
+            | "section"
+            | "select"
+            | "small"
+            | "source"
+            | "span"
+            | "strike"
+            | "strong"
+            | "style"
+            | "sub"
+            | "summary"
+            | "sup"
+            | "svg"
+            | "table"
+            | "tbody"
+            | "td"
+            | "textarea"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "time"
+            | "title"
+            | "tr"
+            | "tt"
+            | "u"
+            | "ul"
+            | "var"
+            | "video"
+            | "wbr"
+    )
+}
+
+fn is_html_boolean_attr(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "async"
+            | "autoplay"
+            | "checked"
+            | "compact"
+            | "controls"
+            | "defer"
+            | "disabled"
+            | "hidden"
+            | "ismap"
+            | "itemscope"
+            | "loop"
+            | "multiple"
+            | "muted"
+            | "noshade"
+            | "novalidate"
+            | "nowrap"
+            | "open"
+            | "readonly"
+            | "reversed"
+            | "selected"
+    )
+}
+
+/// If `s[lt_pos..]` begins a real HTML tag, comment, or DOCTYPE, return the byte offset
+/// immediately after its closing `>`; otherwise return `None` so `<` is preserved as text.
+fn html_tag_end(s: &str, lt_pos: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let rest = &s[lt_pos + 1..];
+    if let Some(after_comment) = rest.strip_prefix("!--") {
+        let end = after_comment.find("-->")?;
+        return Some(lt_pos + 4 + end + 3);
+    }
+    if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("!doctype") {
+        let end = rest.find('>')?;
+        return Some(lt_pos + 1 + end + 1);
+    }
+    if rest.starts_with('/') {
+        let mut i = lt_pos + 2;
+        let name_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b':') {
+            i += 1;
+        }
+        let name = &s[name_start..i];
+        if name.is_empty() || !is_html_tag(name) {
+            return None;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        return (bytes.get(i) == Some(&b'>')).then_some(i + 1);
+    }
+
+    let mut i = lt_pos + 1;
+    let name_start = i;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b':') {
+        i += 1;
+    }
+    let name = &s[name_start..i];
+    if name.is_empty() || !bytes[name_start].is_ascii_alphabetic() || !is_html_tag(name) {
+        return None;
+    }
+    loop {
+        let ws_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'>') {
+            return Some(i + 1);
+        }
+        if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'>') {
+            return Some(i + 2);
+        }
+        if i == ws_start || i >= bytes.len() {
+            return None;
+        }
+        let attr_start = i;
+        if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            return None;
+        }
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':'))
+        {
+            i += 1;
+        }
+        let attr_name = &s[attr_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'=') {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            match bytes.get(i).copied() {
+                Some(q @ (b'"' | b'\'')) => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != q {
+                        i += 1;
+                    }
+                    if i >= bytes.len() {
+                        return None;
+                    }
+                    i += 1;
+                }
+                Some(_) => {
+                    let val_start = i;
+                    while i < bytes.len()
+                        && !bytes[i].is_ascii_whitespace()
+                        && !matches!(bytes[i], b'<' | b'>' | b'"' | b'\'' | b'`' | b'=')
+                    {
+                        i += 1;
+                    }
+                    if i == val_start {
+                        return None;
+                    }
+                }
+                None => return None,
+            }
+        } else if !is_html_boolean_attr(attr_name) {
+            return None;
+        }
+    }
+}
+
+/// Escape literal `<` characters that do not begin a real HTML tag so plain-text
+/// comparisons like `a < b and c > d` or `<3 love > all` are preserved by HTML parsing.
+fn escape_non_html_lt(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = input[cursor..].find('<') {
+        let lt = cursor + rel;
+        out.push_str(&input[cursor..lt]);
+        if let Some(end) = html_tag_end(input, lt) {
+            out.push_str(&input[lt..end]);
+            cursor = end;
+        } else {
+            out.push_str("&lt;");
+            cursor = lt + 1;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
 /// Render HTML or plain-text comments into newline-separated paragraphs for FB2 `<annotation>`.
 fn annotation_text(html: &str) -> String {
     fn walk(nodes: &[ebook_rs::DomNode], out: &mut String) {
@@ -770,7 +1029,8 @@ fn annotation_text(html: &str) -> String {
             }
         }
     }
-    let dom = ebook_rs::EbookDomTree::parse(html);
+    let sanitized = escape_non_html_lt(html);
+    let dom = ebook_rs::EbookDomTree::parse(&sanitized);
     let mut out = String::new();
     walk(&dom.root_nodes, &mut out);
     out
@@ -939,5 +1199,42 @@ mod tests {
         );
         assert_eq!(read(&path).unwrap().title, "Added");
         assert_eq!(read(&path).unwrap().publisher.as_deref(), Some("Pub"));
+    }
+
+    #[test]
+    fn comments_preserve_plain_text_angle_brackets_while_stripping_html_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("angles.fb2");
+        let base = r#"<?xml version="1.0" encoding="utf-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><book-title>Book</book-title></title-info></description><body><section><p>Hi</p></section></body></FictionBook>"#;
+        std::fs::write(&path, base).unwrap();
+
+        for plain in [
+            "a < b and c > d",
+            "x < 10 & y > 20",
+            "<3 love > all",
+            "a<b and c>d",
+        ] {
+            edit(
+                &path,
+                &BTreeMap::from([("comments".into(), plain.into())]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(read(&path).unwrap().comments.as_deref(), Some(plain));
+        }
+
+        edit(
+            &path,
+            &BTreeMap::from([(
+                "comments".into(),
+                "<p>First <em>italic</em> and <strong>bold</strong>.</p><p>x < 10 &amp; y > 20<br/>Line 2</p>".into(),
+            )]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            read(&path).unwrap().comments.as_deref(),
+            Some("First italic and bold.\nx < 10 & y > 20\nLine 2")
+        );
     }
 }

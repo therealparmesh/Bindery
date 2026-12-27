@@ -2,9 +2,9 @@
 //! entries are carried over directly, including their compressed payloads.
 use crate::escape_xml_text as xml_escape;
 use crate::metadata::{
-    DC, OPF, archive_package, attr as opf_attr, element_inner_range, expand_self_closing,
-    metadata_items, metadata_root, node_text, parse_xml_dtd, resolve, save_edited_with_meta,
-    xml_source,
+    DC, OPF, archive_package, attr as opf_attr, element_inner_range, expand_self_closing, is_dc_ns,
+    is_epub3_version, metadata_items, metadata_root, node_text, parse_xml_dtd, resolve,
+    save_edited_with_meta, xml_source,
 };
 use roxmltree::{Document, Node};
 use std::{
@@ -295,7 +295,8 @@ fn write_epub3_authors(
             let creators: Vec<_> = metadata_items(metadata)
                 .into_iter()
                 .filter(|n| {
-                    n.has_tag_name((DC, "creator"))
+                    is_dc_ns(n.tag_name().namespace())
+                        && n.tag_name().name().eq_ignore_ascii_case("creator")
                         && n.attribute((OPF, "role"))
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
@@ -414,7 +415,7 @@ fn write_epub2_authors(
     let mut nodes: Vec<_> = metadata_items(metadata)
         .into_iter()
         .filter(|n| {
-            n.tag_name().namespace() == Some(DC)
+            is_dc_ns(n.tag_name().namespace())
                 && n.tag_name().name().eq_ignore_ascii_case("creator")
                 && opf_attr(*n, "role").is_none_or(|r| r.eq_ignore_ascii_case("aut"))
                 && crate::metadata::refined(metadata, *n, "role")
@@ -426,7 +427,7 @@ fn write_epub2_authors(
         nodes = metadata_items(metadata)
             .into_iter()
             .filter(|n| {
-                n.tag_name().namespace() == Some(DC)
+                is_dc_ns(n.tag_name().namespace())
                     && n.tag_name().name().eq_ignore_ascii_case("creator")
                     && (opf_attr(*n, "role").is_some_and(|r| r.eq_ignore_ascii_case("edt"))
                         || crate::metadata::refined(metadata, *n, "role")
@@ -577,8 +578,7 @@ fn select_main_title<'a>(metadata: Node<'a, 'a>, is_epub3: bool) -> Option<Node<
     let titles: Vec<_> = metadata_items(metadata)
         .into_iter()
         .filter(|n| {
-            n.tag_name().namespace() == Some(DC)
-                && n.tag_name().name().eq_ignore_ascii_case("title")
+            is_dc_ns(n.tag_name().namespace()) && n.tag_name().name().eq_ignore_ascii_case("title")
         })
         .collect();
     if is_epub3 {
@@ -869,10 +869,7 @@ fn modify_cover(
     ) {
         return Err("Use a PNG, JPEG, GIF or WebP cover.".into());
     }
-    let epub3 = doc
-        .root_element()
-        .attribute("version")
-        .is_some_and(|v| v.starts_with('3'));
+    let epub3 = is_epub3_version(doc);
     let resource = crate::metadata::cover_resource(archive, doc, package);
     let actual = resource.as_ref().and_then(|path| {
         manifest.children().find(|n| {

@@ -128,9 +128,16 @@ fn read_doc(doc: &Document<'_>, m: &mut BookMetadata) {
     if let Some(v) = first("title") {
         m.title = v
     }
-    let a = values(doc, "authors");
-    if !a.is_empty() {
-        m.authors = a
+    let mut authors = Vec::new();
+    for raw in values(doc, "authors") {
+        for author in crate::edit::split_authors_with_tweak(&raw) {
+            if !authors.contains(&author) {
+                authors.push(author);
+            }
+        }
+    }
+    if !authors.is_empty() {
+        m.authors = authors;
     }
     let tags = values(doc, "tags");
     if !tags.is_empty() {
@@ -817,5 +824,25 @@ mod tests {
         assert_eq!(meta.comments.as_deref(), Some("Default Summary"));
         assert_eq!(meta.authors, vec!["Alice", "Bob"]);
         assert_eq!(meta.tags, vec!["SciFi", "Classic"]);
+    }
+
+    #[test]
+    fn xmp_splits_and_deduplicates_dc_creator_authors() {
+        let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:creator>
+                        <rdf:Seq>
+                            <rdf:li>Alice &amp; Bob and Carol</rdf:li>
+                            <rdf:li>Bob with Dave</rdf:li>
+                        </rdf:Seq>
+                    </dc:creator>
+                </rdf:Description>
+            </rdf:RDF>
+        </x:xmpmeta>"#;
+
+        let mut meta = BookMetadata::default();
+        read(xml.as_bytes(), &mut meta);
+        assert_eq!(meta.authors, vec!["Alice", "Bob", "Carol", "Dave"]);
     }
 }

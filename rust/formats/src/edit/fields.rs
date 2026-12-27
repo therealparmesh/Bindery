@@ -1,12 +1,12 @@
 use super::{
-    DC, Edits, MetadataAdded, OPF, attribute, clear_file_as, insert_before_close, meta_node,
-    meta_prop, metadata_items, opf_attr, opf_element_prefix, remove, replace_element_text,
-    select_main_title, split_identifier_pairs, unique_id, unique_id_avoiding,
-    update_package_prefix, write_dc, write_epub2_authors, write_epub3_authors, xml_escape,
+    Edits, MetadataAdded, OPF, attribute, clear_file_as, insert_before_close, meta_node, meta_prop,
+    metadata_items, opf_attr, opf_element_prefix, remove, replace_element_text, select_main_title,
+    split_identifier_pairs, unique_id, unique_id_avoiding, update_package_prefix, write_dc,
+    write_epub2_authors, write_epub3_authors, xml_escape,
 };
 use crate::metadata::{
-    is_series_collection, node_text, normalize_isbn, parse_bare_identifier, refined,
-    split_comma_tags,
+    is_dc_ns, is_epub3_version, is_series_collection, node_text, normalize_isbn,
+    parse_bare_identifier, refined, split_comma_tags,
 };
 use roxmltree::Node;
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,10 +29,7 @@ pub(super) fn modify_fields(
     fields: &BTreeMap<String, String>,
 ) -> Result<Edits, String> {
     let doc = metadata.document();
-    let epub3 = doc
-        .root_element()
-        .attribute("version")
-        .is_some_and(|v| v.split('.').next() == Some("3"));
+    let epub3 = is_epub3_version(doc);
     let prefix = opf_element_prefix(doc);
     let mut editor = FieldEditor {
         metadata,
@@ -260,7 +257,7 @@ impl<'a> FieldEditor<'a> {
         let mut nodes: Vec<_> = if dc == "title" {
             if self.epub3 {
                 for n in metadata_items(metadata).into_iter().filter(|n| {
-                    n.tag_name().namespace() == Some(DC)
+                    is_dc_ns(n.tag_name().namespace())
                         && n.tag_name().name().eq_ignore_ascii_case("title")
                         && Some(*n) != self.main_title
                         && refined(metadata, *n, "title-type").is_some_and(|t| {
@@ -276,7 +273,7 @@ impl<'a> FieldEditor<'a> {
             metadata_items(metadata)
                 .into_iter()
                 .filter(|n| {
-                    n.tag_name().namespace() == Some(DC)
+                    is_dc_ns(n.tag_name().namespace())
                         && n.tag_name().name().eq_ignore_ascii_case(dc)
                 })
                 .collect()
@@ -421,11 +418,24 @@ impl<'a> FieldEditor<'a> {
     }
 
     fn write_identifiers(&mut self, fields: &BTreeMap<String, String>) -> Result<(), String> {
+        let normalize_id_value = |kind: &str, raw: &str| -> String {
+            let trimmed = raw.trim();
+            if kind == "isbn" {
+                let stripped = trimmed
+                    .get(..9)
+                    .filter(|p| p.eq_ignore_ascii_case("urn:isbn:"))
+                    .map_or(trimmed, |_| trimmed[9..].trim());
+                normalize_isbn(stripped).unwrap_or_else(|| stripped.to_owned())
+            } else {
+                trimmed.to_owned()
+            }
+        };
         let mut values = BTreeMap::new();
         if let Some(raw) = fields.get("identifiers") {
             for (kind, val) in split_identifier_pairs(raw.trim())? {
                 if !val.trim().is_empty() {
-                    values.insert(kind, val);
+                    let norm = normalize_id_value(&kind, &val);
+                    values.insert(kind, norm);
                 }
             }
         }
@@ -433,14 +443,14 @@ impl<'a> FieldEditor<'a> {
             if isbn.is_empty() {
                 values.remove("isbn");
             } else {
-                values.insert("isbn".into(), isbn.to_owned());
+                values.insert("isbn".into(), normalize_id_value("isbn", isbn));
             }
         }
         let doc = self.metadata.document();
         let unique = doc.root_element().attribute("unique-identifier");
         let prefix = self.metadata.lookup_prefix(OPF);
         for node in metadata_items(self.metadata).into_iter().filter(|n| {
-            n.tag_name().namespace() == Some(DC)
+            is_dc_ns(n.tag_name().namespace())
                 && n.tag_name().name().eq_ignore_ascii_case("identifier")
         }) {
             let text = node_text(node);

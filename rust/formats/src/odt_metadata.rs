@@ -45,32 +45,6 @@ fn empty_meta(version: Option<&str>) -> String {
     )
 }
 
-fn iso639_1(lang: &str) -> Option<String> {
-    let trimmed = lang.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(iso3) = crate::metadata::canonical_language_opt(trimmed) {
-        return Some(
-            crate::languages::short_code(&iso3)
-                .unwrap_or(&iso3)
-                .to_owned(),
-        );
-    }
-    let code = trimmed.to_ascii_lowercase();
-    let primary = code.split(['-', '_']).next().unwrap_or(&code);
-    ((primary.len() == 2 || primary.len() == 3) && primary.bytes().all(|b| b.is_ascii_alphabetic()))
-        .then(|| primary.to_owned())
-}
-
-fn iso639_3(lang: &str) -> String {
-    if let Some(iso3) = crate::metadata::canonical_language_opt(lang) {
-        return iso3;
-    }
-    let code = lang.trim().to_ascii_lowercase();
-    code.split(['-', '_']).next().unwrap_or(&code).to_owned()
-}
-
 fn extract_cover(zip: &mut ZipArchive<File>) -> Option<Vec<u8>> {
     const LIMIT: u64 = 32 << 20;
     if zip.index_for_name("content.xml").is_some()
@@ -210,7 +184,7 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
     }
     meta.tags = tags;
     if let Some(lang) = find(DCNS, "language") {
-        let code = iso639_3(&lang);
+        let code = crate::metadata::language(&lang);
         if !code.is_empty() && !code.eq_ignore_ascii_case("und") {
             meta.languages = vec![code];
         }
@@ -257,7 +231,7 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
             meta.rating = Some(v);
         }
         if let Some(v) = user_defined.get("opf.language") {
-            let code = iso639_3(v);
+            let code = crate::metadata::language(v);
             if !code.is_empty() && !code.eq_ignore_ascii_case("und") {
                 meta.languages = vec![code];
             }
@@ -494,14 +468,32 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
         }
     }
     if let Some(v) = fields.get("languages") {
-        let first = split_comma_tags(v).find(|raw| crate::languages::canonical(raw) != Some("und"));
+        let first = split_comma_tags(v)
+            .find(|raw| crate::metadata::canonical_language_opt(raw).as_deref() != Some("und"));
         match first {
             None => {
                 remove_tags.push((DCNS, "language"));
                 remove_um.push("opf.language");
             }
             Some(raw) => {
-                if let Some(lang) = iso639_1(raw) {
+                let lang = crate::metadata::canonical_language_opt(raw)
+                    .map(|iso3| {
+                        crate::languages::short_code(&iso3)
+                            .unwrap_or(&iso3)
+                            .to_owned()
+                    })
+                    .or_else(|| {
+                        let primary = raw
+                            .trim()
+                            .split(['-', '_'])
+                            .next()
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        ((primary.len() == 2 || primary.len() == 3)
+                            && primary.bytes().all(|b| b.is_ascii_alphabetic()))
+                        .then_some(primary)
+                    });
+                if let Some(lang) = lang {
                     remove_tags.push((DCNS, "language"));
                     remove_um.push("opf.language");
                     added.push_str(&format!("<dc:language>{}</dc:language>", esc(&lang)));

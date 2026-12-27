@@ -26,13 +26,20 @@ pub(crate) struct PdfExportOptions<'a> {
     pub footer_template: Option<&'a str>,
 }
 
+struct PdfJpeg {
+    bytes: Vec<u8>,
+    w: u32,
+    h: u32,
+    is_gray: bool,
+}
+
 enum PdfBlock {
     BookTitle(String),
     Section(Option<String>),
     Heading(String),
     Paragraph(String),
     Table(Vec<Vec<String>>),
-    Image { jpeg: Vec<u8>, w: u32, h: u32 },
+    Image(PdfJpeg),
     PageBreak,
 }
 
@@ -178,9 +185,9 @@ pub(crate) fn export_pdf_bytes(
         .map(|(b, _)| b.clone())
         .or_else(|| book.cover_image().map(|(b, _)| b));
     if let Some(raw) = cover_bytes
-        && let Some((jpeg, w, h)) = image_to_pdf_jpeg(&raw)
+        && let Some(img) = image_to_pdf_jpeg(&raw)
     {
-        blocks.push(PdfBlock::Image { jpeg, w, h });
+        blocks.push(PdfBlock::Image(img));
     }
 
     let mut toc_labels = BTreeMap::new();
@@ -264,7 +271,7 @@ pub(crate) fn export_pdf_bytes(
     let mut fonts = crate::cover::FONTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut images: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+    let mut images: Vec<PdfJpeg> = Vec::new();
     let mut pages: Vec<PageLayout> = Vec::new();
     let mut cur = PageLayout::default();
     let mut current_section = String::new();
@@ -296,19 +303,19 @@ pub(crate) fn export_pdf_bytes(
                     spine_has_toc_section = false;
                 }
             }
-            PdfBlock::Image { jpeg, w, h } => {
+            PdfBlock::Image(img) => {
                 let max_h = (top_y - bottom_y).max(80.0);
-                let scale = (usable_w / w.max(1) as f32)
-                    .min(max_h / h.max(1) as f32)
+                let scale = (usable_w / img.w.max(1) as f32)
+                    .min(max_h / img.h.max(1) as f32)
                     .min(1.0);
-                let draw_w = (w as f32) * scale;
-                let draw_h = (h as f32) * scale;
+                let draw_w = (img.w as f32) * scale;
+                let draw_h = (img.h as f32) * scale;
                 if y - draw_h < bottom_y && !cur.items.is_empty() {
                     flush_page(&mut pages, &mut cur, &current_section);
                     y = top_y;
                 }
                 let img_idx = images.len();
-                images.push((jpeg, w, h));
+                images.push(img);
                 let x_off = margin_left + ((usable_w - draw_w) * 0.5).max(0.0);
                 let y_bot = y - draw_h;
                 cur.items.push(PageItem::Image {
@@ -617,9 +624,9 @@ fn extract_pdf_blocks(nodes: &[DomNode], book: &Book, sec_dir: &str, out: &mut V
                         if let Some(src) = find_image_attr(
                             attributes.iter().map(|(k, v)| (k.as_str(), v.as_str())),
                         ) && let Some(raw) = resolve_book_image(book, sec_dir, src)
-                            && let Some((jpeg, w, h)) = image_to_pdf_jpeg(&raw)
+                            && let Some(img) = image_to_pdf_jpeg(&raw)
                         {
-                            out.push(PdfBlock::Image { jpeg, w, h });
+                            out.push(PdfBlock::Image(img));
                         }
                     }
                     "table" => {
@@ -742,7 +749,7 @@ fn resolve_book_image(book: &Book, sec_dir: &str, raw_src: &str) -> Option<Vec<u
     None
 }
 
-fn image_to_pdf_jpeg(raw: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+fn image_to_pdf_jpeg(raw: &[u8]) -> Option<PdfJpeg> {
     if raw.is_empty() || raw.len() > MAX_IMAGE_BYTES {
         return None;
     }
@@ -751,8 +758,14 @@ fn image_to_pdf_jpeg(raw: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
         return None;
     }
-    let out = crate::cover::encode_jpeg(&img, 88).ok()?;
-    Some((out, w, h))
+    let is_gray = matches!(img, image::DynamicImage::ImageLuma8(_));
+    let bytes = crate::cover::encode_jpeg(&img, 88).ok()?;
+    Some(PdfJpeg {
+        bytes,
+        w,
+        h,
+        is_gray,
+    })
 }
 
 fn collect_text(nodes: &[DomNode], out: &mut String) {
@@ -1003,7 +1016,7 @@ struct Type3Entry {
 fn build_pdf_document(
     fonts: &mut FontSystem,
     pages: &[PageLayout],
-    images: &[(Vec<u8>, u32, u32)],
+    images: &[PdfJpeg],
     page_w: f32,
     page_h: f32,
     title: &str,
@@ -1132,19 +1145,24 @@ fn build_pdf_document(
 
     // Embed JPEG Image XObjects.
     let mut img_resources: Vec<(String, ObjectId)> = Vec::with_capacity(images.len());
-    for (i, (jpeg, w, h)) in images.iter().enumerate() {
+    for (i, img) in images.iter().enumerate() {
         let name = format!("Im{}", i + 1);
+        let color_space = if img.is_gray {
+            "DeviceGray"
+        } else {
+            "DeviceRGB"
+        };
         let stream = Stream::new(
             dictionary! {
                 "Type" => "XObject",
                 "Subtype" => "Image",
-                "Width" => i64::from(*w),
-                "Height" => i64::from(*h),
-                "ColorSpace" => "DeviceRGB",
+                "Width" => i64::from(img.w),
+                "Height" => i64::from(img.h),
+                "ColorSpace" => color_space,
                 "BitsPerComponent" => 8,
                 "Filter" => "DCTDecode",
             },
-            jpeg.clone(),
+            img.bytes.clone(),
         );
         let obj_id = doc.add_object(stream);
         img_resources.push((name, obj_id));
@@ -2919,5 +2937,67 @@ mod tests {
             })
         });
         assert!(has_image, "expected embedded Image XObject for &amp; src");
+    }
+
+    #[test]
+    fn grayscale_and_rgb_jpegs_emit_matching_pdf_colorspaces() {
+        use std::io::Write as _;
+        let mut gray_png = Vec::new();
+        image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(4, 4, image::Luma([128])))
+            .write_to(
+                &mut std::io::Cursor::new(&mut gray_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let mut rgb_png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(6, 4, image::Rgb([10, 20, 30])))
+            .write_to(
+                &mut std::io::Cursor::new(&mut rgb_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+
+        let mut cbz_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut cbz_buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("01_gray.png", opts).unwrap();
+            z.write_all(&gray_png).unwrap();
+            z.start_file("02_rgb.png", opts).unwrap();
+            z.write_all(&rgb_png).unwrap();
+            z.finish().unwrap();
+        }
+        let book = ebook_rs::CbzBook::parse(&cbz_buf.into_inner(), "ColorSpace Comic").unwrap();
+        let conv = ConversionOptions::default();
+        let pdf_opts = PdfExportOptions {
+            conversion: &conv,
+            margin_left: None,
+            margin_right: None,
+            margin_top: None,
+            margin_bottom: None,
+            page_numbers: false,
+            header_template: None,
+            footer_template: None,
+        };
+        let pdf_bytes = export_pdf_bytes(&book, &pdf_opts).unwrap();
+        let doc = lopdf::Document::load_mem(&pdf_bytes).unwrap();
+        let mut spaces_by_width = BTreeMap::new();
+        for obj in doc.objects.values() {
+            if let Ok(s) = obj.as_stream()
+                && s.dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Image")
+            {
+                let w = s.dict.get(b"Width").and_then(Object::as_i64).unwrap();
+                let cs = s.dict.get(b"ColorSpace").and_then(Object::as_name).unwrap();
+                spaces_by_width.insert(w, cs.to_vec());
+            }
+        }
+        assert_eq!(
+            spaces_by_width.get(&4).map(Vec::as_slice),
+            Some(b"DeviceGray".as_slice())
+        );
+        assert_eq!(
+            spaces_by_width.get(&6).map(Vec::as_slice),
+            Some(b"DeviceRGB".as_slice())
+        );
     }
 }

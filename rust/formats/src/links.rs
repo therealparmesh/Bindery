@@ -5,9 +5,22 @@ use ebook_rs::Book;
 use percent_encoding::percent_decode_str;
 use std::collections::{HashMap, HashSet};
 
+fn attr_ci<'a, 'input>(
+    node: roxmltree::Node<'a, 'input>,
+    name: &str,
+) -> Option<roxmltree::Attribute<'a, 'input>> {
+    node.attributes()
+        .find(|a| a.namespace().is_none() && a.name().eq_ignore_ascii_case(name))
+}
+
 pub(super) fn flatten(book: &mut Book, markdown: bool) {
     let sections = book.sections();
-    if !sections.iter().any(|s| s.raw_html.contains("href")) {
+    if !sections.iter().any(|s| {
+        s.raw_html
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"href"))
+    }) {
         return;
     }
     let paths: HashMap<_, _> = sections
@@ -21,7 +34,10 @@ pub(super) fn flatten(book: &mut Book, markdown: bool) {
         let Ok(doc) = parse_xml_dtd(&sec.raw_html) else {
             continue;
         };
-        let Some(body) = doc.descendants().find(|n| n.tag_name().name() == "body") else {
+        let Some(body) = doc
+            .descendants()
+            .find(|n| n.tag_name().name().eq_ignore_ascii_case("body"))
+        else {
             continue;
         };
         let Some(start) = metadata::opening_tag_end(&sec.raw_html, body) else {
@@ -30,8 +46,10 @@ pub(super) fn flatten(book: &mut Book, markdown: bool) {
         targets.insert((i, String::new()), start);
         for node in body.descendants().filter(|n| n.is_element()) {
             let anchor = node.tag_name().name().eq_ignore_ascii_case("a");
-            let id_attr = node.attribute("id");
-            let name_attr = anchor.then(|| node.attribute("name")).flatten();
+            let id_attr = attr_ci(node, "id").map(|a| a.value());
+            let name_attr = anchor
+                .then(|| attr_ci(node, "name").map(|a| a.value()))
+                .flatten();
             if id_attr.is_some() || name_attr.is_some() {
                 let pos = anchor_pos(&sec.raw_html, start, node, markdown);
                 if let Some(id) = id_attr {
@@ -44,7 +62,7 @@ pub(super) fn flatten(book: &mut Book, markdown: bool) {
             if !anchor {
                 continue;
             }
-            let Some(attr) = node.attribute_node("href") else {
+            let Some(attr) = attr_ci(node, "href") else {
                 continue;
             };
             let href = attr.value().trim();
@@ -156,4 +174,42 @@ fn anchor_pos(
         }
     }
     node.range().start.max(body_start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn flatten_matches_uppercase_body_and_link_attributes() {
+        let mut epub = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut epub);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("META-INF/container.xml", opts).unwrap();
+            z.write_all(br#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("OEBPS/content.opf", opts).unwrap();
+            z.write_all(br#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Upper</dc:title><dc:identifier id="u">urn:uuid:u1</dc:identifier><dc:language>en</dc:language></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>"#).unwrap();
+            z.start_file("OEBPS/ch1.xhtml", opts).unwrap();
+            z.write_all(b"<HTML><BODY><P><A HREF=\"ch2.xhtml#sec1\">Jump</A></P></BODY></HTML>")
+                .unwrap();
+            z.start_file("OEBPS/ch2.xhtml", opts).unwrap();
+            z.write_all(b"<HTML><BODY><P ID=\"sec1\">Target</P></BODY></HTML>")
+                .unwrap();
+            z.finish().unwrap();
+        }
+        let mut book = Book::from_bytes_with_title(&epub.into_inner(), "Upper").unwrap();
+        flatten(&mut book, false);
+        assert!(
+            book.sections()[0].raw_html.contains("HREF=\"#bindery-1-"),
+            "link should be rewritten: {}",
+            book.sections()[0].raw_html
+        );
+        assert!(
+            book.sections()[1].raw_html.contains("<a id=\"bindery-1-"),
+            "target anchor should be inserted: {}",
+            book.sections()[1].raw_html
+        );
+    }
 }

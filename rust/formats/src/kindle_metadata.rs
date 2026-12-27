@@ -735,9 +735,16 @@ fn read_header_metadata(db: &mut Database, header: &Header) -> Result<BookMetada
         let val = crate::metadata::normalize_isbn(candidate).unwrap_or_else(|| trimmed.to_owned());
         identifiers.insert("isbn".into(), val);
     }
-    if let Some(s) = first(113)
-        .or_else(|| first(504))
-        .filter(|s| !s.trim().is_empty())
+    if let Some(s) = header
+        .strings(113)
+        .into_iter()
+        .find(|s| !s.trim().is_empty())
+        .or_else(|| {
+            header
+                .strings(504)
+                .into_iter()
+                .find(|s| !s.trim().is_empty())
+        })
     {
         identifiers.insert("mobi-asin".into(), s);
     }
@@ -1634,5 +1641,24 @@ mod tests {
         let parsed2 = Header::parse(rendered2).unwrap();
         assert_eq!(parsed2.strings(113), vec!["B004"]);
         assert_eq!(parsed2.strings(504), vec!["B004"]);
+    }
+
+    #[test]
+    fn mobi_blank_exth_113_does_not_shadow_exth_504() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blank_113.mobi");
+        let rec0 = build_header(&[(113, b"   "), (504, b"B00FALLBACK")], 0).raw;
+        let eof = [0xe9, 0x8e, 0x0d, 0x0a];
+        std::fs::write(
+            &path,
+            build_bookmobi_pdb(b"Shadow", &[&rec0, b"body", &eof]),
+        )
+        .unwrap();
+
+        let meta = read(&path).unwrap();
+        assert_eq!(
+            meta.identifiers.get("mobi-asin").map(String::as_str),
+            Some("B00FALLBACK")
+        );
     }
 }

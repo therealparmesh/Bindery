@@ -582,6 +582,7 @@ pub fn read(path: &Path) -> Result<BookMetadata, String> {
                 .chain(r.values.get("language").into_iter().flatten())
             {
                 if let Some(code) = crate::metadata::canonical_language_opt(lang_val)
+                    && !code.eq_ignore_ascii_case("und")
                     && !m.languages.contains(&code)
                 {
                     m.languages.push(code);
@@ -1872,8 +1873,7 @@ fn apply_fields_to_490(
         );
     }
     if let Some(languages) = fields.get("languages") {
-        let first_lang =
-            crate::metadata::split_comma_tags(languages).find_map(crate::languages::bcp47);
+        let first_lang = first_kfx_language(languages);
         set_single_kv(pairs, key_sym, val_sym, "languages", None);
         set_single_kv(
             pairs,
@@ -1979,9 +1979,7 @@ fn sync_legacy_258(
         }
     }
     if let Some(languages) = fields.get("languages") {
-        let first_lang =
-            crate::metadata::split_comma_tags(languages).find_map(crate::languages::bcp47);
-        if let Some(code) = first_lang {
+        if let Some(code) = first_kfx_language(languages) {
             set_struct_field(sf, 10, IonValue::String(code));
         } else {
             remove_struct_field(sf, 10);
@@ -2009,6 +2007,14 @@ fn sync_legacy_258(
     let new_body = encode_stream(&vals);
     ent.raw = wrap_enty(hdr, &new_body);
     Ok(())
+}
+
+fn first_kfx_language(languages: &str) -> Option<String> {
+    crate::metadata::split_comma_tags(languages).find_map(|raw| {
+        let code = crate::languages::bcp47(raw)?;
+        let primary = code.split('-').next().unwrap_or(&code);
+        (!primary.eq_ignore_ascii_case("und")).then_some(code)
+    })
 }
 
 /// Losslessly edit bibliographic metadata and cover image inside a DRM-free KFX container.
@@ -3027,5 +3033,90 @@ mod tests {
         let fn_meta = on_reader(&drm_named, dir.path());
         assert_eq!(fn_meta.title, "Dune");
         assert_eq!(fn_meta.authors, vec!["Frank Herbert", "Brian Herbert"]);
+    }
+
+    #[test]
+    fn kfx_filters_und_language_on_read_and_write() {
+        use super::{
+            ContainerLayout, ENTY_PREAMBLE, EditableContainer, EditableEntity, IonValue,
+            SYM_NULL_EID, YJ_MAX_SYMBOL_ID, edit, encode_stream, read, wrap_enty,
+        };
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("und_lang.kfx");
+        let ent_258 = encode_stream(&[IonValue::Struct(vec![
+            (153, IonValue::String("Und Book".into())),
+            (10, IonValue::String("UND".into())),
+        ])]);
+        let ent_490 = encode_stream(&[IonValue::Struct(vec![(
+            491,
+            IonValue::List(vec![IonValue::Struct(vec![
+                (495, IonValue::String("kindle_title_metadata".into())),
+                (
+                    258,
+                    IonValue::List(vec![
+                        IonValue::Struct(vec![
+                            (492, IonValue::String("title".into())),
+                            (307, IonValue::String("Und Book".into())),
+                        ]),
+                        IonValue::Struct(vec![
+                            (492, IonValue::String("language".into())),
+                            (307, IonValue::String("und".into())),
+                        ]),
+                    ]),
+                ),
+            ])]),
+        )])]);
+        let bytes = EditableContainer {
+            version: 1,
+            doc_symbols: Vec::new(),
+            local_sym_base: YJ_MAX_SYMBOL_ID,
+            doc_symbols_modified: false,
+            layout: ContainerLayout::Ion {
+                info_val: IonValue::Struct(vec![
+                    (409, IonValue::String("UNDTEST".into())),
+                    (411, IonValue::Int(0)),
+                ]),
+                has_index_fields: false,
+                doc_symbols_raw: None,
+                doc_symbols_val: None,
+                fcap_raw: None,
+                trailer: Vec::new(),
+            },
+            entities: vec![
+                EditableEntity {
+                    entity_id: SYM_NULL_EID,
+                    type_id: 258,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &ent_258),
+                },
+                EditableEntity {
+                    entity_id: SYM_NULL_EID,
+                    type_id: 490,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &ent_490),
+                },
+            ],
+        }
+        .serialize()
+        .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+
+        assert!(read(&path).unwrap().languages.is_empty());
+
+        edit(
+            &path,
+            &BTreeMap::from([("languages".into(), "UND, fr".into())]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(read(&path).unwrap().languages, vec!["fra"]);
+
+        edit(
+            &path,
+            &BTreeMap::from([("languages".into(), "und".into())]),
+            None,
+        )
+        .unwrap();
+        assert!(read(&path).unwrap().languages.is_empty());
     }
 }
