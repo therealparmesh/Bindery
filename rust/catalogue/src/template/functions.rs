@@ -135,14 +135,6 @@ fn push_bounded(out: &mut String, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn push_char_bounded(out: &mut String, ch: char) -> Result<()> {
-    if out.len().saturating_add(ch.len_utf8()) > MAX_SUBSTITUTION_LEN {
-        return Err("Template substitution is too long".into());
-    }
-    out.push(ch);
-    Ok(())
-}
-
 fn apply_re_group(
     ctx: &Context<'_>,
     db: Option<&rusqlite::Connection>,
@@ -283,63 +275,22 @@ fn choose<'a>(ordering: Ordering, less: &'a str, equal: &'a str, greater: &'a st
         Ordering::Greater => greater,
     }
 }
-// Python replacement strings refer to captured groups with \1 or \g<name>.
-// Build the replacement from each match so a literal dollar stays a dollar.
 fn substitute(value: &str, pattern: &str, repl: &str) -> Result<String> {
+    use bindery_formats::replacement::{Part, compile};
     let re = regex(pattern)?;
+    let parts = compile(repl, re.capture_names())?;
     let mut result = String::new();
     let mut end = 0;
     for capture in re.captures_iter(value) {
         let cap = capture?;
         let whole = cap.get(0).ok_or("Missing regex match")?;
         push_bounded(&mut result, &value[end..whole.start()])?;
-        let mut chars = repl.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c != '\\' {
-                push_char_bounded(&mut result, c)?;
-                continue;
-            }
-            match chars.next().ok_or("Trailing backslash in replacement")? {
-                c @ '0'..='9' => {
-                    let mut n = c.to_string();
-                    while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
-                        n.push(chars.next().unwrap())
-                    }
-                    let n: usize = n.parse()?;
-                    if n >= cap.len() {
-                        return Err("Unknown capture group".into());
-                    }
-                    if let Some(m) = cap.get(n) {
-                        push_bounded(&mut result, m.as_str())?;
-                    }
-                }
-                'g' if chars.next() == Some('<') => {
-                    let mut name = String::new();
-                    loop {
-                        match chars.next() {
-                            Some('>') => break,
-                            Some(c) => name.push(c),
-                            None => return Err("Unclosed capture name".into()),
-                        }
-                    }
-                    let m = match name.parse() {
-                        Ok(n) => cap.get(n),
-                        Err(_) => cap.name(&name),
-                    };
-                    if let Some(m) = m {
-                        push_bounded(&mut result, m.as_str())?;
-                    }
-                }
-                '\\' => push_char_bounded(&mut result, '\\')?,
-                'n' => push_char_bounded(&mut result, '\n')?,
-                't' => push_char_bounded(&mut result, '\t')?,
-                'r' => push_char_bounded(&mut result, '\r')?,
-                c if !c.is_ascii_alphabetic() => {
-                    push_char_bounded(&mut result, '\\')?;
-                    push_char_bounded(&mut result, c)?;
-                }
-                c => return Err(format!("Invalid regex replacement escape: {c}").into()),
-            }
+        for part in &parts {
+            let text = match part {
+                Part::Text(text) => text.as_str(),
+                Part::Capture(index) => cap.get(*index).map_or("", |m| m.as_str()),
+            };
+            push_bounded(&mut result, text)?;
         }
         end = whole.end();
     }

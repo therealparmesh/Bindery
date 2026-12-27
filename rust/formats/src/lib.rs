@@ -6,6 +6,7 @@ pub mod cover;
 pub mod huff;
 pub mod kfx_metadata;
 pub mod languages;
+pub mod replacement;
 
 pub use ebook_rs;
 /// XML document parser shared by ebook packages and device catalogues.
@@ -1291,115 +1292,6 @@ fn sanitize_extra_css(css: &str) -> String {
     }
 }
 
-/// Convert Python-style regex replacement syntax (`\1`, `\g<1>`, `\g<name>`, literal `$`,
-/// octal escapes `\0`/`\ooo`) into Rust `regex` crate replacement syntax (`${1}`, `${name}`, `$$`).
-fn python_replacement_to_rust(replacement: &str) -> String {
-    let mut out = String::with_capacity(replacement.len());
-    let chars: Vec<char> = replacement.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '$' => {
-                out.push_str("$$");
-                i += 1;
-            }
-            '\\' if i + 1 < chars.len() => match chars[i + 1] {
-                '\\' => {
-                    out.push('\\');
-                    i += 2;
-                }
-                '$' => {
-                    out.push_str("\\$$");
-                    i += 2;
-                }
-                'n' => {
-                    out.push('\n');
-                    i += 2;
-                }
-                'r' => {
-                    out.push('\r');
-                    i += 2;
-                }
-                't' => {
-                    out.push('\t');
-                    i += 2;
-                }
-                'g' if i + 2 < chars.len() && chars[i + 2] == '<' => {
-                    if let Some(close) = chars[i + 3..].iter().position(|&c| c == '>') {
-                        let name: String = chars[i + 3..i + 3 + close].iter().collect();
-                        if !name.is_empty()
-                            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                        {
-                            out.push_str("${");
-                            out.push_str(&name);
-                            out.push('}');
-                            i += 4 + close;
-                            continue;
-                        }
-                    }
-                    out.push('\\');
-                    i += 1;
-                }
-                c if c.is_ascii_digit() => {
-                    if c == '0' {
-                        let mut j = i + 1;
-                        while j < chars.len() && matches!(chars[j], '0'..='7') && j - (i + 1) < 3 {
-                            j += 1;
-                        }
-                        let oct: String = chars[i + 1..j].iter().collect();
-                        if let Ok(code) = u32::from_str_radix(&oct, 8)
-                            && let Some(ch) = char::from_u32(code)
-                        {
-                            if ch == '$' {
-                                out.push_str("$$");
-                            } else {
-                                out.push(ch);
-                            }
-                        }
-                        i = j;
-                    } else if i + 3 < chars.len()
-                        && matches!(chars[i + 1], '0'..='3')
-                        && matches!(chars[i + 2], '0'..='7')
-                        && matches!(chars[i + 3], '0'..='7')
-                    {
-                        let oct: String = chars[i + 1..i + 4].iter().collect();
-                        if let Ok(code) = u32::from_str_radix(&oct, 8)
-                            && let Some(ch) = char::from_u32(code)
-                        {
-                            if ch == '$' {
-                                out.push_str("$$");
-                            } else {
-                                out.push(ch);
-                            }
-                        }
-                        i += 4;
-                    } else {
-                        let mut j = i + 1;
-                        while j < chars.len() && chars[j].is_ascii_digit() && j - (i + 1) < 2 {
-                            j += 1;
-                        }
-                        let digits: String = chars[i + 1..j].iter().collect();
-                        out.push_str("${");
-                        out.push_str(&digits);
-                        out.push('}');
-                        i = j;
-                    }
-                }
-                other => {
-                    out.push('\\');
-                    out.push(other);
-                    i += 2;
-                }
-            },
-            c => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
 /// Scan HTML5 head-content elements immediately following `<head...>` (respecting quoted
 /// attributes and self-closing tags) to find where an omitted `</head>` belongs.
 fn find_omitted_head_end(s: &str) -> usize {
@@ -2228,9 +2120,9 @@ pub fn convert_with_options(
         if pattern.is_empty() {
             continue;
         }
-        let rust_rep = python_replacement_to_rust(replacement);
         // Match Calibre's default MULTILINE flag; an explicit `(?-m)` in `pattern` still overrides it.
         let multiline_pat = format!("(?m){pattern}");
+        let rust_rep = replacement::for_conversion(&multiline_pat, replacement)?;
         let transform =
             RegexReplaceTransform::new(format!("search_replace_{idx}"), &multiline_pat, rust_rep)
                 .map_err(|e| e.to_string())?;
@@ -2600,30 +2492,26 @@ mod tests {
     #[test]
     fn python_replacement_handles_escaped_dollar_nul_and_octal() {
         let re = regex::Regex::new("(foo)").unwrap();
-        assert_eq!(
-            re.replace_all("foo", python_replacement_to_rust(r"\$1")),
-            r"\$1"
-        );
-        assert_eq!(
-            re.replace_all("foo", python_replacement_to_rust(r"\0")),
-            "\0"
-        );
-        assert_eq!(
-            re.replace_all("foo", python_replacement_to_rust(r"\101")),
-            "A"
-        );
-        assert_eq!(
-            re.replace_all("foo", python_replacement_to_rust(r"\0441")),
-            "$1"
-        );
-        assert_eq!(
-            re.replace_all("foo", python_replacement_to_rust(r"\012")),
-            "\n"
-        );
-        assert_eq!(
-            re.replace_all("foo", python_replacement_to_rust(r"\1")),
-            "foo"
-        );
+        let convert = |text| replacement::for_conversion(re.as_str(), text);
+        for (raw, expected) in [
+            (r"\$1", r"\$1"),
+            (r"\0", "\0"),
+            (r"\101", "A"),
+            (r"\0441", "$1"),
+            (r"\012", "\n"),
+            (r"\1", "foo"),
+            (r"\g<1>1", "foo1"),
+            (r"\b\f\v\a", "\x08\x0c\x0b\x07"),
+        ] {
+            assert_eq!(
+                re.replace_all("foo", convert(raw).unwrap()),
+                expected,
+                "{raw}"
+            );
+        }
+        for raw in [r"\g<missing>", r"\2", r"\400", r"\x"] {
+            assert!(convert(raw).is_err(), "{raw}");
+        }
     }
 
     #[test]

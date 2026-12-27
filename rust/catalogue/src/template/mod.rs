@@ -1364,6 +1364,28 @@ mod tests {
     }
 
     #[test]
+    fn calibre_regex_replacements_validate_groups_even_without_a_match() {
+        assert_eq!(
+            render(r"program: re('ab', '(a)(b)', '\101-\2\1-$1')").unwrap(),
+            "A-ba-$1"
+        );
+        assert_eq!(
+            render(r"program: re('a', '(a)(b)?', 'x\g<0>:\g<2>y')").unwrap(),
+            "xa:y"
+        );
+        assert_eq!(
+            render(r"program: re('ab', '(a)', 'x\0y')").unwrap(),
+            "x\0yb"
+        );
+        for replacement in [r"\2", r"\g<3>", r"\g<missing>", r"\400"] {
+            assert!(
+                render(&format!("program: re('no', '(a)', '{replacement}')")).is_err(),
+                "{replacement}"
+            );
+        }
+    }
+
+    #[test]
     fn calibre_list_order_and_spelling() {
         for (expr, expected) in [
             ("list_union('a,A,b','C,B',',')", "C, b, a"),
@@ -1989,7 +2011,7 @@ mod tests {
         // Single-match regex substitution amplification is bounded inside the inner loops.
         let err_re = ctx
             .render(
-                r"program: a='aaaaaaaaaa'; for i in range(16): a=a&a rof; r='\0\0\0\0'; for i in range(12): r=r&r rof; re(a, '.+', r)",
+                r"program: a='aaaaaaaaaa'; for i in range(16): a=a&a rof; r='\1\1\1\1'; for i in range(12): r=r&r rof; re(a, '(.+)', r)",
             )
             .unwrap_err();
         assert!(err_re.to_string().contains("too long"), "{err_re}");
