@@ -183,11 +183,11 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
         }
     }
     meta.tags = tags;
-    if let Some(lang) = find(DCNS, "language") {
-        let code = crate::metadata::language(&lang);
-        if !code.is_empty() && !code.eq_ignore_ascii_case("und") {
-            meta.languages = vec![code];
-        }
+    if let Some(code) = find(DCNS, "language")
+        .and_then(|lang| crate::languages::canonical(&lang))
+        .filter(|&c| c != "und")
+    {
+        meta.languages = vec![code.to_owned()];
     }
     if opfmeta {
         if let Some(v) = user_defined.get("opf.titlesort") {
@@ -230,11 +230,12 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata, String> {
         {
             meta.rating = Some(v);
         }
-        if let Some(v) = user_defined.get("opf.language") {
-            let code = crate::metadata::language(v);
-            if !code.is_empty() && !code.eq_ignore_ascii_case("und") {
-                meta.languages = vec![code];
-            }
+        if let Some(code) = user_defined
+            .get("opf.language")
+            .and_then(|v| crate::languages::canonical(v))
+            .filter(|&c| c != "und")
+        {
+            meta.languages = vec![code.to_owned()];
         }
         if !meta.identifiers.contains_key("isbn")
             && let Some(isbn) = user_defined
@@ -1041,5 +1042,47 @@ mod tests {
             r#"<meta:user-defined meta:name="opf.metadata" meta:value-type="boolean">true</meta:user-defined><meta:user-defined meta:name="opf.isbn" meta:value-type="string">not-an-isbn</meta:user-defined>"#,
         );
         assert!(!read(&invalid).unwrap().identifiers.contains_key("isbn"));
+    }
+
+    #[test]
+    fn odt_read_filters_unrecognized_languages_and_preserves_valid_dc_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_odt = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?><office:document-meta xmlns:office="{OFFICENS}" xmlns:meta="{METANS}" xmlns:dc="{DCNS}"><office:meta>{body}</office:meta></office:document-meta>"#
+            );
+            let mut z = ZipWriter::new(File::create(&p).unwrap());
+            z.start_file("meta.xml", SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(xml.as_bytes()).unwrap();
+            z.finish().unwrap();
+            p
+        };
+
+        // Unrecognized dc:language alone yields [].
+        let garbage = write_odt("garbage.odt", "<dc:language>xx-garbage</dc:language>");
+        assert!(read(&garbage).unwrap().languages.is_empty());
+
+        // Invalid opf.language must NOT overwrite valid dc:language.
+        let invalid_opf = write_odt(
+            "invalid_opf.odt",
+            r#"<dc:language>fr</dc:language><meta:user-defined meta:name="opf.metadata" meta:value-type="boolean">true</meta:user-defined><meta:user-defined meta:name="opf.language" meta:value-type="string">xx-garbage</meta:user-defined>"#,
+        );
+        assert_eq!(read(&invalid_opf).unwrap().languages, vec!["fra"]);
+
+        // "und" opf.language must also preserve valid dc:language.
+        let und_opf = write_odt(
+            "und_opf.odt",
+            r#"<dc:language>fr</dc:language><meta:user-defined meta:name="opf.metadata" meta:value-type="boolean">true</meta:user-defined><meta:user-defined meta:name="opf.language" meta:value-type="string">und</meta:user-defined>"#,
+        );
+        assert_eq!(read(&und_opf).unwrap().languages, vec!["fra"]);
+
+        // Valid opf.language overrides unrecognized dc:language.
+        let valid_opf = write_odt(
+            "valid_opf.odt",
+            r#"<dc:language>xx-garbage</dc:language><meta:user-defined meta:name="opf.metadata" meta:value-type="boolean">true</meta:user-defined><meta:user-defined meta:name="opf.language" meta:value-type="string">de</meta:user-defined>"#,
+        );
+        assert_eq!(read(&valid_opf).unwrap().languages, vec!["deu"]);
     }
 }

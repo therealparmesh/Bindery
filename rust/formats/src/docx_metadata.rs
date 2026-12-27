@@ -407,16 +407,14 @@ fn styles_default_language(
         .descendants()
         .find(|n| n.is_element() && n.tag_name().name() == "lang")?;
     for key in ["val", "eastAsia", "bidi"] {
-        if let Some(val) = lang_el
+        if let Some(code) = lang_el
             .attributes()
             .find(|a| a.name() == key)
             .map(|a| a.value().trim())
-            .filter(|s| !s.is_empty())
+            .and_then(crate::languages::canonical)
+            .filter(|&c| c != "und")
         {
-            let norm = metadata::language(val);
-            if !norm.is_empty() && !norm.eq_ignore_ascii_case("und") {
-                return Some(norm);
-            }
+            return Some(code.to_owned());
         }
     }
     None
@@ -464,11 +462,14 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
             }
         }
         m.tags = tags;
-        m.languages = properties(&d, DC, "language")
-            .into_iter()
-            .map(|l| metadata::language(&l))
-            .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("und"))
-            .collect();
+        for node in d.descendants().filter(|n| n.has_tag_name((DC, "language"))) {
+            let text = node_text(node);
+            if let Some(code) = crate::languages::canonical(&text).filter(|&c| c != "und")
+                && !m.languages.iter().any(|existing| existing == code)
+            {
+                m.languages.push(code.to_owned());
+            }
+        }
     }
     let app_part = match part(&rels, APP)? {
         Some(t) => find_zip_name_ci(&mut z, &t),
@@ -1093,5 +1094,68 @@ mod tests {
                 "dc:subject should be removed when omitted from edited tags: {core_xml}"
             );
         }
+    }
+
+    #[test]
+    fn docx_read_filters_unrecognized_languages_and_falls_back_to_styles() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_docx = |name: &str, core_langs: &str, styles_xml: Option<&str>| {
+            let path = dir.path().join(name);
+            let mut z = ZipWriter::new(File::create(&path).unwrap());
+            let o = SimpleFileOptions::default();
+            z.start_file(TYPES, o).unwrap();
+            z.write_all(
+                br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
+            )
+            .unwrap();
+            z.start_file(RELS, o).unwrap();
+            z.write_all(
+                br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#,
+            )
+            .unwrap();
+            z.start_file("docProps/core.xml", o).unwrap();
+            z.write_all(
+                format!(
+                    r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">{core_langs}</cp:coreProperties>"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            if let Some(styles) = styles_xml {
+                z.start_file("word/styles.xml", o).unwrap();
+                z.write_all(styles.as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+            path
+        };
+
+        // Unrecognized core.xml dc:language falls back to word/styles.xml, and unrecognized w:val
+        // falls through to w:eastAsia.
+        let fallback = write_docx(
+            "fallback.docx",
+            "<dc:language>xx-garbage</dc:language>",
+            Some(
+                r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:lang w:val="xx-bad" w:eastAsia="ja-JP"/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>"#,
+            ),
+        );
+        assert_eq!(read(&fallback).unwrap().languages, vec!["jpn"]);
+
+        // All dc:language elements in core.xml are scanned, filtered, and deduplicated.
+        let multi = write_docx(
+            "multi.docx",
+            "<dc:language>xx-garbage</dc:language><dc:language>und</dc:language><dc:language>fr</dc:language><dc:language>fra</dc:language><dc:language>en-US</dc:language>",
+            None,
+        );
+        assert_eq!(read(&multi).unwrap().languages, vec!["fra", "eng"]);
+
+        // Unrecognized languages in both core.xml and word/styles.xml yield [].
+        let all_invalid = write_docx(
+            "all_invalid.docx",
+            "<dc:language>xx-garbage</dc:language>",
+            Some(
+                r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:lang w:val="xx-bad" w:eastAsia="und" w:bidi="zz-invalid"/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>"#,
+            ),
+        );
+        assert!(read(&all_invalid).unwrap().languages.is_empty());
     }
 }

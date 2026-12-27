@@ -333,11 +333,15 @@ fn read_doc(doc: &Document<'_>, m: &mut BookMetadata) -> Option<chrono::DateTime
     m.rating = first("rating")
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|v| v.is_finite() && (0.0..=10.0).contains(v));
-    m.languages = values(doc, "languages")
-        .into_iter()
-        .map(|v| crate::languages::canonical(&v).unwrap_or(&v).to_owned())
-        .filter(|v| !v.trim().is_empty() && !v.eq_ignore_ascii_case("und"))
-        .collect();
+    let mut languages = Vec::new();
+    for v in values(doc, "languages") {
+        if let Some(code) = crate::languages::canonical(&v).filter(|&c| c != "und")
+            && !languages.iter().any(|existing| existing == code)
+        {
+            languages.push(code.to_owned());
+        }
+    }
+    m.languages = languages;
     if let Some(n) = get(doc, "series") {
         m.series = field_value(n, RDF, "value");
         m.series_index = field_value(n, SI, "series_index")
@@ -924,6 +928,17 @@ mod tests {
         let mut mixed_meta = BookMetadata::default();
         read(&mixed, &mut mixed_meta);
         assert_eq!(mixed_meta.languages, vec!["eng", "fra"]);
+
+        // Unrecognized dc:language entries are dropped and valid codes are deduplicated on read.
+        let mixed_raw = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:language><rdf:Bag><rdf:li>xx-garbage</rdf:li><rdf:li>und</rdf:li><rdf:li>fr</rdf:li><rdf:li>fra</rdf:li><rdf:li>en-US</rdf:li></rdf:Bag></dc:language></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        let mut read_mixed = BookMetadata::default();
+        read(mixed_raw.as_bytes(), &mut read_mixed);
+        assert_eq!(read_mixed.languages, vec!["fra", "eng"]);
+
+        let only_garbage = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:language><rdf:Bag><rdf:li>xx-garbage</rdf:li></rdf:Bag></dc:language></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        let mut read_garbage = BookMetadata::default();
+        read(only_garbage.as_bytes(), &mut read_garbage);
+        assert!(read_garbage.languages.is_empty());
     }
 
     #[test]

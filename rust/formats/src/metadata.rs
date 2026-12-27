@@ -780,12 +780,10 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                 }
                 "subject" => m.tags.push(val),
                 "language" => {
-                    let norm = language(&val);
-                    if !norm.is_empty()
-                        && !norm.eq_ignore_ascii_case("und")
-                        && !m.languages.iter().any(|l| l == &norm)
+                    if let Some(code) = crate::languages::canonical(&val).filter(|&c| c != "und")
+                        && !m.languages.iter().any(|l| l == code)
                     {
-                        m.languages.push(norm);
+                        m.languages.push(code.to_owned());
                     }
                 }
                 "publisher" if m.publisher.is_none() => m.publisher = Some(val),
@@ -2503,5 +2501,42 @@ mod tests {
             Some("10.1000/new2")
         );
         assert_eq!(meta2.identifiers.get("uri"), None);
+    }
+
+    #[test]
+    fn opf_metadata_ignores_unrecognized_and_und_languages_and_deduplicates() {
+        let mixed = parse_xml_dtd(
+            r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Book</dc:title>
+                    <dc:language>xx-garbage</dc:language>
+                    <dc:language>und</dc:language>
+                    <dc:language>fr</dc:language>
+                    <dc:language>fra</dc:language>
+                    <dc:language>en-US</dc:language>
+                </metadata>
+            </package>"#,
+        )
+        .unwrap();
+        let meta_node = mixed
+            .descendants()
+            .find(|n| n.is_element() && n.tag_name().name() == "metadata")
+            .unwrap();
+        assert_eq!(opf_metadata(meta_node).languages, vec!["fra", "eng"]);
+
+        let only_invalid = parse_xml_dtd(
+            r#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+                <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Book</dc:title>
+                    <dc:language>xx-garbage</dc:language>
+                </metadata>
+            </package>"#,
+        )
+        .unwrap();
+        let meta_node = only_invalid
+            .descendants()
+            .find(|n| n.is_element() && n.tag_name().name() == "metadata")
+            .unwrap();
+        assert!(opf_metadata(meta_node).languages.is_empty());
     }
 }

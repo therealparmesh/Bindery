@@ -464,12 +464,14 @@ pub(crate) fn edit(
     let ns = r.tag_name().namespace().unwrap_or("");
     let desc = child(r, "description");
     let ti = desc.and_then(|n| child(n, "title-info"));
+    let src = desc.and_then(|n| child(n, "src-title-info"));
     let pi = desc.and_then(|n| child(n, "publish-info"));
     let mut changes = Change {
         source: &xml,
         edits: Vec::new(),
     };
     let mut ti_edits = SectionEdits::default();
+    let mut src_edits = SectionEdits::default();
     let mut pi_edits = SectionEdits::default();
     let existing_seq = [ti, pi]
         .into_iter()
@@ -604,8 +606,20 @@ pub(crate) fn edit(
             }
         } else {
             ti_edits.replaced.push(element);
-            if element == "sequence" && new.is_empty() && pi.is_some() {
-                pi_edits.replaced.push("sequence");
+            if element == "sequence" && new.is_empty() {
+                if pi.is_some() {
+                    pi_edits.replaced.push("sequence");
+                }
+                if src.is_some_and(|s| child(s, "sequence").is_some()) {
+                    src_edits.replaced.push("sequence");
+                }
+            } else if matches!(element, "annotation" | "genre" | "book-title" | "author")
+                && src.is_some_and(|s| child(s, element).is_some())
+            {
+                src_edits.replaced.push(element);
+            }
+            if element == "book-title" && pi.is_some_and(|p| child(p, "book-title").is_some()) {
+                pi_edits.replaced.push("book-title");
             }
             if !new.is_empty() {
                 ti_edits.added.push((element, new));
@@ -615,11 +629,16 @@ pub(crate) fn edit(
     let mut extra = String::new();
     if let Some(None) = cover {
         ti_edits.replaced.push("coverpage");
-        if let Some(cid) = ti.and_then(cover_id)
-            && !used_in_body(r, cid)
-        {
-            for bin in named(r, "binary").filter(|v| v.attribute("id") == Some(cid)) {
-                changes.edits.push((bin.range(), String::new()));
+        if src.is_some_and(|s| child(s, "coverpage").is_some()) {
+            src_edits.replaced.push("coverpage");
+        }
+        let mut removed_cids = Vec::new();
+        for cid in [ti, src].into_iter().flatten().filter_map(cover_id) {
+            if !removed_cids.contains(&cid) && !used_in_body(r, cid) {
+                removed_cids.push(cid);
+                for bin in named(r, "binary").filter(|v| v.attribute("id") == Some(cid)) {
+                    changes.edits.push((bin.range(), String::new()));
+                }
             }
         }
     } else if let Some(Some(image)) = cover {
@@ -673,6 +692,7 @@ pub(crate) fn edit(
         }
     }
     let new_ti = changes.update_section(ns, "title-info", ti, ti_edits, title_info_order);
+    changes.update_section(ns, "src-title-info", src, src_edits, title_info_order);
     let new_pi = changes.update_section(ns, "publish-info", pi, pi_edits, publish_info_order);
     if let Some(d) = desc {
         let combined = format!(
@@ -1359,5 +1379,59 @@ mod tests {
         let after_clear = std::fs::read_to_string(&seq_path).unwrap();
         assert!(!after_clear.contains("<sequence"), "{after_clear}");
         assert_eq!(read(&seq_path).unwrap().series, None);
+    }
+
+    #[test]
+    fn edit_clears_src_title_info_fallbacks_while_preserving_src_lang() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("src_fallback.fb2");
+        let mut jpg = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30])))
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let encoded_cover = STANDARD.encode(&jpg);
+        let xml = format!(
+            r##"<?xml version="1.0" encoding="utf-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="{XL}"><description><title-info><book-title>Translated</book-title><lang>ru</lang></title-info><src-title-info><genre>orig_genre</genre><book-title>Original</book-title><annotation><p>Source desc</p></annotation><coverpage><image l:href="#cover.jpg"/></coverpage><lang>en</lang></src-title-info></description><body><section><p>Hi</p></section></body><binary id="cover.jpg" content-type="image/jpeg">{encoded_cover}</binary></FictionBook>"##
+        );
+        std::fs::write(&path, xml).unwrap();
+
+        let before = read(&path).unwrap();
+        assert_eq!(before.comments.as_deref(), Some("Source desc"));
+        assert_eq!(before.tags, vec!["orig_genre"]);
+        assert_eq!(before.cover.as_deref(), Some(jpg.as_slice()));
+        assert_eq!(before.languages, vec!["rus"]);
+
+        edit(
+            &path,
+            &BTreeMap::from([
+                ("comments".into(), String::new()),
+                ("tags".into(), String::new()),
+                ("languages".into(), "fr".into()),
+            ]),
+            Some(None),
+        )
+        .unwrap();
+
+        let after = read(&path).unwrap();
+        assert_eq!(after.comments, None);
+        assert!(after.tags.is_empty());
+        assert_eq!(after.cover, None);
+        assert_eq!(after.languages, vec!["fra"]);
+
+        let updated_xml = std::fs::read_to_string(&path).unwrap();
+        let doc = parse_xml_dtd(&updated_xml).unwrap();
+        let r = root(&doc).unwrap();
+        let src = child(child(r, "description").unwrap(), "src-title-info").unwrap();
+        assert_eq!(child(src, "lang").map(value).as_deref(), Some("en"));
+        assert!(child(src, "annotation").is_none());
+        assert!(child(src, "genre").is_none());
+        assert!(child(src, "coverpage").is_none());
+        assert!(
+            !updated_xml.contains(r#"id="cover.jpg""#),
+            "unreferenced src cover binary should be removed: {updated_xml}"
+        );
     }
 }
