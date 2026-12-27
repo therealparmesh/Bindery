@@ -110,14 +110,52 @@ pub(crate) fn canonical_languages(s: &str) -> String {
     out.join(", ")
 }
 
+fn delocalized_month(lower: &str) -> Option<&'static str> {
+    match lower {
+        "januar" | "janvier" | "janv" | "enero" | "ene" | "janeiro" | "gennaio" | "gen"
+        | "genn" | "januari" | "jänner" | "jän" => Some("Jan"),
+        "februar" | "février" | "fevrier" | "févr" | "fevr" | "fév" | "fev" | "febrero"
+        | "fevereiro" | "febbraio" | "febb" | "februari" => Some("Feb"),
+        "märz" | "maerz" | "marz" | "mär" | "maer" | "mrz" | "mars" | "marzo" | "março"
+        | "marco" | "maart" | "mrt" => Some("Mar"),
+        "avril" | "avr" | "abril" | "abr" | "aprile" => Some("Apr"),
+        "mai" | "mayo" | "maio" | "maggio" | "mag" | "maj" | "mei" => Some("May"),
+        "juni" | "juin" | "junio" | "junho" | "giugno" | "giu" => Some("Jun"),
+        "juli" | "juillet" | "juil" | "juill" | "julio" | "julho" | "luglio" | "lug" => Some("Jul"),
+        "août" | "aout" | "agosto" | "ago" | "augusti" | "augustus" => Some("Aug"),
+        "sept" | "septembre" | "septiembre" | "setiembre" | "setembro" | "settembre" | "set"
+        | "sett" => Some("Sep"),
+        "oktober" | "okt" | "octobre" | "octubre" | "outubro" | "out" | "ottobre" | "ott" => {
+            Some("Oct")
+        }
+        "novembre" | "noviembre" | "novembro" => Some("Nov"),
+        "dezember" | "dez" | "décembre" | "decembre" | "déc" | "diciembre" | "dic" | "dezembro"
+        | "dicembre" => Some("Dec"),
+        _ => None,
+    }
+}
+
 fn clean_date_tokens(raw: &str) -> String {
     raw.split_whitespace()
+        .filter(|tok| !tok.eq_ignore_ascii_case("de"))
         .map(|tok| {
-            let no_dot = tok.trim_end_matches('.');
-            if no_dot.eq_ignore_ascii_case("sept") {
-                "Sep"
+            let (core, has_comma) = match tok.strip_suffix(',') {
+                Some(s) => (s, true),
+                None => (tok, false),
+            };
+            let no_dot = core.trim_end_matches('.');
+            let lower = no_dot.to_lowercase();
+            let normalized = if lower == "1er" {
+                "1"
+            } else if let Some(month) = delocalized_month(&lower) {
+                month
             } else {
                 no_dot
+            };
+            if has_comma {
+                format!("{normalized},")
+            } else {
+                normalized.to_owned()
             }
         })
         .collect::<Vec<_>>()
@@ -211,3 +249,60 @@ pub(crate) fn png_bytes(width: u32, height: u32) -> Vec<u8> {
 
 #[cfg(test)]
 mod contracts;
+
+#[cfg(test)]
+mod date_tests {
+    use super::parse_iso_date;
+
+    #[test]
+    fn parse_iso_date_delocalizes_regional_amazon_dates() {
+        for (raw, expected) in [
+            // German
+            ("25. März 2020", "2020-03-25"),
+            ("10. Dez. 2020", "2020-12-10"),
+            ("14. Mai 2024", "2024-05-14"),
+            ("3. Okt. 2021", "2021-10-03"),
+            ("25. Mär. 2020", "2020-03-25"),
+            // French
+            ("15 févr. 2020", "2020-02-15"),
+            ("25 août 2020", "2020-08-25"),
+            ("1er janvier 2020", "2020-01-01"),
+            ("12 juil. 2020", "2020-07-12"),
+            ("8 déc. 2020", "2020-12-08"),
+            ("5 avr. 2020", "2020-04-05"),
+            // Spanish
+            ("25 de marzo de 2020", "2020-03-25"),
+            ("10 de enero de 2020", "2020-01-10"),
+            ("15 de diciembre de 2020", "2020-12-15"),
+            // Portuguese
+            ("25 de março de 2020", "2020-03-25"),
+            ("10 de janeiro de 2020", "2020-01-10"),
+            ("20 de outubro de 2020", "2020-10-20"),
+            // Italian
+            ("25 gennaio 2020", "2020-01-25"),
+            ("15 maggio 2020", "2020-05-15"),
+            ("10 dicembre 2020", "2020-12-10"),
+            // Dutch
+            ("25 maart 2020", "2020-03-25"),
+            ("15 mei 2020", "2020-05-15"),
+            ("25 augustus 2020", "2020-08-25"),
+            // Swedish
+            ("25 januari 2020", "2020-01-25"),
+            ("15 maj 2020", "2020-05-15"),
+            ("10 okt. 2020", "2020-10-10"),
+            // Japanese
+            ("2020年3月25日", "2020-03-25"),
+            ("2020年12月5日", "2020-12-05"),
+            // Localized month + year
+            ("März 2020", "2020-03"),
+            ("marzo de 2020", "2020-03"),
+        ] {
+            assert_eq!(
+                parse_iso_date(raw).as_deref(),
+                Some(expected),
+                "failed for localized date {raw:?}"
+            );
+        }
+        assert_eq!(parse_iso_date("August 25, 24"), None);
+    }
+}

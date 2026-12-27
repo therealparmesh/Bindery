@@ -1,8 +1,9 @@
 use crate::http::{FetchError, Providers, host_matches, public_web_url};
 use crate::listings::{
-    amazon_series_from_dom, amazon_suffix, amazon_title_series, asin, attr, clean_amazon_publisher,
-    dp_asin, first, parse_page, sel, strip_amazon_series_suffix, text, xml_child_texts,
-    xml_children,
+    amazon_authors_from_dom, amazon_series_from_dom, amazon_suffix, amazon_title_series, asin,
+    attr, clean_amazon_publisher, dp_asin, first, is_amazon_language_label,
+    is_amazon_pubdate_label, is_amazon_publisher_label, parse_page, sel,
+    strip_amazon_series_suffix, text, xml_child_texts, xml_children,
 };
 use regex::Regex;
 use roxmltree::{Document, Node};
@@ -719,15 +720,7 @@ impl Providers {
                 m.insert("series_index", idx.to_string());
             }
         }
-        let mut seen = HashSet::new();
-        let authors = root
-            .select(&sel(
-                "#byline .author a, #bylineInfo .author a, #bylineInfo > a.a-link-normal",
-            ))
-            .map(text)
-            .filter(|s| !s.is_empty() && seen.insert(s.clone()))
-            .collect::<Vec<_>>();
-        m.insert("authors", join_authors(authors));
+        m.insert("authors", join_authors(amazon_authors_from_dom(root)));
         m.insert("comments",first(root,"#bookDescription_feature_div .a-expander-content, #bookDescription_feature_div, #productDescription"));
         m.insert(
             "publisher",
@@ -776,35 +769,16 @@ impl Providers {
             {
                 m.identifiers.insert("isbn".into(), id);
             }
-            if (label.starts_with("publication date") || label.starts_with("発売日"))
+            if is_amazon_pubdate_label(&label)
                 && !m.values.contains_key("pubdate")
                 && let Some(date) = crate::parse_iso_date(value)
             {
                 m.insert("pubdate", date);
             }
-            if (label.starts_with("language")
-                || matches!(
-                    label.as_str(),
-                    "sprache" | "språk" | "lingua" | "idioma" | "langue" | "言語" | "taal" | "语种"
-                ))
-                && !m.values.contains_key("languages")
-            {
+            if is_amazon_language_label(&label) && !m.values.contains_key("languages") {
                 m.insert("languages", value.to_owned());
             }
-            if matches!(
-                label.as_str(),
-                "publisher"
-                    | "verlag"
-                    | "herausgeber"
-                    | "editore"
-                    | "éditeur"
-                    | "editeur"
-                    | "editor"
-                    | "editora"
-                    | "uitgever"
-                    | "utgivare"
-                    | "出版社"
-            ) {
+            if is_amazon_publisher_label(&label) {
                 let (clean_pub, embedded_date) = clean_amazon_publisher(value);
                 if !m.values.contains_key("pubdate")
                     && let Some(date) = embedded_date

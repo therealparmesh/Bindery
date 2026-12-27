@@ -1,16 +1,14 @@
 use super::{Batch, Edition, Failure, language, normalize_isbn, trusted};
 use crate::http::FetchError;
 use crate::listings::{
-    amazon_series_from_dom, asin, clean_amazon_publisher, first, parse_page, sel,
+    amazon_authors_from_dom, amazon_series_from_dom, asin, clean_amazon_publisher, first,
+    is_amazon_language_label, is_amazon_pubdate_label, is_amazon_publisher_label, parse_page, sel,
     strip_amazon_series_suffix, text,
 };
 use regex::Regex;
 use scraper::Html;
 use serde_json::Value;
-use std::{
-    collections::{BTreeSet, HashMap},
-    sync::LazyLock,
-};
+use std::{collections::BTreeSet, sync::LazyLock};
 use url::Url;
 
 static BN_STREAM_ARG: LazyLock<Regex> =
@@ -143,26 +141,32 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
     if ids != BTreeSet::from([id]) {
         return None;
     }
-    let mut fields = HashMap::new();
+    fn trim_bidi(s: &str) -> &str {
+        s.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{200e}' | '\u{200f}'))
+    }
+    let mut detail_entries = Vec::new();
     for n in doc.select(&sel(
-        "#detailBullets_feature_div li, table[id*='productDetails'] tr",
+        "#detailBullets_feature_div li, #productDetailsTable li, table[id*='productDetails'] tr",
     )) {
         let chunks: Vec<_> = n
             .text()
             .map(|s| {
                 s.trim_matches(|c: char| {
-                    c.is_whitespace() || matches!(c, ':' | '\u{200e}' | '\u{200f}')
+                    c.is_whitespace() || matches!(c, ':' | '：' | '\u{200e}' | '\u{200f}')
                 })
             })
             .filter(|s| !s.is_empty())
             .collect();
         if chunks.len() >= 2 {
-            fields.insert(chunks[0].to_lowercase(), chunks[1..].join(" "));
-        } else if let Some((k, v)) = chunks.first().and_then(|s| s.split_once(':')) {
-            let k = k.trim();
-            let v = v.trim();
+            detail_entries.push((chunks[0].to_lowercase(), chunks[1..].join(" ")));
+        } else if let Some((k, v)) = chunks
+            .first()
+            .and_then(|s| s.split_once(':').or_else(|| s.split_once('：')))
+        {
+            let k = trim_bidi(k);
+            let v = trim_bidi(v);
             if !k.is_empty() && !v.is_empty() {
-                fields.insert(k.to_lowercase(), v.to_owned());
+                detail_entries.push((k.to_lowercase(), v.to_owned()));
             }
         }
     }
@@ -170,35 +174,36 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
         let k = first(n, "[class*='rpi-attribute-label']");
         let v = first(n, "[class*='rpi-attribute-value']");
         if !k.is_empty() && !v.is_empty() {
-            fields.insert(k.to_lowercase(), v);
+            detail_entries.push((k.to_lowercase(), v));
         }
     }
     let kindle=doc.select(&sel("#productSubtitle, #binding, #formats .selected, #formats .a-button-selected, #tmmSwatches .selected, #tmmSwatches .a-button-selected")).any(|n|text(n).to_lowercase().contains("kindle"));
     if !(kindle
-        || fields.contains_key("text-to-speech")
-        || fields.contains_key("enhanced typesetting"))
+        || detail_entries
+            .iter()
+            .any(|(k, _)| k.starts_with("text-to-speech") || k.starts_with("enhanced typesetting")))
     {
         return None;
     }
     let ids: BTreeSet<_> = ["isbn-13", "isbn-10", "isbn"]
         .iter()
-        .filter_map(|k| normalize_isbn(fields.get(*k)?))
+        .filter_map(|target| {
+            let val = detail_entries
+                .iter()
+                .rev()
+                .find(|(k, _)| k == target)
+                .map(|(_, v)| v.as_str())?;
+            normalize_isbn(val)
+        })
         .collect();
     if expected.is_some_and(|e| ids.len() != 1 || !ids.contains(e)) {
         return None;
     }
-    let mut title = text(doc.select(&sel("#productTitle")).next()?);
-    let mut authors = vec![];
-    for n in doc.select(&sel("#bylineInfo .author")) {
-        if text(n).contains("(Author)")
-            || n.select(&sel("[class*='contribution']")).next().is_none()
-        {
-            let author = first(n, "a");
-            if !author.is_empty() && !authors.contains(&author) {
-                authors.push(author)
-            }
-        }
-    }
+    let mut title = text(
+        doc.select(&sel("#productTitle, #ebooksProductTitle"))
+            .next()?,
+    );
+    let authors = amazon_authors_from_dom(doc.root_element());
     let (series_opt, number) = amazon_series_from_dom(doc.root_element());
     let series = series_opt.unwrap_or_default();
     if let Some(num) = number {
@@ -215,13 +220,31 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
             }
         }
     }
-    let raw_publisher = fields.remove("publisher").unwrap_or_default();
-    let (publisher, embedded_date) = clean_amazon_publisher(&raw_publisher);
-    let date = fields.remove("publication date").unwrap_or_default();
-    let pubdate = if date.is_empty() {
+    let mut publisher = String::new();
+    let mut embedded_date = None;
+    let mut raw_pubdate = String::new();
+    let mut raw_language = String::new();
+    for (label, value) in &detail_entries {
+        if is_amazon_publisher_label(label) {
+            let (clean_pub, maybe_date) = clean_amazon_publisher(value);
+            if !clean_pub.is_empty() {
+                publisher = clean_pub;
+            }
+            if maybe_date.is_some() {
+                embedded_date = maybe_date;
+            }
+        }
+        if is_amazon_pubdate_label(label) {
+            raw_pubdate = value.clone();
+        }
+        if is_amazon_language_label(label) {
+            raw_language = value.clone();
+        }
+    }
+    let pubdate = if raw_pubdate.is_empty() {
         embedded_date.unwrap_or_default()
     } else {
-        crate::parse_iso_date(&date).unwrap_or(date)
+        crate::parse_iso_date(&raw_pubdate).unwrap_or(raw_pubdate)
     };
     Some(Edition {
         source: "Amazon Kindle".into(),
@@ -229,7 +252,7 @@ pub(super) fn amazon_detail(doc: &Html, id: &str, expected: Option<&str>) -> Opt
         authors,
         publisher,
         pubdate,
-        language: language(fields.get("language").map(String::as_str).unwrap_or("")),
+        language: language(&raw_language),
         series,
         number,
         covers,
@@ -560,5 +583,115 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn amazon_detail_parses_regional_german_and_japanese_kindle_pages() {
+        // German Amazon Kindle page with Verlag/Herausgeber, German date, Sprache, localized roles.
+        let de_html = r#"<html><input name="ASIN" value="B0DE000001"><strong id="binding">Kindle Ausgabe</strong>
+            <h1 id="productTitle">Nachthafen</h1>
+            <div id="bylineInfo">
+                <span class="author"><a class="a-link-normal">Max Mustermann</a><span class="contribution"><span>(Autor),</span></span></span>
+                <span class="author"><a class="a-link-normal">Erika Musterfrau</a><span class="contribution"><span>(Übersetzer)</span></span></span>
+            </div>
+            <div id="detailBullets_feature_div"><ul>
+                <li>Herausgeber &rlm; : &lrm; Suhrkamp Verlag; 1. Edition (10. Dez. 2020)</li>
+                <li>Sprache : Deutsch</li>
+            </ul></div></html>"#;
+        let de_doc = parse_page(de_html.as_bytes(), "Amazon").unwrap();
+        let de = amazon_detail(&de_doc, "B0DE000001", None).unwrap();
+        assert_eq!(de.title, "Nachthafen");
+        assert_eq!(de.authors, vec!["Max Mustermann"]);
+        assert_eq!(de.publisher, "Suhrkamp Verlag");
+        assert_eq!(de.pubdate, "2020-12-10");
+        assert_eq!(de.language, "deu");
+
+        // Japanese Amazon Kindle page with full-width colons (：), 出版社, 発売日, 言語, (著).
+        let jp_html = r#"<html><input name="ASIN" value="B0JP000001"><strong id="binding">Kindle版</strong>
+            <h1 id="productTitle">夜の港</h1>
+            <div id="bylineInfo">
+                <span class="author"><a class="a-link-normal">山田 太郎</a><span class="contribution"><span>(著)</span></span></span>
+                <span class="author"><a class="a-link-normal">佐藤 花子</a><span class="contribution"><span>（著）</span></span></span>
+                <span class="author"><a class="a-link-normal">鈴木 一郎</a><span class="contribution"><span>(翻訳)</span></span></span>
+            </div>
+            <div id="detailBullets_feature_div"><ul>
+                <li>出版社：新潮社</li>
+                <li>発売日：2020年3月25日</li>
+                <li>言語：日本語</li>
+            </ul></div></html>"#;
+        let jp_doc = parse_page(jp_html.as_bytes(), "Amazon").unwrap();
+        let jp = amazon_detail(&jp_doc, "B0JP000001", None).unwrap();
+        assert_eq!(jp.title, "夜の港");
+        assert_eq!(jp.authors, vec!["山田 太郎", "佐藤 花子"]);
+        assert_eq!(jp.publisher, "新潮社");
+        assert_eq!(jp.pubdate, "2020-03-25");
+        assert_eq!(jp.language, "jpn");
+
+        // Other localized author contribution roles (FR, IT, ES, SE, CN).
+        for (role, label_pub, pub_val, label_lang, lang_val, expected_lang, expected_date) in [
+            (
+                "(Auteur)",
+                "Éditeur",
+                "Gallimard (15 févr. 2020)",
+                "Langue",
+                "Français",
+                "fra",
+                "2020-02-15",
+            ),
+            (
+                "(Autore)",
+                "Editore",
+                "Mondadori (25 gennaio 2020)",
+                "Lingua",
+                "Italiano",
+                "ita",
+                "2020-01-25",
+            ),
+            (
+                "(Autor/a)",
+                "Editor",
+                "Planeta (25 de marzo de 2020)",
+                "Idioma",
+                "Español",
+                "spa",
+                "2020-03-25",
+            ),
+            (
+                "(Författare)",
+                "Utgivare",
+                "Bonniers (25 januari 2020)",
+                "Språk",
+                "Svenska",
+                "swe",
+                "2020-01-25",
+            ),
+            (
+                "(作者)",
+                "出版社",
+                "人民文学出版社 (2020年3月25日)",
+                "语种",
+                "简体中文",
+                "zho",
+                "2020-03-25",
+            ),
+        ] {
+            let html = format!(
+                r#"<html><input name="ASIN" value="B0LOC00001"><strong id="binding">Kindle</strong>
+                <h1 id="productTitle">Book</h1>
+                <div id="bylineInfo">
+                    <span class="author"><a>Regional Author</a><span class="contribution">{role}</span></span>
+                    <span class="author"><a>Ignored Artist</a><span class="contribution">(Illustrator)</span></span>
+                </div>
+                <div id="detailBullets_feature_div"><ul>
+                    <li>{label_pub} : {pub_val}</li>
+                    <li>{label_lang} : {lang_val}</li>
+                </ul></div></html>"#
+            );
+            let doc = parse_page(html.as_bytes(), "Amazon").unwrap();
+            let ed = amazon_detail(&doc, "B0LOC00001", None).unwrap();
+            assert_eq!(ed.authors, vec!["Regional Author"], "role={role}");
+            assert_eq!(ed.pubdate, expected_date, "role={role}");
+            assert_eq!(ed.language, expected_lang, "role={role}");
+        }
     }
 }

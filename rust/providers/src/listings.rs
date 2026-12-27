@@ -158,6 +158,101 @@ pub(crate) fn amazon_title_series(title: &str) -> Option<(String, String, f64)> 
     ))
 }
 
+pub(crate) fn is_amazon_publisher_label(label: &str) -> bool {
+    matches!(
+        label,
+        "publisher"
+            | "verlag"
+            | "herausgeber"
+            | "editore"
+            | "éditeur"
+            | "editeur"
+            | "editor"
+            | "editora"
+            | "uitgever"
+            | "utgivare"
+            | "出版社"
+    )
+}
+
+pub(crate) fn is_amazon_pubdate_label(label: &str) -> bool {
+    label.starts_with("publication date")
+        || label.starts_with("発売日")
+        || matches!(
+            label,
+            "erscheinungstermin"
+                | "erscheinungsdatum"
+                | "date de publication"
+                | "data di pubblicazione"
+                | "fecha de publicación"
+                | "fecha de publicacion"
+                | "data de publicação"
+                | "data de publicacao"
+                | "publicatiedatum"
+                | "utgivningsdatum"
+                | "出版日期"
+        )
+}
+
+pub(crate) fn is_amazon_language_label(label: &str) -> bool {
+    label.starts_with("language")
+        || matches!(
+            label,
+            "sprache" | "språk" | "lingua" | "idioma" | "langue" | "言語" | "taal" | "语种"
+        )
+}
+
+pub(crate) fn is_amazon_author_role(contribution: &str) -> bool {
+    let lower = contribution.to_lowercase();
+    lower
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | '（' | '）' | ',' | ';' | '、')
+        })
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| {
+            matches!(
+                tok,
+                "author"
+                    | "autor"
+                    | "autora"
+                    | "autor/a"
+                    | "autorin"
+                    | "auteur"
+                    | "auteure"
+                    | "autore"
+                    | "autrice"
+                    | "författare"
+                    | "forfattare"
+                    | "著"
+                    | "著者"
+                    | "作者"
+                    | "原著"
+            )
+        })
+}
+
+pub(crate) fn amazon_authors_from_dom(root: ElementRef<'_>) -> Vec<String> {
+    let mut authors = Vec::new();
+    for node in root.select(&sel("#byline .author, #bylineInfo .author")) {
+        let contribution = first(node, "[class*='contribution']");
+        if contribution.is_empty() || is_amazon_author_role(&contribution) {
+            let author = first(node, "a");
+            if !author.is_empty() && !authors.contains(&author) {
+                authors.push(author);
+            }
+        }
+    }
+    if authors.is_empty() {
+        for link in root.select(&sel("#bylineInfo > a.a-link-normal")) {
+            let author = text(link);
+            if !author.is_empty() && !authors.contains(&author) {
+                authors.push(author);
+            }
+        }
+    }
+    authors
+}
+
 pub(crate) fn clean_amazon_publisher(raw: &str) -> (String, Option<String>) {
     let trimmed = raw.trim();
     let embedded_date = trimmed.rfind('(').and_then(|open| {
