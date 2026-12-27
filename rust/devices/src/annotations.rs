@@ -6,16 +6,12 @@
 mod kindle;
 
 use bindery_catalogue::annotations::{
-    AnnotationBooks, NewAnnotation, add_many, parse_timestamp_str,
+    AnnotationBooks, NewAnnotation, import_extracted_batch, parse_timestamp_str,
 };
 use bindery_formats::annotations::{
     AnnotationKind, ExtractedAnnotation, parse_kindle_clippings, parse_koreader_lua,
 };
-use std::{
-    collections::{HashMap, HashSet},
-    fs, io,
-    path::Path,
-};
+use std::{fs, io, path::Path};
 
 #[derive(Debug)]
 struct DeviceAnnotation {
@@ -263,13 +259,6 @@ fn read_kindle_clippings(path: &Path) -> io::Result<Vec<DeviceAnnotation>> {
         .into_iter()
         .filter_map(|item| {
             let title = item.book_title?;
-            let id = format!(
-                "kindle:{}:{}:{}:{}",
-                title,
-                item.location,
-                item.text.chars().take(48).collect::<String>(),
-                item.note.chars().take(48).collect::<String>(),
-            );
             let timestamp = item.timestamp.as_deref().and_then(parse_timestamp_str);
             Some(DeviceAnnotation {
                 book_uuid: None,
@@ -282,7 +271,7 @@ fn read_kindle_clippings(path: &Path) -> io::Result<Vec<DeviceAnnotation>> {
                 note: item.note,
                 color: item.color,
                 location: item.location,
-                annot_id: Some(id),
+                annot_id: None,
                 timestamp,
             })
         })
@@ -342,14 +331,6 @@ fn read_sidecars(
                     .unwrap_or_default()
                     .to_owned();
                 for item in parse_koreader_lua(&raw) {
-                    let id = format!(
-                        "koreader:{}:{}:{}:{}:{}",
-                        stem,
-                        item.kind.as_label(),
-                        item.location,
-                        item.text.chars().take(48).collect::<String>(),
-                        item.note.chars().take(48).collect::<String>(),
-                    );
                     let timestamp = item.timestamp.as_deref().and_then(parse_timestamp_str);
                     let book_title = item.book_title.unwrap_or_else(|| stem.clone());
                     out.push(DeviceAnnotation {
@@ -363,7 +344,7 @@ fn read_sidecars(
                         note: item.note,
                         color: item.color,
                         location: item.location,
-                        annot_id: Some(id),
+                        annot_id: None,
                         timestamp,
                     });
                 }
@@ -392,7 +373,7 @@ pub fn import_from_mounted(
     }
     let lib = bindery_catalogue::library::Library::open(library_root)?;
     let books = AnnotationBooks::new(&lib.books);
-    let mut matched_items = Vec::with_capacity(all.len());
+    let mut batch = Vec::with_capacity(all.len());
     let mut unmatched = 0usize;
     for ann in all {
         let (title, text) = if ann.kind == AnnotationKind::Bookmark {
@@ -418,69 +399,21 @@ pub fn import_from_mounted(
             .map(|f| f.name.to_ascii_uppercase())
             .or_else(|| book.formats.first().map(|f| f.name.to_ascii_uppercase()))
             .unwrap_or_else(|| ann.format.clone());
-        matched_items.push((book.id, format, ann, title, text));
-    }
-    let mut bookmark_title_counts = HashMap::<(i64, String), usize>::new();
-    for (book_id, _, ann, title, _) in &matched_items {
-        if ann.kind == AnnotationKind::Bookmark {
-            let base = if title.trim().is_empty() {
-                "Bookmark"
-            } else {
-                title.trim()
-            };
-            *bookmark_title_counts
-                .entry((*book_id, base.to_owned()))
-                .or_default() += 1;
-        }
-    }
-    let mut used_bookmark_ids = HashSet::<(i64, String)>::new();
-    let mut batch = Vec::with_capacity(matched_items.len());
-    for (book_id, format, ann, title, text) in matched_items {
-        let (final_title, annot_id) = if ann.kind == AnnotationKind::Bookmark {
-            let base = if title.trim().is_empty() {
-                "Bookmark".to_owned()
-            } else {
-                title.trim().to_owned()
-            };
-            let count = bookmark_title_counts
-                .get(&(book_id, base.clone()))
-                .copied()
-                .unwrap_or(0);
-            let mut candidate = if count > 1 && !ann.location.trim().is_empty() {
-                format!("{base} ({})", ann.location.trim())
-            } else {
-                base
-            };
-            if !used_bookmark_ids.insert((book_id, candidate.clone())) {
-                let mut n = 2usize;
-                loop {
-                    let next = format!("{candidate} #{n}");
-                    if used_bookmark_ids.insert((book_id, next.clone())) {
-                        candidate = next;
-                        break;
-                    }
-                    n += 1;
-                }
-            }
-            (candidate.clone(), Some(candidate))
-        } else {
-            (title, ann.annot_id)
-        };
         batch.push(NewAnnotation {
-            book_id,
+            book_id: book.id,
             format,
             annot_type: ann.kind.as_label().to_owned(),
             highlighted_text: text,
             notes: ann.note,
-            title: final_title,
+            title,
             color: ann.color.unwrap_or_else(|| "yellow".to_owned()),
             location: ann.location,
-            annot_id,
+            annot_id: ann.annot_id,
             timestamp: ann.timestamp,
             user: Some(ann.source_user),
         });
     }
-    let imported = add_many(library_root, &batch)?;
+    let imported = import_extracted_batch(library_root, batch)?;
     for report in reports {
         report.save(library_root, &lib)?;
     }
@@ -814,30 +747,126 @@ mod tests {
 
         let dev = dir.path().join("Kindle");
         fs::create_dir_all(dev.join("documents")).unwrap();
-        fs::write(
-            dev.join("documents/My Clippings.txt"),
-            concat!(
-                "Dune (Frank Herbert)\n",
-                "- Your Note on Location 185 | Added on Monday, April 1, 2026 10:01:00 AM\n\n",
-                "First margin thought.\n",
-                "==========\n",
-                "Dune (Frank Herbert)\n",
-                "- Your Note on Location 185 | Added on Monday, April 1, 2026 10:02:00 AM\n\n",
-                "Second margin thought.\n",
-                "==========\n",
-            ),
-        )
-        .unwrap();
-
-        let (imported, unmatched) = import_from_mounted(&dev, &lib).unwrap();
-        assert_eq!(imported, 2);
-        assert_eq!(unmatched, 0);
-
-        let stored = bindery_catalogue::annotations::list(&lib, Some(book_id), None, None).unwrap();
+        let path = dev.join("documents/My Clippings.txt");
+        let prefix = "A long margin note with the same beginning. ".repeat(2);
+        let clippings = format!(
+            "Dune (Frank Herbert)\n- Your Note on Location 185 | Added on Monday, April 1, 2024 10:01:00 AM\n\n{prefix}First.\n==========\n\
+             Dune (Frank Herbert)\n- Your Note on Location 185 | Added on Monday, April 1, 2024 10:02:00 AM\n\n{prefix}Second.\n==========\n"
+        );
+        fs::write(&path, clippings).unwrap();
+        assert_eq!(import_from_mounted(&dev, &lib).unwrap(), (2, 0));
+        use bindery_catalogue::annotations as a;
+        let stored = a::list(&lib, Some(book_id), None, None).unwrap();
         assert_eq!(stored.len(), 2);
-        assert_ne!(stored[0].annot_id, stored[1].annot_id);
-        assert!(stored.iter().any(|a| a.notes == "First margin thought."));
-        assert!(stored.iter().any(|a| a.notes == "Second margin thought."));
+        assert!(stored.iter().any(|a| a.notes == format!("{prefix}First.")));
+        assert!(stored.iter().any(|a| a.notes == format!("{prefix}Second.")));
+        assert_eq!(
+            a::import_from_file_scoped(&lib, None, "EPUB", &path).unwrap(),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn kindle_clipping_gains_a_note_across_import_paths_and_respects_local_changes() {
+        use bindery_catalogue::annotations as a;
+        let dir = tempfile::tempdir().unwrap();
+        let (lib, book_id) = dune_library(dir.path());
+        let dev = dir.path().join("Kindle");
+        fs::create_dir_all(dev.join("documents")).unwrap();
+        let path = dev.join("documents/My Clippings.txt");
+        let highlight = "Dune (Frank Herbert)\n- Your Highlight on Location 185 | Added on Monday, April 1, 2024 10:00:00 AM\n\nArrakis.\n==========\n";
+        let note = "Dune (Frank Herbert)\n- Your Note on Location 185 | Added on Monday, April 1, 2024 10:01:00 AM\n\nDesert planet.\n==========\n";
+        fs::write(&path, highlight).unwrap();
+        let from_file = || a::import_from_file_scoped(&lib, Some(book_id), "EPUB", &path).unwrap();
+        let stored = || a::list(&lib, Some(book_id), None, None).unwrap();
+        assert_eq!(from_file(), (1, 0));
+        let first = stored().remove(0);
+        fs::write(&path, format!("{highlight}{note}")).unwrap();
+        assert_eq!(import_from_mounted(&dev, &lib).unwrap(), (1, 0));
+        assert_eq!(stored().len(), 1);
+        assert_eq!(stored()[0].id, first.id);
+        assert_eq!(stored()[0].notes, "Desert planet.");
+        a::update_note(&lib, first.id, "Local note", None).unwrap();
+        assert_eq!(from_file(), (0, 0));
+        assert_eq!(stored()[0].notes, "Local note");
+        a::delete(&lib, first.id).unwrap();
+        assert_eq!(import_from_mounted(&dev, &lib).unwrap(), (0, 0));
+        assert!(stored().is_empty());
+    }
+
+    #[test]
+    fn previous_import_ids_retain_local_edits_and_tombstones() {
+        use bindery_catalogue::annotations as a;
+        let dir = tempfile::tempdir().unwrap();
+        let (lib, book_id) = dune_library(dir.path());
+        for (user, old_id) in [
+            ("kindle", "kindle:Dune: Part One:Location 185::Thought"),
+            ("koreader", "koreader:Dune:note:Location 185::Thought"),
+            ("viewer", "note:Location 185::Thought"),
+        ] {
+            let mut note = NewAnnotation {
+                book_id,
+                user: Some(user.into()),
+                format: "EPUB".into(),
+                annot_type: "note".into(),
+                notes: "Thought".into(),
+                location: "Location 185".into(),
+                timestamp: Some(1000.0),
+                annot_id: Some(old_id.into()),
+                ..Default::default()
+            };
+            let old = a::add(&lib, &note).unwrap();
+            note.annot_id = None;
+            a::update_note(&lib, old.id, "My edit", None).unwrap();
+            assert_eq!(import_extracted_batch(&lib, vec![note.clone()]).unwrap(), 0);
+            let stored = a::list(&lib, Some(book_id), None, None).unwrap();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].notes, "My edit");
+            assert_eq!(stored[0].annot_id, old_id);
+            a::delete(&lib, old.id).unwrap();
+            assert_eq!(import_extracted_batch(&lib, vec![note]).unwrap(), 0);
+            assert!(a::list(&lib, Some(book_id), None, None).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn partial_bookmark_imports_keep_prior_positions_and_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lib, book_id) = dune_library(dir.path());
+        let bookmark = |location: &str| NewAnnotation {
+            book_id,
+            user: Some("kobo".into()),
+            format: "EPUB".into(),
+            annot_type: "bookmark".into(),
+            title: "Chapter 1".into(),
+            location: location.into(),
+            timestamp: Some(1000.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            import_extracted_batch(&lib, vec![bookmark("p10")]).unwrap(),
+            1
+        );
+        assert_eq!(
+            import_extracted_batch(&lib, vec![bookmark("p20"), bookmark("p10")]).unwrap(),
+            1
+        );
+        assert_eq!(
+            import_extracted_batch(&lib, vec![bookmark("p20")]).unwrap(),
+            0
+        );
+        let saved = bindery_catalogue::annotations::list(&lib, Some(book_id), None, None).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(
+            saved
+                .iter()
+                .any(|b| b.location == "p10" && b.title == "Chapter 1")
+        );
+        assert!(
+            saved
+                .iter()
+                .any(|b| b.location == "p20" && b.title == "Chapter 1 (p20)")
+        );
     }
 
     #[test]
@@ -931,6 +960,17 @@ mod tests {
             !stored
                 .iter()
                 .any(|a| a.highlighted_text.contains("bogus sidecar"))
+        );
+
+        assert_eq!(
+            bindery_catalogue::annotations::import_from_file_scoped(
+                &lib,
+                Some(book_id),
+                "EPUB",
+                &sdr.join("metadata.pdf.lua")
+            )
+            .unwrap(),
+            (0, 0)
         );
 
         // Both KOReader notes at page 7 must exist with distinct annot_ids and preserved timestamps.

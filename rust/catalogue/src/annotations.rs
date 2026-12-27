@@ -13,6 +13,7 @@ use bindery_formats::annotations::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -1155,13 +1156,10 @@ pub fn import_calibre_json_scoped(
         .or_else(|| val.as_array())
         .ok_or("Expected a Calibre annotations JSON array")?;
     with_write_tx(root, |tx| {
-        let mut valid_book_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
-        let mut books_by_uuid: std::collections::HashMap<String, Vec<(i64, String)>> =
-            std::collections::HashMap::new();
-        let mut books_by_title: std::collections::HashMap<String, Vec<i64>> =
-            std::collections::HashMap::new();
-        let mut book_default_fmt: std::collections::HashMap<i64, String> =
-            std::collections::HashMap::new();
+        let mut valid_book_ids: HashSet<i64> = HashSet::new();
+        let mut books_by_uuid: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+        let mut books_by_title: HashMap<String, Vec<i64>> = HashMap::new();
+        let mut book_default_fmt: HashMap<i64, String> = HashMap::new();
         {
             let mut stmt = tx.prepare(
                 "SELECT b.id, coalesce(b.uuid, ''), b.title,
@@ -1208,9 +1206,9 @@ pub fn import_calibre_json_scoped(
             build_searchable_text(db_type, highlighted_text, notes, title)
         };
 
-        let mut distinct_uuids = std::collections::HashSet::new();
-        let mut distinct_titles = std::collections::HashSet::new();
-        let mut distinct_book_ids = std::collections::HashSet::new();
+        let mut distinct_uuids = HashSet::new();
+        let mut distinct_titles = HashSet::new();
+        let mut distinct_book_ids = HashSet::new();
         for raw_entry in list {
             let Some(entry) = unwrap_calibre_json_entry(raw_entry) else {
                 continue;
@@ -1237,14 +1235,8 @@ pub fn import_calibre_json_scoped(
             || distinct_titles.len() > 1
             || distinct_book_ids.len() > 1;
 
-        let mut used_bookmark_ids: std::collections::HashSet<(
-            i64,
-            String,
-            String,
-            String,
-            String,
-        )> = std::collections::HashSet::new();
-        let mut dirtied_books: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let mut used_bookmark_ids: HashSet<(i64, String, String, String, String)> = HashSet::new();
+        let mut dirtied_books: HashSet<i64> = HashSet::new();
         let mut imported = 0usize;
         let mut unmatched = 0usize;
 
@@ -1444,89 +1436,257 @@ pub fn import_calibre_json_scoped(
     })
 }
 
-fn build_extracted_batch(
-    book_id: i64,
-    format: &str,
-    items: &[ExtractedAnnotation],
-    user: &str,
-) -> Vec<NewAnnotation> {
-    // Skip empty items before counting bookmark titles so skipped empty bookmarks
-    // never trigger needless ` ({loc})` disambiguation.
-    let non_empty: Vec<&ExtractedAnnotation> = items
-        .iter()
-        .filter(|item| !(item.text.trim().is_empty() && item.note.trim().is_empty()))
-        .collect();
-    // Count duplicate bookmark titles so we only append ` ({loc})` when needed for uniqueness.
-    let mut bookmark_title_counts = std::collections::HashMap::<String, usize>::new();
-    for item in &non_empty {
-        if item.kind == AnnotationKind::Bookmark {
-            let base = if item.text.trim().is_empty() {
-                "Bookmark"
+#[derive(Default)]
+struct ExistingImports {
+    bookmarks: HashMap<String, Option<String>>,
+    by_location: HashMap<String, Vec<(String, Value)>>,
+}
+
+impl ExistingImports {
+    fn load(tx: &rusqlite::Transaction<'_>, book: i64, format: &str, user: &str) -> Result<Self> {
+        let mut stmt = tx.prepare_cached(
+            "SELECT annot_type, annot_id, annot_data FROM annotations
+             WHERE book = ?1 AND user_type = ?2 AND user = ?3 AND format = ?4
+               AND (annot_type = 'bookmark' OR (annot_type = 'highlight' AND
+                 (annot_id GLOB 'kindle:*' OR annot_id GLOB 'koreader:*'
+                 OR annot_id GLOB 'note:*' OR annot_id GLOB 'highlight:*'
+                 OR annot_id GLOB 'underline:*')))",
+        )?;
+        let mut rows = stmt.query(params![book, DEFAULT_USER_TYPE, user, format])?;
+        let mut ids = Self::default();
+        while let Some(row) = rows.next()? {
+            let id = row.get(1)?;
+            let data: Value = serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or_default();
+            let pos = data["pos"].as_str().map(str::to_owned);
+            if row.get::<_, String>(0)? == "bookmark" {
+                ids.bookmarks.insert(id, pos);
             } else {
-                item.text.trim()
-            };
-            *bookmark_title_counts.entry(base.to_owned()).or_default() += 1;
+                ids.by_location
+                    .entry(pos.unwrap_or_default())
+                    .or_default()
+                    .push((id, data));
+            }
         }
+        Ok(ids)
     }
-    let mut used_bookmark_ids = std::collections::HashSet::<String>::new();
-    let mut batch = Vec::with_capacity(non_empty.len());
-    for item in non_empty {
-        let (title, text) = if item.kind == AnnotationKind::Bookmark {
-            (item.text.clone(), String::new())
-        } else {
-            (String::new(), item.text.clone())
-        };
-        let (final_title, stable_id) = if item.kind == AnnotationKind::Bookmark {
-            let base = if title.trim().is_empty() {
-                "Bookmark".to_owned()
-            } else {
-                title.trim().to_owned()
+
+    // Calibre keys bookmarks by title. A partial sync can omit other
+    // bookmarks with that title, so reuse the stored title at this position.
+    fn bookmark_title(
+        &self,
+        item: &NewAnnotation,
+        duplicate: bool,
+        used: &mut HashSet<String>,
+    ) -> String {
+        let title = resolved_bookmark_title(item);
+        let loc = item.location.trim();
+        let mut base = title.to_owned();
+        if !loc.is_empty() {
+            let located = format!("{title} ({loc})");
+            let needs_location = match self.bookmarks.get(title) {
+                Some(Some(pos)) => pos != loc,
+                Some(None) => false, // Tombstone with no surviving location.
+                None => duplicate,
             };
-            let mut candidate = if bookmark_title_counts.get(&base).copied().unwrap_or(0) > 1
-                && !item.location.trim().is_empty()
-            {
-                format!("{base} ({})", item.location.trim())
-            } else {
-                base
+            if needs_location || self.bookmarks.contains_key(&located) {
+                base = located;
+            }
+        }
+        let mut candidate = base.clone();
+        let mut n = 2;
+        while self
+            .bookmarks
+            .get(&candidate)
+            .and_then(Option::as_deref)
+            .is_some_and(|p| p != loc)
+            || !used.insert(candidate.clone())
+        {
+            candidate = format!("{base} #{n}");
+            n += 1;
+        }
+        candidate
+    }
+
+    // Older file IDs used 64-character prefixes. Mounted readers used 48
+    // characters plus a title or sidecar name that can itself contain colons.
+    fn legacy_id(&self, item: &NewAnnotation) -> Option<String> {
+        let pos = item.location.trim();
+        let at_position = self.by_location.get(pos).into_iter().flatten();
+        // Tombstones retain only the original ID and timestamp.
+        let removed = self
+            .by_location
+            .get("")
+            .into_iter()
+            .flatten()
+            .filter(|(_, data)| is_removed(data));
+        for (id, data) in at_position.chain(removed) {
+            let kind = item.annot_type.as_str();
+            let (prefix, limit) = match id.split_once(':') {
+                Some(("kindle", _)) => (String::new(), 48),
+                Some(("koreader", _)) => (format!(":{kind}"), 48),
+                Some((label, _)) if label == kind => (kind.to_owned(), 64),
+                _ => continue,
             };
-            if !used_bookmark_ids.insert(candidate.clone()) {
-                let mut n = 2usize;
-                loop {
-                    let next = format!("{candidate} #{n}");
-                    if used_bookmark_ids.insert(next.clone()) {
-                        candidate = next;
-                        break;
-                    }
-                    n += 1;
+            let text: String = item.highlighted_text.chars().take(limit).collect();
+            let note: String = item.notes.chars().take(limit).collect();
+            let base = format!("{prefix}:{}:{text}:", item.location);
+            let matches = |suffix: &str| {
+                if prefix == kind {
+                    id == suffix
+                } else {
+                    id.ends_with(suffix)
+                }
+            };
+            let reader_highlight = item.is_reader_highlight();
+            if reader_highlight && !is_removed(data) {
+                // Active highlights retain the full text and location even if
+                // the note has changed since the previous import.
+                if !id.contains(&base) {
+                    continue;
+                }
+            } else if !matches(&format!("{base}{note}")) && !(reader_highlight && matches(&base)) {
+                continue;
+            }
+            // A truncated prefix alone is insufficient if the original text
+            // is still available. A locally edited note can differ entirely.
+            if !is_removed(data) {
+                let stored = data["highlighted_text"].as_str().unwrap_or_default();
+                if stored != item.highlighted_text.trim() {
+                    continue;
+                }
+                let saved = data["notes"].as_str().unwrap_or_default();
+                if !reader_highlight
+                    && note.chars().count() == limit
+                    && saved.starts_with(&note)
+                    && saved != item.notes.trim()
+                {
+                    continue;
                 }
             }
-            (candidate.clone(), candidate)
-        } else {
-            let sid = format!(
-                "{}:{}:{}:{}",
-                item.kind.as_label(),
-                item.location,
-                text.chars().take(64).collect::<String>(),
-                item.note.chars().take(64).collect::<String>()
-            );
-            (title, sid)
-        };
-        let timestamp = item.timestamp.as_deref().and_then(parse_timestamp_str);
-        batch.push(NewAnnotation {
-            book_id,
-            format: format.to_owned(),
-            annot_type: item.kind.as_label().to_owned(),
-            highlighted_text: text,
-            notes: item.note.clone(),
-            title: final_title,
-            color: item.color.clone().unwrap_or_else(|| "yellow".to_owned()),
-            location: item.location.clone(),
-            annot_id: Some(stable_id),
-            timestamp,
-            user: Some(user.to_owned()),
-        });
+            return Some(id.clone());
+        }
+        None
     }
-    batch
+}
+
+impl NewAnnotation {
+    fn is_reader_highlight(&self) -> bool {
+        matches!(self.user.as_deref(), Some("kindle" | "koreader"))
+            && !self.location.trim().is_empty()
+            && !self.highlighted_text.trim().is_empty()
+            && matches!(self.annot_type.as_str(), "highlight" | "underline")
+    }
+
+    fn content_id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write;
+        // An attached note may arrive on a later sync. For a standalone
+        // note the body itself distinguishes notes at the same location.
+        let note = if self.is_reader_highlight() {
+            ""
+        } else {
+            self.notes.trim()
+        };
+        let mut hash = Sha256::new();
+        for part in [
+            self.annot_type.as_str(),
+            self.location.trim(),
+            self.highlighted_text.trim(),
+            note,
+        ] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        let mut id = String::from("bindery:");
+        for b in hash.finalize() {
+            let _ = write!(id, "{b:02x}");
+        }
+        id
+    }
+}
+
+/// Import file or device annotations, assigning IDs within Calibre's
+/// book/format/user scope. Readers with native IDs keep those IDs.
+pub fn import_extracted_batch(root: &Path, items: Vec<NewAnnotation>) -> Result<usize> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for item in items {
+        if item.highlighted_text.trim().is_empty()
+            && item.notes.trim().is_empty()
+            && item.title.trim().is_empty()
+        {
+            continue;
+        }
+        let user = item.user.as_deref().unwrap_or(DEFAULT_USER);
+        groups
+            .entry((
+                item.book_id,
+                normalize_format(&item.format),
+                user.to_owned(),
+            ))
+            .or_default()
+            .push(item);
+    }
+    if groups.is_empty() {
+        return Ok(0);
+    }
+    with_write_tx(root, |tx| {
+        let mut written = 0;
+        for ((book, format, user), group) in groups {
+            let existing = ExistingImports::load(tx, book, &format, &user)?;
+            let mut counts = HashMap::new();
+            for item in &group {
+                if item.annot_type == "bookmark" {
+                    *counts
+                        .entry(resolved_bookmark_title(item).to_owned())
+                        .or_insert(0) += 1;
+                }
+            }
+            let mut used = HashSet::new();
+            for mut item in group {
+                if item.annot_type == "bookmark" {
+                    let duplicate = counts[resolved_bookmark_title(&item)] > 1;
+                    item.title = existing.bookmark_title(&item, duplicate, &mut used);
+                    item.annot_id = None;
+                } else if item.annot_id.is_none() {
+                    item.annot_id = Some(
+                        existing
+                            .legacy_id(&item)
+                            .unwrap_or_else(|| item.content_id()),
+                    );
+                }
+                if upsert_in_tx(tx, &item, UpsertPolicy::Import)?.is_some() {
+                    written += 1;
+                }
+            }
+        }
+        Ok(written)
+    })
+}
+
+fn extracted_item(
+    book_id: i64,
+    format: &str,
+    item: &ExtractedAnnotation,
+    user: &str,
+) -> NewAnnotation {
+    let (title, text) = if item.kind == AnnotationKind::Bookmark {
+        (item.text.clone(), String::new())
+    } else {
+        (String::new(), item.text.clone())
+    };
+    NewAnnotation {
+        book_id,
+        format: format.to_owned(),
+        annot_type: item.kind.as_label().to_owned(),
+        highlighted_text: text,
+        notes: item.note.clone(),
+        title,
+        color: item.color.clone().unwrap_or_else(|| "yellow".to_owned()),
+        location: item.location.clone(),
+        annot_id: None,
+        timestamp: item.timestamp.as_deref().and_then(parse_timestamp_str),
+        user: Some(user.to_owned()),
+    }
 }
 
 fn import_extracted(
@@ -1536,8 +1696,11 @@ fn import_extracted(
     items: &[ExtractedAnnotation],
     user: &str,
 ) -> Result<usize> {
-    let batch = build_extracted_batch(book_id, format, items, user);
-    add_many(root, &batch)
+    let batch = items
+        .iter()
+        .map(|item| extracted_item(book_id, format, item, user))
+        .collect();
+    import_extracted_batch(root, batch)
 }
 
 /// Serialize all annotations for `book_id` (including tombstones) into stock Calibre's
@@ -1734,8 +1897,8 @@ fn author_matches_book(authors: &[AuthorSegment], book: &Book) -> bool {
 /// Resolve a batch of clippings without normalizing the entire library for each entry.
 #[derive(Default)]
 pub struct AnnotationBooks<'a> {
-    titles: std::collections::HashMap<String, Vec<&'a Book>>,
-    uuids: std::collections::HashMap<String, Vec<&'a Book>>,
+    titles: HashMap<String, Vec<&'a Book>>,
+    uuids: HashMap<String, Vec<&'a Book>>,
 }
 
 impl<'a> AnnotationBooks<'a> {
@@ -1823,8 +1986,7 @@ fn import_kindle_clippings_by_title(
 ) -> Result<(usize, usize)> {
     let lib = crate::library::Library::open(root)?;
     let books = AnnotationBooks::new(&lib.books);
-    let mut grouped: std::collections::BTreeMap<(i64, String), Vec<ExtractedAnnotation>> =
-        std::collections::BTreeMap::new();
+    let mut batch = Vec::new();
     let mut unmatched = 0usize;
     for item in items {
         if item.text.trim().is_empty() && item.note.trim().is_empty() {
@@ -1845,16 +2007,9 @@ fn import_kindle_clippings_by_title(
             .or_else(|| book.formats.first())
             .map(|f| f.name.to_ascii_uppercase())
             .unwrap_or_else(|| normalize_format(default_format));
-        grouped
-            .entry((book.id, fmt))
-            .or_default()
-            .push(item.clone());
+        batch.push(extracted_item(book.id, &fmt, item, "kindle"));
     }
-    let mut batch = Vec::new();
-    for ((bid, fmt), group) in grouped {
-        batch.extend(build_extracted_batch(bid, &fmt, &group, "kindle"));
-    }
-    let imported = add_many(root, &batch)?;
+    let imported = import_extracted_batch(root, batch)?;
     Ok((imported, unmatched))
 }
 
