@@ -1418,7 +1418,7 @@ impl EditableContainer {
 
 fn normalize_issue_date(raw: &str) -> Option<String> {
     let s = raw.trim();
-    if s.is_empty() || s.eq_ignore_ascii_case("none") || s.starts_with("0101-") || s == "0101" {
+    if s.is_empty() || s.eq_ignore_ascii_case("none") || crate::metadata::is_undefined_pubdate(s) {
         return None;
     }
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
@@ -3200,6 +3200,13 @@ mod tests {
                 read(&path).unwrap().pubdate,
                 None,
                 "KFX read must ignore undefined issue_date {issue_date:?}"
+            );
+        }
+        for sentinel in ["101-01-01T00:00:00Z", "101-01", "0101 00:00:00"] {
+            assert_eq!(
+                normalize_issue_date(sentinel),
+                None,
+                "KFX normalize_issue_date must reject undefined sentinel {sentinel:?}"
             );
         }
     }

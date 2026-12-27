@@ -247,11 +247,10 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
     {
         m.pubdate = Some(format!("{y:04}-06-02"));
     }
-    if let Some(l) = first(&[ti], "lang") {
-        let canon = crate::languages::canonical(&l).unwrap_or(&l);
-        if !canon.trim().is_empty() && !canon.eq_ignore_ascii_case("und") {
-            m.languages.push(canon.to_owned());
-        }
+    if let Some(l) = first(&[ti], "lang")
+        && let Some(canon) = crate::languages::canonical(&l).filter(|&c| c != "und")
+    {
+        m.languages.push(canon.to_owned());
     }
     if let Some(id) = first(&[pi], "isbn")
         && let Some(isbn) = id
@@ -1433,5 +1432,21 @@ mod tests {
             !updated_xml.contains(r#"id="cover.jpg""#),
             "unreferenced src cover binary should be removed: {updated_xml}"
         );
+    }
+
+    #[test]
+    fn read_drops_unrecognized_language_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad_lang.fb2");
+        std::fs::write(
+            &path,
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+  <description><title-info><book-title>T</book-title><lang>xx-garbage</lang></title-info></description>
+  <body><section><p>Hi</p></section></body>
+</FictionBook>"#,
+        )
+        .unwrap();
+        assert!(read(&path).unwrap().languages.is_empty());
     }
 }

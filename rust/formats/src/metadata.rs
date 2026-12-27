@@ -742,14 +742,6 @@ pub(crate) fn canonical_language_opt(raw: &str) -> Option<String> {
         .map(|l| l.to_639_3().to_owned())
 }
 
-pub(crate) fn language(code: &str) -> String {
-    let trimmed = code.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    canonical_language_opt(trimmed).unwrap_or_else(|| trimmed.to_owned())
-}
-
 /// Read an OPF metadata element without opening external cover resources.
 pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
     let epub3 = is_epub3_version(node.document());
@@ -1303,8 +1295,9 @@ fn html_languages(book: &ebook_rs::Book) -> Vec<String> {
                         .map(str::trim)
                         .filter(|v| !v.is_empty())
                     {
-                        let code = language(v);
-                        if !declared.contains(&code) {
+                        if let Some(code) = canonical_language_opt(v).filter(|c| c != "und")
+                            && !declared.contains(&code)
+                        {
                             declared.push(code);
                         }
                     }
@@ -1316,9 +1309,11 @@ fn html_languages(book: &ebook_rs::Book) -> Vec<String> {
         nodes.extend(children.iter().rev());
     }
     if declared.is_empty()
-        && let Some(value) = root_language.filter(|v| !v.trim().is_empty())
+        && let Some(code) = root_language
+            .and_then(|v| canonical_language_opt(v))
+            .filter(|c| c != "und")
     {
-        declared.push(language(value.trim()));
+        declared.push(code);
     }
     declared
 }
@@ -1505,11 +1500,10 @@ fn apply_cbz_comic_info_xml(xml_text: &str, meta: &mut BookMetadata) -> ComicInf
             }
         }
     }
-    if let Some(lang) = field("LanguageISO") {
-        let norm = language(&lang);
-        if !norm.is_empty() && !norm.eq_ignore_ascii_case("und") {
-            meta.languages.push(norm);
-        }
+    if let Some(lang) = field("LanguageISO")
+        && let Some(norm) = canonical_language_opt(&lang).filter(|c| c != "und")
+    {
+        meta.languages.push(norm);
     }
     if let Some(rating) = field("CommunityRating")
         .and_then(|s| s.parse::<f64>().ok())
@@ -1659,11 +1653,9 @@ fn apply_cbz_comic_book_info(path: &Path, meta: &mut BookMetadata) {
     }
     if (meta.languages.is_empty() || !has_comic_info_xml)
         && let Some(lang) = str_field("language")
+        && let Some(norm) = canonical_language_opt(&lang).filter(|c| c != "und")
     {
-        let norm = language(&lang);
-        if !norm.is_empty() {
-            meta.languages = vec![norm];
-        }
+        meta.languages = vec![norm];
     }
     if let Some(rating) = cbi.get("rating").and_then(serde_json::Value::as_f64)
         && rating.is_finite()
@@ -1763,8 +1755,9 @@ pub(crate) fn from_ebook_rs(book: &ebook_rs::Book, ext: &str) -> BookMetadata {
         _ => {
             let mut langs = Vec::new();
             for code in &source.languages {
-                let norm = language(code);
-                if !norm.is_empty() && !norm.eq_ignore_ascii_case("und") && !langs.contains(&norm) {
+                if let Some(norm) = canonical_language_opt(code).filter(|c| c != "und")
+                    && !langs.contains(&norm)
+                {
                     langs.push(norm);
                 }
             }

@@ -325,9 +325,10 @@ fn read_doc(doc: &Document<'_>, m: &mut BookMetadata) -> Option<chrono::DateTime
         m.comments = Some(c);
     }
     m.publisher = first("publisher");
-    m.pubdate = first("pubdate")
-        .or_else(|| values_ns(doc, XMP, "CreateDate").into_iter().next())
-        .filter(|d| !is_undefined_pubdate(d));
+    m.pubdate = values(doc, "pubdate")
+        .into_iter()
+        .chain(values_ns(doc, XMP, "CreateDate"))
+        .find(|d| !is_undefined_pubdate(d));
     m.title_sort = first("title_sort");
     m.author_sort = first("author_sort");
     m.rating = first("rating")
@@ -1224,5 +1225,31 @@ mod tests {
             meta_valid.identifiers.get("isbn").map(String::as_str),
             Some("9780140449136")
         );
+    }
+
+    #[test]
+    fn xmp_undefined_dc_date_falls_through_to_later_valid_date_and_create_date() {
+        let with_second_dc_date = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:date><rdf:Seq><rdf:li>0101-01-01T00:00:00Z</rdf:li><rdf:li>2022-07-04</rdf:li></rdf:Seq></dc:date>
+                </rdf:Description>
+            </rdf:RDF>
+        </x:xmpmeta>"#;
+        let mut meta1 = BookMetadata::default();
+        read(with_second_dc_date.as_bytes(), &mut meta1);
+        assert_eq!(meta1.pubdate.as_deref(), Some("2022-07-04"));
+
+        let with_create_date = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+                    <dc:date>0101-01-01T00:00:00Z</dc:date>
+                    <xmp:CreateDate>2023-03-15</xmp:CreateDate>
+                </rdf:Description>
+            </rdf:RDF>
+        </x:xmpmeta>"#;
+        let mut meta2 = BookMetadata::default();
+        read(with_create_date.as_bytes(), &mut meta2);
+        assert_eq!(meta2.pubdate.as_deref(), Some("2023-03-15"));
     }
 }
