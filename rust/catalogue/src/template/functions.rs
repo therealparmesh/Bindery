@@ -531,7 +531,7 @@ fn search_library(ctx: &Context<'_>, query: &str, values: Option<(&str, &str)>) 
             "timestamp" => result.extend(b.extra.get("date").into_iter().flatten().cloned()),
             "cover" => {
                 let has = b.extra.get("cover").is_some_and(|v| !v.is_empty());
-                result.insert(if has { "1" } else { "False" }.to_owned());
+                result.insert(if has { "1" } else { "0" }.to_owned());
             }
             "size" => {
                 if let Some(sizes) = b.extra.get("size").filter(|v| !v.is_empty()) {
@@ -1666,7 +1666,7 @@ fn is_multiple_custom(ctx: &Context<'_>, key: &str) -> bool {
     }
 }
 
-fn list_count_field(ctx: &Context<'_>, field_name: &str) -> Result<String> {
+pub(super) fn field_list_items(ctx: &Context<'_>, field_name: &str) -> Result<Vec<String>> {
     let normalized = super::normalize_field_key(field_name);
     let key = match normalized.as_str() {
         "author" => "authors",
@@ -1688,9 +1688,24 @@ fn list_count_field(ctx: &Context<'_>, field_name: &str) -> Result<String> {
         "authors" | "tags" | "formats" | "languages" | "identifiers"
     ) || is_multiple_custom(ctx, key);
     match ctx.value_normalized(key) {
-        serde_json::Value::Array(arr) => Ok(arr.len().to_string()),
-        serde_json::Value::Object(map) if key == "identifiers" => Ok(map.len().to_string()),
-        serde_json::Value::Null if known_list => Ok("0".to_owned()),
+        serde_json::Value::Array(arr) => Ok(arr
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()),
+        serde_json::Value::Object(map) if key == "identifiers" => Ok(map
+            .iter()
+            .filter_map(|(k, v)| {
+                let v = v.as_str()?.trim();
+                if v.is_empty() {
+                    None
+                } else {
+                    Some(format!("{k}:{v}"))
+                }
+            })
+            .collect()),
+        serde_json::Value::Null if known_list => Ok(Vec::new()),
         serde_json::Value::String(s) if known_list => {
             let sep = if key == "authors"
                 || ctx.metadata["user_metadata"]
@@ -1701,11 +1716,17 @@ fn list_count_field(ctx: &Context<'_>, field_name: &str) -> Result<String> {
             } else {
                 ","
             };
-            let count = s.split(sep).filter(|p| !p.trim().is_empty()).count();
-            Ok(count.to_string())
+            Ok(s.split(sep)
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty())
+                .collect())
         }
         _ => Err(format!("Field '{field_name}' is either not a field or not a list").into()),
     }
+}
+
+fn list_count_field(ctx: &Context<'_>, field_name: &str) -> Result<String> {
+    Ok(field_list_items(ctx, field_name)?.len().to_string())
 }
 
 fn percent_encode_id(s: &str) -> String {
@@ -3056,7 +3077,12 @@ pub(super) fn apply(
 }
 
 pub(crate) fn format_number_template(s: &str, fmt: &str) -> String {
-    let Ok(number) = s.trim().parse::<f64>() else {
+    let trimmed = s.trim();
+    let canonical = if let Ok(n) = trimmed.parse::<i128>() {
+        n.to_string()
+    } else if let Ok(n) = trimmed.parse::<f64>() {
+        float_text(n)
+    } else {
         return String::new();
     };
     let (prefix, spec, suffix) = if let Some((prefix, rest)) = fmt.split_once('{') {
@@ -3071,7 +3097,7 @@ pub(crate) fn format_number_template(s: &str, fmt: &str) -> String {
     } else {
         ("", fmt, "")
     };
-    match crate::export::display_value(spec, &float_text(number), true) {
+    match crate::export::display_value(spec, &canonical, true) {
         Ok(formatted) => format!("{prefix}{formatted}{suffix}"),
         Err(_) => String::new(),
     }

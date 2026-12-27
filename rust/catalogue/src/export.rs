@@ -372,20 +372,26 @@ pub(crate) fn display_value(fmt: &str, value: &str, numeric: bool) -> Result<Str
     let is_numeric_default = explicit_ty.is_none() && (numeric || grouping);
     let mut string = match ty {
         's' if is_numeric_default => {
-            let v: f64 = value.parse()?;
-            let raw =
-                serde_json::Number::from_f64(v).map_or_else(|| v.to_string(), |n| n.to_string());
-            group_int(&raw)
+            if p.is_none()
+                && let Ok(n) = value.parse::<i128>()
+            {
+                group_int(&n.to_string())
+            } else {
+                let v: f64 = value.parse()?;
+                let raw = serde_json::Number::from_f64(v)
+                    .map_or_else(|| v.to_string(), |n| n.to_string());
+                group_int(&raw)
+            }
         }
         's' if numeric || sign.is_some() => return Err("Invalid numeric format".into()),
         's' => value.chars().take(p.unwrap_or(usize::MAX)).collect(),
         'd' | 'x' | 'X' | 'o' | 'b' => {
-            let n: i64 = value.parse::<i64>().or_else(|e| {
+            let n: i128 = value.parse::<i128>().or_else(|e| {
                 value
                     .parse::<f64>()
                     .ok()
                     .filter(|f| f.is_finite() && (!numeric || f.fract() == 0.0))
-                    .map(|f| f.trunc() as i64)
+                    .map(|f| f.trunc() as i128)
                     .ok_or(e)
             })?;
             let magnitude = n.unsigned_abs();

@@ -652,7 +652,7 @@ pub fn set(
 /// Staged `.calnotes/notes.db` rebuild produced during library recovery.
 pub(crate) struct RebuiltNotes {
     staged_db: PathBuf,
-    backup_rewrites: Vec<(PathBuf, Vec<u8>)>,
+    backup_rewrites: std::collections::BTreeMap<PathBuf, Vec<u8>>,
     stale_backups: Vec<PathBuf>,
 }
 
@@ -766,9 +766,9 @@ pub(crate) fn rebuild_from_backups(
             }
         }
 
-        let mut backup_rewrites = Vec::new();
+        let mut backup_rewrites = std::collections::BTreeMap::new();
         let mut kept_backups = BTreeSet::new();
-        let mut old_backups = Vec::new();
+        let mut migrated_backups = Vec::new();
 
         if backup_dir.is_dir() {
             let mut col_dirs: Vec<(String, PathBuf)> = Vec::new();
@@ -784,21 +784,25 @@ pub(crate) fn rebuild_from_backups(
             col_dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
             for (raw_col, col_path) in col_dirs {
-                let mut files: Vec<PathBuf> = Vec::new();
+                let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
                 for entry in fs::read_dir(&col_path)? {
                     let entry = entry?;
                     if entry.file_type()?.is_file() {
-                        files.push(entry.path());
+                        let mtime = entry
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .unwrap_or(std::time::UNIX_EPOCH);
+                        files.push((mtime, entry.path()));
                     }
                 }
-                files.sort();
+                files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
                 let Some(cat) =
                     CategoryTable::resolve_on_db(meta_db, &raw_col)?.filter(|c| !c.is_rating)
                 else {
                     continue;
                 };
-                for file in files {
-                    old_backups.push(file.clone());
+                for (_, file) in files {
                     let raw = match fs::read_to_string(&file) {
                         Ok(s) => s,
                         Err(e) => {
@@ -807,7 +811,7 @@ pub(crate) fn rebuild_from_backups(
                         }
                     };
                     let mut parts = raw.splitn(4, "\0\x1c\0");
-                    let (Some(doc), Some(old_searchable), Some(res_lines), Some(item_val)) =
+                    let (Some(doc), Some(old_searchable), Some(res_lines), maybe_item_val) =
                         (parts.next(), parts.next(), parts.next(), parts.next())
                     else {
                         problems.push(format!(
@@ -816,6 +820,11 @@ pub(crate) fn rebuild_from_backups(
                         ));
                         continue;
                     };
+                    let item_val = maybe_item_val
+                        .unwrap_or_else(|| old_searchable.split('\n').next().unwrap_or(""));
+                    if item_val.is_empty() {
+                        continue;
+                    }
                     let trimmed_doc = doc.trim();
                     if trimmed_doc.is_empty() {
                         continue;
@@ -873,13 +882,14 @@ pub(crate) fn rebuild_from_backups(
                     let backup_data = format!(
                         "{trimmed_doc}\0\x1c\0{searchable}\0\x1c\0{res_joined}\0\x1c\0{display_name}"
                     );
+                    migrated_backups.push(file);
                     kept_backups.insert(new_backup.clone());
-                    backup_rewrites.push((new_backup, backup_data.into_bytes()));
+                    backup_rewrites.insert(new_backup, backup_data.into_bytes());
                 }
             }
         }
 
-        let stale_backups: Vec<PathBuf> = old_backups
+        let stale_backups: Vec<PathBuf> = migrated_backups
             .into_iter()
             .filter(|p| !kept_backups.contains(p))
             .collect();
@@ -1048,5 +1058,97 @@ mod tests {
         assert!(get(&lib, "tags", "SciFi").is_err());
         assert!(has_note_on_db(&meta_db, "tags", "SciFi").is_err());
         assert!(crate::library::Library::open(&lib).is_ok());
+    }
+
+    #[test]
+    fn rebuild_from_backups_orders_by_mtime_supports_legacy_3_part_and_preserves_unmigrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+        crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                fields: BTreeMap::from([("tags".into(), "SciFi, Classic".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let backup_tags = lib.join(".calnotes").join("backup").join("tags");
+        fs::create_dir_all(&backup_tags).unwrap();
+
+        // Two backups for "SciFi" with different mtimes: path "100" is NEWER than path "999"
+        // (lexicographically earlier, so mtime ordering must beat path ordering).
+        let newer_scifi = backup_tags.join("100");
+        let older_scifi = backup_tags.join("999");
+        fs::write(
+            &older_scifi,
+            "<p>Older note</p>\0\x1c\0SciFi\nOlder body\0\x1c\0\0\x1c\0SciFi",
+        )
+        .unwrap();
+        fs::write(
+            &newer_scifi,
+            "<p>Newer note</p>\0\x1c\0SciFi\nNewer body\0\x1c\0\0\x1c\0SciFi",
+        )
+        .unwrap();
+        let t_old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let t_new = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_600);
+        fs::File::options()
+            .write(true)
+            .open(&older_scifi)
+            .unwrap()
+            .set_modified(t_old)
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&newer_scifi)
+            .unwrap()
+            .set_modified(t_new)
+            .unwrap();
+
+        // Legacy 3-part backup for "Classic" (item name on first line of searchable_text).
+        let legacy_classic = backup_tags.join("777");
+        fs::write(
+            &legacy_classic,
+            "<p>Legacy classic</p>\0\x1c\0Classic\nLegacy body\0\x1c\0",
+        )
+        .unwrap();
+
+        // Unattached backup (tag not in library) and unreadable/invalid UTF-8 backup must NOT be deleted.
+        let unattached = backup_tags.join("888");
+        fs::write(
+            &unattached,
+            "<p>Orphan</p>\0\x1c\0MissingTag\nOrphan\0\x1c\0\0\x1c\0MissingTag",
+        )
+        .unwrap();
+        let corrupt = backup_tags.join("666");
+        fs::write(&corrupt, [0xff, 0xfe, 0x00]).unwrap();
+
+        let stage = tempfile::tempdir().unwrap();
+        let mut problems = Vec::new();
+        let meta_db = crate::connect_read(&lib).unwrap();
+        let rebuilt = rebuild_from_backups(&meta_db, &lib, stage.path(), &mut problems)
+            .unwrap()
+            .expect("rebuilt notes");
+        drop(meta_db);
+        rebuilt.commit(&lib).unwrap();
+
+        let scifi = get(&lib, "tags", "SciFi").unwrap().unwrap();
+        assert_eq!(scifi.html, "<p>Newer note</p>");
+        let classic = get(&lib, "tags", "Classic").unwrap().unwrap();
+        assert_eq!(classic.html, "<p>Legacy classic</p>");
+
+        // Migrated old ID paths removed; unattached & corrupt backups preserved intact.
+        assert!(!older_scifi.exists());
+        assert!(!newer_scifi.exists());
+        assert!(!legacy_classic.exists());
+        assert!(unattached.exists());
+        assert!(corrupt.exists());
+        assert_eq!(problems.len(), 1);
     }
 }

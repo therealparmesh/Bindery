@@ -819,7 +819,7 @@ pub(crate) fn compute_next_series_index(existing: &[f64], tweak: &serde_json::Va
                 .rev()
                 .map(|i| i as f64)
                 .find(|candidate| !sorted.iter().any(|x| (x - candidate).abs() < 1e-9))
-                .unwrap_or_else(|| sorted.last().map_or(1.0, |m| m.floor() + 1.0))
+                .unwrap_or_else(|| sorted.last().map_or(1.0, |m| m + 1.0))
         }
         Some("const" | "no_change") => 1.0,
         _ => sorted.last().map_or(1.0, |m| m.floor() + 1.0),
@@ -2131,5 +2131,17 @@ mod tests {
             !editions[0].1.is_empty(),
             "schema::upgrade should backfill uuid"
         );
+    }
+
+    #[test]
+    fn last_free_series_index_fallback_preserves_fractional_max() {
+        let tweak = serde_json::json!("last_free");
+        assert_eq!(super::compute_next_series_index(&[0.5], &tweak), 1.5);
+        assert_eq!(
+            super::compute_next_series_index(&[1.0, 2.0, 2.5], &tweak),
+            3.5
+        );
+        assert_eq!(super::compute_next_series_index(&[1.0, 2.5], &tweak), 2.0);
+        assert_eq!(super::compute_next_series_index(&[1.0, 2.0], &tweak), 3.0);
     }
 }

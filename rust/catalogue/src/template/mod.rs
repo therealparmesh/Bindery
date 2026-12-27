@@ -166,6 +166,12 @@ pub struct Context<'a> {
     pub field: &'a dyn Fn(&str) -> Result<String>,
 }
 impl Context<'_> {
+    fn has_book_field(&self, normalized_key: &str) -> bool {
+        !normalized_key.is_empty()
+            && normalized_key != "user_metadata"
+            && (self.metadata.get(normalized_key).is_some()
+                || self.metadata["user_metadata"].get(normalized_key).is_some())
+    }
     fn value_normalized(&self, key: &str) -> &Value {
         self.metadata
             .get(key)
@@ -632,33 +638,64 @@ impl State<'_, '_> {
                 if sep.is_empty() {
                     return Err("Empty template list separator".into());
                 }
-                let items: Vec<String> = if let Expr::Variable(name) = source.as_ref()
-                    && !self.vars.contains_key(name)
-                    && !self.ctx.value(name).is_null()
-                {
-                    match self.ctx.value(name) {
-                        Value::Array(v) => v
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect(),
-                        v => v
-                            .as_str()
-                            .unwrap_or_default()
-                            .split(&sep)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .collect(),
-                    }
-                } else {
-                    let value = self.eval(source)?;
-                    value
-                        .split(&sep)
+                let split_list = |s: &str| -> Vec<String> {
+                    s.split(&sep)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                         .collect()
+                };
+                let field_items = |field_key: &str| -> Result<Vec<String>> {
+                    match self.ctx.value_normalized(field_key) {
+                        Value::Null => {
+                            if field_key.starts_with('#')
+                                && self.ctx.metadata["user_metadata"]
+                                    .get(field_key)
+                                    .and_then(|u| u.get("datatype"))
+                                    .and_then(Value::as_str)
+                                    == Some("composite")
+                            {
+                                Ok(split_list(&(self.ctx.field)(field_key)?))
+                            } else {
+                                Ok(Vec::new())
+                            }
+                        }
+                        Value::Array(v) => Ok(v
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()),
+                        Value::Object(map)
+                            if map.get("__class__").and_then(Value::as_str)
+                                == Some("datetime.datetime") =>
+                        {
+                            Ok(split_list(
+                                map.get("__value__").and_then(Value::as_str).unwrap_or(""),
+                            ))
+                        }
+                        Value::Object(map) => Ok(map.keys().cloned().collect()),
+                        Value::String(s) => Ok(split_list(s)),
+                        Value::Bool(b) => Ok(vec![if *b { "True" } else { "False" }.to_owned()]),
+                        other => Ok(split_list(&other.to_string())),
+                    }
+                };
+                let items: Vec<String> = if let Expr::Variable(name) = source.as_ref()
+                    && !self.vars.contains_key(name)
+                {
+                    let norm = normalize_field_key(name);
+                    if self.ctx.has_book_field(&norm) {
+                        field_items(&norm)?
+                    } else {
+                        return Err(format!("Unknown template variable {name}").into());
+                    }
+                } else {
+                    let value = self.eval(source)?;
+                    let norm = normalize_field_key(&value);
+                    if self.ctx.has_book_field(&norm) {
+                        field_items(&norm)?
+                    } else {
+                        split_list(&value)
+                    }
                 };
                 self.iterate(var, items.into_iter(), body)?
             }
@@ -762,29 +799,7 @@ impl State<'_, '_> {
                             "inlist" | "inlist_field" => {
                                 let pattern = regex(&a)?;
                                 let list_items: Vec<String> = if op == "inlist_field" {
-                                    let field_key = normalize_field_key(&b);
-                                    match self.ctx.value_normalized(&field_key) {
-                                        Value::Array(arr) => arr
-                                            .iter()
-                                            .filter_map(Value::as_str)
-                                            .map(|s| s.trim().to_owned())
-                                            .filter(|s| !s.is_empty())
-                                            .collect(),
-                                        _ => {
-                                            let raw = self.ctx.raw(&field_key, Some(""));
-                                            if field_key == "authors" {
-                                                raw.split('&')
-                                                    .map(|s| s.trim().to_owned())
-                                                    .filter(|s| !s.is_empty())
-                                                    .collect()
-                                            } else {
-                                                raw.split(',')
-                                                    .map(|s| s.trim().to_owned())
-                                                    .filter(|s| !s.is_empty())
-                                                    .collect()
-                                            }
-                                        }
-                                    }
+                                    functions::field_list_items(self.ctx, &b)?
                                 } else {
                                     b.split(',')
                                         .map(|s| s.trim().to_owned())
@@ -918,9 +933,12 @@ impl State<'_, '_> {
                                 None => String::new(),
                             },
                         },
-                        _ => match default_expr {
-                            Some(expr) => self.eval(expr)?,
-                            None => self.vars.get(key).cloned().unwrap_or_default(),
+                        _ => match self.vars.get(key).cloned() {
+                            Some(existing) => existing,
+                            None => match default_expr {
+                                Some(expr) => self.eval(expr)?,
+                                None => String::new(),
+                            },
                         },
                     };
                     if name == "set_globals" {
@@ -3282,5 +3300,157 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pass2_set_globals_for_field_inlist_field_format_number_and_book_values_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"hello").unwrap();
+        let id_no_cover = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "NoCover".into(),
+                authors: vec!["Ada Lovelace".into()],
+                fields: BTreeMap::from([
+                    ("tags".into(), "SciFi, Classic".into()),
+                    (
+                        "identifiers".into(),
+                        "isbn:9780143127741, doi:10.1/abc".into(),
+                    ),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id_with_cover = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "WithCover".into(),
+                authors: vec!["Grace Hopper".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cover_img = bindery_formats::cover::generate("WithCover", "Grace Hopper").unwrap();
+        let cover = bindery_formats::cover::encode_jpeg(&cover_img.into(), 90).unwrap();
+        crate::edit(&root, id_with_cover, &BTreeMap::new(), Some(Some(&cover))).unwrap();
+
+        let mut meta_no_formats =
+            crate::metadata_with_definitions(&root, id_no_cover, true).unwrap();
+        meta_no_formats["formats"] = Value::Array(Vec::new());
+        meta_no_formats["series"] = Value::Null;
+        let db = crate::connect_read(&root).unwrap();
+        let cols = crate::custom::columns(&db).unwrap();
+        let stored = Stored::read(&db).unwrap();
+        let lookup = |k: &str| {
+            crate::composite::format_metadata_field(
+                &meta_no_formats,
+                &cols,
+                Some(&stored),
+                Some(&db),
+                k,
+            )
+        };
+        let ctx = Context {
+            metadata: &meta_no_formats,
+            stored: Some(&stored),
+            field: &lookup,
+        };
+        let eval = |p: &str| {
+            ctx.render_with_db(&format!("program: {p}"), Some(&db))
+                .unwrap()
+        };
+
+        // 1. set_globals checks local first and evaluates default lazily only when absent.
+        assert_eq!(
+            eval("x = 'local'; set_globals(x = 1 / 0); def r(): globals(x); x fed; r()"),
+            "local"
+        );
+        assert_eq!(
+            eval("x = ''; set_globals(x = 'fallback'); def r(): globals(x = 'missed'); x fed; r()"),
+            ""
+        );
+        assert_eq!(
+            eval("set_globals(y = 'computed'); def r(): globals(y); y fed; r()"),
+            "computed"
+        );
+
+        // 7. for x in 'field' / for x in field (arrays, null/empty, identifiers keys, literal fallback).
+        assert_eq!(
+            eval("out = ''; for t in 'tags': out = strcat(out, t, '|') rof; out"),
+            "SciFi|Classic|"
+        );
+        assert_eq!(
+            eval("out = ''; for t in tags: out = strcat(out, t, '|') rof; out"),
+            "SciFi|Classic|"
+        );
+        assert_eq!(
+            eval("f = 'tags'; out = ''; for t in f: out = strcat(out, t, '|') rof; out"),
+            "SciFi|Classic|"
+        );
+        assert_eq!(
+            eval("out = ''; for k in 'identifiers': out = strcat(out, k, '|') rof; out"),
+            "doi|isbn|"
+        );
+        assert_eq!(
+            eval("out = ''; for k in identifiers: out = strcat(out, k, '|') rof; out"),
+            "doi|isbn|"
+        );
+        assert_eq!(
+            eval("out = 'none'; for s in 'series': out = s rof; out"),
+            "none"
+        );
+        assert_eq!(
+            eval("out = 'none'; for s in series: out = s rof; out"),
+            "none"
+        );
+        assert_eq!(
+            eval("out = ''; for x in 'alpha, beta': out = strcat(out, x, '|') rof; out"),
+            "alpha|beta|"
+        );
+        assert!(
+            ctx.render_with_db("program: for x in no_such_var: x rof", Some(&db))
+                .is_err()
+        );
+
+        // 8. inlist_field validates list/dict fields, handles empty formats, matches k:v identifiers.
+        assert!(
+            ctx.render_with_db("program: 'NoCover' inlist_field 'title'", Some(&db))
+                .is_err()
+        );
+        assert_eq!(eval("'TXT' inlist_field 'formats'"), "");
+        assert_eq!(
+            eval("'^isbn:9780143127741$' inlist_field 'identifiers'"),
+            "1"
+        );
+        assert_eq!(eval("'doi:10\\.1/abc' inlist_field 'identifiers'"), "1");
+        assert_eq!(eval("'goodreads:1' inlist_field 'identifiers'"), "");
+
+        // 9. format_number preserves 64-bit integer precision.
+        assert_eq!(
+            eval("format_number('9007199254740993', '{:d}')"),
+            "9007199254740993"
+        );
+        assert_eq!(
+            eval("format_number('1234567890123456789', '{:,d}')"),
+            "1,234,567,890,123,456,789"
+        );
+        assert_eq!(
+            eval("format_number('1234567890123456789', '{:,}')"),
+            "1,234,567,890,123,456,789"
+        );
+        assert_eq!(
+            eval("format_number('1234567890123456789', '{:x}')"),
+            "112210f47de98115"
+        );
+
+        // 10. book_values('cover', ...) returns "0" (not "False") when no cover is present.
+        assert_eq!(eval("book_values('cover', 'title:NoCover', ',', 0)"), "0");
+        assert_eq!(eval("book_values('cover', 'title:WithCover', ',', 0)"), "1");
     }
 }

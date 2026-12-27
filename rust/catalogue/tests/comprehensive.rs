@@ -2052,7 +2052,12 @@ fn parity_title_sort_gpm_templates_custom_series_merge_and_recovery() {
     assert_eq!(
         ctx.render("program: r=''; for x in 'title': r=r&x rof; r")
             .unwrap(),
-        "title"
+        "Harbor"
+    );
+    assert_eq!(
+        ctx.render("program: r=''; for x in 'literal_val': r=r&x rof; r")
+            .unwrap(),
+        "literal_val"
     );
     assert_eq!(
         ctx.render("program: 'Grace Hopper' inlist_field 'authors'")
@@ -3311,9 +3316,15 @@ fn gpm_precedence_set_globals_and_for_loop_isolation() {
     assert_eq!(ctx.render("program: 'x' & 1 + 2").unwrap(), "x3");
     assert_eq!(ctx.render("program: !'a' & 'b' == 'ab'").unwrap(), "");
 
-    // set_globals(x = 'new') evaluates 'new' even when local x = 'old' exists
+    // set_globals(x = 'new') uses existing local x = 'old' lazily (Calibre 791871a5),
+    // and evaluates the default only when x is absent from locals.
     assert_eq!(
         ctx.render("program: x = 'old'; set_globals(x = 'new'); globals(x); x")
+            .unwrap(),
+        "old"
+    );
+    assert_eq!(
+        ctx.render("program: set_globals(z = 'new'); globals(z); z")
             .unwrap(),
         "new"
     );
@@ -7039,7 +7050,7 @@ fn calibre_921_gpm_builtins_behaviors_and_algorithm4_page_counts() {
     assert_eq!(eval("lazy_arg_fn('passed')"), "passed");
     assert!(ctx.render("program: lazy_arg_fn()").is_err());
     // 3. format_number
-    assert_eq!(eval("format_number('1234567', '{:,}')"), "1,234,567.0");
+    assert_eq!(eval("format_number('1234567', '{:,}')"), "1,234,567");
     assert_eq!(eval("format_number('1234.5', '{:g}')"), "1234.5");
     assert_eq!(eval("format_number('1234.5', '{:.2e}')"), "1.23e+03");
     assert_eq!(eval("format_number('1234.5', '{:.2E}')"), "1.23E+03");
@@ -7050,7 +7061,7 @@ fn calibre_921_gpm_builtins_behaviors_and_algorithm4_page_counts() {
         eval(&format!(
             "book_values('cover', 'id:={id_cover} or id:={id_empty}', ',', 0)"
         )),
-        "1,False"
+        "0,1"
     );
     assert_eq!(
         eval(&format!(
@@ -8045,8 +8056,9 @@ fn audit_fixes_recovery_notes_links_preferences_and_bulk_parity() {
         bulk::TransformTarget::Tags,
     )
     .unwrap();
-    // "scifi-fantasy" did NOT match full-string ^scifi$; "scifi" -> "SF"; "a/b" split -> "a", "B".
-    assert_eq!(transformed, vec!["scifi-fantasy", "SF", "a", "B"]);
+    // Start-anchored Matches + unanchored replace_all: "scifi-fantasy" -> "SF-fantasy";
+    // "scifi" -> "SF"; "a/b" split -> "a", "B".
+    assert_eq!(transformed, vec!["SF-fantasy", "SF", "a", "B"]);
 
     let not_matched = bulk::apply_transform_rules(
         &["keep".into(), "drop".into()],

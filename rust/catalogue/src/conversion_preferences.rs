@@ -123,12 +123,16 @@ fn parse_custom_size(raw: &str, unit: Option<&str>) -> Option<(f32, f32)> {
     Some((w * scale, h * scale))
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 struct PageSetup {
+    #[serde(deserialize_with = "finite_opt_f32")]
     margin_left: Option<f32>,
+    #[serde(deserialize_with = "finite_opt_f32")]
     margin_right: Option<f32>,
+    #[serde(deserialize_with = "finite_opt_f32")]
     margin_top: Option<f32>,
+    #[serde(deserialize_with = "finite_opt_f32")]
     margin_bottom: Option<f32>,
 }
 
@@ -342,18 +346,19 @@ impl PdfOutput {
 pub struct Defaults {
     look_and_feel: LookAndFeel,
     search_replace: SearchAndReplace,
+    page_setup: PageSetup,
     pdf_output: PdfOutput,
     kepub_output: KepubOutput,
 }
 
 impl Defaults {
     pub(crate) fn load() -> Result<Self> {
-        let mut pdf_output: PdfOutput = load_output("pdf_output")?;
+        let pdf_output: PdfOutput = load_output("pdf_output")?;
         let page_setup = load_output::<PageSetup>("page_setup").unwrap_or_default();
-        pdf_output.apply_page_setup(&page_setup);
         Ok(Self {
             look_and_feel: load_output("look_and_feel")?,
             search_replace: load_output("search_and_replace")?,
+            page_setup,
             pdf_output,
             kepub_output: load_output("kepub_output").unwrap_or_default(),
         })
@@ -420,14 +425,45 @@ impl Defaults {
         if pdf_over.pdf_page_height.is_some() {
             self.pdf_output.pdf_page_height = pdf_over.pdf_page_height;
         }
-        if pdf_over.pdf_margin_left.is_some() {
-            self.pdf_output.pdf_margin_left = pdf_over.pdf_margin_left;
-            self.pdf_output.pdf_margin_right = pdf_over.pdf_margin_right;
-            self.pdf_output.pdf_margin_top = pdf_over.pdf_margin_top;
-            self.pdf_output.pdf_margin_bottom = pdf_over.pdf_margin_bottom;
-            self.pdf_output.pdf_margin = pdf_over.pdf_margin;
-        } else if pdf_over.pdf_margin.is_some() {
-            self.pdf_output.pdf_margin = pdf_over.pdf_margin;
+        let f32_key = |k: &str| {
+            map.get(k)
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .map(|v| v as f32)
+        };
+        let pipe_left = f32_key("pdf_page_margin_left");
+        let pipe_right = f32_key("pdf_page_margin_right");
+        let pipe_top = f32_key("pdf_page_margin_top");
+        let pipe_bottom = f32_key("pdf_page_margin_bottom");
+        if pipe_left.is_some()
+            || pipe_right.is_some()
+            || pipe_top.is_some()
+            || pipe_bottom.is_some()
+        {
+            let fallback = self.pdf_output.pdf_margin.unwrap_or(72.0);
+            let l = pipe_left
+                .or(self.pdf_output.pdf_margin_left)
+                .unwrap_or(fallback);
+            let r = pipe_right
+                .or(self.pdf_output.pdf_margin_right)
+                .unwrap_or(fallback);
+            let t = pipe_top
+                .or(self.pdf_output.pdf_margin_top)
+                .unwrap_or(fallback);
+            let b = pipe_bottom
+                .or(self.pdf_output.pdf_margin_bottom)
+                .unwrap_or(fallback);
+            self.pdf_output.pdf_margin_left = Some(l);
+            self.pdf_output.pdf_margin_right = Some(r);
+            self.pdf_output.pdf_margin_top = Some(t);
+            self.pdf_output.pdf_margin_bottom = Some(b);
+            self.pdf_output.pdf_margin = Some((l + r + t + b) / 4.0);
+        } else if let Some(m) = f32_key("pdf_margin") {
+            self.pdf_output.pdf_margin = Some(m);
+            self.pdf_output.pdf_margin_left = None;
+            self.pdf_output.pdf_margin_right = None;
+            self.pdf_output.pdf_margin_top = None;
+            self.pdf_output.pdf_margin_bottom = None;
         }
         if pdf_over.pdf_font_size.is_some() {
             self.pdf_output.pdf_font_size = pdf_over.pdf_font_size;
@@ -441,8 +477,20 @@ impl Defaults {
         if map.contains_key("pdf_footer_template") {
             self.pdf_output.pdf_footer_template = pdf_over.pdf_footer_template;
         }
-        let ps = serde_json::from_value::<PageSetup>(val).unwrap_or_default();
-        self.pdf_output.apply_page_setup(&ps);
+        if let Ok(ps) = serde_json::from_value::<PageSetup>(val) {
+            if let Some(v) = ps.margin_left {
+                self.page_setup.margin_left = Some(v);
+            }
+            if let Some(v) = ps.margin_right {
+                self.page_setup.margin_right = Some(v);
+            }
+            if let Some(v) = ps.margin_top {
+                self.page_setup.margin_top = Some(v);
+            }
+            if let Some(v) = ps.margin_bottom {
+                self.page_setup.margin_bottom = Some(v);
+            }
+        }
     }
 
     /// Load Bindery's editable conversion preferences (`smarten_punctuation` and
@@ -523,12 +571,14 @@ impl Defaults {
     }
 
     pub(crate) fn convert_options_for(&self, dest_ext: &str) -> Result<ConvertOptions> {
+        let mut resolved_pdf = self.pdf_output.clone();
+        resolved_pdf.apply_page_setup(&self.page_setup);
         if dest_ext.eq_ignore_ascii_case("pdf") {
-            self.pdf_output.validate()?;
+            resolved_pdf.validate()?;
         }
         let search_replace = self.validated_search_replace()?;
         let lf = &self.look_and_feel;
-        let pdf = &self.pdf_output;
+        let pdf = &resolved_pdf;
         let extra_css = lf
             .extra_css
             .as_deref()
@@ -564,57 +614,66 @@ fn unwrap_pickle_bytes(data: &[u8]) -> &[u8] {
     if data.len() < 4 || data[0] != 0x80 || !(2..=5).contains(&data[1]) {
         return data;
     }
-    let mut i = 2;
+    let mut i = 2usize;
     // Skip optional protocol 4+ FRAME opcode (0x95 + 8-byte LE frame size).
-    if data.get(i) == Some(&0x95) && data.len() >= i + 9 {
-        i += 9;
+    if data.get(i) == Some(&0x95)
+        && let Some(next) = i.checked_add(9)
+        && data.len() >= next
+    {
+        i = next;
     }
     let Some(&op) = data.get(i) else {
         return data;
     };
-    i += 1;
+    let Some(next) = i.checked_add(1) else {
+        return data;
+    };
+    i = next;
     let payload_len = match op {
         // SHORT_BINSTRING (U), SHORT_BINBYTES (C), SHORT_BINUNICODE (0x8c): 1-byte length
         b'U' | b'C' | 0x8c => {
             let Some(&n) = data.get(i) else {
                 return data;
             };
-            i += 1;
+            let Some(next) = i.checked_add(1) else {
+                return data;
+            };
+            i = next;
             n as usize
         }
         // BINSTRING (T), BINBYTES (B), BINUNICODE (X): 4-byte LE length
         b'T' | b'B' | b'X' => {
-            if data.len() < i + 4 {
+            let Some(end) = i.checked_add(4) else {
                 return data;
-            }
-            let n = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
-            i += 4;
+            };
+            let Some(len_bytes) = data.get(i..end) else {
+                return data;
+            };
+            let n = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
+            i = end;
             n
         }
         // BINBYTES8 (0x8e), BINUNICODE8 (0x8d): 8-byte LE length
         0x8d | 0x8e => {
-            if data.len() < i + 8 {
+            let Some(end) = i.checked_add(8) else {
                 return data;
-            }
-            let n = u64::from_le_bytes([
-                data[i],
-                data[i + 1],
-                data[i + 2],
-                data[i + 3],
-                data[i + 4],
-                data[i + 5],
-                data[i + 6],
-                data[i + 7],
-            ]);
+            };
+            let Some(len_bytes) = data.get(i..end) else {
+                return data;
+            };
+            let n = u64::from_le_bytes(len_bytes.try_into().unwrap());
             let Ok(n) = usize::try_from(n) else {
                 return data;
             };
-            i += 8;
+            i = end;
             n
         }
         _ => return data,
     };
-    data.get(i..i + payload_len).unwrap_or(data)
+    let Some(end) = i.checked_add(payload_len) else {
+        return data;
+    };
+    data.get(i..end).unwrap_or(data)
 }
 
 fn load_output<T>(name: &str) -> Result<T>
@@ -1061,5 +1120,52 @@ mod tests {
         assert_eq!(opts.pdf_margin_right, Some(5.0));
         assert_eq!(opts.pdf_margin_top, Some(20.0));
         assert_eq!(opts.pdf_margin_bottom, Some(30.0));
+    }
+
+    #[test]
+    fn unwrap_pickle_bytes_guards_overflow_and_pipe_preserves_global_margins_and_page_setup() {
+        if !crate::run_with_isolated_config(
+            "conversion_preferences::tests::unwrap_pickle_bytes_guards_overflow_and_pipe_preserves_global_margins_and_page_setup",
+            "BINDERY_CONV_PIPE_MERGE_CHILD",
+        ) {
+            return;
+        }
+        // 4. Malformed BINUNICODE8 / BINBYTES8 with u64::MAX length must not panic.
+        for op in [0x8du8, 0x8eu8] {
+            let mut bad = vec![0x80, 0x04, op];
+            bad.extend_from_slice(&u64::MAX.to_le_bytes());
+            bad.extend_from_slice(b"abc.");
+            assert_eq!(unwrap_pickle_bytes(&bad), bad.as_slice());
+        }
+
+        // 5. Partial per-book PIPE margin override must preserve unset global sides and
+        // resolve 0.0 against merged per-book + global page_setup.
+        let conv = crate::preferences::config_dir().unwrap().join("conversion");
+        fs::create_dir_all(&conv).unwrap();
+        fs::write(
+            conv.join("pdf_output.py"),
+            br#"json:{
+                "pdf_page_margin_left": 36.0,
+                "pdf_page_margin_right": 40.0,
+                "pdf_page_margin_top": 44.0,
+                "pdf_page_margin_bottom": 48.0
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            conv.join("page_setup.py"),
+            br#"json:{"margin_left": 18.0, "margin_top": 24.0}"#,
+        )
+        .unwrap();
+
+        let mut d = Defaults::load().unwrap();
+        d.apply_book_pipe_options(
+            br#"json:{"pdf_page_margin_left": 0.0, "pdf_page_margin_top": 0.0, "margin_top": 30.0}"#,
+        );
+        let opts = d.convert_options_for("pdf").unwrap();
+        assert_eq!(opts.pdf_margin_left, Some(18.0));
+        assert_eq!(opts.pdf_margin_right, Some(40.0));
+        assert_eq!(opts.pdf_margin_top, Some(30.0));
+        assert_eq!(opts.pdf_margin_bottom, Some(48.0));
     }
 }

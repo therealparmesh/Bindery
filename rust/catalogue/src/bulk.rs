@@ -202,6 +202,20 @@ fn has_inline_period(part: &str) -> bool {
         .any(|w| w[0].is_alphabetic() && w[1] == '.' && w[2].is_alphabetic())
 }
 
+fn is_dotted_initials(part: &str) -> bool {
+    let core = part.trim_matches(|c: char| !c.is_alphanumeric() && c != '.');
+    let trimmed = core.trim_end_matches('.');
+    let mut count = 0usize;
+    for seg in trimmed.split('.') {
+        let mut chars = seg.chars();
+        if !matches!((chars.next(), chars.next()), (Some(c), None) if c.is_alphabetic()) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2 && !matches!(core.to_ascii_lowercase().as_str(), "e.g." | "i.e.")
+}
+
 fn titlecase_segment(part: &str, force_cap: bool, input_is_all_caps: bool) -> String {
     if part.is_empty() {
         return String::new();
@@ -210,7 +224,7 @@ fn titlecase_segment(part: &str, force_cap: bool, input_is_all_caps: bool) -> St
         return part.to_owned();
     }
     if has_inline_period(part) {
-        return if input_is_all_caps {
+        return if input_is_all_caps && !is_dotted_initials(part) {
             part.to_lowercase()
         } else {
             part.to_owned()
@@ -334,23 +348,27 @@ pub fn apply_transform_rules(
     }
     struct CompiledRule<'a> {
         rule: &'a TransformRule,
-        regex: Option<Regex>,
+        match_regex: Option<Regex>,
+        replace_regex: Option<Regex>,
         terms: Vec<String>,
     }
     let mut compiled = Vec::with_capacity(rules.len());
     for rule in rules {
-        let regex = if matches!(
+        let (match_regex, replace_regex) = if matches!(
             rule.match_type,
             TransformMatch::Matches | TransformMatch::NotMatches
         ) {
-            Some(
-                RegexBuilder::new(&format!("^(?:{})$", rule.query))
-                    .case_insensitive(true)
-                    .build()
-                    .map_err(|e| format!("Invalid transform rule regex '{}': {e}", rule.query))?,
-            )
+            let replace_re = RegexBuilder::new(&rule.query)
+                .case_insensitive(true)
+                .build()
+                .map_err(|e| format!("Invalid transform rule regex '{}': {e}", rule.query))?;
+            let match_re = RegexBuilder::new(&format!("^(?:{})", rule.query))
+                .case_insensitive(true)
+                .build()
+                .map_err(|e| format!("Invalid transform rule regex '{}': {e}", rule.query))?;
+            (Some(match_re), Some(replace_re))
         } else {
-            None
+            (None, None)
         };
         let terms: Vec<String> = if matches!(
             rule.match_type,
@@ -377,7 +395,12 @@ pub fn apply_transform_rules(
         } else {
             Vec::new()
         };
-        compiled.push(CompiledRule { rule, regex, terms });
+        compiled.push(CompiledRule {
+            rule,
+            match_regex,
+            replace_regex,
+            terms,
+        });
     }
 
     fn matches_rule(val: &str, cr: &CompiledRule<'_>) -> bool {
@@ -385,8 +408,10 @@ pub fn apply_transform_rules(
         match cr.rule.match_type {
             TransformMatch::OneOf => cr.terms.iter().any(|t| t == &low),
             TransformMatch::NotOneOf => !cr.terms.iter().any(|t| t == &low),
-            TransformMatch::Matches => cr.regex.as_ref().is_some_and(|re| re.is_match(val)),
-            TransformMatch::NotMatches => cr.regex.as_ref().is_none_or(|re| !re.is_match(val)),
+            TransformMatch::Matches => cr.match_regex.as_ref().is_some_and(|re| re.is_match(val)),
+            TransformMatch::NotMatches => {
+                cr.match_regex.as_ref().is_none_or(|re| !re.is_match(val))
+            }
             TransformMatch::Has => {
                 let needle = cr.rule.query.trim().to_lowercase();
                 !needle.is_empty() && low.contains(&needle)
@@ -398,17 +423,16 @@ pub fn apply_transform_rules(
         }
     }
 
-    const MAX_TRANSFORM_DEPTH: usize = 32;
+    const MAX_TRANSFORM_DEPTH: usize = 20;
 
     fn apply_rules_to_item(
-        initial: String,
+        val: String,
         compiled: &[CompiledRule<'_>],
         target: TransformTarget,
         used_rules: &mut [bool],
         depth: usize,
         out: &mut Vec<String>,
     ) {
-        let mut val = initial;
         if depth >= MAX_TRANSFORM_DEPTH {
             out.push(val);
             return;
@@ -423,17 +447,26 @@ pub fn apply_transform_rules(
                     out.push(val);
                     return;
                 }
-                TransformAction::Lower => val = val.to_lowercase(),
-                TransformAction::Upper => val = val.to_uppercase(),
+                TransformAction::Lower => {
+                    out.push(val.to_lowercase());
+                    return;
+                }
+                TransformAction::Upper => {
+                    out.push(val.to_uppercase());
+                    return;
+                }
                 TransformAction::Capitalize => {
-                    val = if target == TransformTarget::Authors {
+                    let next = if target == TransformTarget::Authors {
                         capitalize_author_name(&val)
                     } else {
                         format_title_case(&val, TitleCase::Sentence)
                     };
+                    out.push(next);
+                    return;
                 }
                 TransformAction::TitleCase => {
-                    val = format_title_case(&val, TitleCase::Title);
+                    out.push(format_title_case(&val, TitleCase::Title));
+                    return;
                 }
                 TransformAction::Split => {
                     if cr.rule.replace.is_empty() {
@@ -458,13 +491,18 @@ pub fn apply_transform_rules(
                 }
                 TransformAction::Replace => {
                     let replaced = if cr.rule.match_type == TransformMatch::Matches
-                        && let Some(ref re) = cr.regex
+                        && let Some(ref re) = cr.replace_regex
                     {
                         let repl = translate_sr_replacement(&cr.rule.replace);
                         re.replace_all(&val, repl.as_str()).into_owned()
                     } else {
                         cr.rule.replace.clone()
                     };
+                    let val_lower = val.to_lowercase();
+                    if replaced.trim().to_lowercase() == val_lower {
+                        out.push(replaced.trim().to_owned());
+                        return;
+                    }
                     let parts: Vec<String> = match target {
                         TransformTarget::Authors => bindery_formats::split_authors(&replaced)
                             .into_iter()
@@ -485,17 +523,20 @@ pub fn apply_transform_rules(
                             }
                         }
                     };
-                    used_rules[idx] = true;
                     for part in parts {
-                        let mut child_used = used_rules.to_vec();
-                        apply_rules_to_item(
-                            part,
-                            compiled,
-                            target,
-                            &mut child_used,
-                            depth + 1,
-                            out,
-                        );
+                        if part.to_lowercase() == val_lower {
+                            out.push(part);
+                        } else {
+                            let mut child_used = used_rules.to_vec();
+                            apply_rules_to_item(
+                                part,
+                                compiled,
+                                target,
+                                &mut child_used,
+                                depth + 1,
+                                out,
+                            );
+                        }
                     }
                     return;
                 }
@@ -533,10 +574,6 @@ pub fn apply_transform_rules(
 }
 
 const TEMPLATE_SEARCH_FIELD: &str = "{template}";
-
-fn collect_sr_steps(spec: &BulkEdit) -> Vec<SearchReplaceStep> {
-    spec.search_replace_steps.clone()
-}
 
 fn compile_sr_step(step: &SearchReplaceStep) -> Result<Option<Regex>> {
     if step.field == TEMPLATE_SEARCH_FIELD {
@@ -966,6 +1003,11 @@ fn read_field_items(
     let sep = field_list_separator(meta, field)?;
     let is_names = is_names_field(meta, field);
     if let Some(raw) = fields.get(field) {
+        if field == "identifiers"
+            && let Ok(pairs) = bindery_formats::split_identifier_pairs(raw)
+        {
+            return Some(pairs.into_iter().map(|(k, v)| format!("{k}:{v}")).collect());
+        }
         if is_names {
             return Some(bindery_formats::split_authors(raw));
         }
@@ -1148,12 +1190,19 @@ fn evaluate_sr_step(
             if should_apply(item) {
                 any_matched = true;
                 let replaced = apply_sr_step_value(re, item, step);
-                produced_items.extend(split_produced_items(
-                    meta,
-                    dest,
-                    &replaced,
-                    step.split_result,
-                ));
+                if dst_ident.is_some() {
+                    let trimmed = replaced.trim();
+                    if !trimmed.is_empty() {
+                        produced_items.push(trimmed.to_owned());
+                    }
+                } else {
+                    produced_items.extend(split_produced_items(
+                        meta,
+                        dest,
+                        &replaced,
+                        step.split_result,
+                    ));
+                }
             }
         }
         let after = if any_matched {
@@ -1611,14 +1660,14 @@ fn evaluate_sr_preview(
     limit: usize,
     all_touched: bool,
 ) -> Result<Vec<(i64, String, String, String)>> {
-    let steps = collect_sr_steps(spec);
-    if steps.is_empty() {
+    if spec.search_replace_steps.is_empty() {
         return Err("Enter search text to preview search & replace.".into());
     }
-    let compiled: Vec<(SearchReplaceStep, Option<Regex>)> = steps
-        .into_iter()
+    let compiled: Vec<(&SearchReplaceStep, Option<Regex>)> = spec
+        .search_replace_steps
+        .iter()
         .map(|s| {
-            let re = compile_sr_step(&s)?;
+            let re = compile_sr_step(s)?;
             Ok((s, re))
         })
         .collect::<Result<_>>()?;
@@ -1631,8 +1680,7 @@ fn evaluate_sr_preview(
             }
         }
     } else {
-        touched_fields
-            .push(sr_step_target_field(&compiled.last().expect("non-empty").0).to_owned());
+        touched_fields.push(sr_step_target_field(compiled.last().expect("non-empty").0).to_owned());
     }
     crate::journal::recover(root)?;
     let mut db = crate::connect_read(root)?;
@@ -1708,11 +1756,11 @@ fn trim_cover_bytes(raw: &[u8]) -> Result<Option<Vec<u8>>> {
 }
 
 pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
-    let steps = collect_sr_steps(spec);
-    let compiled_steps: Vec<(SearchReplaceStep, Option<Regex>)> = steps
-        .into_iter()
+    let compiled_steps: Vec<(&SearchReplaceStep, Option<Regex>)> = spec
+        .search_replace_steps
+        .iter()
         .map(|s| {
-            let re = compile_sr_step(&s)?;
+            let re = compile_sr_step(s)?;
             Ok((s, re))
         })
         .collect::<Result<_>>()?;
@@ -4589,5 +4637,168 @@ mod tests {
         )
         .unwrap();
         assert_eq!(one_of_out, vec!["Little, Brown and Company".to_owned()]);
+    }
+
+    #[test]
+    fn pass2_transform_anchoring_terminal_case_self_retrigger_titlecase_and_ident_commas() {
+        // 3. Start-anchored Matches/NotMatches + unanchored replace_all.
+        let regex_out = apply_transform_rules(
+            &["foo baz foo".to_owned(), "baz foo".to_owned()],
+            &[TransformRule {
+                action: TransformAction::Replace,
+                match_type: TransformMatch::Matches,
+                query: "foo".into(),
+                replace: "bar".into(),
+            }],
+            TransformTarget::Tags,
+        )
+        .unwrap();
+        assert_eq!(regex_out, vec!["bar baz bar", "baz foo"]);
+
+        let not_matches_out = apply_transform_rules(
+            &["foo baz".to_owned(), "baz foo".to_owned()],
+            &[TransformRule {
+                action: TransformAction::Remove,
+                match_type: TransformMatch::NotMatches,
+                query: "foo".into(),
+                replace: String::new(),
+            }],
+            TransformTarget::Tags,
+        )
+        .unwrap();
+        assert_eq!(not_matches_out, vec!["foo baz"]);
+
+        // 11. Terminal case actions stop before later rules.
+        let terminal_out = apply_transform_rules(
+            &["SciFi".to_owned(), "History".to_owned()],
+            &[
+                TransformRule {
+                    action: TransformAction::Lower,
+                    match_type: TransformMatch::OneOf,
+                    query: "scifi".into(),
+                    replace: String::new(),
+                },
+                TransformRule {
+                    action: TransformAction::Upper,
+                    match_type: TransformMatch::OneOf,
+                    query: "history".into(),
+                    replace: String::new(),
+                },
+                TransformRule {
+                    action: TransformAction::Remove,
+                    match_type: TransformMatch::Has,
+                    query: "i".into(),
+                    replace: String::new(),
+                },
+            ],
+            TransformTarget::Tags,
+        )
+        .unwrap();
+        assert_eq!(terminal_out, vec!["scifi", "HISTORY"]);
+
+        // 11. Self-retriggering Replace strips repeated prefixes, caps depth at 20,
+        // and emits immediately when case-folded output equals input.
+        let retrigger_out = apply_transform_rules(
+            &["aaab".to_owned()],
+            &[TransformRule {
+                action: TransformAction::Replace,
+                match_type: TransformMatch::Matches,
+                query: "^a".into(),
+                replace: String::new(),
+            }],
+            TransformTarget::Tags,
+        )
+        .unwrap();
+        assert_eq!(retrigger_out, vec!["b"]);
+
+        let case_same_out = apply_transform_rules(
+            &["scifi".to_owned()],
+            &[
+                TransformRule {
+                    action: TransformAction::Replace,
+                    match_type: TransformMatch::OneOf,
+                    query: "scifi".into(),
+                    replace: "SciFi".into(),
+                },
+                TransformRule {
+                    action: TransformAction::Remove,
+                    match_type: TransformMatch::OneOf,
+                    query: "scifi".into(),
+                    replace: String::new(),
+                },
+            ],
+            TransformTarget::Tags,
+        )
+        .unwrap();
+        assert_eq!(case_same_out, vec!["SciFi"]);
+
+        let depth_cap_out = apply_transform_rules(
+            &["a".to_owned()],
+            &[TransformRule {
+                action: TransformAction::Replace,
+                match_type: TransformMatch::Matches,
+                query: "^a".into(),
+                replace: "aa".into(),
+            }],
+            TransformTarget::Tags,
+        )
+        .unwrap();
+        assert_eq!(depth_cap_out, vec!["a".repeat(21)]);
+
+        // 13. calibre_titlecase preserves ALL-CAPS dotted initials while handling lowercase abbrevs.
+        assert_eq!(
+            format_title_case("THE F.B.I. STORY", TitleCase::Title),
+            "The F.B.I. Story"
+        );
+        assert_eq!(
+            format_title_case("J.R.R. TOLKIEN", TitleCase::Title),
+            "J.R.R. Tolkien"
+        );
+        assert_eq!(
+            format_title_case("a guide, e.g. this", TitleCase::Title),
+            "A Guide, e.g. This"
+        );
+        assert_eq!(
+            format_title_case("A GUIDE, E.G. THIS", TitleCase::Title),
+            "A Guide, e.g. This"
+        );
+
+        // 6. evaluate_sr_step preserves commas for single-identifier destination.
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Book".into(),
+                authors: vec!["Author".into()],
+                fields: BTreeMap::from([("tags".into(), "https://example.com/a".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        apply(
+            &lib,
+            &[id],
+            &BulkEdit {
+                search_replace_steps: vec![SearchReplaceStep {
+                    field: "tags".into(),
+                    search: r"(.+)".into(),
+                    replace: r"\1,b".into(),
+                    destination: Some("identifiers".into()),
+                    dst_ident: Some("url".into()),
+                    regex: true,
+                    split_result: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let m = metadata(&lib, id).unwrap();
+        assert_eq!(m["identifiers"]["url"], "https://example.com/a,b");
     }
 }
