@@ -2235,6 +2235,10 @@ pub fn edit_library_metadata(
         return kindle_metadata::edit(path, &fields, cover, for_device);
     } else if ext == "pdf" {
         fields.retain(|k, _| pdf_metadata::FIELDS.contains(&k.as_str()));
+        if for_device {
+            retain_non_empty_for_device(&mut fields);
+            return pdf_metadata::edit_with_options(path, &fields, true);
+        }
     } else if matches!(ext.as_str(), "fb2" | "fbz") {
         fields.retain(|k, _| fb2_metadata::FIELDS.contains(&k.as_str()));
         if for_device
@@ -2249,6 +2253,10 @@ pub fn edit_library_metadata(
         }
     } else if ext == "odt" {
         fields.retain(|k, _| odt_metadata::FIELDS.contains(&k.as_str()));
+        if for_device {
+            retain_non_empty_for_device(&mut fields);
+            return odt_metadata::edit_with_options(path, &fields, true);
+        }
     } else if ext == "rtf" {
         fields.retain(|k, _| rtf_metadata::FIELDS.contains(&k.as_str()));
     } else if matches!(ext.as_str(), "pdb" | "updb") {
@@ -2300,6 +2308,10 @@ pub fn edit_library_metadata(
                     | "user_metadata"
             )
         });
+        if for_device {
+            retain_non_empty_for_device(&mut fields);
+            return edit::edit_epub(path, &fields, cover, true);
+        }
     }
     if for_device {
         retain_non_empty_for_device(&mut fields);
@@ -2404,7 +2416,9 @@ pub fn edit_metadata(
     cover: Option<Option<&[u8]>>,
 ) -> Result<(), String> {
     match format(path)?.as_str() {
-        "epub" | "kepub" | "htmlz" | "txtz" | "oebzip" => edit::edit_epub(path, fields, cover),
+        "epub" | "kepub" | "htmlz" | "txtz" | "oebzip" => {
+            edit::edit_epub(path, fields, cover, false)
+        }
         "docx" | "docm" => docx_metadata::edit(path, fields, cover),
         "fb2" | "fbz" => fb2_metadata::edit(path, fields, cover),
         "pdf" => pdf_metadata::edit(path, fields),
@@ -2909,5 +2923,249 @@ mod tests {
             fields.is_empty(),
             "expected all semantic-nulls dropped: {fields:?}"
         );
+    }
+
+    #[test]
+    fn device_target_merges_identifiers_while_library_target_replaces_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = zip::write::SimpleFileOptions::default();
+
+        let write_epub = |name: &str, opf: &str| {
+            let path = dir.path().join(name);
+            let mut z = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+            z.start_file(
+                "mimetype",
+                opts.compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+            z.write_all(b"application/epub+zip").unwrap();
+            z.start_file("META-INF/container.xml", opts).unwrap();
+            z.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("content.opf", opts).unwrap();
+            z.write_all(opf.as_bytes()).unwrap();
+            z.start_file("ch1.xhtml", opts).unwrap();
+            z.write_all(
+                b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Hi</p></body></html>",
+            )
+            .unwrap();
+            z.finish().unwrap();
+            path
+        };
+
+        let epub2 = write_epub(
+            "book2.epub",
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:title>Original EPUB2</dc:title>
+    <dc:creator>Author</dc:creator>
+    <dc:language>en</dc:language>
+    <dc:identifier id="uid" opf:scheme="UUID">urn:uuid:11111111-1111-1111-1111-111111111111</dc:identifier>
+    <dc:identifier opf:scheme="ISBN">9780140449136</dc:identifier>
+    <dc:identifier opf:scheme="DOI">10.1000/orig</dc:identifier>
+  </metadata>
+  <manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#,
+        );
+
+        let epub3 = write_epub(
+            "book3.epub",
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Original EPUB3</dc:title>
+    <dc:creator>Author</dc:creator>
+    <dc:language>en</dc:language>
+    <dc:identifier id="uid">urn:uuid:22222222-2222-2222-2222-222222222222</dc:identifier>
+    <dc:identifier>urn:isbn:9780140449136</dc:identifier>
+    <dc:identifier>doi:10.1000/orig</dc:identifier>
+    <meta property="dcterms:modified">2024-01-01T00:00:00Z</meta>
+  </metadata>
+  <manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#,
+        );
+
+        let write_extz = |name: &str, body_name: &str| {
+            let path = dir.path().join(name);
+            let mut z = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+            z.start_file("metadata.opf", opts).unwrap();
+            z.write_all(br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:title>Original EXTZ</dc:title>
+    <dc:creator>Author</dc:creator>
+    <dc:language>en</dc:language>
+    <dc:identifier id="uid" opf:scheme="UUID">urn:uuid:33333333-3333-3333-3333-333333333333</dc:identifier>
+    <dc:identifier opf:scheme="ISBN">9780140449136</dc:identifier>
+    <dc:identifier opf:scheme="DOI">10.1000/orig</dc:identifier>
+  </metadata>
+</package>"#).unwrap();
+            z.start_file(body_name, opts).unwrap();
+            z.write_all(b"Hello").unwrap();
+            z.finish().unwrap();
+            path
+        };
+
+        let htmlz = write_extz("book.htmlz", "index.html");
+        let txtz = write_extz("book.txtz", "index.txt");
+
+        let odt = dir.path().join("book.odt");
+        {
+            let mut z = zip::ZipWriter::new(fs::File::create(&odt).unwrap());
+            z.start_file("meta.xml", opts).unwrap();
+            z.write_all(br#"<?xml version="1.0" encoding="utf-8"?><office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><office:meta><dc:title>Original ODT</dc:title></office:meta></office:document-meta>"#).unwrap();
+            z.finish().unwrap();
+            edit_metadata(
+                &odt,
+                &BTreeMap::from([(
+                    "identifiers".into(),
+                    "isbn:9780140449136,doi:10.1000/orig".into(),
+                )]),
+                None,
+            )
+            .unwrap();
+        }
+
+        let pdf = dir.path().join("book.pdf");
+        {
+            use lopdf::dictionary;
+            let mut doc = lopdf::Document::with_version("1.4");
+            let pages_id = doc.new_object_id();
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            });
+            doc.objects.insert(
+                pages_id,
+                lopdf::Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![lopdf::Object::Reference(page_id)],
+                    "Count" => 1,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            let mut out = Vec::new();
+            doc.save_to(&mut out).unwrap();
+            fs::write(&pdf, out).unwrap();
+            edit_metadata(
+                &pdf,
+                &BTreeMap::from([
+                    ("title".into(), "Original PDF".into()),
+                    (
+                        "identifiers".into(),
+                        "isbn:9780140449136,doi:10.1000/orig".into(),
+                    ),
+                ]),
+                None,
+            )
+            .unwrap();
+        }
+
+        for (label, path) in [
+            ("EPUB 2", &epub2),
+            ("EPUB 3", &epub3),
+            ("HTMLZ", &htmlz),
+            ("TXTZ", &txtz),
+            ("ODT", &odt),
+            ("PDF", &pdf),
+        ] {
+            // Device send merges incoming identifiers on top of embedded schemes.
+            edit_library_metadata(
+                path,
+                BTreeMap::from([
+                    ("title".into(), "Sent Title".into()),
+                    ("identifiers".into(), "goodreads:12345".into()),
+                ]),
+                None,
+                MetadataTarget::Device,
+            )
+            .unwrap();
+            let after_device = read_metadata(path).unwrap();
+            assert_eq!(after_device.title, "Sent Title", "{label}");
+            assert_eq!(
+                after_device.identifiers.get("isbn").map(String::as_str),
+                Some("9780140449136"),
+                "{label}: isbn should be preserved on Device target"
+            );
+            assert_eq!(
+                after_device.identifiers.get("doi").map(String::as_str),
+                Some("10.1000/orig"),
+                "{label}: doi should be preserved on Device target"
+            );
+            assert_eq!(
+                after_device
+                    .identifiers
+                    .get("goodreads")
+                    .map(String::as_str),
+                Some("12345"),
+                "{label}: incoming goodreads should be added on Device target"
+            );
+
+            // Overlapping incoming scheme overwrites existing scheme while keeping non-overlapping ones.
+            edit_library_metadata(
+                path,
+                BTreeMap::from([(
+                    "identifiers".into(),
+                    "doi:10.1000/updated,goodreads:67890".into(),
+                )]),
+                None,
+                MetadataTarget::Device,
+            )
+            .unwrap();
+            let after_overwrite = read_metadata(path).unwrap();
+            assert_eq!(
+                after_overwrite.identifiers.get("isbn").map(String::as_str),
+                Some("9780140449136"),
+                "{label}: isbn should still be preserved"
+            );
+            assert_eq!(
+                after_overwrite.identifiers.get("doi").map(String::as_str),
+                Some("10.1000/updated"),
+                "{label}: overlapping doi should be updated"
+            );
+            assert_eq!(
+                after_overwrite
+                    .identifiers
+                    .get("goodreads")
+                    .map(String::as_str),
+                Some("67890"),
+                "{label}: overlapping goodreads should be updated"
+            );
+
+            // Library target (apply_null=True) continues replacing identifiers.
+            edit_library_metadata(
+                path,
+                BTreeMap::from([("identifiers".into(), "goodreads:99999".into())]),
+                None,
+                MetadataTarget::Library,
+            )
+            .unwrap();
+            let after_library = read_metadata(path).unwrap();
+            assert_eq!(
+                after_library.identifiers.get("isbn"),
+                None,
+                "{label}: Library target must replace isbn"
+            );
+            assert_eq!(
+                after_library.identifiers.get("doi"),
+                None,
+                "{label}: Library target must replace doi"
+            );
+            assert_eq!(
+                after_library
+                    .identifiers
+                    .get("goodreads")
+                    .map(String::as_str),
+                Some("99999"),
+                "{label}: Library target must write goodreads"
+            );
+        }
     }
 }

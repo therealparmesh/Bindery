@@ -18,6 +18,7 @@ struct FieldEditor<'a> {
     metadata: Node<'a, 'a>,
     prefix: Option<&'a str>,
     epub3: bool,
+    merge_identifiers: bool,
     edits: Edits,
     added: MetadataAdded,
     need_calibre_prefix: bool,
@@ -28,6 +29,7 @@ struct FieldEditor<'a> {
 pub(super) fn modify_fields(
     metadata: Node<'_, '_>,
     fields: &BTreeMap<String, String>,
+    merge_identifiers: bool,
 ) -> Result<Edits, String> {
     let doc = metadata.document();
     let epub3 = is_epub3_version(doc);
@@ -36,6 +38,7 @@ pub(super) fn modify_fields(
         metadata,
         prefix,
         epub3,
+        merge_identifiers,
         edits: Vec::new(),
         added: MetadataAdded::default(),
         need_calibre_prefix: false,
@@ -494,6 +497,7 @@ impl<'a> FieldEditor<'a> {
                 values.insert("isbn".into(), normalize_id_value("isbn", isbn));
             }
         }
+        let incoming_keys: BTreeSet<String> = values.keys().cloned().collect();
         let doc = self.metadata.document();
         let unique = doc.root_element().attribute("unique-identifier");
         let prefix = self.metadata.lookup_prefix(OPF);
@@ -535,8 +539,11 @@ impl<'a> FieldEditor<'a> {
                     (pk == &kind || pk == "uri") && pv.eq_ignore_ascii_case(&val)
                 });
             let Some(new) = values.remove(&kind) else {
-                let preserve =
-                    matches!(kind.as_str(), "calibre" | "uuid") && !duplicates_pkg_uuid_or_calibre;
+                let preserve = !duplicates_pkg_uuid_or_calibre
+                    && (matches!(kind.as_str(), "calibre" | "uuid")
+                        || (self.merge_identifiers
+                            && !val.is_empty()
+                            && !incoming_keys.contains(&kind)));
                 if !preserve {
                     remove(&mut self.edits, node, self.metadata);
                 }

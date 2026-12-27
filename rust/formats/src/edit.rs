@@ -1136,6 +1136,7 @@ pub(crate) fn edit_epub(
     path: &Path,
     fields: &BTreeMap<String, String>,
     cover: Option<Option<&[u8]>>,
+    merge_identifiers: bool,
 ) -> Result<(), String> {
     let format = crate::format(path)?;
     let extz = matches!(format.as_str(), "txtz" | "htmlz" | "oebzip");
@@ -1166,7 +1167,7 @@ pub(crate) fn edit_epub(
         };
     let doc = parse_xml_dtd(&src).map_err(|e| e.to_string())?;
     let metadata = metadata_root(&doc).ok_or("Missing EPUB metadata")?;
-    let mut edits = fields::modify_fields(metadata, fields)?;
+    let mut edits = fields::modify_fields(metadata, fields, merge_identifiers)?;
     let has_epub_structure = metadata_root(&doc).is_some()
         && doc
             .root_element()

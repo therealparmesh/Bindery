@@ -225,6 +225,13 @@ pub(crate) fn read(path: &Path) -> Result<BookMetadata> {
     Ok(m)
 }
 pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<()> {
+    edit_with_options(path, fields, false)
+}
+pub(crate) fn edit_with_options(
+    path: &Path,
+    fields: &BTreeMap<String, String>,
+    merge_identifiers: bool,
+) -> Result<()> {
     if let Some(k) = fields.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         return Err(format!("PDF cannot write {k}"));
     }
@@ -244,7 +251,9 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<()>
     let prefer_info = matches!(
         (info_meta.mod_date, xmp_date),
         (Some(info_dt), Some(xmp_dt)) if info_dt > xmp_dt
-    );
+    ) || previous
+        .as_deref()
+        .is_some_and(xmp::has_nitro_corrupt_title);
     let seeded;
     let xmp_fields = if prefer_info {
         let mut merged = fields.clone();
@@ -266,7 +275,7 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<()>
     } else {
         fields
     };
-    let content = xmp::update(previous.as_deref(), xmp_fields)?;
+    let content = xmp::update(previous.as_deref(), xmp_fields, merge_identifiers)?;
     let root = doc
         .trailer
         .get(b"Root")
@@ -597,5 +606,51 @@ mod tests {
         assert_eq!(after_partial.authors, vec!["Stale XMP Author"]);
         assert_eq!(after_partial.tags, vec!["StaleTag"]);
         assert_eq!(after_partial.publisher.as_deref(), Some("Acme"));
+    }
+
+    #[test]
+    fn partial_edit_on_nitro_corrupted_xmp_preserves_info_title_and_writes_new_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let nitro_xmp = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+      <xmp:CreateDate>2010-11-11T21:31:17+02:00</xmp:CreateDate>
+      <xmp:CreatorTool>\376\377\000A\000p\000p</xmp:CreatorTool>
+    </rdf:Description>
+    <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <dc:title><rdf:Alt><rdf:li xml:lang="x-default">\376\377\000O\000l\000d</rdf:li></rdf:Alt></dc:title>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+        let path = dir.path().join("nitro.pdf");
+        fs::write(
+            &path,
+            pdf_with_info_and_xmp(
+                &[("Title", "Clean Title"), ("Author", "Clean Author")],
+                nitro_xmp,
+            ),
+        )
+        .unwrap();
+
+        edit(
+            &path,
+            &BTreeMap::from([("publisher".into(), "Acme".into())]),
+        )
+        .unwrap();
+
+        let after = read(&path).unwrap();
+        assert_eq!(after.title, "Clean Title");
+        assert_eq!(after.authors, vec!["Clean Author"]);
+        assert_eq!(after.publisher.as_deref(), Some("Acme"));
+        assert_eq!(after.pubdate.as_deref(), Some("2010-11-11T21:31:17+02:00"));
+
+        let doc = Document::load(&path).unwrap();
+        let raw_xmp = String::from_utf8(packet(&doc).unwrap().unwrap()).unwrap();
+        assert!(
+            !raw_xmp.contains(r"\376\377"),
+            "repaired XMP packet must not contain Nitro BOM escapes: {raw_xmp}"
+        );
     }
 }

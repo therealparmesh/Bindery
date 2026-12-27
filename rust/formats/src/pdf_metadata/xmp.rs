@@ -44,7 +44,33 @@ const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const NITRO_BOM_PREFIX: &str = r"\376\377";
 
 fn is_nitro_corrupt(s: &str) -> bool {
-    s.starts_with(NITRO_BOM_PREFIX)
+    s.trim_start().starts_with(NITRO_BOM_PREFIX)
+}
+
+fn element_is_nitro_corrupt(node: Node<'_, '_>) -> bool {
+    is_nitro_corrupt(&value(node))
+        || node
+            .descendants()
+            .filter(Node::is_text)
+            .filter_map(|n| n.text())
+            .any(is_nitro_corrupt)
+        || node
+            .descendants()
+            .filter(Node::is_element)
+            .flat_map(|el| el.attributes())
+            .any(|a| is_nitro_corrupt(a.value()))
+}
+
+pub(super) fn has_nitro_corrupt_title(data: &[u8]) -> bool {
+    let Some((text, _)) = decode_xmp_text(data) else {
+        return false;
+    };
+    let Ok(doc) = parse_xml_dtd(&text) else {
+        return false;
+    };
+    raw_values_ns(&doc, DC, "title")
+        .iter()
+        .any(|v| is_nitro_corrupt(v))
 }
 
 fn is_x_default(n: Node<'_, '_>) -> bool {
@@ -420,6 +446,7 @@ fn sequence(tag: &str, kind: &str, values: impl IntoIterator<Item = String>) -> 
 pub(super) fn update(
     before: Option<&[u8]>,
     fields: &BTreeMap<String, String>,
+    merge_identifiers: bool,
 ) -> Result<Vec<u8>, String> {
     let decoded = before.and_then(decode_xmp_text);
     let parsed_existing = decoded
@@ -442,6 +469,23 @@ pub(super) fn update(
     let mut old = BookMetadata::default();
     if encoding.is_some() {
         read_doc(&doc, &mut old);
+    }
+    // Drop Nitro-corrupted elements and attributes (escaped UTF-16BE BOM `\376\377`)
+    // from preserved `<rdf:Description>` blocks so repaired packets remain readable.
+    for desc in rdf
+        .children()
+        .filter(|n| n.has_tag_name((RDF, "Description")))
+    {
+        removed.extend(
+            desc.children()
+                .filter(|n| n.is_element() && element_is_nitro_corrupt(*n))
+                .map(|n| n.range()),
+        );
+        removed.extend(
+            desc.attributes()
+                .filter(|a| is_nitro_corrupt(a.value()))
+                .map(|a| a.range()),
+        );
     }
     for (key, v) in fields
         .iter()
@@ -505,10 +549,17 @@ pub(super) fn update(
                 }
             }
             "identifiers" => {
-                let pairs: Vec<(String, String)> = crate::edit::split_identifier_pairs(v)?
-                    .into_iter()
-                    .filter(|(k, val)| !k.is_empty() && !val.is_empty())
-                    .collect();
+                let mut merged = if merge_identifiers {
+                    old.identifiers.clone()
+                } else {
+                    BTreeMap::new()
+                };
+                for (k, val) in crate::edit::split_identifier_pairs(v)? {
+                    if !k.is_empty() && !val.is_empty() {
+                        merged.insert(k, val);
+                    }
+                }
+                let pairs: Vec<(String, String)> = merged.into_iter().collect();
                 let mut block = String::new();
                 if !pairs.is_empty() {
                     let items: String = pairs
@@ -607,7 +658,7 @@ pub(super) fn update(
         "<rdf:Description xmlns:rdf=\"{RDF}\" xmlns:dc=\"{DC}\" xmlns:xmp=\"{XMP}\" xmlns:prism=\"{PRISM}\" xmlns:pdfx=\"{PDFX}\" xmlns:calibre=\"{CAL}\" xmlns:calibreSI=\"{SI}\" xmlns:calibreCC=\"{CC}\" xmlns:xmpidq=\"{ID}\" rdf:about=\"\">{new}</rdf:Description>"
     );
     let mut out = source.to_owned();
-    removed.sort_by_key(|r| r.start);
+    removed.sort_by_key(|r| (r.start, r.end));
     removed.dedup();
     for r in removed.into_iter().rev() {
         out.replace_range(r, "");
@@ -709,6 +760,7 @@ mod tests {
         let updated = update(
             Some(xml.as_bytes()),
             &BTreeMap::from([("identifiers".into(), "isbn:9780306406157".into())]),
+            false,
         )
         .unwrap();
         let mut after = BookMetadata::default();
@@ -764,6 +816,7 @@ mod tests {
                 ("user_metadata".into(), user_meta.into()),
                 ("identifiers".into(), "doi:10.5555/new".into()),
             ]),
+            false,
         )
         .unwrap();
         let out_str = std::str::from_utf8(&out).unwrap();
@@ -800,6 +853,7 @@ mod tests {
             let out = update(
                 Some(xml.as_bytes()),
                 &BTreeMap::from([("pubdate".into(), undef.into())]),
+                false,
             )
             .unwrap();
             let out_str = std::str::from_utf8(&out).unwrap();
@@ -812,6 +866,7 @@ mod tests {
         let valid_out = update(
             None,
             &BTreeMap::from([("pubdate".into(), "0102-01-01T00:00:00Z".into())]),
+            false,
         )
         .unwrap();
         let mut valid_meta = BookMetadata::default();
@@ -829,6 +884,7 @@ mod tests {
             let cleared = update(
                 Some(xmp.as_bytes()),
                 &BTreeMap::from([("pubdate".into(), String::new())]),
+                false,
             )
             .unwrap();
             let mut meta = BookMetadata::default();
@@ -842,8 +898,12 @@ mod tests {
         }
 
         // "und" languages must be omitted on write and ignored on read.
-        let und_written =
-            update(None, &BTreeMap::from([("languages".into(), "und".into())])).unwrap();
+        let und_written = update(
+            None,
+            &BTreeMap::from([("languages".into(), "und".into())]),
+            false,
+        )
+        .unwrap();
         let und_str = std::str::from_utf8(&und_written).unwrap();
         assert!(!und_str.contains("<dc:language"), "{und_str}");
         let mut und_meta = BookMetadata::default();
@@ -858,6 +918,7 @@ mod tests {
         let mixed = update(
             None,
             &BTreeMap::from([("languages".into(), "en, und, fr".into())]),
+            false,
         )
         .unwrap();
         let mut mixed_meta = BookMetadata::default();
@@ -884,6 +945,7 @@ mod tests {
         let updated = update(
             Some(xml.as_bytes()),
             &BTreeMap::from([("title".into(), "New DTD Title".into())]),
+            false,
         )
         .unwrap();
         let mut after = BookMetadata::default();
@@ -1071,5 +1133,43 @@ mod tests {
         assert_eq!(dt.to_rfc3339(), "2024-05-10T06:30:00+00:00");
         let dt_neg = parse_xmp_date("2024-05-10T12:00:00-0500").unwrap();
         assert_eq!(dt_neg.to_rfc3339(), "2024-05-10T17:00:00+00:00");
+    }
+
+    #[test]
+    fn xmp_update_strips_nitro_corrupted_elements_and_attributes_without_title_field() {
+        let nitro_xmp = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about=""
+        xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+        xmlns:dc="http://purl.org/dc/elements/1.1/"
+        dc:description="\376\377\000B\000a\000d">
+      <xmp:CreateDate>2010-11-11T21:31:17+02:00</xmp:CreateDate>
+      <xmp:CreatorTool>\376\377\000A\000p\000p</xmp:CreatorTool>
+      <dc:title><rdf:Alt><rdf:li xml:lang="x-default">\376\377\000O\000l\000d</rdf:li></rdf:Alt></dc:title>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+
+        let updated = update(
+            Some(nitro_xmp.as_bytes()),
+            &BTreeMap::from([("publisher".into(), "Acme".into())]),
+            false,
+        )
+        .unwrap();
+        let updated_str = std::str::from_utf8(&updated).unwrap();
+        assert!(
+            !updated_str.contains(r"\376\377"),
+            "Nitro-corrupted bytes must be stripped from XMP: {updated_str}"
+        );
+        assert!(updated_str.contains("2010-11-11T21:31:17+02:00"));
+
+        let mut meta = BookMetadata::default();
+        assert!(read(&updated, &mut meta).is_some());
+        assert_eq!(meta.title, "");
+        assert_eq!(meta.comments, None);
+        assert_eq!(meta.publisher.as_deref(), Some("Acme"));
+        assert_eq!(meta.pubdate.as_deref(), Some("2010-11-11T21:31:17+02:00"));
     }
 }

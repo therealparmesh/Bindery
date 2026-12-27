@@ -381,7 +381,56 @@ fn qualified_attr(node: roxmltree::Node<'_, '_>, attr: roxmltree::Attribute<'_, 
     local.to_owned()
 }
 
-fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u8>, String> {
+fn read_identifiers_from_doc(doc: &roxmltree::Document<'_>) -> BTreeMap<String, String> {
+    let mut identifiers = BTreeMap::new();
+    if let Some(id) = doc
+        .descendants()
+        .find(|n| n.tag_name().namespace() == Some(DCNS) && n.tag_name().name() == "identifier")
+        .map(|n| normalize_ws(&node_text(n)))
+        .filter(|s| !s.is_empty())
+    {
+        crate::metadata::identifier(&mut identifiers, None, &id);
+    }
+    let mut user_defined: BTreeMap<String, String> = BTreeMap::new();
+    for node in doc.descendants().filter(|n| {
+        n.tag_name().namespace() == Some(METANS) && n.tag_name().name() == "user-defined"
+    }) {
+        if let Some(name) = node.attribute((METANS, "name")) {
+            let val = node_text(node);
+            if !val.is_empty() {
+                user_defined.insert(name.to_ascii_lowercase(), val);
+            }
+        }
+    }
+    if user_defined
+        .get("opf.metadata")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        if let Some(v) = user_defined.get("opf.identifiers")
+            && let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(v)
+        {
+            identifiers = map
+                .into_iter()
+                .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+                .collect();
+        }
+        if !identifiers.contains_key("isbn")
+            && let Some(isbn) = user_defined
+                .get("opf.isbn")
+                .and_then(|raw| crate::metadata::normalize_isbn_value(raw))
+        {
+            identifiers.insert("isbn".into(), isbn);
+        }
+    }
+    identifiers
+}
+
+fn update_meta_xml(
+    raw: &str,
+    fields: &BTreeMap<String, String>,
+    merge_identifiers: bool,
+) -> Result<Vec<u8>, String> {
     let doc = crate::metadata::parse_xml_dtd(raw).map_err(|e| e.to_string())?;
     let root = doc.root_element();
     let version_attr = root
@@ -546,7 +595,11 @@ fn update_meta_xml(raw: &str, fields: &BTreeMap<String, String>) -> Result<Vec<u
         remove_tags.push((DCNS, "identifier"));
         remove_um.push("opf.identifiers");
         remove_um.push("opf.isbn");
-        let mut map = BTreeMap::new();
+        let mut map = if merge_identifiers {
+            read_identifiers_from_doc(&doc)
+        } else {
+            BTreeMap::new()
+        };
         for (k, val) in crate::edit::split_identifier_pairs(v)? {
             if !k.is_empty() && !val.is_empty() {
                 map.insert(k, val);
@@ -713,6 +766,14 @@ fn ensure_manifest_has_meta(raw: &[u8]) -> Result<(Option<Vec<u8>>, Option<Strin
 }
 
 pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(), String> {
+    edit_with_options(path, fields, false)
+}
+
+pub(crate) fn edit_with_options(
+    path: &Path,
+    fields: &BTreeMap<String, String>,
+    merge_identifiers: bool,
+) -> Result<(), String> {
     if let Some(k) = fields.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         return Err(format!("ODT cannot write {k}"));
     }
@@ -735,7 +796,7 @@ pub(crate) fn edit(path: &Path, fields: &BTreeMap<String, String>) -> Result<(),
         }
         empty_meta(version.as_deref())
     };
-    let updated_meta = update_meta_xml(&raw_meta, fields)?;
+    let updated_meta = update_meta_xml(&raw_meta, fields, merge_identifiers)?;
 
     save_edited(path, move |out_file| {
         let mut writer = ZipWriter::new(out_file);
@@ -798,6 +859,7 @@ mod tests {
         let updated = update_meta_xml(
             &raw,
             &BTreeMap::from([("series".into(), "Renamed Series".into())]),
+            false,
         )
         .unwrap();
         let text = String::from_utf8(updated).unwrap();
@@ -896,8 +958,12 @@ mod tests {
         let raw = format!(
             r#"<?xml version="1.0" encoding="utf-8"?><office:document-meta xmlns:office="{OFFICENS}" xmlns:meta="{METANS}" xmlns:dc="{DCNS}"><office:meta><dc:title>Legacy 1.0</dc:title></office:meta></office:document-meta>"#
         );
-        let updated =
-            update_meta_xml(&raw, &BTreeMap::from([("title".into(), "Updated".into())])).unwrap();
+        let updated = update_meta_xml(
+            &raw,
+            &BTreeMap::from([("title".into(), "Updated".into())]),
+            false,
+        )
+        .unwrap();
         let text = String::from_utf8(updated).unwrap();
         assert!(
             !text.contains("office:version"),
@@ -909,6 +975,7 @@ mod tests {
         let lang_updated = update_meta_xml(
             &raw,
             &BTreeMap::from([("languages".into(), "und, fr".into())]),
+            false,
         )
         .unwrap();
         let lang_text = String::from_utf8(lang_updated).unwrap();
@@ -921,6 +988,7 @@ mod tests {
         let garbage_lang = update_meta_xml(
             &raw,
             &BTreeMap::from([("languages".into(), "xx-garbage, fr".into())]),
+            false,
         )
         .unwrap();
         let garbage_text = String::from_utf8(garbage_lang).unwrap();
