@@ -788,7 +788,7 @@ pub fn opf_metadata(node: Node<'_, '_>) -> BookMetadata {
                 }
                 "publisher" if m.publisher.is_none() => m.publisher = Some(val),
                 "description" if m.comments.is_none() => m.comments = Some(val),
-                "date" => {
+                "date" if !is_undefined_pubdate(&val) => {
                     let event = attr(n, "event").map(str::trim);
                     if !event.is_some_and(|e| {
                         e.eq_ignore_ascii_case("modification") || e.eq_ignore_ascii_case("creation")
@@ -2538,5 +2538,94 @@ mod tests {
             .find(|n| n.is_element() && n.tag_name().name() == "metadata")
             .unwrap();
         assert!(opf_metadata(meta_node).languages.is_empty());
+    }
+
+    #[test]
+    fn opf_and_epub_filter_undefined_pubdate_sentinel_on_read_and_write() {
+        let parse_meta = |xml_src: &str| {
+            let doc = parse_xml_dtd(xml_src).unwrap();
+            let node = doc
+                .descendants()
+                .find(|n| n.is_element() && n.tag_name().name() == "metadata")
+                .unwrap();
+            opf_metadata(node)
+        };
+
+        // 1. Standalone sentinel dates yield None on read.
+        for sentinel in ["0101-01-01T00:00:00+00:00", "0101-01-01", "0100-12-31"] {
+            let meta = parse_meta(&format!(
+                r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                    <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                        <dc:title>Book</dc:title>
+                        <dc:date>{sentinel}</dc:date>
+                    </metadata>
+                </package>"#
+            ));
+            assert_eq!(meta.pubdate, None, "sentinel {sentinel} must be ignored");
+        }
+
+        // 2. Sentinel publication date does not shadow a subsequent valid dc:date.
+        let shadowed = parse_meta(
+            r#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+                <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+                    <dc:title>Book</dc:title>
+                    <dc:date opf:event="publication">0101-01-01T00:00:00+00:00</dc:date>
+                    <dc:date>2023-07-15</dc:date>
+                </metadata>
+            </package>"#,
+        );
+        assert_eq!(shadowed.pubdate.as_deref(), Some("2023-07-15"));
+
+        // 3. Writing an undefined pubdate removes existing dc:date on EPUB 2 and EPUB 3.
+        let dir = tempfile::tempdir().unwrap();
+        let make_epub = |name: &str, opf: &[u8]| {
+            let path = dir.path().join(name);
+            let mut z = ZipWriter::new(File::create(&path).unwrap());
+            let opts = SimpleFileOptions::default();
+            z.start_file("META-INF/container.xml", opts).unwrap();
+            z.write_all(br#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("content.opf", opts).unwrap();
+            z.write_all(opf).unwrap();
+            z.start_file("c1.xhtml", opts).unwrap();
+            z.write_all(b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>Hi</body></html>")
+                .unwrap();
+            z.finish().unwrap();
+            path
+        };
+
+        for (name, version, sentinel) in [
+            ("epub3_undef.epub", "3.0", "0101-01-01T00:00:00+00:00"),
+            ("epub2_undef.epub", "2.0", "0101-01-01"),
+        ] {
+            let path = make_epub(
+                name,
+                format!(
+                    r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="{version}" unique-identifier="pkg">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:title>Book</dc:title>
+    <dc:identifier id="pkg">urn:uuid:1111-2222</dc:identifier>
+    <dc:date>2021-05-10</dc:date>
+  </metadata>
+  <manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#
+                )
+                .as_bytes(),
+            );
+            crate::edit_metadata(
+                &path,
+                &BTreeMap::from([("pubdate".into(), sentinel.into())]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(crate::read_metadata(&path).unwrap().pubdate, None);
+            let mut z = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+            let opf = xml(&mut z, "content.opf").unwrap();
+            assert!(
+                !opf.contains("<dc:date") && !opf.contains("0101"),
+                "undefined pubdate {sentinel} must remove dc:date: {opf}"
+            );
+        }
     }
 }

@@ -507,6 +507,9 @@ fn date(s: &str) -> Option<String> {
             })?;
         time.and_utc()
     };
+    if dt.year() <= 101 {
+        return None;
+    }
     if dt.checked_add_days(chrono::Days::new(1))?.month() != dt.month() {
         dt = dt.with_day(dt.day() - 1)?;
     }
@@ -547,7 +550,10 @@ pub fn read(path: &Path) -> Result<BookMetadata, String> {
                     .filter(|p| *p != "Unknown")
                     .map(str::to_owned),
                 comments: r.first("description").map(str::to_owned),
-                pubdate: r.first("issue_date").and_then(date),
+                pubdate: r
+                    .values
+                    .get("issue_date")
+                    .and_then(|vals| vals.iter().find_map(|s| date(s))),
                 ..Default::default()
             };
             let copy = crate::kindle_authors::copy_authors();
@@ -3118,5 +3124,83 @@ mod tests {
         )
         .unwrap();
         assert!(read(&path).unwrap().languages.is_empty());
+    }
+
+    #[test]
+    fn kfx_read_filters_undefined_pubdate_sentinels() {
+        use super::{
+            ContainerLayout, ENTY_PREAMBLE, EditableContainer, EditableEntity, IonValue,
+            SYM_NULL_EID, YJ_MAX_SYMBOL_ID, encode_stream, read, wrap_enty,
+        };
+
+        for sentinel in [
+            "0101-01-01T00:00:00+00:00",
+            "0101-01-01",
+            "0101",
+            "0100-12-31T18:00:00-06:00",
+        ] {
+            assert_eq!(date(sentinel), None, "date({sentinel:?}) must return None");
+        }
+        assert_eq!(
+            date("0102-01-01").as_deref(),
+            Some("0102-01-02T00:00:00+00:00")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, issue_date) in [
+            ("rfc3339", "0101-01-01T00:00:00+00:00"),
+            ("ymd", "0101-01-01"),
+        ] {
+            let path = dir.path().join(format!("undef_date_{name}.kfx"));
+            let ent_490 = encode_stream(&[IonValue::Struct(vec![(
+                491,
+                IonValue::List(vec![IonValue::Struct(vec![
+                    (495, IonValue::String("kindle_title_metadata".into())),
+                    (
+                        258,
+                        IonValue::List(vec![
+                            IonValue::Struct(vec![
+                                (492, IonValue::String("title".into())),
+                                (307, IonValue::String("Sentinel Book".into())),
+                            ]),
+                            IonValue::Struct(vec![
+                                (492, IonValue::String("issue_date".into())),
+                                (307, IonValue::String(issue_date.into())),
+                            ]),
+                        ]),
+                    ),
+                ])]),
+            )])]);
+            let bytes = EditableContainer {
+                version: 1,
+                doc_symbols: Vec::new(),
+                local_sym_base: YJ_MAX_SYMBOL_ID,
+                doc_symbols_modified: false,
+                layout: ContainerLayout::Ion {
+                    info_val: IonValue::Struct(vec![
+                        (409, IonValue::String("UNDEFDATE".into())),
+                        (411, IonValue::Int(0)),
+                    ]),
+                    has_index_fields: false,
+                    doc_symbols_raw: None,
+                    doc_symbols_val: None,
+                    fcap_raw: None,
+                    trailer: Vec::new(),
+                },
+                entities: vec![EditableEntity {
+                    entity_id: SYM_NULL_EID,
+                    type_id: 490,
+                    raw: wrap_enty(&ENTY_PREAMBLE, &ent_490),
+                }],
+            }
+            .serialize()
+            .unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                read(&path).unwrap().pubdate,
+                None,
+                "KFX read must ignore undefined issue_date {issue_date:?}"
+            );
+        }
     }
 }

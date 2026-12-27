@@ -489,7 +489,14 @@ impl Header {
                         },
                     )
                 }
-                "pubdate" => (106, vec![value.clone()]),
+                "pubdate" => (
+                    106,
+                    if crate::metadata::is_undefined_pubdate(value) {
+                        vec![]
+                    } else {
+                        vec![value.clone()]
+                    },
+                ),
                 "languages" => (
                     524,
                     primary_language(value)
@@ -800,7 +807,10 @@ fn read_header_metadata(db: &mut Database, header: &Header) -> Result<BookMetada
         cover,
         publisher: first(101),
         comments: first(103),
-        pubdate: first(106),
+        pubdate: header
+            .strings(106)
+            .into_iter()
+            .find(|s| !crate::metadata::is_undefined_pubdate(s)),
         ..Default::default()
     })
 }
@@ -1749,5 +1759,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read(&path_dedup).unwrap().languages, vec!["fra", "eng"]);
+    }
+
+    #[test]
+    fn mobi_filters_undefined_pubdate_sentinel_on_read_and_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let eof = [0xe9, 0x8e, 0x0d, 0x0a];
+
+        // 1. Standalone sentinel EXTH 106 values return None on read.
+        for (name, raw) in [
+            ("rfc3339", b"0101-01-01T00:00:00+00:00".as_slice()),
+            ("ymd", b"0101-01-01".as_slice()),
+        ] {
+            let path = dir.path().join(format!("undef_106_{name}.mobi"));
+            let rec0 = build_header(&[(106, raw)], 9).raw;
+            std::fs::write(&path, build_bookmobi_pdb(b"Book", &[&rec0, b"body", &eof])).unwrap();
+            assert_eq!(
+                read(&path).unwrap().pubdate,
+                None,
+                "sentinel EXTH 106 ({name}) must be omitted on read"
+            );
+        }
+
+        // 2. Sentinel EXTH 106 followed by a valid EXTH 106 picks the valid date.
+        let path_fallback = dir.path().join("undef_then_valid_106.mobi");
+        let rec0 = build_header(
+            &[(106, b"0101-01-01T00:00:00+00:00"), (106, b"2022-09-01")],
+            9,
+        )
+        .raw;
+        std::fs::write(
+            &path_fallback,
+            build_bookmobi_pdb(b"Book", &[&rec0, b"body", &eof]),
+        )
+        .unwrap();
+        assert_eq!(
+            read(&path_fallback).unwrap().pubdate.as_deref(),
+            Some("2022-09-01")
+        );
+
+        // 3. Writing an undefined pubdate sentinel clears EXTH 106.
+        let defaults = MobiOutputSettings::default();
+        for sentinel in ["0101-01-01T00:00:00+00:00", "0101-01-01"] {
+            let rendered = build_header(&[(106, b"2022-09-01")], 9)
+                .render(
+                    &Fields::from([("pubdate".into(), sentinel.into())]),
+                    &defaults,
+                )
+                .unwrap();
+            let parsed = Header::parse(rendered).unwrap();
+            assert!(
+                parsed.strings(106).is_empty(),
+                "sentinel {sentinel} must clear EXTH 106: {:?}",
+                parsed.strings(106)
+            );
+        }
     }
 }

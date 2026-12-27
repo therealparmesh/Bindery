@@ -5,9 +5,9 @@ use super::{
     write_epub2_authors, write_epub3_authors, xml_escape,
 };
 use crate::metadata::{
-    canonical_identifier_scheme, is_dc_ns, is_epub3_version, is_series_collection, node_text,
-    normalize_isbn, normalize_isbn_value, parse_bare_identifier, refined, split_comma_tags,
-    strip_isbn_prefix,
+    canonical_identifier_scheme, is_dc_ns, is_epub3_version, is_series_collection,
+    is_undefined_pubdate, node_text, normalize_isbn, normalize_isbn_value, parse_bare_identifier,
+    refined, split_comma_tags, strip_isbn_prefix,
 };
 use roxmltree::Node;
 use std::collections::{BTreeMap, BTreeSet};
@@ -311,6 +311,7 @@ impl<'a> FieldEditor<'a> {
                     }
                 }
             }
+            "date" if is_undefined_pubdate(value) => Vec::new(),
             _ if value.is_empty() => Vec::new(),
             _ => vec![value],
         };

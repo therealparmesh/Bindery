@@ -407,10 +407,7 @@ fn read_doc(doc: &Document<'_>, m: &mut BookMetadata) -> Option<chrono::DateTime
         }
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("urn:isbn:") || lower.starts_with("isbn:") {
-            let rest = crate::metadata::strip_isbn_prefix(trimmed);
-            if !rest.is_empty() {
-                let normalized = crate::metadata::normalize_isbn_value(trimmed)
-                    .unwrap_or_else(|| rest.to_owned());
+            if let Some(normalized) = crate::metadata::normalize_isbn_value(trimmed) {
                 m.identifiers.entry("isbn".to_owned()).or_insert(normalized);
             }
         } else if let Some(doi) = normalize_doi_value(trimmed) {
@@ -1186,5 +1183,35 @@ mod tests {
         assert_eq!(meta.comments, None);
         assert_eq!(meta.publisher.as_deref(), Some("Acme"));
         assert_eq!(meta.pubdate.as_deref(), Some("2010-11-11T21:31:17+02:00"));
+    }
+
+    #[test]
+    fn xmp_dc_identifier_ignores_invalid_prefixed_isbn_without_shadowing_valid_isbn() {
+        let shadowed = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:identifier>urn:isbn:not-an-isbn</dc:identifier>
+                    <dc:identifier>978-0-14-044913-6</dc:identifier>
+                </rdf:Description>
+            </rdf:RDF>
+        </x:xmpmeta>"#;
+        let mut meta = BookMetadata::default();
+        read(shadowed.as_bytes(), &mut meta);
+        assert_eq!(
+            meta.identifiers.get("isbn").map(String::as_str),
+            Some("9780140449136")
+        );
+
+        let alone = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:identifier>urn:isbn:not-an-isbn</dc:identifier>
+                    <dc:identifier>isbn:also-invalid</dc:identifier>
+                </rdf:Description>
+            </rdf:RDF>
+        </x:xmpmeta>"#;
+        let mut meta_alone = BookMetadata::default();
+        read(alone.as_bytes(), &mut meta_alone);
+        assert_eq!(meta_alone.identifiers.get("isbn"), None);
     }
 }
