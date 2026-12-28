@@ -47,7 +47,7 @@ fn bookeen(img: Option<DynamicImage>, four: bool) -> io::Result<Vec<u8>> {
     } else {
         img
     };
-    let img = DynamicImage::ImageRgb8(covers::flatten_alpha_white(&img)).to_luma8();
+    let img = DynamicImage::ImageRgb8(bindery_formats::cover::flatten_alpha_white(&img)).to_luma8();
     let mut gray = GrayImage::from_pixel(96, 144, Luma([255]));
     gray.copy_from(&img, (96 - img.width()) / 2, (144 - img.height()) / 2)
         .map_err(io::Error::other)?;

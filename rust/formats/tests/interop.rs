@@ -92,12 +92,12 @@ fn cover_contains_rendered_title_and_author() {
     let changed_author = bindery_formats::cover::generate("Seabirds", "رينه نور").unwrap();
     assert_eq!(original.dimensions(), (1200, 1600));
     assert_ne!(
-        original.view(100, 410, 1000, 570).to_image(),
-        changed_title.view(100, 410, 1000, 570).to_image()
+        original.view(100, 100, 1000, 450).to_image(),
+        changed_title.view(100, 100, 1000, 450).to_image()
     );
     assert_ne!(
-        original.view(100, 1010, 1000, 180).to_image(),
-        changed_author.view(100, 1010, 1000, 180).to_image()
+        original.view(100, 575, 1000, 190).to_image(),
+        changed_author.view(100, 575, 1000, 190).to_image()
     );
 }
 

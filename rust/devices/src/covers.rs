@@ -8,25 +8,6 @@ pub(crate) struct Thumbnail {
     pub jpeg: Vec<u8>,
 }
 
-pub(crate) fn flatten_alpha_white(img: &DynamicImage) -> image::RgbImage {
-    if !img.color().has_alpha() {
-        return img.to_rgb8();
-    }
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let mut out = image::RgbImage::new(w, h);
-    for (src, dst) in rgba.pixels().zip(out.pixels_mut()) {
-        let a = u16::from(src[3]);
-        let inv = 255 - a;
-        dst.0 = [
-            ((u16::from(src[0]) * a + 255 * inv + 127) / 255) as u8,
-            ((u16::from(src[1]) * a + 255 * inv + 127) / 255) as u8,
-            ((u16::from(src[2]) * a + 255 * inv + 127) / 255) as u8,
-        ];
-    }
-    out
-}
-
 pub(crate) fn fit_image(
     book: &Path,
     max_width: u32,

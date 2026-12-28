@@ -3775,6 +3775,19 @@ fn round3_reveal_library_book_resets_previous_book_state_and_loads_cover() {
         "reveal_library_book must load Book B's cover instead of retaining Book A's"
     );
     assert_eq!(state.cover_natural_size, [72.0, 96.0]);
+
+    let mut rt = test_runtime_with(state, (1200., 820.));
+    rt.frame(0.5);
+    let [_, _, width, height] = rt
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some("cover-preview-trigger"))
+        .unwrap()
+        .rect;
+    assert!(
+        (height - width * 96. / 72.).abs() < 1.,
+        "cover frame must fit Book B"
+    );
 }
 
 #[test]

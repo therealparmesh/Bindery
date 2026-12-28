@@ -1,9 +1,11 @@
 * text=auto eol=lf
 
-# Preserve exact test recordings and reader data on every platform.
+# Preserve artwork, test recordings and reader data on every platform.
 *.stdout -text
 *.der binary
 *.epub binary
+*.ico binary
+*.jpg binary
 *.kfx-zip binary
 *.mobi binary
 *.pdb binary

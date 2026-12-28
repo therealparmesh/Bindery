@@ -2658,10 +2658,11 @@ impl State {
                         bytes: None,
                     };
                 }
-                let dims = cover::dimensions(&path)
-                    .ok()
-                    .filter(|&(w, h)| w > 0 && h > 0);
                 let bytes = std::fs::read(&path).ok().map(std::sync::Arc::<[u8]>::from);
+                let dims = bytes
+                    .as_deref()
+                    .and_then(bindery_formats::cover::oriented_dimensions)
+                    .filter(|&(w, h)| w > 0 && h > 0);
                 DetailCoverLoaded {
                     book_id,
                     dims,

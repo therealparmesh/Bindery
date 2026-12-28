@@ -702,7 +702,7 @@ pub(crate) fn write(
         if picture.is_none() {
             let raw_cover = fs::read(cover)?;
             let decoded = bindery_formats::cover::decode_oriented(&raw_cover)?;
-            picture = Some(crate::covers::flatten_alpha_white(&decoded));
+            picture = Some(bindery_formats::cover::flatten_alpha_white(&decoded));
         }
         write_at(
             &path,

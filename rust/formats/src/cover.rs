@@ -2,7 +2,7 @@
 use cosmic_text::{
     Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap,
 };
-use image::{Rgb, RgbImage};
+use image::RgbImage;
 use std::sync::{LazyLock, Mutex};
 
 pub(crate) static FONTS: LazyLock<Mutex<FontSystem>> = LazyLock::new(|| {
@@ -13,7 +13,7 @@ pub(crate) static FONTS: LazyLock<Mutex<FontSystem>> = LazyLock::new(|| {
 });
 
 /// Read post-EXIF-orientation pixel dimensions `(width, height)` without decoding pixels.
-pub(crate) fn oriented_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+pub fn oriented_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     use image::ImageDecoder;
     use image::metadata::Orientation;
     let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -48,6 +48,26 @@ pub fn decode_oriented(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     Ok(img)
 }
 
+/// Composite transparent pixels over white for formats and readers without an alpha channel.
+pub fn flatten_alpha_white(img: &image::DynamicImage) -> RgbImage {
+    if !img.color().has_alpha() {
+        return img.to_rgb8();
+    }
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut out = RgbImage::new(w, h);
+    for (src, dst) in rgba.pixels().zip(out.pixels_mut()) {
+        let a = u16::from(src[3]);
+        let inv = 255 - a;
+        dst.0 = [
+            ((u16::from(src[0]) * a + 255 * inv + 127) / 255) as u8,
+            ((u16::from(src[1]) * a + 255 * inv + 127) / 255) as u8,
+            ((u16::from(src[2]) * a + 255 * inv + 127) / 255) as u8,
+        ];
+    }
+    out
+}
+
 /// Encode an image to JPEG, preserving 8-bit grayscale (`ImageLuma8`) as a
 /// 1-component grayscale JPEG and compositing any alpha channel over an opaque
 /// white background.
@@ -60,23 +80,7 @@ pub fn encode_jpeg(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, St
             .map_err(|e| format!("Could not encode JPEG image: {e}"))?;
         return Ok(out);
     }
-    let rgb = if img.color().has_alpha() {
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        let mut flat = RgbImage::new(w, h);
-        for (src, dst) in rgba.pixels().zip(flat.pixels_mut()) {
-            let a = u16::from(src[3]);
-            let inv = 255 - a;
-            dst.0 = [
-                ((u16::from(src[0]) * a + 255 * inv + 127) / 255) as u8,
-                ((u16::from(src[1]) * a + 255 * inv + 127) / 255) as u8,
-                ((u16::from(src[2]) * a + 255 * inv + 127) / 255) as u8,
-            ];
-        }
-        flat
-    } else {
-        img.to_rgb8()
-    };
+    let rgb = flatten_alpha_white(img);
     encoder
         .encode_image(&rgb)
         .map_err(|e| format!("Could not encode JPEG image: {e}"))?;
@@ -286,41 +290,27 @@ fn draw_text(
 
 /// Return a 1200 × 1600 cover with the catalogue title and authors.
 pub fn generate(title: &str, authors: &str) -> Result<RgbImage, String> {
-    let mut image = RgbImage::from_pixel(1200, 1600, Rgb([29, 56, 58]));
-    for (x, y, pixel) in image.enumerate_pixels_mut() {
-        let xx = i64::from(x) - 600;
-        let yy = i64::from(y) - 1850;
-        let radius = xx * xx + yy * yy;
-        if (!(10..1190).contains(&x) || !(10..1590).contains(&y))
-            || (356..360).contains(&y) && (512..688).contains(&x)
-        {
-            *pixel = Rgb([210, 177, 120]);
-        } else if radius < 590 * 590 {
-            *pixel = Rgb([50, 85, 84]);
-        } else if radius < 598 * 598 {
-            *pixel = Rgb([212, 180, 128]);
-        } else if radius < 640 * 640 {
-            *pixel = Rgb([76, 107, 101]);
-        }
-    }
+    let mut image = image::load_from_memory(include_bytes!("../assets/moonrise.jpg"))
+        .map_err(|e| format!("Could not load the cover artwork: {e}"))?
+        .into_rgb8();
     let mut fonts = FONTS.lock().map_err(|_| "The font engine is unavailable")?;
     draw_text(
         &mut image,
         &mut fonts,
         title,
-        410,
-        570,
-        98.,
-        Color::rgb(251, 244, 220),
+        100,
+        450,
+        132.,
+        Color::rgb(251, 249, 245),
     );
     draw_text(
         &mut image,
         &mut fonts,
         authors,
-        1010,
-        180,
-        50.,
-        Color::rgb(223, 203, 167),
+        575,
+        190,
+        62.,
+        Color::rgb(255, 203, 158),
     );
     Ok(image)
 }

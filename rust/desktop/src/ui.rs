@@ -3062,15 +3062,19 @@ fn catalogue(
 fn details_hero(s: &State, book: &crate::Book, p: Palette) -> El {
     let kit = theme::kit_ref(p);
     let cover_thumb = if let Some(cover) = &s.cover {
+        // Fit the frame to the jacket, keeping a usable target for unusual aspect ratios.
+        let [w, h] = s.cover_natural_size;
+        let scale = (88. / w).min(132. / h);
+        let width = (w * scale).round().max(44.);
+        let height = (h * scale).round().max(44.);
         IconButton::from_el(
             el().key("cover")
-                .w(88.)
-                .h(132.)
+                .size(width, height)
                 .radius(8.)
                 .pixels_fit(cover.pixels(), rune::SurfaceFit::Fit),
         )
         .variant(IconButtonVariant::Ghost)
-        .size_px(88., 132.)
+        .size_px(width, height)
         .label("Preview cover full size")
         .on_press(|s: &mut State| s.open_cover_lightbox())
         .build(kit)

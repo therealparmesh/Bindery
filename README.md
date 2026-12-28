@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="rust/desktop/assets/icon.png" width="96" height="96" alt="">
+
 # Bindery
 
 **A native Rust ebook library manager — drop-in compatible with Calibre libraries.**
