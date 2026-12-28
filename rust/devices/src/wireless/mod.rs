@@ -392,7 +392,12 @@ impl Wireless {
                             break;
                         }
                         let _busy = BusyGuard::acquire(&in_flight);
-                        match Peer::open(incoming, &options.library, &options.password) {
+                        match Peer::open(
+                            incoming,
+                            &options.library,
+                            &options.password,
+                            stopped.clone(),
+                        ) {
                             Ok(mut p) => {
                                 attempts.remove(&remote.ip());
                                 match p.books(&mut cache) {
@@ -716,6 +721,38 @@ mod tests {
         })
         .unwrap();
         assert_eq!(fallback, 42424);
+    }
+
+    #[test]
+    fn stop_interrupts_a_partial_handshake_without_socket_shutdown() {
+        use std::io::{Read, Write};
+
+        let service = Wireless::start(
+            Options {
+                bind: Ipv4Addr::LOCALHOST,
+                port: 0,
+                password: String::new(),
+                library: LibraryIdentity::default(),
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, service.port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.read_exact(&mut [0]).unwrap();
+        client.write_all(b"6[0,").unwrap();
+        // A slow, fragmented reply must survive a polling interval.
+        assert!(matches!(
+            service.events.recv_timeout(Duration::from_millis(750)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        // Model a pending Windows read that wasn't woken by shutdown on the cloned socket.
+        service.stop.store(true, Ordering::Release);
+        let result = service.events.recv_timeout(Duration::from_secs(2));
+        drop(client);
+        assert!(matches!(result, Ok(Event::Disconnected(_))), "{result:?}");
     }
 
     #[test]

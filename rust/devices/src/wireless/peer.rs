@@ -8,7 +8,11 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::TcpStream,
     path::Path,
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -212,8 +216,50 @@ fn finish_batch_errors(
     Ok(())
 }
 
+// Shutdown on a cloned socket can leave a Windows read blocked. Poll below
+// BufReader so timeouts never discard a partial frame or restart a download.
+struct PeerInput {
+    stream: TcpStream,
+    stop: Arc<AtomicBool>,
+    timeout: Duration,
+}
+
+impl PeerInput {
+    fn new(stream: TcpStream, stop: Arc<AtomicBool>) -> io::Result<Self> {
+        stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+        Ok(Self {
+            stream,
+            stop,
+            timeout: Duration::from_secs(45),
+        })
+    }
+}
+
+impl Read for PeerInput {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let started = Instant::now();
+        while !self.stop.load(Ordering::Acquire) {
+            let err = match self.stream.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) => e,
+            };
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) || started.elapsed() >= self.timeout
+            {
+                return Err(err);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "Wireless service stopped",
+        ))
+    }
+}
+
 pub(super) struct Peer {
-    input: BufReader<TcpStream>,
+    input: BufReader<PeerInput>,
     pub(super) sync: super::sync::Sync,
     pub name: String,
     pub formats: Vec<String>,
@@ -353,9 +399,9 @@ impl Peer {
         stream: TcpStream,
         library: &LibraryIdentity,
         password: &str,
+        stop: Arc<AtomicBool>,
     ) -> io::Result<Self> {
         stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(Duration::from_secs(45)))?;
         stream.set_write_timeout(Some(Duration::from_secs(45)))?;
         let settings = folder::config_file(super::preferences::FILE).unwrap_or(Value::Null);
         let cover_quality = parse_compression_quality(&settings);
@@ -368,7 +414,7 @@ impl Peer {
             .then_some(1800);
         let valid_extensions = valid_extensions_with_extras(&settings);
         let mut peer = Self {
-            input: BufReader::new(stream),
+            input: BufReader::new(PeerInput::new(stream, stop)?),
             sync: Default::default(),
             name: String::new(),
             formats: vec![],
@@ -446,11 +492,9 @@ impl Peer {
                 let _ = peer
                     .input
                     .get_ref()
+                    .stream
                     .set_write_timeout(Some(Duration::from_secs(2)));
-                let _ = peer
-                    .input
-                    .get_ref()
-                    .set_read_timeout(Some(Duration::from_secs(2)));
+                peer.input.get_mut().timeout = Duration::from_secs(2);
                 let _ = peer.call(17,json!({"messageKind":1, "currentLibraryName":library.name,"currentLibraryUUID":library.uuid}));
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -569,7 +613,7 @@ impl Peer {
         }
     }
     fn write(&mut self, code: u8, body: Value) -> io::Result<()> {
-        Self::write_frame(self.input.get_mut(), code, body)
+        Self::write_frame(&mut self.input.get_mut().stream, code, body)
     }
     fn write_frame(dst: &mut TcpStream, code: u8, body: Value) -> io::Result<()> {
         let bytes = serde_json::to_vec(&(code, body))?;
@@ -649,12 +693,11 @@ impl Peer {
         let _ = self
             .input
             .get_ref()
+            .stream
             .set_write_timeout(Some(Duration::from_millis(250)));
-        let _ = self
-            .input
-            .get_ref()
-            .set_read_timeout(Some(Duration::from_millis(500)));
-        if self.write(12, json!({"ejecting": true})).is_ok() && self.input.get_mut().flush().is_ok()
+        self.input.get_mut().timeout = Duration::from_millis(500);
+        if self.write(12, json!({"ejecting": true})).is_ok()
+            && self.input.get_mut().stream.flush().is_ok()
         {
             let _ = self.receive();
         }
@@ -826,7 +869,7 @@ impl Peer {
             // Stock clients can wait for every key before replying. Others
             // stream large records immediately, so drain replies concurrently.
             if !missing.is_empty() {
-                let mut output = self.input.get_ref().try_clone()?;
+                let mut output = self.input.get_ref().stream.try_clone()?;
                 std::thread::scope(|scope| -> io::Result<()> {
                     let writer = scope.spawn(|| {
                         for key in &missing {
@@ -843,7 +886,11 @@ impl Peer {
                         match self.receive() {
                             Ok(book) => metadata.push(book),
                             Err(e) => {
-                                let _ = self.input.get_ref().shutdown(std::net::Shutdown::Both);
+                                let _ = self
+                                    .input
+                                    .get_ref()
+                                    .stream
+                                    .shutdown(std::net::Shutdown::Both);
                                 return Err(e);
                             }
                         }
@@ -1323,7 +1370,7 @@ impl Peer {
         while remaining > 0 {
             let n = remaining.min(buffer.len() as u64) as usize;
             file.read_exact(&mut buffer[..n])?;
-            self.input.get_mut().write_all(&buffer[..n])?;
+            self.input.get_mut().stream.write_all(&buffer[..n])?;
             remaining -= n as u64;
         }
         metadata["lpath"] = json!(path);
@@ -1433,7 +1480,7 @@ mod tests {
     fn spawn_peer_pair() -> (Peer, TcpStream) {
         let (client, server) = loopback_pair();
         let peer = Peer {
-            input: BufReader::new(client),
+            input: BufReader::new(PeerInput::new(client, Arc::default()).unwrap()),
             sync: Default::default(),
             name: String::new(),
             formats: vec!["epub".into()],
@@ -1910,6 +1957,18 @@ mod tests {
     }
 
     #[test]
+    fn partial_reply_survives_a_read_timeout_when_the_service_is_running() {
+        let (mut peer, mut server) = spawn_peer_pair();
+        server.write_all(b"6[0,").unwrap();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(750));
+            server.write_all(b"{}]").unwrap();
+        });
+        assert_eq!(peer.receive().unwrap(), json!({}));
+        sender.join().unwrap();
+    }
+
+    #[test]
     fn open_strips_leading_dots_from_accepted_extensions_and_path_lengths() {
         let (client, mut server) = loopback_pair();
         let reader_thread = std::thread::spawn(move || {
@@ -1936,7 +1995,7 @@ mod tests {
             Peer::write_frame(&mut server, 0, json!({})).unwrap();
         });
 
-        let peer = Peer::open(client, &LibraryIdentity::default(), "").unwrap();
+        let peer = Peer::open(client, &LibraryIdentity::default(), "", Arc::default()).unwrap();
         reader_thread.join().unwrap();
         assert_eq!(peer.formats, vec!["epub", "txt"]);
         assert_eq!(peer.path_lengths.get("epub"), Some(&32));
