@@ -108,6 +108,17 @@ fn metadata_and_cover_survive_real_library_round_trip() {
     let previous_dir = original_cover.parent().unwrap().to_path_buf();
     check_preview(original.preview.as_ref().unwrap());
 
+    // Neither a full-image crop nor a trim without borders should create a JPEG draft.
+    for edit in [CoverEdit::Trim, CoverEdit::Crop] {
+        state.change_cover(edit);
+        if state.busy {
+            drain_job(&mut state);
+        }
+        let editor = state.editor.as_ref().unwrap();
+        assert_eq!(editor.cover_path.as_ref(), Some(&original_cover));
+        assert!(editor.changes().unwrap().is_empty());
+    }
+
     // Cancel via the rendered control after rotating the original cover and editing a field.
     let previous = state.editor.as_ref().unwrap().cover_path.clone();
     state.editor.as_mut().unwrap().crop_box = TextEdit::new("10, 20, 30");

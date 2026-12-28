@@ -120,10 +120,13 @@ pub(crate) fn crop(
 }
 
 /// Automatically trim uniform or near-uniform outer margins from a cover image.
-pub(crate) fn trim(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn trim(source: &Path, destination: &Path) -> Result<bool> {
     let image = load(source)?;
-    let trimmed = bindery_formats::cover::trim(&image);
-    save(trimmed.as_ref().unwrap_or(&image), destination)
+    let Some(trimmed) = bindery_formats::cover::trim(&image) else {
+        return Ok(false);
+    };
+    save(&trimmed, destination)?;
+    Ok(true)
 }
 
 pub(crate) fn generate(title: &str, authors: &str, destination: &Path) -> Result<()> {
@@ -165,7 +168,7 @@ mod tests {
             }
         }
         img.save(&src).unwrap();
-        trim(&src, &out).unwrap();
+        assert!(trim(&src, &out).unwrap());
         assert_eq!(dimensions(&out).unwrap(), (30, 38));
 
         let solid = dir.path().join("solid.png");
@@ -173,8 +176,8 @@ mod tests {
         image::RgbImage::from_pixel(12, 16, image::Rgb([20, 20, 20]))
             .save(&solid)
             .unwrap();
-        trim(&solid, &solid_out).unwrap();
-        assert_eq!(dimensions(&solid_out).unwrap(), (12, 16));
+        assert!(!trim(&solid, &solid_out).unwrap());
+        assert!(!solid_out.exists());
     }
 
     #[test]

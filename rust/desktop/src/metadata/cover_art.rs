@@ -33,7 +33,7 @@ impl State {
         &mut self,
         label: &str,
         done: &str,
-        edit: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+        edit: impl FnOnce(&Path) -> Result<bool> + Send + 'static,
     ) {
         let Some(editor) = &mut self.editor else {
             return;
@@ -43,7 +43,12 @@ impl State {
         let done = done.to_owned();
         self.run(label, move || {
             ensure_parent_dir(&output)?;
-            edit(&output)?;
+            if !edit(&output)? {
+                return Ok(Update::Notice(
+                    "No cover borders found.".into(),
+                    theme::StatusLevel::Info,
+                ));
+            }
             Ok(Update::CoverDraftReady(book_id, output, done))
         });
     }
@@ -57,7 +62,7 @@ impl State {
                 self.run_cover_edit(
                     "Generating cover…",
                     "Generated cover draft. Save changes to keep it.",
-                    move |out| cover::generate(&title, &authors, out),
+                    move |out| cover::generate(&title, &authors, out).map(|()| true),
                 );
             }
             CoverEdit::Crop => {
@@ -68,10 +73,14 @@ impl State {
                     self.set_error("Enter x, y, width, and height in pixels.");
                     return;
                 };
+                if x == 0 && y == 0 && editor.cover_dims == Some((w, h)) {
+                    self.set_info("The crop already includes the entire cover.");
+                    return;
+                }
                 self.run_cover_edit(
                     "Cropping cover…",
                     "Cropped cover draft. Save changes to keep it.",
-                    move |out| cover::crop(&source, out, x, y, w, h),
+                    move |out| cover::crop(&source, out, x, y, w, h).map(|()| true),
                 );
             }
             CoverEdit::RotateLeft | CoverEdit::RotateRight => {
@@ -82,7 +91,7 @@ impl State {
                 self.run_cover_edit(
                     "Rotating cover…",
                     "Rotated cover draft. Save changes to keep it.",
-                    move |out| cover::rotate(&source, out, clockwise),
+                    move |out| cover::rotate(&source, out, clockwise).map(|()| true),
                 );
             }
             CoverEdit::Trim => {
