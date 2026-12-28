@@ -1729,6 +1729,19 @@ impl SeriesSequence {
     }
 }
 
+fn pending_authors(meta: &Value, fields: &BTreeMap<String, String>) -> Vec<String> {
+    if let Some(raw) = fields.get("authors") {
+        return bindery_formats::split_authors(raw);
+    }
+    meta["authors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Compute pending Basic/Custom/Transform field mutations for a single book before Search & Replace.
 fn pending_fields_before_sr(
     meta: &serde_json::Value,
@@ -1864,17 +1877,7 @@ fn pending_fields_before_sr(
         }
     }
     if !spec.transform_authors.is_empty() {
-        let current: Vec<String> = if let Some(raw) = fields.get("authors") {
-            bindery_formats::split_authors(raw)
-        } else {
-            meta["authors"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        };
+        let current = pending_authors(meta, &fields);
         let mut next =
             apply_transform_rules(&current, &spec.transform_authors, TransformTarget::Authors)?;
         if next.is_empty() {
@@ -1936,21 +1939,38 @@ fn apply_post_sr_auto_sorts(
         );
     }
     if spec.auto_author_sort && spec.author_sort.is_none() && !fields.contains_key("author_sort") {
-        let authors_vec: Vec<String> = if let Some(raw) = fields.get("authors") {
-            bindery_formats::split_authors(raw)
-        } else {
-            meta["authors"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        };
+        let authors_vec = pending_authors(meta, fields);
         let computed = crate::metadata::sort_authors(root, &authors_vec)
             .unwrap_or_else(|_| crate::default_author_sort(&authors_vec));
         fields.insert("author_sort".into(), computed);
     }
+}
+
+fn compile_sr_steps(spec: &BulkEdit) -> Result<Vec<(&SearchReplaceStep, Option<Regex>)>> {
+    spec.search_replace_steps
+        .iter()
+        .map(|step| Ok((step, compile_sr_step(step)?)))
+        .collect()
+}
+
+fn pending_fields_for_edit(
+    root: &Path,
+    meta: &Value,
+    spec: &BulkEdit,
+    series_seq: &mut SeriesSequence,
+    steps: &[(&SearchReplaceStep, Option<Regex>)],
+    columns: &[crate::custom::Column],
+    stored: Option<&crate::template::Stored>,
+) -> Result<BTreeMap<String, String>> {
+    let mut fields = pending_fields_before_sr(meta, spec, series_seq)?;
+    for (step, re) in steps {
+        let (before, after) = evaluate_sr_step(meta, &fields, step, re.as_ref(), columns, stored)?;
+        if after != before {
+            fields.insert(sr_step_target_field(step).to_owned(), after);
+        }
+    }
+    apply_post_sr_auto_sorts(root, meta, spec, &mut fields);
+    Ok(fields)
 }
 
 fn evaluate_sr_preview(
@@ -1963,14 +1983,7 @@ fn evaluate_sr_preview(
     if spec.search_replace_steps.is_empty() {
         return Err("Enter search text to preview search & replace.".into());
     }
-    let compiled: Vec<(&SearchReplaceStep, Option<Regex>)> = spec
-        .search_replace_steps
-        .iter()
-        .map(|s| {
-            let re = compile_sr_step(s)?;
-            Ok((s, re))
-        })
-        .collect::<Result<_>>()?;
+    let compiled = compile_sr_steps(spec)?;
     let mut touched_fields = Vec::new();
     if all_touched {
         for (s, _) in &compiled {
@@ -1991,22 +2004,15 @@ fn evaluate_sr_preview(
     let mut rows = Vec::new();
     for &id in ids.iter().take(limit) {
         let meta = crate::read_metadata_fields(&tx, id, true)?;
-        let mut fields = pending_fields_before_sr(&meta, spec, &mut series_seq)?;
-        for (sr_step, re) in &compiled {
-            let dest = sr_step_target_field(sr_step);
-            let (dest_before, after) = evaluate_sr_step(
-                &meta,
-                &fields,
-                sr_step,
-                re.as_ref(),
-                &columns,
-                Some(&stored),
-            )?;
-            if after != dest_before {
-                fields.insert(dest.to_owned(), after);
-            }
-        }
-        apply_post_sr_auto_sorts(root, &meta, spec, &mut fields);
+        let fields = pending_fields_for_edit(
+            root,
+            &meta,
+            spec,
+            &mut series_seq,
+            &compiled,
+            &columns,
+            Some(&stored),
+        )?;
         for dest in &touched_fields {
             let stored_before = read_field_text(&meta, dest);
             let final_after = read_pending_field(&meta, &fields, dest);
@@ -2054,14 +2060,7 @@ fn trim_cover_bytes(raw: &[u8]) -> Result<Option<Vec<u8>>> {
 }
 
 pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
-    let compiled_steps: Vec<(&SearchReplaceStep, Option<Regex>)> = spec
-        .search_replace_steps
-        .iter()
-        .map(|s| {
-            let re = compile_sr_step(s)?;
-            Ok((s, re))
-        })
-        .collect::<Result<_>>()?;
+    let compiled_steps = compile_sr_steps(spec)?;
     let needs_template_ctx = compiled_steps
         .iter()
         .any(|(s, _)| s.field == TEMPLATE_SEARCH_FIELD || s.field.starts_with('#'));
@@ -2107,40 +2106,21 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
                 continue;
             }
         };
-        let mut fields = match pending_fields_before_sr(&meta, spec, &mut series_seq) {
-            Ok(f) => f,
+        let fields = match pending_fields_for_edit(
+            root,
+            &meta,
+            spec,
+            &mut series_seq,
+            &compiled_steps,
+            &columns,
+            stored.as_ref(),
+        ) {
+            Ok(fields) => fields,
             Err(e) => {
                 report.errors.push(format!("Book #{id}: {e}"));
                 continue;
             }
         };
-        let mut sr_failed = false;
-        for (sr_step, re) in &compiled_steps {
-            let dest = sr_step_target_field(sr_step);
-            match evaluate_sr_step(
-                &meta,
-                &fields,
-                sr_step,
-                re.as_ref(),
-                &columns,
-                stored.as_ref(),
-            ) {
-                Ok((dest_before, final_val)) => {
-                    if final_val != dest_before {
-                        fields.insert(dest.to_owned(), final_val);
-                    }
-                }
-                Err(e) => {
-                    report.errors.push(format!("Book #{id}: {e}"));
-                    sr_failed = true;
-                    break;
-                }
-            }
-        }
-        if sr_failed {
-            continue;
-        }
-        apply_post_sr_auto_sorts(root, &meta, spec, &mut fields);
 
         let cover_bytes = match spec.cover {
             Some(CoverAction::Remove) => Some(None),
@@ -2149,27 +2129,11 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
                     .get("title")
                     .cloned()
                     .unwrap_or_else(|| read_field_text(&meta, "title"));
-                let authors = fields
-                    .get("authors")
-                    .map(|raw| bindery_formats::split_authors(raw).join(" & "))
-                    .unwrap_or_else(|| {
-                        meta["authors"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(serde_json::Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(" & ")
-                    });
-                match bindery_formats::cover::generate(&title, &authors) {
-                    Ok(img) => {
-                        let mut buf = std::io::Cursor::new(Vec::new());
-                        if let Err(e) = img.write_to(&mut buf, image::ImageFormat::Jpeg) {
-                            report.errors.push(format!("Book #{id}: {e}"));
-                            continue;
-                        }
-                        Some(Some(buf.into_inner()))
-                    }
+                let authors = pending_authors(&meta, &fields).join(" & ");
+                match bindery_formats::cover::generate(&title, &authors).and_then(|img| {
+                    bindery_formats::cover::encode_jpeg(&image::DynamicImage::ImageRgb8(img), 90)
+                }) {
+                    Ok(bytes) => Some(Some(bytes)),
                     Err(e) => {
                         report.errors.push(format!("Book #{id}: {e}"));
                         continue;
