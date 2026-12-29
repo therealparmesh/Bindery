@@ -4,9 +4,26 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
+
+pub(super) enum LibrarySnapshot<'a> {
+    Borrowed(&'a crate::library::Library),
+    Owned(Box<crate::library::Library>),
+}
+
+impl Deref for LibrarySnapshot<'_> {
+    type Target = crate::library::Library;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(lib) => lib,
+            Self::Owned(lib) => lib,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Stored {
@@ -75,14 +92,36 @@ impl Stored {
         }
         Ok(())
     }
-    pub(super) fn library(&self, name: &str) -> Result<&crate::library::Library> {
+    pub(super) fn library(
+        &self,
+        name: &str,
+        db: Option<&Connection>,
+    ) -> Result<LibrarySnapshot<'_>> {
         self.check_database_access(name)?;
-        self.library_snapshot()
+        self.library_snapshot(db)
     }
-    pub(super) fn library_for_virtual_libraries(&self) -> Result<&crate::library::Library> {
-        self.library_snapshot()
+    pub(super) fn library_for_virtual_libraries(
+        &self,
+        db: Option<&Connection>,
+    ) -> Result<LibrarySnapshot<'_>> {
+        self.library_snapshot(db)
     }
-    fn library_snapshot(&self) -> Result<&crate::library::Library> {
+    fn library_snapshot(&self, db: Option<&Connection>) -> Result<LibrarySnapshot<'_>> {
+        if let Some(conn) = db
+            && !conn.is_autocommit()
+        {
+            let conn_root = conn
+                .path()
+                .and_then(|p| Path::new(p).parent())
+                .map(Path::to_owned);
+            let root = self
+                .root
+                .as_deref()
+                .or(conn_root.as_deref())
+                .ok_or("No open library")?;
+            let live = crate::library::Library::read_from_conn(conn, root, !self.in_composite)?;
+            return Ok(LibrarySnapshot::Owned(Box::new(live)));
+        }
         let root = self.root.as_deref().ok_or("No open library")?;
         let snapshot = if self.in_composite {
             &self.composite_snapshot
@@ -94,6 +133,7 @@ impl Stored {
                 crate::library::Library::read(root, !self.in_composite).map_err(|e| e.to_string())
             })
             .as_ref()
+            .map(LibrarySnapshot::Borrowed)
             .map_err(|e| e.clone().into())
     }
     pub(super) fn root(&self) -> Option<&Path> {

@@ -1026,6 +1026,7 @@ pub(crate) fn rebuild_from_backups(
     let staged_db = stage_dir.join("notes.db");
     fs::File::create_new(&staged_db)?;
     let mut notes_conn = Connection::open(&staged_db)?;
+    notes_conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     {
         let tx = notes_conn.transaction()?;
         tx.execute_batch(&NOTES_SCHEMA_SQL.replace("notes_db.", ""))?;
@@ -1033,20 +1034,24 @@ pub(crate) fn rebuild_from_backups(
 
         // Populate resources from `.calnotes/resources/<prefix>/<alg>-<hex>.metadata`.
         let mut known_resources = BTreeSet::new();
+        let mut used_names = BTreeSet::new();
         let res_root = calnotes.join("resources");
         if res_root.is_dir() {
-            for sub in fs::read_dir(&res_root)? {
-                let sub = sub?;
-                if !sub.file_type()?.is_dir() {
-                    continue;
-                }
-                for entry in fs::read_dir(sub.path())? {
-                    let entry = entry?;
-                    if !entry.file_type()?.is_file() {
-                        continue;
-                    }
-                    let fname = entry.file_name();
-                    let Some(fname_str) = fname.to_str() else {
+            let mut subdirs: Vec<PathBuf> = fs::read_dir(&res_root)?
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+                .map(|e| e.path())
+                .collect();
+            subdirs.sort();
+            for sub_path in subdirs {
+                let mut entries: Vec<PathBuf> = fs::read_dir(&sub_path)?
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()))
+                    .map(|e| e.path())
+                    .collect();
+                entries.sort();
+                for entry_path in entries {
+                    let Some(fname_str) = entry_path.file_name().and_then(|f| f.to_str()) else {
                         continue;
                     };
                     let Some(stem) = fname_str.strip_suffix(".metadata") else {
@@ -1055,21 +1060,48 @@ pub(crate) fn rebuild_from_backups(
                     let Some((alg, digest)) = stem.split_once('-') else {
                         continue;
                     };
-                    if !sub.path().join(stem).is_file() {
+                    if !sub_path.join(stem).is_file() {
                         continue;
                     }
                     let hash = format!("{alg}:{digest}");
-                    let name = fs::read(entry.path())
+                    if known_resources.contains(&hash) {
+                        continue;
+                    }
+                    let raw_name = fs::read(&entry_path)
                         .ok()
                         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
                         .and_then(|v| v.get("name")?.as_str().map(str::to_owned))
+                        .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| stem.to_owned());
+                    let unique_name = if used_names.insert(raw_name.clone()) {
+                        raw_name
+                    } else {
+                        let short: String = digest.chars().take(8).collect();
+                        let candidate = match raw_name.rsplit_once('.') {
+                            Some((base, ext)) if !base.is_empty() && !ext.is_empty() => {
+                                format!("{base}-{short}.{ext}")
+                            }
+                            _ => format!("{raw_name}-{short}"),
+                        };
+                        if used_names.insert(candidate.clone()) {
+                            candidate
+                        } else {
+                            let mut suffix = 2u32;
+                            loop {
+                                let alt = format!("{candidate}-{suffix}");
+                                if used_names.insert(alt.clone()) {
+                                    break alt;
+                                }
+                                suffix += 1;
+                            }
+                        }
+                    };
                     if tx
                         .execute(
                             "INSERT OR IGNORE INTO resources(hash, name) VALUES (?1, ?2)",
-                            params![&hash, &name],
+                            params![&hash, &unique_name],
                         )
-                        .is_ok()
+                        .is_ok_and(|rows| rows > 0)
                     {
                         known_resources.insert(hash);
                     }
@@ -1210,6 +1242,14 @@ pub(crate) fn rebuild_from_backups(
         if integrity != "ok" {
             return Err(
                 format!("Rebuilt notes database integrity check failed: {integrity}").into(),
+            );
+        }
+        let fk_violation: Option<String> = notes_conn
+            .query_row("PRAGMA foreign_key_check", [], |r| r.get::<_, String>(0))
+            .optional()?;
+        if let Some(table) = fk_violation {
+            return Err(
+                format!("Rebuilt notes database foreign key check failed on {table}").into(),
             );
         }
         drop(notes_conn);
@@ -1871,5 +1911,89 @@ mod tests {
         let note = get(&lib, "tags", "SciFi").unwrap().unwrap();
         writer.join().unwrap();
         assert_eq!(note.html, "<p>Updated</p>");
+    }
+
+    #[test]
+    fn rebuild_from_backups_disambiguates_colliding_resource_names_without_dangling_fks() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        let src = dir.path().join("book.txt");
+        fs::write(&src, b"body").unwrap();
+        crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                fields: BTreeMap::from([("tags".into(), "SciFi".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let h1 = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let h2 = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+        let res_dir = lib.join(".calnotes/resources/11");
+        let res_dir2 = lib.join(".calnotes/resources/22");
+        fs::create_dir_all(&res_dir).unwrap();
+        fs::create_dir_all(&res_dir2).unwrap();
+        let stem1 = "sha256-1111111111111111111111111111111111111111111111111111111111111111";
+        let stem2 = "sha256-2222222222222222222222222222222222222222222222222222222222222222";
+        fs::write(res_dir.join(stem1), b"png-one").unwrap();
+        fs::write(
+            res_dir.join(format!("{stem1}.metadata")),
+            br#"{"name":"diagram.png"}"#,
+        )
+        .unwrap();
+        fs::write(res_dir2.join(stem2), b"png-two").unwrap();
+        fs::write(
+            res_dir2.join(format!("{stem2}.metadata")),
+            br#"{"name":"diagram.png"}"#,
+        )
+        .unwrap();
+
+        let html = format!(
+            r#"<p><img src="calres://sha256/{}"> <img src="calres://sha256/{}"></p>"#,
+            &h1[7..],
+            &h2[7..]
+        );
+        assert!(set(&lib, "tags", "SciFi", &html, None).unwrap());
+        // Write backup referencing both hashes and rebuild via recovery::restore.
+        let stage = dir.path().join("stage");
+        fs::create_dir_all(&stage).unwrap();
+        let meta_db = crate::connect_read(&lib).unwrap();
+        let mut problems = Vec::new();
+        let rebuilt = rebuild_from_backups(&meta_db, &lib, &stage, &mut problems)
+            .unwrap()
+            .expect("rebuilt notes");
+        drop(meta_db);
+        rebuilt.commit(&lib).unwrap();
+
+        let notes_conn = open_notes_read(&lib).unwrap().unwrap();
+        let fk_rows: Vec<String> = notes_conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(fk_rows.is_empty(), "dangling foreign keys: {fk_rows:?}");
+        let res_count: i64 = notes_conn
+            .query_row("SELECT COUNT(*) FROM resources", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            res_count, 2,
+            "both colliding-name resources must be preserved"
+        );
+        let link_count: i64 = notes_conn
+            .query_row("SELECT COUNT(*) FROM notes_resources_link", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            link_count, 2,
+            "both resources must remain linked to the note"
+        );
     }
 }

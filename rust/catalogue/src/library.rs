@@ -548,6 +548,16 @@ impl Library {
     pub(crate) fn read(root: &Path, calculate: bool) -> crate::Result<Self> {
         let mut db = crate::connect_read(root)?;
         let tx = db.transaction()?;
+        let library = Self::read_from_conn(&tx, root, calculate)?;
+        tx.commit()?;
+        Ok(library)
+    }
+
+    pub(crate) fn read_from_conn(
+        tx: &rusqlite::Connection,
+        root: &Path,
+        calculate: bool,
+    ) -> crate::Result<Self> {
         let mut books = BTreeMap::new();
         {
             let mut stmt = tx.prepare(
@@ -644,8 +654,8 @@ impl Library {
                 ),
             ));
         }
-        let columns = crate::custom::columns(&tx)?;
-        let mut search_fields = crate::search::Fields::load(&tx, &columns)?;
+        let columns = crate::custom::columns(tx)?;
+        let mut search_fields = crate::search::Fields::load(tx, &columns)?;
         for c in &columns {
             if c.kind == "composite" {
                 continue;
@@ -681,15 +691,15 @@ impl Library {
         }
         let backup = read_prefs_backup(root);
         let categories_using_hierarchy: Vec<String> =
-            load_db_pref(&tx, backup.as_ref(), "categories_using_hierarchy")?.unwrap_or_default();
-        let categories_hierarchy_separators = load_hierarchy_separators(&tx, backup.as_ref())?;
-        let user_categories = load_user_categories(&tx, backup.as_ref())?;
+            load_db_pref(tx, backup.as_ref(), "categories_using_hierarchy")?.unwrap_or_default();
+        let categories_hierarchy_separators = load_hierarchy_separators(tx, backup.as_ref())?;
+        let user_categories = load_user_categories(tx, backup.as_ref())?;
         let grouped_search_make_user_categories: Vec<String> =
-            load_db_pref(&tx, backup.as_ref(), "grouped_search_make_user_categories")?
+            load_db_pref(tx, backup.as_ref(), "grouped_search_make_user_categories")?
                 .unwrap_or_default();
         let tag_browser_dont_collapse: Option<Vec<String>> =
             load_db_pref::<Vec<serde_json::Value>>(
-                &tx,
+                tx,
                 backup.as_ref(),
                 "tag_browser_dont_collapse",
             )?
@@ -698,11 +708,11 @@ impl Library {
                     .filter_map(|v| v.as_str().map(str::to_owned))
                     .collect()
             });
-        let stored = crate::template::Stored::read(&tx)?;
+        let stored = crate::template::Stored::read(tx)?;
         search_fields.set_stored(stored.clone());
-        let saved_searches = crate::saved::read_with_backup(&tx, backup.as_ref())?;
+        let saved_searches = crate::saved::read_with_backup(tx, backup.as_ref())?;
         let virtual_libraries =
-            crate::saved::read_virtual_libraries_with_backup(&tx, backup.as_ref())?;
+            crate::saved::read_virtual_libraries_with_backup(tx, backup.as_ref())?;
         let is_names_columns: BTreeSet<String> = columns
             .iter()
             .filter(|c| c.display["is_names"] == true)
@@ -736,7 +746,6 @@ impl Library {
                     .collect(),
             })
             .collect();
-        tx.commit()?;
         let mut books: Vec<_> = books.into_values().collect();
         let mut orders = BTreeMap::new();
         for book in &mut books {

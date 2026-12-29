@@ -1,7 +1,7 @@
 use super::{Context, Result, collator, compare, compare_case, compare_with, number, regex, truth};
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 pub(super) fn is_zero_arg(name: &str) -> bool {
@@ -471,15 +471,23 @@ fn str_in_list(val: &str, sep: &str, pairs: &[&str], default: &str) -> Result<St
     Ok(default.to_owned())
 }
 
-fn search_library(ctx: &Context<'_>, query: &str, values: Option<(&str, &str)>) -> Result<String> {
+fn search_library(
+    ctx: &Context<'_>,
+    db: Option<&Connection>,
+    query: &str,
+    values: Option<(&str, &str)>,
+) -> Result<String> {
     let _guard = crate::search::TemplateSearchGuard::enter()
         .ok_or("Template search recursion limit exceeded")?;
     let stored = ctx.stored.ok_or("This template requires a library")?;
-    let library = stored.library(if values.is_some() {
-        "book_values"
-    } else {
-        "book_count"
-    })?;
+    let library = stored.library(
+        if values.is_some() {
+            "book_values"
+        } else {
+            "book_count"
+        },
+        db,
+    )?;
     let search = library.search_checked(query)?;
     let books = library.books.iter().filter(|b| search.matches(b));
     let Some((column, sep)) = values else {
@@ -563,29 +571,167 @@ fn search_library(ctx: &Context<'_>, query: &str, values: Option<(&str, &str)>) 
 fn find_current_book<'a>(
     library: &'a crate::library::Library,
     ctx: &Context<'_>,
-) -> Option<(&'a crate::library::Library, &'a crate::library::Book)> {
+) -> Option<&'a crate::library::Book> {
     let id = ctx.metadata.get("id")?.as_i64()?;
-    let book = library.books.iter().find(|b| b.id == id)?;
-    Some((library, book))
+    library.books.iter().find(|b| b.id == id)
 }
 
-fn current_book<'a>(
-    ctx: &'a Context<'_>,
+fn current_book_snapshot(
+    ctx: &Context<'_>,
+    db: Option<&Connection>,
     name: &str,
-) -> Option<(&'a crate::library::Library, &'a crate::library::Book)> {
-    let library = ctx.stored?.library(name).ok()?;
-    find_current_book(library, ctx)
+) -> Option<crate::library::Book> {
+    let library = ctx.stored?.library(name, db).ok()?;
+    find_current_book(&library, ctx).cloned()
 }
 
-fn annotation_count(ctx: &Context<'_>) -> i64 {
+fn overlay_book_metadata(
+    base: &crate::library::Book,
+    meta: &serde_json::Value,
+) -> crate::library::Book {
+    let mut book = base.clone();
+    let Some(obj) = meta.as_object() else {
+        return book;
+    };
+    if let Some(title) = obj.get("title").and_then(serde_json::Value::as_str) {
+        book.title = title.to_owned();
+    }
+    if let Some(authors) = obj.get("authors").and_then(serde_json::Value::as_array) {
+        book.authors = authors
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Some(tags) = obj.get("tags").and_then(serde_json::Value::as_array) {
+        book.tags = tags
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Some(series) = obj.get("series") {
+        book.series = series
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    let set_single = |extra: &mut BTreeMap<String, Vec<String>>, key: &str, val: Option<String>| {
+        if let Some(v) = val.filter(|s| !s.is_empty()) {
+            extra.insert(key.to_owned(), vec![v]);
+        } else {
+            extra.remove(key);
+        }
+    };
+    for (meta_key, extra_key) in [
+        ("publisher", "publisher"),
+        ("comments", "comments"),
+        ("pubdate", "pubdate"),
+        ("timestamp", "date"),
+        ("title_sort", "title_sort"),
+        ("author_sort", "author_sort"),
+        ("series_sort", "series_sort"),
+    ] {
+        if let Some(v) = obj.get(meta_key) {
+            set_single(&mut book.extra, extra_key, v.as_str().map(str::to_owned));
+        }
+    }
+    if let Some(v) = obj.get("series_index") {
+        let idx = v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .map(float_text)
+            .or_else(|| v.as_str().map(str::to_owned));
+        set_single(&mut book.extra, "series_index", idx);
+    }
+    if let Some(langs) = obj.get("languages").and_then(serde_json::Value::as_array) {
+        let vals: Vec<String> = langs
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if vals.is_empty() {
+            book.extra.remove("languages");
+        } else {
+            book.extra.insert("languages".into(), vals);
+        }
+    }
+    if let Some(v) = obj.get("rating") {
+        let rating = v
+            .as_f64()
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .map(|n| n.to_string());
+        set_single(&mut book.extra, "rating", rating);
+    }
+    if let Some(idents) = obj
+        .get("identifiers")
+        .and_then(serde_json::Value::as_object)
+    {
+        let mut pairs = Vec::new();
+        let mut isbns = Vec::new();
+        for (scheme, val) in idents {
+            if let Some(s) = val.as_str().filter(|s| !s.is_empty()) {
+                let lower = scheme.to_ascii_lowercase();
+                if lower == "isbn" {
+                    isbns.push(s.to_owned());
+                }
+                pairs.push(format!("{lower}:{s}"));
+            }
+        }
+        if pairs.is_empty() {
+            book.extra.remove("identifiers");
+        } else {
+            book.extra.insert("identifiers".into(), pairs);
+        }
+        if isbns.is_empty() {
+            book.extra.remove("isbn");
+        } else {
+            book.extra.insert("isbn".into(), isbns);
+        }
+    }
+    for (key, val) in obj {
+        if !key.starts_with('#') {
+            continue;
+        }
+        let values: Vec<String> = match val {
+            serde_json::Value::Null => Vec::new(),
+            serde_json::Value::Bool(b) => vec![if *b { "1" } else { "0" }.into()],
+            serde_json::Value::Number(n) => vec![n.to_string()],
+            serde_json::Value::String(s) => {
+                if s.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![s.clone()]
+                }
+            }
+            serde_json::Value::Array(items) => items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            serde_json::Value::Object(_) => continue,
+        };
+        if values.is_empty() {
+            book.extra.remove(key);
+        } else {
+            book.extra.insert(key.clone(), values);
+        }
+    }
+    book
+}
+
+fn annotation_count(ctx: &Context<'_>, db: Option<&Connection>) -> i64 {
     if let Some(n) = ctx.metadata["annotation_count"].as_i64() {
         return n;
     }
     if let Some(items) = ctx.metadata["annotations"].as_array() {
         return items.len() as i64;
     }
-    current_book(ctx, "annotation_count")
-        .map(|(_, book)| {
+    current_book_snapshot(ctx, db, "annotation_count")
+        .map(|book| {
             book.extra
                 .get("annotation_count")
                 .and_then(|v| v.first())
@@ -595,7 +741,7 @@ fn annotation_count(ctx: &Context<'_>) -> i64 {
         .unwrap_or(0)
 }
 
-fn virtual_libraries(ctx: &Context<'_>) -> String {
+fn virtual_libraries(ctx: &Context<'_>, db: Option<&Connection>) -> String {
     if let Some(value) = ctx.metadata.get("virtual_libraries") {
         return match value {
             serde_json::Value::Array(items) => items
@@ -612,19 +758,20 @@ fn virtual_libraries(ctx: &Context<'_>) -> String {
     };
     let Some(library) = ctx
         .stored
-        .and_then(|s| s.library_for_virtual_libraries().ok())
+        .and_then(|s| s.library_for_virtual_libraries(db).ok())
     else {
         return String::new();
     };
-    let Some((library, book)) = find_current_book(library, ctx) else {
+    let Some(base_book) = find_current_book(&library, ctx) else {
         return String::new();
     };
+    let book = overlay_book_metadata(base_book, ctx.metadata);
     let mut names = Vec::new();
     for (name, query) in &library.virtual_libraries {
         if !query.trim().is_empty()
             && !query.to_ascii_lowercase().contains("virtual_libraries")
             && let Ok(search) = library.search_checked(query)
-            && search.matches(book)
+            && search.matches(&book)
         {
             names.push(name.as_str());
         }
@@ -999,22 +1146,26 @@ fn query_string_triads(args: &[&str]) -> Result<String> {
     Ok(parts.join("&"))
 }
 
-fn book_data_dir(ctx: &Context<'_>) -> Option<std::path::PathBuf> {
+fn book_data_dir(ctx: &Context<'_>, db: Option<&Connection>) -> Option<std::path::PathBuf> {
     let root = ctx.stored.and_then(|s| s.root())?;
     let book_dir = if let Some(rel) = ctx.metadata.get("path").and_then(|v| v.as_str())
         && !rel.is_empty()
     {
         crate::journal::path_inside(root, Path::new(rel)).ok()
     } else {
-        current_book(ctx, "extra_files")
-            .and_then(|(_, b)| crate::journal::path_inside(root, &b.directory).ok())
+        current_book_snapshot(ctx, db, "extra_files")
+            .and_then(|b| crate::journal::path_inside(root, &b.directory).ok())
     }?;
     let data_dir = book_dir.join("data");
     data_dir.is_dir().then_some(data_dir)
 }
 
-fn resolve_extra_file(ctx: &Context<'_>, file_name: &str) -> Option<std::path::PathBuf> {
-    let data_dir = book_data_dir(ctx)?;
+fn resolve_extra_file(
+    ctx: &Context<'_>,
+    db: Option<&Connection>,
+    file_name: &str,
+) -> Option<std::path::PathBuf> {
+    let data_dir = book_data_dir(ctx, db)?;
     let normalized = file_name.trim().replace('\\', "/");
     if normalized.is_empty() || normalized.contains(':') {
         return None;
@@ -1023,8 +1174,8 @@ fn resolve_extra_file(ctx: &Context<'_>, file_name: &str) -> Option<std::path::P
     path.is_file().then_some(path)
 }
 
-fn extra_file_size(ctx: &Context<'_>, file_name: &str) -> String {
-    let Some(path) = resolve_extra_file(ctx, file_name) else {
+fn extra_file_size(ctx: &Context<'_>, db: Option<&Connection>, file_name: &str) -> String {
+    let Some(path) = resolve_extra_file(ctx, db, file_name) else {
         return "-1".to_owned();
     };
     std::fs::metadata(path)
@@ -1032,8 +1183,13 @@ fn extra_file_size(ctx: &Context<'_>, file_name: &str) -> String {
         .map_or_else(|| "-1".to_owned(), |m| m.len().to_string())
 }
 
-fn extra_file_modtime(ctx: &Context<'_>, file_name: &str, format_string: &str) -> String {
-    let Some(path) = resolve_extra_file(ctx, file_name) else {
+fn extra_file_modtime(
+    ctx: &Context<'_>,
+    db: Option<&Connection>,
+    file_name: &str,
+    format_string: &str,
+) -> String {
+    let Some(path) = resolve_extra_file(ctx, db, file_name) else {
         return "-1".to_owned();
     };
     let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
@@ -1179,8 +1335,12 @@ fn width_from_pages(val: &str, rest: &[&str]) -> Result<String> {
     Ok(float_text(w))
 }
 
-fn book_data_files(ctx: &Context<'_>, pattern: Option<&str>) -> Result<Vec<String>> {
-    let Some(data_dir) = book_data_dir(ctx) else {
+fn book_data_files(
+    ctx: &Context<'_>,
+    db: Option<&Connection>,
+    pattern: Option<&str>,
+) -> Result<Vec<String>> {
+    let Some(data_dir) = book_data_dir(ctx, db) else {
         return Ok(Vec::new());
     };
     let filter_re = match pattern.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2879,9 +3039,9 @@ pub(super) fn apply(
                         || ctx.metadata["user_metadata"].get(&k).is_some()),
             )
         }
-        ("book_count", [query, _]) => search_library(ctx, query, None)?,
+        ("book_count", [query, _]) => search_library(ctx, db, query, None)?,
         ("book_values", [column, query, sep, _]) => {
-            search_library(ctx, query, Some((column, sep)))?
+            search_library(ctx, db, query, Some((column, sep)))?
         }
         ("field", [k]) => (ctx.field)(k)?,
         ("raw_field", [k]) => ctx.raw(k, None),
@@ -3175,22 +3335,22 @@ pub(super) fn apply(
             match_identifier_in_list(val, id_name)?.unwrap_or_default()
         }
         ("annotation_count", []) => {
-            let n = annotation_count(ctx);
+            let n = annotation_count(ctx, db);
             if n > 0 { n.to_string() } else { String::new() }
         }
-        ("virtual_libraries", []) => virtual_libraries(ctx),
+        ("virtual_libraries", []) => virtual_libraries(ctx, db),
         ("has_extra_files", []) => {
-            let n = book_data_files(ctx, None)?.len();
+            let n = book_data_files(ctx, db, None)?.len();
             if n > 0 { n.to_string() } else { String::new() }
         }
         ("has_extra_files", [pattern]) => {
-            let n = book_data_files(ctx, Some(pattern))?.len();
+            let n = book_data_files(ctx, db, Some(pattern))?.len();
             if n > 0 { n.to_string() } else { String::new() }
         }
-        ("extra_file_names", [sep]) => book_data_files(ctx, None)?.join(sep),
-        ("extra_file_names", [sep, pattern]) => book_data_files(ctx, Some(pattern))?.join(sep),
-        ("extra_file_size", [file_name]) => extra_file_size(ctx, file_name),
-        ("extra_file_modtime", [file_name, fmt]) => extra_file_modtime(ctx, file_name, fmt),
+        ("extra_file_names", [sep]) => book_data_files(ctx, db, None)?.join(sep),
+        ("extra_file_names", [sep, pattern]) => book_data_files(ctx, db, Some(pattern))?.join(sep),
+        ("extra_file_size", [file_name]) => extra_file_size(ctx, db, file_name),
+        ("extra_file_modtime", [file_name, fmt]) => extra_file_modtime(ctx, db, file_name, fmt),
         ("search_escape", [val]) => val.replace('\\', r"\\").replace('"', r#"\""#),
         ("range", xs) if !xs.is_empty() => {
             let values = eval_range_values(xs)?;

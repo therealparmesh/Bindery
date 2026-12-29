@@ -4819,4 +4819,85 @@ mod tests {
             "single-value custom column with empty is_multiple must be rejected"
         );
     }
+
+    #[test]
+    fn virtual_libraries_composite_sees_uncommitted_tx_and_bulk_sr_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        crate::create(&root).unwrap();
+        crate::saved::update_virtual_library(&root, "SciFi", Some("tags:=SciFi")).unwrap();
+        crate::custom::create(
+            &root,
+            "vls",
+            "Virtual Libraries",
+            "composite",
+            false,
+            serde_json::json!({"composite_template": "{:'virtual_libraries()'}"}),
+        )
+        .unwrap();
+
+        let src = dir.path().join("dune.txt");
+        std::fs::write(&src, b"sand").unwrap();
+        let id = crate::add(
+            &root,
+            &src,
+            &crate::Import {
+                title: "Dune".into(),
+                authors: vec!["Frank Herbert".into()],
+                fields: BTreeMap::from([("tags".into(), "SciFi".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // metadata.opf written inside add's transaction must reflect virtual_libraries() = "SciFi".
+        let book_dir = root.join(
+            crate::metadata(&root, id).unwrap()["path"]
+                .as_str()
+                .unwrap(),
+        );
+        let opf_after_add = std::fs::read_to_string(book_dir.join("metadata.opf")).unwrap();
+        assert!(
+            opf_after_add.contains("&quot;#value#&quot;: &quot;SciFi&quot;")
+                || opf_after_add.contains("\"#value#\":\"SciFi\"")
+                || opf_after_add.contains("&quot;#value#&quot;:&quot;SciFi&quot;"),
+            "metadata.opf after add should persist #vls = SciFi, got:\n{opf_after_add}"
+        );
+
+        // Editing tags to remove SciFi must update #vls in metadata.opf to "" (not stale "SciFi").
+        crate::edit(
+            &root,
+            id,
+            &BTreeMap::from([("tags".into(), String::new())]),
+            None,
+        )
+        .unwrap();
+        let opf_after_edit = std::fs::read_to_string(book_dir.join("metadata.opf")).unwrap();
+        assert!(
+            !opf_after_edit.contains("&quot;#value#&quot;: &quot;SciFi&quot;")
+                && !opf_after_edit.contains("&quot;#value#&quot;:&quot;SciFi&quot;"),
+            "metadata.opf after edit must clear stale #vls = SciFi, got:\n{opf_after_edit}"
+        );
+
+        // Bulk {template} S&R after an earlier Basic tag edit in the same BulkEdit sees the pending tag.
+        let edit = crate::bulk::BulkEdit {
+            add_tags: vec!["SciFi".into()],
+            search_replace_steps: vec![crate::bulk::SearchReplaceStep {
+                field: "{template}".into(),
+                template: Some("{:'virtual_libraries()'}".into()),
+                destination: Some("publisher".into()),
+                search: ".*".into(),
+                replace: r"\0".into(),
+                regex: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let preview =
+            crate::bulk::preview_search_replace_for_edit(&root, &[id], &edit, 10).unwrap();
+        assert_eq!(preview, vec![(id, String::new(), "SciFi".into())]);
+        let report = crate::bulk::apply(&root, &[id], &edit).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(crate::metadata(&root, id).unwrap()["publisher"], "SciFi");
+    }
 }
