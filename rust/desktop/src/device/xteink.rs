@@ -321,7 +321,7 @@ impl State {
             }
         }
         if change {
-            self.sync_on_device_filter();
+            self.sync_on_device_filter_background();
         }
         change
     }

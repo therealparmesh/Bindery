@@ -3855,6 +3855,73 @@ fn desktop_modal_and_background_refresh_guards_prevent_lockout_and_state_wipe() 
 }
 
 #[test]
+fn background_device_filter_and_page_scan_defer_during_editor_and_modals() {
+    let (dir, lib_path) = make_library(2);
+    let volume = dir.path().join("Reader");
+    fs::create_dir(&volume).unwrap();
+    let lib = Library::open(&lib_path).unwrap();
+    let book_a = lib.books[0].id;
+    let book_b = lib.books[1].id;
+    let title_a = lib.books[0].title.clone();
+    let title_b = lib.books[1].title.clone();
+
+    let dev_book = |id: i64, title: &str| bindery_devices::DeviceBook {
+        title: title.into(),
+        authors: vec![],
+        path: format!("{title}.epub"),
+        uuid: None,
+        application_id: Some(id),
+        kobo: None,
+        collections: vec![],
+    };
+
+    let mut state = State::default();
+    state.set_library(lib);
+    state.devices.folder = Some(volume);
+    state.devices.books = vec![dev_book(book_a, &title_a), dev_book(book_b, &title_b)];
+    state.on_device_only = true;
+    state.sync_on_device_filter();
+    state.select(Some(book_a));
+    assert_eq!(state.selected, Some(book_a));
+
+    // Open Metadata Editor on book A; background device removal of book A must defer
+    // re-filtering so the editor and selection stay intact until the editor closes.
+    state.edit();
+    assert!(state.editor.as_ref().is_some_and(|ed| ed.book_id == book_a));
+
+    state.devices.books = vec![dev_book(book_b, &title_b)];
+    state.sync_on_device_filter_background();
+    assert!(state.pending_on_device_sync);
+    assert_eq!(state.selected, Some(book_a));
+    assert!(state.editor.as_ref().is_some_and(|ed| ed.book_id == book_a));
+
+    // Once editor closes, flushing applies the deferred on-device filter cleanly.
+    state.editor = None;
+    assert!(state.flush_pending_on_device_sync());
+    assert!(!state.pending_on_device_sync);
+    assert_eq!(state.selected, Some(book_b));
+
+    // Background page scan must defer while removal confirmation (or lightbox/popup) is active.
+    state.on_device_only = false;
+    state.query = TextEdit::new("pages:false");
+    state.filter();
+    state.select(Some(book_a));
+    state.confirming_removal = true;
+    state.pending_page_scan = Some(crate::PageScanLoaded {
+        root: lib_path.canonicalize().unwrap(),
+        pages: std::collections::BTreeMap::from([(book_a, vec!["120".into()])]),
+    });
+    assert!(!state.flush_pending_page_scan());
+    assert_eq!(state.selected, Some(book_a));
+    assert!(state.pending_page_scan.is_some());
+
+    // Clearing the inline confirmation lets the pending page scan flush and re-filter.
+    state.confirming_removal = false;
+    assert!(state.flush_pending_page_scan());
+    assert_eq!(state.selected, Some(book_b));
+}
+
+#[test]
 fn round3_cmd_shift_d_with_open_convert_combo_does_not_lock_library_keys() {
     let (_dir, lib_path) = make_library(2);
     let mut rt = test_runtime((1200., 820.));

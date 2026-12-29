@@ -992,12 +992,12 @@ impl State {
                 self.devices.remote = books;
                 self.devices.wireless_filter = TextEdit::new("");
                 self.devices.status.clear();
-                self.sync_on_device_filter();
+                self.sync_on_device_filter_background();
             }
             Event::Books(books) => {
                 self.devices.selected = None;
                 self.devices.remote = books;
-                self.sync_on_device_filter();
+                self.sync_on_device_filter_background();
             }
             Event::Synchronized {
                 changed,
@@ -1036,7 +1036,7 @@ impl State {
                 self.devices.wireless_filter = TextEdit::new("");
                 self.devices.selected = None;
                 self.devices.status = reason;
-                self.sync_on_device_filter();
+                self.sync_on_device_filter_background();
             }
         }
     }

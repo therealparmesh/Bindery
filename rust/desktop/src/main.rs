@@ -363,6 +363,7 @@ struct State {
     saving_category_meta: bool,
     pending_view_book: Option<i64>,
     pending_refresh: bool,
+    pending_on_device_sync: bool,
     pending_external_files: Vec<PathBuf>,
     pending_external_needs_prompt: bool,
     pending_calibre_urls: Vec<String>,
@@ -482,6 +483,7 @@ impl Default for State {
             saving_category_meta: false,
             pending_view_book: None,
             pending_refresh: false,
+            pending_on_device_sync: false,
             pending_external_files: Vec::new(),
             pending_external_needs_prompt: false,
             pending_calibre_urls: Vec::new(),
@@ -1207,6 +1209,7 @@ impl State {
             .bulk
             .sync_half_star_ratings(&lib.root, &lib.custom_columns);
         self.pending_refresh = false;
+        self.pending_on_device_sync = false;
         self.record_recent_library(&lib.root);
         self.tag_browser_partition =
             catalogue::TagBrowserPartitionConfig::load(lib.tag_browser_dont_collapse.as_deref());
@@ -1659,14 +1662,27 @@ impl State {
         changed
     }
 
-    pub(crate) fn should_defer_background_refresh(&self) -> bool {
+    pub(crate) fn should_defer_background_filter(&self) -> bool {
         self.busy
             || self.editor.is_some()
+            || self.attachments.is_some()
             || self.duplicate_review.is_some()
             || self.has_blocking_modal()
             || self.format_change.is_some()
             || self.confirming_removal
-            || self.tools.has_active_results()
+    }
+
+    pub(crate) fn should_defer_background_refresh(&self) -> bool {
+        self.should_defer_background_filter() || self.tools.has_active_results()
+    }
+
+    pub(crate) fn flush_pending_on_device_sync(&mut self) -> bool {
+        if self.pending_on_device_sync && !self.should_defer_background_filter() {
+            self.pending_on_device_sync = false;
+            self.sync_on_device_filter();
+            return true;
+        }
+        false
     }
 
     pub(crate) fn flush_pending_refresh(&mut self) -> bool {
@@ -1702,7 +1718,7 @@ impl State {
     }
 
     fn flush_pending_page_scan(&mut self) -> bool {
-        if self.busy || self.editor.is_some() {
+        if self.should_defer_background_filter() {
             return false;
         }
         let Some(scanned) = self.pending_page_scan.take() else {
@@ -1753,6 +1769,9 @@ impl State {
             self.pending_page_scan = Some(scanned);
         }
         if self.flush_pending_page_scan() {
+            changed = true;
+        }
+        if self.flush_pending_on_device_sync() {
             changed = true;
         }
         if self.flush_pending_calibre_urls() {
@@ -2684,12 +2703,30 @@ impl State {
     }
 
     pub(crate) fn sync_on_device_filter(&mut self) {
+        self.pending_on_device_sync = false;
         self.refresh_on_device_ids();
         if self.on_device_only {
             if !self.devices.is_connected() {
                 self.on_device_only = false;
             }
             self.filter();
+        }
+    }
+
+    pub(crate) fn sync_on_device_filter_background(&mut self) {
+        self.refresh_on_device_ids();
+        if self.on_device_only {
+            if self.should_defer_background_filter() {
+                self.pending_on_device_sync = true;
+                return;
+            }
+            self.pending_on_device_sync = false;
+            if !self.devices.is_connected() {
+                self.on_device_only = false;
+            }
+            self.filter();
+        } else {
+            self.pending_on_device_sync = false;
         }
     }
 
