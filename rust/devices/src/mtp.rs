@@ -1089,7 +1089,9 @@ pub(super) mod tests {
             device.storage_name(first.id).as_deref(),
             Some("Before connection")
         );
-        device.connect_catalogue(Some("one")).unwrap();
+        device
+            .connect_catalogue_for_library(Some("one"), None)
+            .unwrap();
         let mut writable = 0;
         for v in &vols {
             let i = v.label.strip_prefix("Storage ").unwrap();

@@ -50,9 +50,7 @@ fn alias_key(root: &Path, rel: &str) -> Option<(FileId, String)> {
     Some((fid, rel.nfc().collect::<String>().to_lowercase()))
 }
 
-pub(crate) fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
-    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
-}
+pub(crate) use bindery_shared::py_config::strip_utf8_bom;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -288,6 +286,7 @@ fn read_library_book_metadata(db: &Connection, id: i64) -> io::Result<Option<(St
             |row| row.get::<_, Option<f64>>(0),
         )
         .map_err(db_error)?
+        .filter(|v| v.is_finite() && *v > 0.0)
         .map_or(Value::Null, |v| json!(v));
     m["tags"] = json!(query(
         "SELECT t.name FROM tags t JOIN books_tags_link l ON t.id=l.tag WHERE l.book=? ORDER BY t.name"
@@ -2114,7 +2113,22 @@ fn sync_mounted_cache_from_library(
     let settings = config_file(&format!("device_drivers_{}.py.json", profile.config))?;
     let profile = profile.configured(&settings);
     let _lock = device_lock(root)?;
-    let mut records = metadata_cache_for(root, &profile)?;
+    let mut records = match metadata_cache_for(root, &profile) {
+        Ok(records) => records,
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            crate::diag::record(
+                "folder",
+                "on_connect_metadata_corrupt_cache",
+                format_args!(
+                    "driver={} err={}",
+                    profile.config,
+                    crate::diag::quote(&err.to_string())
+                ),
+            );
+            return Ok(0);
+        }
+        Err(err) => return Err(err),
+    };
     if records.is_empty() {
         return Ok(0);
     }
@@ -2907,11 +2921,11 @@ pub fn send_mounted(
             &settings,
             Some(&library),
             &mut records,
-            Some(crate::sony::Incoming {
+            crate::sony::Incoming {
                 cached: &book.metadata,
                 library: library_meta,
                 device_db,
-            }),
+            },
         )?)
     } else {
         records.retain(|v| {

@@ -12,8 +12,8 @@ pub use ebook_rs;
 /// XML document parser shared by ebook packages and device catalogues.
 pub use roxmltree as xml;
 
-#[path = "../../shared/config.rs"]
-mod config;
+use bindery_shared::config;
+pub(crate) use bindery_shared::state::destination_parent;
 mod docx_metadata;
 mod edit;
 mod fb2_metadata;
@@ -241,13 +241,6 @@ fn validate_conversion_formats(
         }
     }
     Ok((input, output))
-}
-
-pub(crate) fn destination_parent(destination: &Path) -> &Path {
-    destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
 }
 
 fn write_file_atomic(

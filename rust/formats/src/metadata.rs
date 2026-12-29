@@ -498,53 +498,7 @@ pub(crate) fn parse_bare_identifier(val: &str) -> Option<(&str, &str)> {
 /// Validate and normalize a bare 10- or 13-digit ISBN (stripping hyphens/spaces).
 /// Rejects degenerate all-equal-digit strings such as `"0000000000"`.
 pub fn normalize_isbn(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'x' | b'X' | b'-' | b' '))
-    {
-        return None;
-    }
-    let digits: String = trimmed
-        .bytes()
-        .filter(|b| !matches!(b, b'-' | b' '))
-        .map(|b| (b as char).to_ascii_uppercase())
-        .collect();
-    let bytes = digits.as_bytes();
-    if bytes.len() >= 2 && bytes.windows(2).all(|w| w[0] == w[1]) {
-        return None;
-    }
-    match digits.len() {
-        10 => {
-            if !bytes[..9].iter().all(u8::is_ascii_digit) {
-                return None;
-            }
-            let mut sum = 0u32;
-            for (i, &b) in bytes.iter().enumerate() {
-                let v = if b == b'X' { 10 } else { u32::from(b - b'0') };
-                sum += (10 - i as u32) * v;
-            }
-            sum.is_multiple_of(11).then_some(digits)
-        }
-        13 => {
-            if !(digits.starts_with("978") || digits.starts_with("979"))
-                || !digits.bytes().all(|b| b.is_ascii_digit())
-            {
-                return None;
-            }
-            let sum: u32 = digits
-                .bytes()
-                .enumerate()
-                .map(|(i, b)| {
-                    let weight = if i % 2 == 0 { 1 } else { 3 };
-                    weight * u32::from(b - b'0')
-                })
-                .sum();
-            sum.is_multiple_of(10).then_some(digits)
-        }
-        _ => None,
-    }
+    bindery_shared::text::normalize_bare_isbn(raw)
 }
 
 /// Strip an optional leading `urn:isbn:` or `isbn:` prefix (case-insensitive) and trim.

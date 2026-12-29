@@ -80,6 +80,12 @@ pub fn encode_jpeg(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, St
             .map_err(|e| format!("Could not encode JPEG image: {e}"))?;
         return Ok(out);
     }
+    if let image::DynamicImage::ImageRgb8(rgb) = img {
+        encoder
+            .encode_image(rgb)
+            .map_err(|e| format!("Could not encode JPEG image: {e}"))?;
+        return Ok(out);
+    }
     let rgb = flatten_alpha_white(img);
     encoder
         .encode_image(&rgb)
@@ -288,11 +294,15 @@ fn draw_text(
     });
 }
 
+static COVER_BASE: LazyLock<Result<RgbImage, String>> = LazyLock::new(|| {
+    image::load_from_memory(include_bytes!("../assets/moonrise.jpg"))
+        .map(image::DynamicImage::into_rgb8)
+        .map_err(|e| format!("Could not load the cover artwork: {e}"))
+});
+
 /// Return a 1200 × 1600 cover with the catalogue title and authors.
 pub fn generate(title: &str, authors: &str) -> Result<RgbImage, String> {
-    let mut image = image::load_from_memory(include_bytes!("../assets/moonrise.jpg"))
-        .map_err(|e| format!("Could not load the cover artwork: {e}"))?
-        .into_rgb8();
+    let mut image = COVER_BASE.as_ref().map_err(Clone::clone)?.clone();
     let mut fonts = FONTS.lock().map_err(|_| "The font engine is unavailable")?;
     draw_text(
         &mut image,

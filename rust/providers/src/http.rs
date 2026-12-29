@@ -111,7 +111,7 @@ impl Providers {
             .filter(|v| !v.is_empty())
             .or_else(|| env::var_os("CALIBRE_CACHE_DIRECTORY").filter(|v| !v.is_empty()))
             .map(PathBuf::from)
-            .or_else(|| dirs::cache_dir().map(|p| p.join("bindery")))
+            .or_else(|| bindery_shared::state::platform_cache_dir().map(|p| p.join("bindery")))
             .ok_or("No local cache directory")?;
         let config = config_dir().ok_or("No configuration directory")?;
         let config_http = ureq::Agent::config_builder()
@@ -315,7 +315,7 @@ pub(crate) fn host_matches(host: &str, domain: &str) -> bool {
     host == domain || host.strip_suffix(domain).is_some_and(|s| s.ends_with('.'))
 }
 
-pub(crate) fn public_web_url(url: &Url) -> bool {
+pub fn public_web_url(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
         && url.username().is_empty()
         && url.password().is_none()

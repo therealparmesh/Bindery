@@ -2,30 +2,6 @@
 //! Each row contains the three-letter code, optional two-letter code, and lookup name.
 use std::{collections::HashMap, sync::LazyLock};
 
-/// ISO 639-2/B bibliographic codes mapped to their canonical ISO 639-3 / 639-2/T codes.
-const BIBLIOGRAPHIC: &[(&str, &str)] = &[
-    ("alb", "sqi"),
-    ("arm", "hye"),
-    ("baq", "eus"),
-    ("bur", "mya"),
-    ("chi", "zho"),
-    ("cze", "ces"),
-    ("dut", "nld"),
-    ("fre", "fra"),
-    ("geo", "kat"),
-    ("ger", "deu"),
-    ("gre", "ell"),
-    ("ice", "isl"),
-    ("mac", "mkd"),
-    ("mao", "mri"),
-    ("may", "msa"),
-    ("per", "fas"),
-    ("rum", "ron"),
-    ("slo", "slk"),
-    ("tib", "bod"),
-    ("wel", "cym"),
-];
-
 pub fn canonical(raw: &str) -> Option<&'static str> {
     static LOOKUP: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
         let rows = include_str!("languages.tsv").lines().map(|row| {
@@ -44,7 +20,7 @@ pub fn canonical(raw: &str) -> Option<&'static str> {
                 lookup.insert(short, code);
             }
         }
-        for &(bib, term) in BIBLIOGRAPHIC {
+        for &(bib, term) in bindery_shared::text::ISO_639_2B {
             lookup.insert(bib, term);
         }
         lookup
@@ -83,6 +59,23 @@ pub(crate) fn short_code(iso3: &str) -> Option<&'static str> {
             .collect()
     });
     SHORT.get(iso3).copied()
+}
+
+/// Raw lowercase English lookup name from Calibre's `languages.tsv` for a canonical ISO 639-3 code.
+pub fn raw_name(iso3: &str) -> Option<&'static str> {
+    static NAMES: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
+        include_str!("languages.tsv")
+            .lines()
+            .filter_map(|row| {
+                let mut fields = row.splitn(3, '\t');
+                let code = fields.next()?;
+                let _short = fields.next()?;
+                let name = fields.next()?;
+                Some((code, name))
+            })
+            .collect()
+    });
+    NAMES.get(iso3).copied()
 }
 
 pub(crate) fn locale(

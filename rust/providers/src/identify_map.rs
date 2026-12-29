@@ -252,6 +252,18 @@ fn map(input: Vec<String>, rules: &Value, separator: Option<char>, authors: bool
     let mut output = if let Some(rules) = rules.as_array().filter(|r| !r.is_empty()) {
         const MAX_DEPTH: usize = 20;
         const MAX_ITER: usize = 1000;
+        let compiled_patterns: Vec<Option<Regex>> = rules
+            .iter()
+            .map(|rule| {
+                let kind = rule["match_type"].as_str().unwrap_or("");
+                if matches!(kind, "matches" | "not_matches") {
+                    let query = rule["query"].as_str().unwrap_or("");
+                    Regex::new(&format!("(?i:{query})")).ok()
+                } else {
+                    None
+                }
+            })
+            .collect();
         let mut output = Vec::new();
         for initial in input {
             let mut queue = VecDeque::from([(initial, 0usize)]);
@@ -266,15 +278,10 @@ fn map(input: Vec<String>, rules: &Value, separator: Option<char>, authors: bool
                 remaining -= 1;
                 let lower = value.to_lowercase();
                 let mut matched = false;
-                for rule in rules {
+                for (rule, pattern) in rules.iter().zip(&compiled_patterns) {
                     let get = |key: &str| rule[key].as_str().unwrap_or("");
                     let query = get("query");
                     let kind = get("match_type");
-                    let pattern = if matches!(kind, "matches" | "not_matches") {
-                        Regex::new(&format!("(?i:{query})")).ok()
-                    } else {
-                        None
-                    };
                     let matches = match kind {
                         "one_of" | "not_one_of" => {
                             let hit = separator.map_or_else(
@@ -284,7 +291,7 @@ fn map(input: Vec<String>, rules: &Value, separator: Option<char>, authors: bool
                             hit == (kind == "one_of")
                         }
                         "matches" | "not_matches" => pattern.as_ref().is_some_and(|p| {
-                            p.find(&lower)
+                            p.find(&value)
                                 .ok()
                                 .flatten()
                                 .is_some_and(|m| m.start() == 0)
@@ -301,7 +308,7 @@ fn map(input: Vec<String>, rules: &Value, separator: Option<char>, authors: bool
                         "replace" => {
                             let raw = get("replace");
                             let replacement = if kind == "matches"
-                                && let Some(regex) = pattern
+                                && let Some(regex) = pattern.as_ref()
                             {
                                 // Escape literal '$' before translating Python \1 / \g<name> backreferences.
                                 let escaped = raw.replace('$', "$$");
@@ -681,6 +688,25 @@ mod tests {
                 false
             ),
             vec!["SciFi", "Fantasy"]
+        );
+
+        // Inline case-sensitive regex flags (?-i:...) match against original case, not lowercased text.
+        let case_sensitive = json!([
+            {
+                "match_type": "matches",
+                "query": "(?-i:NASA)",
+                "action": "replace",
+                "replace": "Space Agency"
+            }
+        ]);
+        assert_eq!(
+            map(
+                vec!["NASA".into(), "nasa".into()],
+                &case_sensitive,
+                Some(','),
+                false
+            ),
+            vec!["Space Agency", "nasa"]
         );
     }
 }

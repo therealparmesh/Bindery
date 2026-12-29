@@ -94,7 +94,7 @@ fn picture(bytes: Vec<u8>) -> Option<Vec<u8>> {
         .ok()?;
     Some(out)
 }
-fn parse_pdf_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(crate) fn parse_pdf_date_fixed(raw: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     use chrono::TimeZone;
     let s = raw.trim();
     if s.is_empty() {
@@ -106,14 +106,14 @@ fn parse_pdf_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         .unwrap_or(s)
         .trim();
     if body.len() >= 5 && body.as_bytes()[4] == b'-' {
-        return xmp::parse_xmp_date(body);
+        return xmp::parse_xmp_date_fixed(body);
     }
     let digits_end = body
         .bytes()
         .position(|b| !b.is_ascii_digit())
         .unwrap_or(body.len());
     let digits = &body[..digits_end];
-    if digits.len() < 4 {
+    if !matches!(digits.len(), 4 | 6 | 8 | 10 | 12 | 14) {
         return None;
     }
     let year: i32 = digits[0..4].parse().ok()?;
@@ -124,7 +124,12 @@ fn parse_pdf_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let sec: u32 = digits.get(12..14).and_then(|v| v.parse().ok()).unwrap_or(0);
     let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour, min, sec)?;
     let tz = body[digits_end..].trim();
-    let offset_secs: i32 = if tz.is_empty() || tz.starts_with(['Z', 'z']) {
+    let offset_secs: i32 = if tz.is_empty()
+        || tz.eq_ignore_ascii_case("z")
+        || matches!(
+            tz,
+            "Z00'00'" | "Z00'00" | "Z00:00" | "Z0000" | "z00'00'" | "z00'00" | "z00:00" | "z0000"
+        ) {
         0
     } else {
         let rest = tz.strip_prefix('+').or_else(|| tz.strip_prefix('-'))?;
@@ -132,7 +137,7 @@ fn parse_pdf_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         let rest_clean = rest.trim_end_matches('\'');
         let (hh_str, mm_str) = if let Some((h, m)) = rest_clean.split_once(['\'', ':']) {
             (h, m.trim_end_matches('\''))
-        } else if rest_clean.len() >= 4 && rest_clean.bytes().all(|b| b.is_ascii_digit()) {
+        } else if rest_clean.len() == 4 && rest_clean.bytes().all(|b| b.is_ascii_digit()) {
             (&rest_clean[..2], &rest_clean[2..4])
         } else {
             (rest_clean, "")
@@ -149,10 +154,11 @@ fn parse_pdf_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         sign * (tz_h * 3600 + tz_m * 60)
     };
     let offset = chrono::FixedOffset::east_opt(offset_secs)?;
-    offset
-        .from_local_datetime(&naive)
-        .single()
-        .map(|dt| dt.with_timezone(&chrono::Utc))
+    offset.from_local_datetime(&naive).single()
+}
+
+fn parse_pdf_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    parse_pdf_date_fixed(raw).map(|dt| dt.with_timezone(&chrono::Utc))
 }
 struct InfoMetadata {
     title: Option<String>,

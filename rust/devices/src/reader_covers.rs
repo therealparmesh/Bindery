@@ -11,11 +11,7 @@ use std::{
 
 fn generated(book: &TransferBook) -> io::Result<DynamicImage> {
     let title = book.metadata["title"].as_str().unwrap_or_default();
-    let author = book.metadata["authors"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str())
+    let author = crate::device_db::author_names(&book.metadata)
         .collect::<Vec<_>>()
         .join(" & ");
     bindery_formats::cover::generate(title, &author)
@@ -309,5 +305,15 @@ mod tests {
             image::load_from_memory(&std::fs::read(dev.join("my documents/Exif.jpg")).unwrap())
                 .unwrap();
         assert_eq!((exif.width(), exif.height()), (60, 120));
+
+        // Empty author entries must be filtered when generating fallback reader covers.
+        let mut with_blank = book.clone();
+        with_blank.metadata = serde_json::json!({"title": "Sea", "authors": ["", "Ada"]});
+        let mut clean = book;
+        clean.metadata = serde_json::json!({"title": "Sea", "authors": ["Ada"]});
+        assert_eq!(
+            generated(&with_blank).unwrap().to_rgb8(),
+            generated(&clean).unwrap().to_rgb8()
+        );
     }
 }

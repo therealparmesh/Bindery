@@ -368,8 +368,7 @@ impl Text {
             Mode::Component(sep) => {
                 let value = fold();
                 let sep = sep.as_str();
-                value == format!(".{q}")
-                    || value == *q
+                value == *q
                     || value.strip_prefix(q).is_some_and(|s| s.starts_with(sep))
                     || value.split(sep).any(|p| p.trim() == q)
                     || value.match_indices(sep).any(|(idx, _)| {

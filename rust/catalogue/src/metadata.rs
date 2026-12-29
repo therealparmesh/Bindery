@@ -403,26 +403,57 @@ fn maximum_cover_size() -> (u32, u32) {
     }
 }
 
-fn write_cover(db: &Connection, id: i64, next: &Path, cover: Option<&[u8]>) -> Result<()> {
+pub(crate) enum CoverInput<'a> {
+    Remove,
+    Raw(&'a [u8]),
+    Image(image::DynamicImage),
+}
+
+fn write_cover_input(db: &Connection, id: i64, next: &Path, cover: CoverInput<'_>) -> Result<()> {
     let path = next.join("cover.jpg");
     // Staged books share hardlinks with their original; always install a fresh inode.
     if path.exists() {
         fs::remove_file(&path)?;
     }
-    if let Some(data) = cover {
-        let mut image = bindery_formats::cover::decode_oriented(data)?;
-        let (max_w, max_h) = maximum_cover_size();
-        if max_w > 0 && max_h > 0 && (image.width() > max_w || image.height() > max_h) {
-            image = image.resize(max_w, max_h, image::imageops::FilterType::Lanczos3);
+    let has_cover = match cover {
+        CoverInput::Remove => false,
+        CoverInput::Raw(data) => {
+            let image = bindery_formats::cover::decode_oriented(data)?;
+            save_cover_image(&path, image)?;
+            true
         }
-        let encoded = bindery_formats::cover::encode_jpeg(&image, 90)?;
-        fs::write(&path, encoded)?;
-    }
+        CoverInput::Image(image) => {
+            save_cover_image(&path, image)?;
+            true
+        }
+    };
     db.execute(
         "UPDATE books SET has_cover=? WHERE id=?",
-        params![cover.is_some(), id],
+        params![has_cover, id],
     )?;
     Ok(())
+}
+
+fn save_cover_image(path: &Path, mut image: image::DynamicImage) -> Result<()> {
+    let (max_w, max_h) = maximum_cover_size();
+    if max_w > 0 && max_h > 0 && (image.width() > max_w || image.height() > max_h) {
+        image = image.resize(max_w, max_h, image::imageops::FilterType::Lanczos3);
+    }
+    let encoded = bindery_formats::cover::encode_jpeg(&image, 90)?;
+    fs::write(path, encoded)?;
+    Ok(())
+}
+
+fn write_cover(db: &Connection, id: i64, next: &Path, cover: Option<&[u8]>) -> Result<()> {
+    write_cover_input(
+        db,
+        id,
+        next,
+        match cover {
+            Some(data) => CoverInput::Raw(data),
+            None => CoverInput::Remove,
+        },
+    )
 }
 /// Library Add, Add Format and duplicate matching use the final suffix, even
 /// for Kobo's on-device `.kepub.epub` naming convention (an EPUB library slot).
@@ -796,7 +827,7 @@ pub fn add_unless_same_title(root: &Path, src: &Path, mi: &Import) -> Result<Opt
 
 pub fn same_title_editions(root: &Path, title: &str) -> Result<Vec<(i64, String)>> {
     journal::recover(root)?;
-    let db = crate::connect(root)?;
+    let db = crate::connect_read(root)?;
     Ok(db
         .prepare("SELECT id,coalesce(uuid,'') FROM books WHERE rune_lower(title)=? ORDER BY author_sort,id")?
         .query_map([title.trim().to_lowercase()], |r| {
@@ -1086,11 +1117,35 @@ pub fn edit_checked(
     )
 }
 
+pub(crate) fn edit_with_cover(
+    root: &Path,
+    id: i64,
+    fields: &BTreeMap<String, String>,
+    cover: Option<CoverInput<'_>>,
+) -> Result<()> {
+    edit_validated_cover(root, id, fields, cover, |_, _| Ok(()), |_, _| Ok(()))
+}
+
 pub(crate) fn edit_validated(
     root: &Path,
     id: i64,
     fields: &BTreeMap<String, String>,
     cover: Option<Option<&[u8]>>,
+    validate: impl FnOnce(&Connection, &Path) -> Result<()>,
+    finish: impl FnOnce(&Connection, &Path) -> Result<()>,
+) -> Result<()> {
+    let cover_input = cover.map(|opt| match opt {
+        Some(bytes) => CoverInput::Raw(bytes),
+        None => CoverInput::Remove,
+    });
+    edit_validated_cover(root, id, fields, cover_input, validate, finish)
+}
+
+fn edit_validated_cover(
+    root: &Path,
+    id: i64,
+    fields: &BTreeMap<String, String>,
+    cover: Option<CoverInput<'_>>,
     validate: impl FnOnce(&Connection, &Path) -> Result<()>,
     finish: impl FnOnce(&Connection, &Path) -> Result<()>,
 ) -> Result<()> {
@@ -1104,7 +1159,7 @@ pub(crate) fn edit_validated(
         journal::stage(root, &old, next)?;
         apply(db, id, fields, pruned)?;
         if let Some(c) = cover {
-            write_cover(db, id, next, c)?;
+            write_cover_input(db, id, next, c)?;
         }
         let mut dest = old.clone();
         if fields.contains_key("authors") || fields.contains_key("title") {

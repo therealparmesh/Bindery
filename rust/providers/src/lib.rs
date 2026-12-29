@@ -5,48 +5,17 @@ mod http;
 mod kindle_covers;
 pub use kindle_covers::{KINDLE_COVERS, KindleCover};
 mod identify;
+use bindery_shared::{config, state};
 pub use identify::{ApplyPreferences, urls_from_identifiers};
-#[path = "../../shared/config.rs"]
-mod config;
 mod identify_map;
 mod listings;
 mod metadata;
 mod nook;
 pub mod preferences;
 pub mod repair;
-#[path = "../../shared/state.rs"]
-mod state;
 
 pub use http::Providers;
 pub use metadata::{BookMetadata, Lookup};
-
-fn iso_639_2b(code: &str) -> Option<&'static str> {
-    match code {
-        "alb" => Some("sqi"),
-        "arm" => Some("hye"),
-        "baq" => Some("eus"),
-        "bur" => Some("mya"),
-        "chi" => Some("zho"),
-        "cze" => Some("ces"),
-        "dut" => Some("nld"),
-        "fre" => Some("fra"),
-        "geo" => Some("kat"),
-        "ger" => Some("deu"),
-        "gre" => Some("ell"),
-        "ice" => Some("isl"),
-        "mac" => Some("mkd"),
-        "mao" => Some("mri"),
-        "may" => Some("msa"),
-        "per" => Some("fas"),
-        "rum" => Some("ron"),
-        "scc" => Some("srp"),
-        "scr" => Some("hrv"),
-        "slo" => Some("slk"),
-        "tib" => Some("bod"),
-        "wel" => Some("cym"),
-        _ => None,
-    }
-}
 
 fn localized_language_name(lower: &str) -> Option<&'static str> {
     match lower {
@@ -76,11 +45,14 @@ pub(crate) fn canonical_language(s: &str, split_on: &[char]) -> Option<&'static 
         .unwrap_or("")
         .trim()
         .to_lowercase();
-    iso_639_2b(&code)
-        .or_else(|| localized_language_name(&trimmed.to_lowercase()))
+    let trimmed_lower = trimmed.to_lowercase();
+    bindery_shared::text::iso_639_2b(&code)
+        .or_else(|| localized_language_name(&code))
+        .or_else(|| localized_language_name(&trimmed_lower))
         .or_else(|| {
             isolang::Language::from_639_1(&code)
                 .or_else(|| isolang::Language::from_639_3(&code))
+                .or_else(|| isolang::Language::from_name_lowercase(&code))
                 .or_else(|| isolang::Language::from_name_lowercase(&trimmed.to_ascii_lowercase()))
                 .map(|l| l.to_639_3())
         })
@@ -312,5 +284,21 @@ mod date_tests {
             );
         }
         assert_eq!(parse_iso_date("August 25, 24"), None);
+    }
+
+    #[test]
+    fn canonical_language_normalizes_delimited_language_names() {
+        assert_eq!(
+            super::canonical_language("English, French", &['-', '_', ',']),
+            Some("eng")
+        );
+        assert_eq!(
+            super::canonical_language("Deutsch-DE", &['-', '_', ',']),
+            Some("deu")
+        );
+        assert_eq!(
+            super::canonical_language("English_US", &['-', '_']),
+            Some("eng")
+        );
     }
 }

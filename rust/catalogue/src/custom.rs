@@ -435,7 +435,7 @@ pub fn create(
         "bool" => ("BOOL", false),
         _ => return Err(format!("Unknown custom column type {kind}").into()),
     };
-    let (id, _) = crate::annotations::with_write_tx_after(
+    let (id, _, _) = crate::annotations::with_write_tx_after(
         root,
         |tx| {
             let mut purged_field = None;
@@ -477,10 +477,11 @@ pub fn create(
                 );
             tx.execute_batch(&sql)?;
             tx.execute("INSERT OR REPLACE INTO preferences(key,val) VALUES('update_all_last_mod_dates_on_start','true')",[])?;
-            crate::recovery::backup_settings(tx, root)?;
-            Ok((id, purged_field))
+            let snapshot = crate::recovery::settings(tx)?;
+            Ok((id, purged_field, snapshot))
         },
-        |(_, purged_field), lock| {
+        |(_, purged_field, snapshot), lock| {
+            crate::recovery::write_settings_backup(root, snapshot)?;
             if let Some(field) = purged_field {
                 crate::notes::delete_field_locked(root, field, lock)?;
             }
@@ -528,10 +529,13 @@ pub fn delete(root: &std::path::Path, label: &str) -> Result<()> {
                 "INSERT OR IGNORE INTO metadata_dirtied(book) SELECT id FROM books",
                 [],
             )?;
-            crate::recovery::backup_settings(tx, root)?;
-            Ok(format!("#{}", stored_label.to_ascii_lowercase()))
+            let snapshot = crate::recovery::settings(tx)?;
+            Ok((format!("#{}", stored_label.to_ascii_lowercase()), snapshot))
         },
-        |deleted_field, lock| crate::notes::delete_field_locked(root, deleted_field, lock),
+        |(deleted_field, snapshot), lock| {
+            crate::recovery::write_settings_backup(root, snapshot)?;
+            crate::notes::delete_field_locked(root, deleted_field, lock)
+        },
     )?;
     Ok(())
 }

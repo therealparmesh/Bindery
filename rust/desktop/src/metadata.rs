@@ -748,21 +748,7 @@ impl Editor {
             .iter()
             .filter_map(|f| Some((f.name.clone(), book.file(root, f).ok()?)))
             .collect();
-        let half_star_cols: BTreeSet<String> = if lib
-            .custom_columns
-            .iter()
-            .any(|c| c.editable && c.kind == "rating")
-        {
-            bindery_catalogue::custom::device_fields(root, None)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|(k, v)| {
-                    (v["display"]["allow_half_stars"].as_bool() == Some(true)).then_some(k)
-                })
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
+        let half_star_cols = theme::half_star_rating_columns(root, &lib.custom_columns);
         let mut custom = Vec::new();
         for c in lib.custom_columns.iter().filter(|c| c.editable) {
             let value = match book.extra.get(&c.key) {
@@ -2373,24 +2359,11 @@ fn custom_field_row(
         "enumeration" => custom_choice(cf, i, p, ready, overlays),
         "rating" => {
             let raw = cf.draft.text.trim();
-            let is_odd = |s: &str| {
-                s.parse::<i64>()
-                    .is_ok_and(|n| (1..=10).contains(&n) && n % 2 != 0)
-            };
-            if cf.allow_half_stars || is_odd(raw) || is_odd(cf.original.trim()) {
-                let options = [
-                    rune_kit::SelectOption::new("", "Off"),
-                    rune_kit::SelectOption::new("1", "0.5 ★"),
-                    rune_kit::SelectOption::new("2", "1 ★"),
-                    rune_kit::SelectOption::new("3", "1.5 ★"),
-                    rune_kit::SelectOption::new("4", "2 ★"),
-                    rune_kit::SelectOption::new("5", "2.5 ★"),
-                    rune_kit::SelectOption::new("6", "3 ★"),
-                    rune_kit::SelectOption::new("7", "3.5 ★"),
-                    rune_kit::SelectOption::new("8", "4 ★"),
-                    rune_kit::SelectOption::new("9", "4.5 ★"),
-                    rune_kit::SelectOption::new("10", "5 ★"),
-                ];
+            if cf.allow_half_stars
+                || theme::is_odd_half_star(raw)
+                || theme::is_odd_half_star(cf.original.trim())
+            {
+                let options = theme::half_star_rating_options(false);
                 let current = if raw == "0" { "" } else { raw };
                 theme::field_select(
                     theme::FieldSelectSpec {

@@ -403,7 +403,7 @@ fn query_references_pages_inner(
     false
 }
 
-pub(crate) fn query_references_pages(lib: &Library, query: &str) -> bool {
+fn query_references_pages(lib: &Library, query: &str) -> bool {
     query_references_pages_inner(lib, query, &mut BTreeSet::new())
 }
 

@@ -6,6 +6,7 @@ license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
+bindery-shared = { path = "../shared" }
 bindery-catalogue = { path = "../catalogue" }
 bindery-formats = { path = "../formats" }
 bindery-providers = { path = "../providers" }

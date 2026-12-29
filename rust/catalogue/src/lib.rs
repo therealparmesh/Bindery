@@ -19,8 +19,7 @@ mod schema;
 pub mod template;
 mod title_order;
 use bindery_formats::languages;
-#[path = "../../shared/config.rs"]
-mod config;
+use bindery_shared::{config, state};
 pub mod library;
 pub mod links;
 mod metadata;
@@ -30,8 +29,6 @@ pub mod preferences;
 pub mod recovery;
 pub mod saved;
 pub mod search;
-#[path = "../../shared/state.rs"]
-mod state;
 pub mod wireless_sync;
 pub use config::file_manager_metadata;
 pub use library::scan_pages;
@@ -43,15 +40,11 @@ pub use metadata::{
     sort_authors, split_authors, update_duplicate_with_status,
 };
 use rusqlite::{Connection, OpenFlags, functions::FunctionFlags};
+pub(crate) use state::destination_parent;
 use std::{fs, path::Path};
 use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-pub(crate) fn destination_parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-}
 pub fn title_sort(title: &str) -> String {
     title_order::TitleOrder::load().sort(title)
 }
@@ -246,7 +239,7 @@ fn configure(db: &Connection) -> Result<()> {
         "rune_lower",
         1,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| Ok(ctx.get::<String>(0)?.to_lowercase()),
+        |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| s.to_lowercase())),
     )?;
     db.create_scalar_function(
         "uuid4",
@@ -526,21 +519,12 @@ pub fn backup_metadata(root: &Path, all: bool) -> Result<Vec<(i64, String)>> {
         .collect::<rusqlite::Result<Vec<i64>>>()?;
     let mut saved = Vec::new();
     for id in ids {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (dir, title): (String, String) =
-            tx.query_row("SELECT path,title FROM books WHERE id=?", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
-        let dir = journal::path_inside(root, Path::new(&dir))?;
-        opf::save(&tx, id, &dir)?;
-        #[cfg(unix)]
-        fs::File::open(dir)?.sync_all()?;
-        tx.execute("DELETE FROM metadata_dirtied WHERE book=?", [id])?;
-        if track_annotations {
-            tx.execute("DELETE FROM annotations_dirtied WHERE book=?", [id])?;
-        }
-        tx.commit()?;
-        saved.push((id, title));
+        saved.push(save_book_opf_in_place(
+            &mut db,
+            root,
+            id,
+            track_annotations,
+        )?);
     }
     // Only clear orphan rows here. A different writer may have dirtied a book
     // again after its individual backup transaction committed.
@@ -556,6 +540,45 @@ pub fn backup_metadata(root: &Path, all: bool) -> Result<Vec<(i64, String)>> {
     )?;
     recovery::backup_settings(&db, root)?;
     Ok(saved)
+}
+
+fn save_book_opf_in_place(
+    db: &mut Connection,
+    root: &Path,
+    id: i64,
+    track_annotations: bool,
+) -> Result<(i64, String)> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (dir, title): (String, String) =
+        tx.query_row("SELECT path,title FROM books WHERE id=?", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    let dir = journal::path_inside(root, Path::new(&dir))?;
+    opf::save(&tx, id, &dir)?;
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    tx.execute("DELETE FROM metadata_dirtied WHERE book=?", [id])?;
+    if track_annotations {
+        tx.execute("DELETE FROM annotations_dirtied WHERE book=?", [id])?;
+    }
+    tx.commit()?;
+    Ok((id, title))
+}
+
+/// Refresh `metadata.opf` sidecars in place for a specific list of book IDs without
+/// hard-link staging or touching `last_modified`.
+pub(crate) fn refresh_opfs_in_place(root: &Path, ids: &[i64]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    journal::recover(root)?;
+    let _lock = journal::LibraryLock::take(root)?;
+    let mut db = connect(root)?;
+    let track_annotations = db.table_exists(None, "annotations_dirtied")?;
+    for &id in ids {
+        let _ = save_book_opf_in_place(&mut db, root, id, track_annotations)?;
+    }
+    Ok(())
 }
 
 pub fn backup_opf(root: &Path, id: i64) -> Result<Vec<u8>> {
@@ -921,6 +944,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(aum_empty, None);
+
+        let lowered_null: Option<String> = db
+            .query_row("SELECT rune_lower(NULL)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(lowered_null, None);
 
         for coll in ["PYNOCASE", "icucollate"] {
             let eq: bool = db

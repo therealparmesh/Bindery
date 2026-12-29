@@ -21,7 +21,23 @@ pub fn bindery_state_dir() -> PathBuf {
     bindery_config_dir().unwrap_or_else(|| env::temp_dir().join("bindery-state"))
 }
 
-pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
+/// Platform cache base directory (`~/Library/Caches`, `%LOCALAPPDATA%`, `$XDG_CACHE_HOME`/`~/.cache`).
+pub fn platform_cache_dir() -> Option<PathBuf> {
+    let non_empty = |k: &str| env::var_os(k).filter(|v| !v.is_empty());
+    if cfg!(target_os = "macos") {
+        non_empty("HOME").map(|h| PathBuf::from(h).join("Library/Caches"))
+    } else if cfg!(target_os = "windows") {
+        non_empty("LOCALAPPDATA")
+            .or_else(|| non_empty("APPDATA"))
+            .map(PathBuf::from)
+    } else {
+        non_empty("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| non_empty("HOME").map(|h| PathBuf::from(h).join(".cache")))
+    }
+}
+
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for &b in bytes {
         hash ^= u64::from(b);
@@ -50,7 +66,7 @@ fn open_state_lock(filename: &str) -> io::Result<fs::File> {
 /// Open and acquire an advisory lock file inside Bindery's state `locks/` directory
 /// (falling back to `<temp_dir>/bindery-locks`), keeping lock files out of both
 /// Calibre library folders and `~/.config/calibre`.
-pub(crate) fn acquire_state_lock(filename: &str) -> io::Result<fs::File> {
+pub fn acquire_state_lock(filename: &str) -> io::Result<fs::File> {
     let f = open_state_lock(filename)?;
     f.lock()?;
     Ok(f)
@@ -90,7 +106,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-pub(crate) fn canonicalize_for_lock(path: &Path) -> PathBuf {
+pub fn canonicalize_for_lock(path: &Path) -> PathBuf {
     if path.as_os_str().is_empty() {
         return PathBuf::new();
     }
@@ -135,4 +151,11 @@ pub fn open_path_lock(prefix: &str, path: &Path) -> io::Result<fs::File> {
 /// the canonicalized path.
 pub fn acquire_path_lock(prefix: &str, path: &Path) -> io::Result<fs::File> {
     acquire_state_lock(&path_lock_filename(prefix, path))
+}
+
+/// Return a non-empty parent directory for `path`, falling back to `"."`.
+pub fn destination_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }

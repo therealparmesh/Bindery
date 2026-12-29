@@ -113,11 +113,14 @@ impl RepairTools {
         }
         self.model_installed = installed;
     }
-    pub(super) fn reset(&mut self, has_checked: bool) {
+    pub(crate) fn cancel_in_flight(&mut self) {
         if let Some(t) = self.cancel.take() {
             t.store(true, Ordering::Relaxed);
         }
         self.close_settings();
+    }
+    pub(super) fn reset(&mut self, has_checked: bool) {
+        self.cancel_in_flight();
         *self = Default::default();
         if has_checked {
             self.scope = RepairScope::Checked;
@@ -145,6 +148,10 @@ impl RepairTools {
 impl State {
     pub(crate) fn poll_repair_progress(&self) -> bool {
         self.tools.repair.take_progress_dirty()
+    }
+    pub(crate) fn cancel_repair_in_flight(&mut self) {
+        self.repair_cover_loader.cancel();
+        self.tools.repair.cancel_in_flight();
     }
     pub(crate) fn reset_repair(&mut self) {
         let has_checked = !self.selected_books.is_empty();
@@ -1207,8 +1214,7 @@ pub(super) fn view(s: &State, p: Palette) -> El {
                     p,
                     ready,
                     |s, _| {
-                        s.reset_repair();
-                        s.tools.set_tab(Tab::Library);
+                        s.set_tools_tab(Tab::Library);
                     },
                 )),
         )

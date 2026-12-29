@@ -70,32 +70,9 @@ fn cache_base_dir() -> Result<PathBuf, String> {
     {
         return Ok(PathBuf::from(override_dir));
     }
-    #[cfg(target_os = "macos")]
-    {
-        let home = env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .ok_or("HOME environment variable is not set")?;
-        Ok(PathBuf::from(home).join("Library/Caches/bindery/models"))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let local = env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .ok_or("LOCALAPPDATA environment variable is not set")?;
-        Ok(PathBuf::from(local).join("bindery").join("models"))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        if let Some(xdg) = env::var_os("XDG_CACHE_HOME")
-            && !xdg.is_empty()
-        {
-            return Ok(PathBuf::from(xdg).join("bindery/models"));
-        }
-        let home = env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .ok_or("HOME environment variable is not set")?;
-        Ok(PathBuf::from(home).join(".cache/bindery/models"))
-    }
+    bindery_shared::state::platform_cache_dir()
+        .map(|dir| dir.join("bindery").join("models"))
+        .ok_or_else(|| "No local cache directory is available".into())
 }
 
 pub fn model_dir() -> Result<PathBuf, String> {
@@ -253,14 +230,7 @@ fn verify_file_sha256(
 }
 
 fn public_https_url(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.port().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.domain().is_some_and(|raw| {
-            let host = raw.trim_end_matches('.').to_ascii_lowercase();
-            host.contains('.') && !host.ends_with(".local") && !host.ends_with(".localhost")
-        })
+    url.scheme() == "https" && bindery_providers::repair::public_web_url(url)
 }
 
 fn https_get(agent: &ureq::Agent, initial: &str, stop: &AtomicBool) -> Result<ureq::Body, String> {
@@ -1381,5 +1351,15 @@ Answer:";
         );
         let err = select_option_logits(&logits, &[0, 3]).unwrap_err();
         assert!(err.contains("out of vocabulary range"), "{err}");
+    }
+
+    #[test]
+    fn public_https_url_blocks_internal_domains() {
+        assert!(!public_https_url(
+            &Url::parse("https://metadata.google.internal/computeMetadata/v1/").unwrap()
+        ));
+        assert!(public_https_url(
+            &Url::parse("https://huggingface.co/model.safetensors").unwrap()
+        ));
     }
 }

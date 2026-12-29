@@ -178,9 +178,7 @@ impl State {
     }
 
     pub(crate) fn set_tools_tab(&mut self, tab: Tab) {
-        if self.tools.tab == Tab::Repair && tab != Tab::Repair {
-            self.reset_repair();
-        }
+        let leaving_repair = self.tools.tab == Tab::Repair && tab != Tab::Repair;
         if is_global_pref_tab(&tab) && !self.tools.prefs.loaded {
             self.reload_prefs();
         }
@@ -193,7 +191,12 @@ impl State {
                 self.tools.bulk.reload_sr_presets();
             }
         }
-        self.tools.set_tab(tab);
+        self.tools.tab = tab;
+        self.tools.close_popovers();
+        self.tools.clear_confirmations();
+        if leaving_repair {
+            self.reset_repair();
+        }
     }
 
     pub(crate) fn close_tools(&mut self) {

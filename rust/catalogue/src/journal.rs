@@ -114,11 +114,15 @@ fn restore(root: &Path, db: &Connection) -> Result<()> {
     let manifest = path_inside(&dir, Path::new("change.json"))?;
     if manifest.try_exists()? {
         let change: Change = serde_json::from_slice(&fs::read(&manifest)?)?;
-        let committed: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM rune_file_commits WHERE id=?1)",
-            [&change.id],
-            |r| r.get(0),
-        )?;
+        let committed: bool = if db.table_exists(None, "rune_file_commits")? {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM rune_file_commits WHERE id=?1)",
+                [&change.id],
+                |r| r.get(0),
+            )?
+        } else {
+            false
+        };
         let dest = path_inside(root, &change.dest)?;
         if committed {
             if !dest.is_dir() {
@@ -710,6 +714,36 @@ mod tests {
         assert_eq!(
             fs::read(root.join(&dest).join("book.txt")).unwrap(),
             b"prior-trash"
+        );
+    }
+
+    #[test]
+    fn recover_tolerates_missing_rune_file_commits_table() {
+        let dir_tmp = tempfile::tempdir().unwrap();
+        let root = dir_tmp.path();
+        crate::create(root).unwrap();
+        let old = PathBuf::from("Author/Book (1)");
+        let dest = PathBuf::from("Author/Book (1)");
+        let pending = root.join(PENDING);
+        fs::create_dir_all(root.join("Author")).unwrap();
+        fs::create_dir_all(pending.join("previous")).unwrap();
+        fs::write(pending.join("previous").join("book.txt"), b"restored").unwrap();
+        let change = Change {
+            id: "no-table".into(),
+            old: Some(old.clone()),
+            dest,
+            format_trash: None,
+        };
+        fs::write(
+            pending.join("change.json"),
+            serde_json::to_vec(&change).unwrap(),
+        )
+        .unwrap();
+
+        recover(root).unwrap();
+        assert_eq!(
+            fs::read(root.join(&old).join("book.txt")).unwrap(),
+            b"restored"
         );
     }
 }

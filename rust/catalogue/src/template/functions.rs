@@ -228,23 +228,10 @@ fn format_iso_language_name(raw: &str) -> String {
 }
 
 fn language_display_name(code: &str) -> String {
-    static NAMES: std::sync::LazyLock<HashMap<&'static str, String>> =
-        std::sync::LazyLock::new(|| {
-            include_str!("../../../formats/src/languages.tsv")
-                .lines()
-                .filter_map(|row| {
-                    let mut fields = row.splitn(3, '\t');
-                    let iso3 = fields.next()?;
-                    let _short = fields.next()?;
-                    let raw_name = fields.next()?;
-                    Some((iso3, format_iso_language_name(raw_name)))
-                })
-                .collect()
-        });
     if let Some(canonical) = crate::languages::canonical(code)
-        && let Some(name) = NAMES.get(canonical)
+        && let Some(raw_name) = crate::languages::raw_name(canonical)
     {
-        return name.clone();
+        return format_iso_language_name(raw_name);
     }
     code.to_owned()
 }
@@ -1698,12 +1685,7 @@ fn is_multiple_custom(ctx: &Context<'_>, key: &str) -> bool {
     if um.get("datatype").and_then(serde_json::Value::as_str) == Some("composite") {
         return false;
     }
-    match um.get("is_multiple") {
-        Some(serde_json::Value::Bool(b)) => *b,
-        Some(serde_json::Value::String(s)) => !s.is_empty(),
-        Some(serde_json::Value::Object(m)) => !m.is_empty(),
-        _ => matches!(um.get("is_multiple2"), Some(serde_json::Value::Object(m)) if !m.is_empty()),
-    }
+    crate::custom::is_multiple_value(um)
 }
 
 pub(super) fn field_list_items(ctx: &Context<'_>, field_name: &str) -> Result<Vec<String>> {

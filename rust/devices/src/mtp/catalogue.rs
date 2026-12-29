@@ -332,10 +332,6 @@ impl Reader {
         })
     }
 
-    pub fn connect_catalogue(&self, library_uuid: Option<&str>) -> io::Result<()> {
-        self.connect_catalogue_for_library(library_uuid, None)
-    }
-
     pub fn connect_catalogue_for_library(
         &self,
         library_uuid: Option<&str>,

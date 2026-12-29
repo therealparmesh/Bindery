@@ -572,17 +572,7 @@ impl BulkState {
         root: &std::path::Path,
         cols: &[bindery_catalogue::library::CustomColumnSummary],
     ) {
-        self.custom_half_star_ratings = if cols.iter().any(|c| c.editable && c.kind == "rating") {
-            bindery_catalogue::custom::device_fields(root, None)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|(k, v)| {
-                    (v["display"]["allow_half_stars"].as_bool() == Some(true)).then_some(k)
-                })
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
+        self.custom_half_star_ratings = theme::half_star_rating_columns(root, cols);
     }
 
     pub(crate) fn sync_custom_columns(
@@ -611,7 +601,7 @@ impl BulkState {
         }
     }
 
-    pub(crate) fn validate_series_numbering(&self) -> Result<(), String> {
+    fn validate_series_numbering(&self) -> Result<(), String> {
         if self.clear_series || !self.auto_number_series || self.series.text.trim().is_empty() {
             return Ok(());
         }
@@ -2277,25 +2267,8 @@ fn custom_tab_view(s: &State, p: Palette, overlays: &mut Vec<El>) -> El {
                 )));
             } else if col_info.kind == "rating" {
                 let raw = te.text.trim();
-                let is_odd = |s: &str| {
-                    s.parse::<i64>()
-                        .is_ok_and(|n| (1..=10).contains(&n) && n % 2 != 0)
-                };
-                if bulk.custom_half_star_ratings.contains(&key) || is_odd(raw) {
-                    let options = [
-                        rune_kit::SelectOption::new("", "Keep"),
-                        rune_kit::SelectOption::new("0", "Clear"),
-                        rune_kit::SelectOption::new("1", "0.5 ★"),
-                        rune_kit::SelectOption::new("2", "1 ★"),
-                        rune_kit::SelectOption::new("3", "1.5 ★"),
-                        rune_kit::SelectOption::new("4", "2 ★"),
-                        rune_kit::SelectOption::new("5", "2.5 ★"),
-                        rune_kit::SelectOption::new("6", "3 ★"),
-                        rune_kit::SelectOption::new("7", "3.5 ★"),
-                        rune_kit::SelectOption::new("8", "4 ★"),
-                        rune_kit::SelectOption::new("9", "4.5 ★"),
-                        rune_kit::SelectOption::new("10", "5 ★"),
-                    ];
+                if bulk.custom_half_star_ratings.contains(&key) || theme::is_odd_half_star(raw) {
+                    let options = theme::half_star_rating_options(true);
                     let sel_state = bulk.custom_selects.get(&key).unwrap_or(&s.scratch_select);
                     let k_open = key.clone();
                     let k_set = key.clone();

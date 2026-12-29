@@ -21,25 +21,7 @@ mod fields;
 type Edits = Vec<(Range<usize>, String)>;
 
 pub fn split_authors(s: &str) -> Vec<String> {
-    let mut authors = Vec::new();
-    let mut name = String::new();
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '&' {
-            name.push(c);
-        } else if chars.next_if_eq(&'&').is_some() {
-            name.push('&');
-        } else {
-            if !name.trim().is_empty() {
-                authors.push(name.trim().to_owned());
-            }
-            name.clear();
-        }
-    }
-    if !name.trim().is_empty() {
-        authors.push(name.trim().to_owned());
-    }
-    authors
+    bindery_shared::text::split_authors_escaped(s)
 }
 
 fn split_authors_with_regex(s: &str, pattern: &str) -> Vec<String> {

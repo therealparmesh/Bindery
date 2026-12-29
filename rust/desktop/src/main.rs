@@ -36,7 +36,7 @@ use std::{
 const PAGE_SIZE: usize = 40;
 pub(crate) const APP_NAME: &str = "Bindery";
 const APP_ID: &str = "io.github.therealparmesh.bindery";
-pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon-runtime.png");
 enum Update {
     FullText(bindery_catalogue::full_text::Results),
     ReaderAnnotations(
@@ -1706,7 +1706,7 @@ impl State {
                 self.pending_external_files.clear();
                 self.pending_external_needs_prompt = false;
             }
-            self.reset_repair();
+            self.cancel_repair_in_flight();
             let prefs = std::mem::take(&mut self.tools.prefs);
             self.tools = Default::default();
             self.tools.prefs = prefs;
@@ -1846,7 +1846,6 @@ impl State {
         self.library = Some(lib);
         self.sync_table_columns();
         self.grid_covers.clear();
-        self.library_device_connections();
         self.refresh_on_device_ids();
         self.tools.check_report = None;
         self.tools.duplicate_groups = None;
@@ -1906,6 +1905,7 @@ impl State {
         if let Some(action) = self.pending_calibre_action.take() {
             self.apply_calibre_action(action);
         }
+        self.library_device_connections();
         self.schedule_page_scan();
     }
 
@@ -1972,8 +1972,9 @@ impl State {
         });
     }
 
-    pub(crate) fn open_category_link_dialog(
+    fn open_category_meta_dialog(
         &mut self,
+        kind: CategoryMetaKind,
         field: &str,
         field_label: &str,
         value: &str,
@@ -1985,7 +1986,7 @@ impl State {
         let field_owned = field.to_owned();
         let value_owned = value.to_owned();
         self.category_meta_dialog = Some(CategoryMetaDialog {
-            kind: CategoryMetaKind::Link,
+            kind,
             field: field_owned.clone(),
             field_label: field_label.to_owned(),
             value: value_owned.clone(),
@@ -1994,16 +1995,41 @@ impl State {
             loaded: false,
             error: None,
         });
-        self.run("Loading category link…", move || {
-            let link = bindery_catalogue::links::get(&root, &field_owned, &value_owned)
-                .map_err(|e| e.to_string())?;
-            Ok(Update::CategoryLinkLoaded(
-                root,
-                field_owned,
-                value_owned,
-                link,
-            ))
+        let label = match kind {
+            CategoryMetaKind::Link => "Loading category link…",
+            CategoryMetaKind::Note => "Loading category note…",
+        };
+        self.run(label, move || match kind {
+            CategoryMetaKind::Link => {
+                let link = bindery_catalogue::links::get(&root, &field_owned, &value_owned)
+                    .map_err(|e| e.to_string())?;
+                Ok(Update::CategoryLinkLoaded(
+                    root,
+                    field_owned,
+                    value_owned,
+                    link,
+                ))
+            }
+            CategoryMetaKind::Note => {
+                let note = bindery_catalogue::notes::get(&root, &field_owned, &value_owned)
+                    .map_err(|e| e.to_string())?;
+                Ok(Update::CategoryNoteLoaded(
+                    root,
+                    field_owned,
+                    value_owned,
+                    note,
+                ))
+            }
         });
+    }
+
+    pub(crate) fn open_category_link_dialog(
+        &mut self,
+        field: &str,
+        field_label: &str,
+        value: &str,
+    ) {
+        self.open_category_meta_dialog(CategoryMetaKind::Link, field, field_label, value);
     }
 
     pub(crate) fn open_category_note_dialog(
@@ -2012,32 +2038,7 @@ impl State {
         field_label: &str,
         value: &str,
     ) {
-        if self.busy {
-            return;
-        }
-        let Some(root) = self.root() else { return };
-        let field_owned = field.to_owned();
-        let value_owned = value.to_owned();
-        self.category_meta_dialog = Some(CategoryMetaDialog {
-            kind: CategoryMetaKind::Note,
-            field: field_owned.clone(),
-            field_label: field_label.to_owned(),
-            value: value_owned.clone(),
-            input: TextEdit::new(""),
-            original: String::new(),
-            loaded: false,
-            error: None,
-        });
-        self.run("Loading category note…", move || {
-            let note = bindery_catalogue::notes::get(&root, &field_owned, &value_owned)
-                .map_err(|e| e.to_string())?;
-            Ok(Update::CategoryNoteLoaded(
-                root,
-                field_owned,
-                value_owned,
-                note,
-            ))
-        });
+        self.open_category_meta_dialog(CategoryMetaKind::Note, field, field_label, value);
     }
 
     pub(crate) fn save_category_meta_dialog(&mut self, clear: bool) {
@@ -2236,6 +2237,9 @@ impl State {
                 .map(|(w, h)| [w as f32, h as f32])
                 .unwrap_or([380.0, 560.0]);
             self.cover_bytes = loaded.bytes.clone();
+            if self.cover_bytes.is_none() {
+                self.cover_lightbox = false;
+            }
             self.cover = loaded
                 .bytes
                 .and_then(|bytes| self.images.as_ref().map(|c| c.load_scaled(bytes, 190., 2.)));
@@ -2316,7 +2320,7 @@ impl State {
         true
     }
 
-    pub(crate) fn flush_pending_page_scan(&mut self) -> bool {
+    fn flush_pending_page_scan(&mut self) -> bool {
         if self.busy || self.editor.is_some() {
             return false;
         }
@@ -2641,6 +2645,7 @@ impl State {
             .and_then(|(lib, book)| Some((book.id, book_cover_candidate(&lib.root, book)?)))
         else {
             self.cover = None;
+            self.cover_lightbox = false;
             self.cover_loader.cancel();
             return;
         };
@@ -2763,7 +2768,7 @@ impl State {
         }
     }
 
-    fn ordered_selected_books(&self) -> Vec<i64> {
+    fn selected_book_ids(&self) -> Vec<i64> {
         let mut ordered = Vec::with_capacity(self.selected_books.len());
         let mut seen = BTreeSet::new();
         for &id in &self.selected_book_order {
@@ -2777,10 +2782,6 @@ impl State {
             }
         }
         ordered
-    }
-
-    fn selected_book_ids(&self) -> Vec<i64> {
-        self.ordered_selected_books()
     }
 
     pub(crate) fn any_selected_book_has_formats(&self) -> bool {
@@ -2936,7 +2937,7 @@ impl State {
             return;
         };
         let sources: Vec<i64> = self
-            .ordered_selected_books()
+            .selected_book_ids()
             .into_iter()
             .filter(|&id| id != target_id)
             .collect();

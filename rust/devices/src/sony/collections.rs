@@ -107,13 +107,17 @@ pub(crate) fn plan(
     settings: &Value,
     library: Option<&Path>,
     cache: &mut Vec<Value>,
-    incoming: Option<Incoming<'_>>,
+    incoming: Incoming<'_>,
 ) -> io::Result<Plan> {
-    let target = match incoming {
-        Some(inc) => SyncTarget::Incoming(inc),
-        None => SyncTarget::Reconnect,
-    };
-    plan_for(root, profile, storage, settings, library, cache, target)
+    plan_for(
+        root,
+        profile,
+        storage,
+        settings,
+        library,
+        cache,
+        SyncTarget::Incoming(incoming),
+    )
 }
 
 pub(crate) fn plan_for(

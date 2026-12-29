@@ -196,45 +196,7 @@ impl BookMetadata {
     }
 }
 
-pub(crate) fn join_authors<I, S>(authors: I) -> String
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    authors
-        .into_iter()
-        .map(|s| s.as_ref().trim().replace('&', "&&"))
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" & ")
-}
-
-pub(crate) fn split_authors_escaped(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '&' {
-            if chars.peek() == Some(&'&') {
-                chars.next();
-                cur.push('&');
-            } else {
-                let trimmed = cur.trim();
-                if !trimmed.is_empty() {
-                    out.push(trimmed.to_owned());
-                }
-                cur.clear();
-            }
-        } else {
-            cur.push(c);
-        }
-    }
-    let trimmed = cur.trim();
-    if !trimmed.is_empty() {
-        out.push(trimmed.to_owned());
-    }
-    out
-}
+pub(crate) use bindery_shared::text::{join_authors, split_authors_escaped};
 
 pub(crate) fn image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::new(std::io::Cursor::new(data))
@@ -299,52 +261,7 @@ fn search_query_terms(q: &Lookup) -> String {
 }
 
 pub(crate) fn isbn(s: &str) -> Option<String> {
-    let digits: Vec<u32> = s
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
-        .map(|c| {
-            if matches!(c, 'x' | 'X') {
-                Some(10)
-            } else {
-                c.to_digit(10)
-            }
-        })
-        .collect::<Option<_>>()?;
-    if digits.len() < 10 || digits.windows(2).all(|w| w[0] == w[1]) {
-        return None;
-    }
-    let ok = match digits.len() {
-        10 => {
-            digits[..9].iter().all(|&d| d < 10)
-                && digits
-                    .iter()
-                    .enumerate()
-                    .map(|(i, d)| (10 - i) as u32 * d)
-                    .sum::<u32>()
-                    % 11
-                    == 0
-        }
-        13 => {
-            digits[0] == 9
-                && digits[1] == 7
-                && matches!(digits[2], 8 | 9)
-                && digits.iter().all(|&d| d < 10)
-                && digits
-                    .iter()
-                    .enumerate()
-                    .map(|(i, d)| if i % 2 == 0 { *d } else { 3 * d })
-                    .sum::<u32>()
-                    % 10
-                    == 0
-        }
-        _ => false,
-    };
-    ok.then(|| {
-        s.chars()
-            .filter(|c| !c.is_whitespace() && *c != '-')
-            .flat_map(char::to_uppercase)
-            .collect()
-    })
+    bindery_shared::text::normalize_bare_isbn(s)
 }
 
 pub fn normalize_isbn(raw: &str) -> Option<String> {

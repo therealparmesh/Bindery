@@ -717,7 +717,7 @@ fn contents(path: &Path) -> Result<Vec<u8>> {
 
 /// Decode calibre's current JSON and historical literal conversion settings.
 pub fn decode_recommendations(data: &[u8]) -> Result<Map<String, Value>> {
-    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+    let data = bindery_shared::py_config::strip_utf8_bom(data);
     let trimmed = data.trim_ascii();
     if trimmed.is_empty() {
         return Ok(Map::new());
@@ -730,45 +730,6 @@ pub fn decode_recommendations(data: &[u8]) -> Result<Map<String, Value>> {
         Value::Object(map) => Ok(map),
         _ => Err("Expected a dictionary of conversion settings".into()),
     }
-}
-
-pub(crate) fn json_value(literal: py_literal::Value) -> Result<Value> {
-    use py_literal::Value as Py;
-    Ok(match literal {
-        Py::String(v) => Value::String(v),
-        Py::Boolean(v) => Value::Bool(v),
-        Py::None => Value::Null,
-        Py::Integer(v) => {
-            let n: serde_json::Number = v.to_string().parse()?;
-            if n.is_f64() {
-                return Err(
-                    "Integer in saved conversion settings exceeds JSON integer precision".into(),
-                );
-            }
-            Value::Number(n)
-        }
-        Py::Float(v) => Value::Number(
-            serde_json::Number::from_f64(v).ok_or("Invalid number in conversion settings")?,
-        ),
-        Py::List(v) | Py::Tuple(v) | Py::Set(v) => {
-            Value::Array(v.into_iter().map(json_value).collect::<Result<_>>()?)
-        }
-        Py::Dict(v) => {
-            let mut map = Map::new();
-            for (key, value) in v {
-                let Py::String(key) = key else {
-                    return Err("Expected a conversion setting name".into());
-                };
-                map.insert(key, json_value(value)?);
-            }
-            Value::Object(map)
-        }
-        _ => {
-            return Err(
-                "Cannot preserve an unsupported value in the saved conversion settings".into(),
-            );
-        }
-    })
 }
 
 #[cfg(test)]

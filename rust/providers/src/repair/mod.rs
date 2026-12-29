@@ -3,10 +3,10 @@ mod apple;
 mod google;
 mod retailers;
 mod settings;
-use crate::http::{host_matches, is_verification_url, public_web_url};
+pub use crate::http::public_web_url;
+use crate::http::{host_matches, is_verification_url};
 pub use crate::metadata::{normalize_isbn, usable_google_cover};
 pub use crate::state::open_path_lock;
-use serde::Serialize;
 pub use settings::{google_key_configured, set_google_key};
 use std::{
     collections::{HashMap, VecDeque},
@@ -14,7 +14,8 @@ use std::{
 };
 use url::Url;
 
-#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub struct Edition {
     pub source: String,
     pub title: String,
@@ -27,7 +28,7 @@ pub struct Edition {
     pub covers: Vec<String>,
     pub needs_ebook_evidence: bool,
     pub listed_isbn: String,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, serde(skip_serializing_if = "std::ops::Not::not"))]
     pub incomplete: bool,
 }
 

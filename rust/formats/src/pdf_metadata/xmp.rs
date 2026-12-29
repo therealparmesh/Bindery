@@ -137,14 +137,14 @@ fn decode_xmp_text(data: &[u8]) -> Option<(String, crate::metadata::XmlEncoding)
     (!trimmed.is_empty()).then_some((trimmed, encoding))
 }
 
-pub(super) fn parse_xmp_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(super) fn parse_xmp_date_fixed(raw: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     use chrono::TimeZone;
     let s = raw.trim();
     if s.is_empty() {
         return None;
     }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return Some(dt.with_timezone(&chrono::Utc));
+        return Some(dt);
     }
     let (date_part, time_tz) = match s.find(['T', 't', ' ']) {
         Some(idx) => (&s[..idx], Some(s[idx + 1..].trim())),
@@ -165,7 +165,10 @@ pub(super) fn parse_xmp_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>>
     }
     let date = chrono::NaiveDate::from_ymd_opt(year, month, day)?;
     let Some(time_tz) = time_tz.filter(|t| !t.is_empty()) else {
-        return Some(chrono::Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0)?));
+        let utc = chrono::FixedOffset::east_opt(0)?;
+        return utc
+            .from_local_datetime(&date.and_hms_opt(0, 0, 0)?)
+            .single();
     };
     let (time_part, offset_secs) = if let Some(t) = time_tz
         .strip_suffix('Z')
@@ -224,10 +227,11 @@ pub(super) fn parse_xmp_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>>
     };
     let naive = date.and_hms_nano_opt(hour, min, sec, nanos)?;
     let offset = chrono::FixedOffset::east_opt(offset_secs)?;
-    offset
-        .from_local_datetime(&naive)
-        .single()
-        .map(|dt| dt.with_timezone(&chrono::Utc))
+    offset.from_local_datetime(&naive).single()
+}
+
+pub(super) fn parse_xmp_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    parse_xmp_date_fixed(raw).map(|dt| dt.with_timezone(&chrono::Utc))
 }
 
 fn normalize_doi_value(raw: &str) -> Option<String> {

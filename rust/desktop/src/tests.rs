@@ -3791,6 +3791,43 @@ fn round3_reveal_library_book_resets_previous_book_state_and_loads_cover() {
 }
 
 #[test]
+fn cover_lightbox_clears_when_cover_disappears_on_refresh() {
+    let (_dir, lib_path) = make_library(1);
+    let lib = Library::open(&lib_path).unwrap();
+    let cover_path = lib_path.join(&lib.books[0].directory).join("cover.jpg");
+    image::RgbImage::from_pixel(40, 60, image::Rgb([30, 60, 180]))
+        .save(&cover_path)
+        .unwrap();
+
+    let mut state = State {
+        images: Some(rune::ImageCache::new(std::sync::Arc::new(|| {}))),
+        ..State::default()
+    };
+    state.set_library(Library::open(&lib_path).unwrap());
+    for _ in 0..400 {
+        if state.poll_cover_loaders() && state.cover.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(state.cover.is_some());
+    state.cover_lightbox = true;
+
+    std::fs::remove_file(&cover_path).unwrap();
+    state.load_cover();
+    for _ in 0..400 {
+        if state.poll_cover_loaders() || !state.cover_lightbox {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        !state.cover_lightbox,
+        "missing cover must clear cover_lightbox so native menus stay unlocked"
+    );
+}
+
+#[test]
 fn round3_cmd_shift_d_with_open_convert_combo_does_not_lock_library_keys() {
     let (_dir, lib_path) = make_library(2);
     let mut rt = test_runtime((1200., 820.));

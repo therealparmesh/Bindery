@@ -1730,16 +1730,22 @@ impl SeriesSequence {
 }
 
 fn pending_authors(meta: &Value, fields: &BTreeMap<String, String>) -> Vec<String> {
-    if let Some(raw) = fields.get("authors") {
-        return bindery_formats::split_authors(raw);
+    let authors: Vec<String> = if let Some(raw) = fields.get("authors") {
+        bindery_formats::split_authors(raw)
+    } else {
+        meta["authors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    if authors.is_empty() {
+        vec!["Unknown".into()]
+    } else {
+        authors
     }
-    meta["authors"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect()
 }
 
 /// Compute pending Basic/Custom/Transform field mutations for a single book before Search & Replace.
@@ -2051,12 +2057,9 @@ pub fn preview_search_replace_steps(
     evaluate_sr_preview(root, ids, spec, limit, true)
 }
 
-fn trim_cover_bytes(raw: &[u8]) -> Result<Option<Vec<u8>>> {
+fn trim_cover_image(raw: &[u8]) -> Result<Option<image::DynamicImage>> {
     let image = bindery_formats::cover::decode_oriented(raw)?;
-    let Some(cropped) = bindery_formats::cover::trim(&image) else {
-        return Ok(None);
-    };
-    Ok(Some(bindery_formats::cover::encode_jpeg(&cropped, 90)?))
+    Ok(bindery_formats::cover::trim(&image))
 }
 
 pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
@@ -2122,18 +2125,18 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
             }
         };
 
-        let cover_bytes = match spec.cover {
-            Some(CoverAction::Remove) => Some(None),
+        let cover_edit = match spec.cover {
+            Some(CoverAction::Remove) => Some(crate::metadata::CoverInput::Remove),
             Some(CoverAction::Generate) => {
                 let title = fields
                     .get("title")
                     .cloned()
                     .unwrap_or_else(|| read_field_text(&meta, "title"));
                 let authors = pending_authors(&meta, &fields).join(" & ");
-                match bindery_formats::cover::generate(&title, &authors).and_then(|img| {
-                    bindery_formats::cover::encode_jpeg(&image::DynamicImage::ImageRgb8(img), 90)
-                }) {
-                    Ok(bytes) => Some(Some(bytes)),
+                match bindery_formats::cover::generate(&title, &authors) {
+                    Ok(img) => Some(crate::metadata::CoverInput::Image(
+                        image::DynamicImage::ImageRgb8(img),
+                    )),
                     Err(e) => {
                         report.errors.push(format!("Book #{id}: {e}"));
                         continue;
@@ -2162,17 +2165,25 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
                         }
                         None
                     });
-                extracted.map(Some)
+                extracted
+                    .map(|bytes| bindery_formats::cover::decode_oriented(&bytes))
+                    .transpose()
+                    .map_err(|e| {
+                        report.errors.push(format!("Book #{id}: {e}"));
+                    })
+                    .ok()
+                    .flatten()
+                    .map(crate::metadata::CoverInput::Image)
             }
             Some(CoverAction::Trim) => {
                 let trimmed = lib
                     .as_ref()
                     .and_then(|l| l.books.iter().find(|b| b.id == id))
                     .and_then(|book| book.cover(root))
-                    .map(|path| trim_cover_bytes(&std::fs::read(path)?))
+                    .map(|path| trim_cover_image(&std::fs::read(path)?))
                     .transpose();
                 match trimmed {
-                    Ok(bytes) => bytes.flatten().map(Some),
+                    Ok(image) => image.flatten().map(crate::metadata::CoverInput::Image),
                     Err(e) => {
                         report.errors.push(format!("Book #{id}: {e}"));
                         continue;
@@ -2182,11 +2193,10 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
             None => None,
         };
 
-        if fields.is_empty() && cover_bytes.is_none() {
+        if fields.is_empty() && cover_edit.is_none() {
             continue;
         }
-        let cover_arg = cover_bytes.as_ref().map(|opt| opt.as_deref());
-        match edit(root, id, &fields, cover_arg) {
+        match crate::metadata::edit_with_cover(root, id, &fields, cover_edit) {
             Ok(()) => report.updated += 1,
             Err(e) => report.errors.push(format!("Book #{id}: {e}")),
         }
@@ -3236,24 +3246,22 @@ pub fn rename_category(
         )
     };
 
-    // Refresh OPF sidecars (and move author folders + rename format stems when authors changed)
-    // without disturbing preserved category IDs, links, or notes.
-    let lib = if is_authors {
-        Some(crate::library::Library::open(root)?)
-    } else {
-        None
-    };
-    for book_id in &affected_ids {
-        let mut fields = BTreeMap::<String, String>::new();
-        if let Some(ref lib) = lib
-            && let Some(book) = lib.books.iter().find(|b| b.id == *book_id)
-        {
-            fields.insert(
-                "authors".into(),
-                bindery_formats::join_authors(&book.authors),
-            );
+    // Refresh OPF sidecars: author renames move book folders and format stems via `edit()`,
+    // while all other category renames only need in-place OPF sidecar updates.
+    if is_authors {
+        let lib = crate::library::Library::open(root)?;
+        for book_id in &affected_ids {
+            let mut fields = BTreeMap::<String, String>::new();
+            if let Some(book) = lib.books.iter().find(|b| b.id == *book_id) {
+                fields.insert(
+                    "authors".into(),
+                    bindery_formats::join_authors(&book.authors),
+                );
+            }
+            edit(root, *book_id, &fields, None)?;
         }
-        edit(root, *book_id, &fields, None)?;
+    } else {
+        crate::refresh_opfs_in_place(root, &affected_ids)?;
     }
     Ok(affected_ids.len())
 }
@@ -3542,8 +3550,7 @@ mod tests {
         }
         let mut png = std::io::Cursor::new(Vec::new());
         rgba.write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let trimmed = trim_cover_bytes(&png.into_inner()).unwrap().unwrap();
-        let decoded = image::load_from_memory(&trimmed).unwrap();
+        let decoded = trim_cover_image(&png.into_inner()).unwrap().unwrap();
         assert_eq!(decoded.width(), 12);
         assert_eq!(decoded.height(), 10);
     }
@@ -5893,5 +5900,17 @@ mod tests {
             preview_search_replace_for_edit(&lib, &[id2], &auto_as_spec, 10).unwrap(),
             vec![(id2, "Custom Sort".into(), "Lovelace, Ada".into())]
         );
+
+        // Clearing authors with auto_author_sort must compute "Unknown" rather than "".
+        let clear_authors_spec = BulkEdit {
+            authors: Some(String::new()),
+            auto_author_sort: true,
+            ..Default::default()
+        };
+        let rep = apply(&lib, &[id2], &clear_authors_spec).unwrap();
+        assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+        let cleared = crate::metadata(&lib, id2).unwrap();
+        assert_eq!(cleared["authors"], serde_json::json!(["Unknown"]));
+        assert_eq!(cleared["author_sort"], "Unknown");
     }
 }

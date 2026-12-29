@@ -1,5 +1,5 @@
 //! Python replacement strings used by Calibre templates and book conversion.
-//! Bulk metadata rules also accept Rust dollar references and have their own syntax.
+//! Bulk metadata rules accept Python backreferences with a lenient literal-backslash fallback.
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Part {

@@ -199,8 +199,9 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
 fn build_desktop(rust: &Path, target: Option<&str>, offline: bool) -> Result<PathBuf, String> {
     let manifest = rust.join("desktop/Cargo.toml");
     let target_dir = env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| rust.join("desktop/target"));
+        .unwrap_or_else(|| rust.join("target"));
     let mut cmd = Command::new("cargo");
     cmd.args(["build", "--locked"]);
     if offline {

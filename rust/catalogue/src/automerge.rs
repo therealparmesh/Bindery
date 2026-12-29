@@ -1,6 +1,6 @@
 //! Calibre's automatic duplicate handling for desktop Add Books.
 use crate::{
-    Import, Result, add, connect, journal,
+    Import, Result, add, journal,
     metadata::{FormatChange, extension, format_change},
     preferences::{read_json, read_tweaks},
 };
@@ -76,7 +76,8 @@ impl AutoMerge {
                 langs.push(code);
             }
         }
-        let db = connect(root)?;
+        let mut conn = crate::connect_read(root)?;
+        let db = conn.transaction()?;
         let mut candidates = db.prepare("SELECT DISTINCT b.id,b.title,coalesce(b.uuid,'') FROM books b JOIN books_authors_link l ON l.book=b.id JOIN authors a ON a.id=l.author WHERE rune_lower(replace(a.name,'|',','))=? ORDER BY b.id")?;
         let mut editions = Vec::new();
         let mut existing_format = false;

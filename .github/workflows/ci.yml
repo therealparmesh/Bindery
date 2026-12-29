@@ -57,20 +57,20 @@ jobs:
           fi
 
       - name: Check formatting and strict Clippy
+        working-directory: rust
         run: |
           set -euo pipefail
-          for crate in formats catalogue providers repair devices packager desktop; do
-            echo "=== Lint $crate ==="
-            (cd "rust/$crate" \
-              && cargo fmt --check \
-              && cargo clippy --all-targets --locked -- \
-                -D warnings \
-                -W clippy::redundant_clone \
-                -W clippy::unused_self \
-                -W clippy::unnecessary_wraps \
-                -W clippy::inefficient_to_string \
-                -W clippy::trivially_copy_pass_by_ref)
-          done
+          cargo fmt --check \
+            -p bindery-shared -p bindery-formats -p bindery-catalogue \
+            -p bindery-providers -p bindery-repair -p bindery-devices \
+            -p bindery-packager -p bindery
+          cargo clippy --workspace --exclude mtp-rs --exclude bindery-mac-mounts --exclude bindery-win-mounts --all-targets --locked -- \
+            -D warnings \
+            -W clippy::redundant_clone \
+            -W clippy::unused_self \
+            -W clippy::unnecessary_wraps \
+            -W clippy::inefficient_to_string \
+            -W clippy::trivially_copy_pass_by_ref
 
   test:
     # Share dependency artifacts across manifests on the same runner.
@@ -124,11 +124,12 @@ jobs:
 
       - name: Run library and packager test suites
         shell: bash
+        working-directory: rust
         run: |
           set -euo pipefail
-          for crate in formats catalogue providers repair devices packager; do
-            echo "=== Test $crate ==="
-            (cd "rust/$crate" && cargo test --locked)
+          for pkg in bindery-shared bindery-formats bindery-catalogue bindery-providers bindery-repair bindery-devices bindery-packager; do
+            echo "=== Test $pkg ==="
+            cargo test --locked -p "$pkg"
           done
 
       - name: Test desktop and check Rune warnings and unwind table size

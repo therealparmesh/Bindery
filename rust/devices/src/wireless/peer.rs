@@ -135,6 +135,20 @@ impl UploadTargets {
         let key = unicase::UniCase::new(normalized.trim_start_matches('/').to_owned());
         self.0.remove(&key).map(|(previous, _)| previous)
     }
+
+    fn complete(&mut self, requested: &str, actual: &str) -> (Option<String>, Option<String>) {
+        let norm_req = crate::normalize_lpath(requested);
+        let norm_act = crate::normalize_lpath(actual);
+        let released = if unicase::UniCase::new(norm_req.trim_start_matches('/'))
+            != unicase::UniCase::new(norm_act.trim_start_matches('/'))
+        {
+            self.release(requested)
+        } else {
+            None
+        };
+        let previous = self.acknowledge(actual);
+        (released, previous)
+    }
 }
 
 struct StagedPayload {
@@ -216,39 +230,159 @@ fn finish_batch_errors(
     Ok(())
 }
 
+const SOCKET_POLL_SLICE: Duration = Duration::from_millis(500);
+
+fn is_cancelled(stop: &AtomicBool, abort: Option<&AtomicBool>) -> bool {
+    stop.load(Ordering::Acquire) || abort.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+fn write_all_interruptible(
+    stream: &mut TcpStream,
+    mut buf: &[u8],
+    stop: &AtomicBool,
+    abort: Option<&AtomicBool>,
+    timeout: Duration,
+) -> io::Result<()> {
+    let started = Instant::now();
+    let mut slice = timeout
+        .min(SOCKET_POLL_SLICE)
+        .max(Duration::from_millis(10));
+    stream.set_write_timeout(Some(slice))?;
+    while !buf.is_empty() {
+        if is_cancelled(stop, abort) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "Wireless service stopped",
+            ));
+        }
+        match stream.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "Wireless peer closed connection while writing",
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if started.elapsed() >= timeout {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Wireless write timed out",
+                    ));
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(e);
+                }
+                let next_slice = remaining
+                    .min(SOCKET_POLL_SLICE)
+                    .max(Duration::from_millis(10));
+                if next_slice != slice {
+                    let _ = stream.set_write_timeout(Some(next_slice));
+                    slice = next_slice;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 // Shutdown on a cloned socket can leave a Windows read blocked. Poll below
 // BufReader so timeouts never discard a partial frame or restart a download.
 struct PeerInput {
     stream: TcpStream,
     stop: Arc<AtomicBool>,
+    abort: Option<Arc<AtomicBool>>,
     timeout: Duration,
+    write_timeout: Duration,
 }
 
 impl PeerInput {
     fn new(stream: TcpStream, stop: Arc<AtomicBool>) -> io::Result<Self> {
-        stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+        stream.set_read_timeout(Some(SOCKET_POLL_SLICE))?;
+        stream.set_write_timeout(Some(SOCKET_POLL_SLICE))?;
         Ok(Self {
             stream,
             stop,
+            abort: None,
             timeout: Duration::from_secs(45),
+            write_timeout: Duration::from_secs(45),
         })
+    }
+
+    fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+        let slice = timeout
+            .min(SOCKET_POLL_SLICE)
+            .max(Duration::from_millis(10));
+        let _ = self.stream.set_read_timeout(Some(slice));
+    }
+
+    fn set_write_timeout(&mut self, timeout: Duration) {
+        self.write_timeout = timeout;
+        let slice = timeout
+            .min(SOCKET_POLL_SLICE)
+            .max(Duration::from_millis(10));
+        let _ = self.stream.set_write_timeout(Some(slice));
+    }
+
+    fn write_all_checked(&mut self, buf: &[u8]) -> io::Result<()> {
+        write_all_interruptible(
+            &mut self.stream,
+            buf,
+            &self.stop,
+            self.abort.as_deref(),
+            self.write_timeout,
+        )
     }
 }
 
 impl Read for PeerInput {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let started = Instant::now();
-        while !self.stop.load(Ordering::Acquire) {
+        let mut slice = self
+            .timeout
+            .min(SOCKET_POLL_SLICE)
+            .max(Duration::from_millis(10));
+        let _ = self.stream.set_read_timeout(Some(slice));
+        while !is_cancelled(&self.stop, self.abort.as_deref()) {
             let err = match self.stream.read(buf) {
                 Ok(n) => return Ok(n),
                 Err(e) => e,
             };
+            if err.kind() == io::ErrorKind::Interrupted {
+                if started.elapsed() >= self.timeout {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Wireless read timed out",
+                    ));
+                }
+                continue;
+            }
             if !matches!(
                 err.kind(),
                 io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ) || started.elapsed() >= self.timeout
-            {
+            ) {
                 return Err(err);
+            }
+            let remaining = self.timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(err);
+            }
+            let next_slice = remaining
+                .min(SOCKET_POLL_SLICE)
+                .max(Duration::from_millis(10));
+            if next_slice != slice {
+                let _ = self.stream.set_read_timeout(Some(next_slice));
+                slice = next_slice;
             }
         }
         Err(io::Error::new(
@@ -402,7 +536,6 @@ impl Peer {
         stop: Arc<AtomicBool>,
     ) -> io::Result<Self> {
         stream.set_nonblocking(false)?;
-        stream.set_write_timeout(Some(Duration::from_secs(45)))?;
         let settings = folder::config_file(super::preferences::FILE).unwrap_or(Value::Null);
         let cover_quality = parse_compression_quality(&settings);
         let use_cache_pref = settings["extra_customization"][14]
@@ -489,12 +622,10 @@ impl Peer {
                 )
             })?;
             if hash != expected {
-                let _ = peer
-                    .input
-                    .get_ref()
-                    .stream
-                    .set_write_timeout(Some(Duration::from_secs(2)));
-                peer.input.get_mut().timeout = Duration::from_secs(2);
+                peer.input
+                    .get_mut()
+                    .set_write_timeout(Duration::from_secs(2));
+                peer.input.get_mut().set_timeout(Duration::from_secs(2));
                 let _ = peer.call(17,json!({"messageKind":1, "currentLibraryName":library.name,"currentLibraryUUID":library.uuid}));
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -613,8 +744,13 @@ impl Peer {
         }
     }
     fn write(&mut self, code: u8, body: Value) -> io::Result<()> {
-        Self::write_frame(&mut self.input.get_mut().stream, code, body)
+        let bytes = serde_json::to_vec(&(code, body))?;
+        let mut frame = Vec::with_capacity(bytes.len() + 12);
+        write!(&mut frame, "{}", bytes.len())?;
+        frame.extend_from_slice(&bytes);
+        self.input.get_mut().write_all_checked(&frame)
     }
+    #[cfg(test)]
     fn write_frame(dst: &mut TcpStream, code: u8, body: Value) -> io::Result<()> {
         let bytes = serde_json::to_vec(&(code, body))?;
         write!(dst, "{}", bytes.len())?;
@@ -690,12 +826,10 @@ impl Peer {
         Ok(())
     }
     pub(super) fn eject(&mut self) {
-        let _ = self
-            .input
-            .get_ref()
-            .stream
-            .set_write_timeout(Some(Duration::from_millis(250)));
-        self.input.get_mut().timeout = Duration::from_millis(500);
+        self.input
+            .get_mut()
+            .set_write_timeout(Duration::from_millis(250));
+        self.input.get_mut().set_timeout(Duration::from_millis(500));
         if self.write(12, json!({"ejecting": true})).is_ok()
             && self.input.get_mut().stream.flush().is_ok()
         {
@@ -870,12 +1004,27 @@ impl Peer {
             // stream large records immediately, so drain replies concurrently.
             if !missing.is_empty() {
                 let mut output = self.input.get_ref().stream.try_clone()?;
-                std::thread::scope(|scope| -> io::Result<()> {
-                    let writer = scope.spawn(|| {
-                        for key in &missing {
-                            if let Err(e) =
-                                Self::write_frame(&mut output, 12, json!({"priKey":key}))
-                            {
+                let stop = self.input.get_ref().stop.clone();
+                let write_timeout = self.input.get_ref().write_timeout;
+                let abort = Arc::new(AtomicBool::new(false));
+                self.input.get_mut().abort = Some(abort.clone());
+                let scope_result = std::thread::scope(|scope| -> io::Result<()> {
+                    let missing_ref = &missing;
+                    let writer_abort = abort.clone();
+                    let writer = scope.spawn(move || {
+                        for key in missing_ref {
+                            let bytes = serde_json::to_vec(&(12u8, json!({"priKey":key})))?;
+                            let mut frame = Vec::with_capacity(bytes.len() + 12);
+                            write!(&mut frame, "{}", bytes.len())?;
+                            frame.extend_from_slice(&bytes);
+                            if let Err(e) = write_all_interruptible(
+                                &mut output,
+                                &frame,
+                                &stop,
+                                Some(&writer_abort),
+                                write_timeout,
+                            ) {
+                                writer_abort.store(true, Ordering::Release);
                                 let _ = output.shutdown(std::net::Shutdown::Both);
                                 return Err(e);
                             }
@@ -886,6 +1035,7 @@ impl Peer {
                         match self.receive() {
                             Ok(book) => metadata.push(book),
                             Err(e) => {
+                                abort.store(true, Ordering::Release);
                                 let _ = self
                                     .input
                                     .get_ref()
@@ -898,7 +1048,9 @@ impl Peer {
                     writer
                         .join()
                         .map_err(|_| io::Error::other("Wireless cache request failed"))?
-                })?;
+                });
+                self.input.get_mut().abort = None;
+                scope_result?;
             }
         } else {
             for _ in 0..count {
@@ -1184,18 +1336,14 @@ impl Peer {
             &mut targets,
             |(), requested, mut meta, targets| {
                 if let Some(path) = meta["lpath"].as_str().map(str::to_owned) {
-                    let norm_req = crate::normalize_lpath(requested);
-                    let norm_act = crate::normalize_lpath(&path);
-                    let redirected = unicase::UniCase::new(norm_req.trim_start_matches('/'))
-                        != unicase::UniCase::new(norm_act.trim_start_matches('/'));
+                    let (released, previous) = targets.complete(requested, &path);
                     let mut shelves = None;
-                    if redirected
-                        && let Some(prev_req) = targets.release(requested)
+                    if let Some(prev_req) = released
                         && let Some(existing) = cache.remove(&prev_req)
                     {
                         shelves = existing.get("device_collections").cloned();
                     }
-                    if let Some(previous) = targets.acknowledge(&path)
+                    if let Some(previous) = previous
                         && let Some(existing) = cache.remove(&previous)
                         && shelves.is_none()
                     {
@@ -1255,14 +1403,7 @@ impl Peer {
             &mut targets,
             |index, requested, meta, targets| {
                 if let Some(path) = meta["lpath"].as_str() {
-                    let norm_req = crate::normalize_lpath(requested);
-                    let norm_act = crate::normalize_lpath(path);
-                    if unicase::UniCase::new(norm_req.trim_start_matches('/'))
-                        != unicase::UniCase::new(norm_act.trim_start_matches('/'))
-                    {
-                        targets.release(requested);
-                    }
-                    targets.acknowledge(path);
+                    targets.complete(requested, path);
                 }
                 inventory[index] = meta.clone();
                 meta
@@ -1370,7 +1511,7 @@ impl Peer {
         while remaining > 0 {
             let n = remaining.min(buffer.len() as u64) as usize;
             file.read_exact(&mut buffer[..n])?;
-            self.input.get_mut().stream.write_all(&buffer[..n])?;
+            self.input.get_mut().write_all_checked(&buffer[..n])?;
             remaining -= n as u64;
         }
         metadata["lpath"] = json!(path);
@@ -2414,6 +2555,18 @@ mod tests {
                 let collections = reader_thread.join().unwrap();
                 assert_eq!(collections["SciFi"], json!(["Dune.epub"]));
             },
+        );
+    }
+
+    #[test]
+    fn eject_on_silent_peer_does_not_overshoot_timeout() {
+        let (mut peer, _server) = spawn_peer_pair();
+        let started = Instant::now();
+        peer.eject();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "Peer::eject() took {elapsed:?}, exceeding 500ms budget"
         );
     }
 }

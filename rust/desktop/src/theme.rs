@@ -48,7 +48,7 @@ pub(crate) struct Palette {
 }
 
 #[cfg(test)]
-pub(crate) fn palette(dark: bool) -> Palette {
+fn palette(dark: bool) -> Palette {
     palette_with_contrast(dark, false)
 }
 
@@ -1236,6 +1236,51 @@ pub(crate) fn status_banner(message: &str, level: StatusLevel, busy: bool, p: Pa
         .key("status")
         .center_y()
         .max_h(88.)
+}
+
+pub(crate) fn half_star_rating_columns(
+    root: &std::path::Path,
+    cols: &[bindery_catalogue::library::CustomColumnSummary],
+) -> std::collections::BTreeSet<String> {
+    if cols.iter().any(|c| c.editable && c.kind == "rating") {
+        bindery_catalogue::custom::device_fields(root, None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(k, v)| {
+                (v["display"]["allow_half_stars"].as_bool() == Some(true)).then_some(k)
+            })
+            .collect()
+    } else {
+        std::collections::BTreeSet::new()
+    }
+}
+
+pub(crate) fn is_odd_half_star(raw: &str) -> bool {
+    raw.parse::<i64>()
+        .is_ok_and(|n| (1..=10).contains(&n) && n % 2 != 0)
+}
+
+pub(crate) fn half_star_rating_options(allow_keep: bool) -> Vec<rune_kit::SelectOption> {
+    let mut options = Vec::with_capacity(if allow_keep { 12 } else { 11 });
+    if allow_keep {
+        options.push(rune_kit::SelectOption::new("", "Keep"));
+        options.push(rune_kit::SelectOption::new("0", "Clear"));
+    } else {
+        options.push(rune_kit::SelectOption::new("", "Off"));
+    }
+    options.extend([
+        rune_kit::SelectOption::new("1", "0.5 ★"),
+        rune_kit::SelectOption::new("2", "1 ★"),
+        rune_kit::SelectOption::new("3", "1.5 ★"),
+        rune_kit::SelectOption::new("4", "2 ★"),
+        rune_kit::SelectOption::new("5", "2.5 ★"),
+        rune_kit::SelectOption::new("6", "3 ★"),
+        rune_kit::SelectOption::new("7", "3.5 ★"),
+        rune_kit::SelectOption::new("8", "4 ★"),
+        rune_kit::SelectOption::new("9", "4.5 ★"),
+        rune_kit::SelectOption::new("10", "5 ★"),
+    ]);
+    options
 }
 
 /// WCAG 2.1 relative contrast ratio between two Rune linear-sRGB colors.

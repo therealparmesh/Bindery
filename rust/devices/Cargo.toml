@@ -5,6 +5,7 @@ edition = "2024"
 license = "GPL-3.0-only"
 
 [dependencies]
+bindery-shared = { path = "../shared" }
 bindery-catalogue = { path = "../catalogue" }
 bindery-formats = {path="../formats"}
 serde = { version = "1", features = ["derive"] }
@@ -31,7 +32,7 @@ if-addrs = "0.15"
 mtp-rs = { path = "vendor/mtp-rs", version = "=0.41.0" }
 futures-lite = "2"
 bytes = "1"
-base64 = "0.22"
+base64 = "0.23"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 icu_collator = "2.4.1"
 icu_locale_core = "2.4"
@@ -45,7 +46,3 @@ percent-encoding = "2"
 
 [target.'cfg(windows)'.dependencies]
 bindery-win-mounts = { path = "src/mounts/win32" }
-
-[workspace]
-members = ["vendor/mtp-rs"]
-exclude = ["src/mounts/mac", "src/mounts/win32"]

@@ -641,7 +641,7 @@ fn rebuild_field_metadata(db: &Connection, existing: Option<&Value>) -> Result<V
     Ok(Value::Object(fields))
 }
 
-fn settings(db: &Connection) -> Result<Value> {
+pub(crate) fn settings(db: &Connection) -> Result<Value> {
     let mut prefs = serde_json::Map::new();
     let mut q = db.prepare("SELECT key,val FROM preferences")?;
     for pair in q.query_map([], |r| {
@@ -663,15 +663,19 @@ fn settings(db: &Connection) -> Result<Value> {
     Ok(prefs.into())
 }
 
-pub(crate) fn backup_settings(db: &Connection, root: &Path) -> Result<()> {
+pub(crate) fn write_settings_backup(root: &Path, snapshot: &Value) -> Result<()> {
     use std::io::Write;
     let destination = journal::path_inside(root, Path::new("metadata_db_prefs_backup.json"))?;
     let mut backup = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer_pretty(backup.as_file_mut(), &settings(db)?)?;
+    serde_json::to_writer_pretty(backup.as_file_mut(), snapshot)?;
     backup.flush()?;
     backup.as_file().sync_all()?;
     backup.persist(destination)?;
     Ok(())
+}
+
+pub(crate) fn backup_settings(db: &Connection, root: &Path) -> Result<()> {
+    write_settings_backup(root, &settings(db)?)
 }
 
 /// Create a new library with matching preferences and custom columns.

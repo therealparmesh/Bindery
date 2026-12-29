@@ -39,25 +39,21 @@ pub fn detected_calibre_config_dir() -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
-fn strip_utf8_bom_bytes(bytes: &[u8]) -> &[u8] {
-    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
-}
-
-struct ParsedPyConfig {
-    values: serde_json::Map<String, serde_json::Value>,
-    had_unparsed_assignments: bool,
-}
+use bindery_shared::py_config::{ParsedPyConfig, SetEncoding, strip_utf8_bom};
 
 fn read_py_config_file(path: &Path) -> Option<ParsedPyConfig> {
     let bytes = fs::read(path).ok()?;
     let src = String::from_utf8_lossy(&bytes);
-    Some(parse_tweaks_py(&src))
+    Some(bindery_shared::py_config::parse_py_config(
+        &src,
+        SetEncoding::Array,
+    ))
 }
 
 fn read_config_in(dir: &Path, name: &str) -> serde_json::Value {
     match fs::read(dir.join(name)) {
         Ok(bytes) => {
-            let trimmed = strip_utf8_bom_bytes(&bytes);
+            let trimmed = strip_utf8_bom(&bytes);
             if trimmed.iter().all(u8::is_ascii_whitespace) {
                 serde_json::Value::Null
             } else {
@@ -94,7 +90,7 @@ pub fn read_tweaks() -> serde_json::Map<String, serde_json::Value> {
 fn read_tweaks_in(dir: &Path) -> serde_json::Map<String, serde_json::Value> {
     match fs::read(dir.join("tweaks.json")) {
         Ok(bytes) => {
-            let trimmed = strip_utf8_bom_bytes(&bytes);
+            let trimmed = strip_utf8_bom(&bytes);
             if trimmed.iter().all(u8::is_ascii_whitespace) {
                 return serde_json::Map::new();
             }
@@ -109,520 +105,20 @@ fn read_tweaks_in(dir: &Path) -> serde_json::Map<String, serde_json::Value> {
     }
 }
 
-fn is_py_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-fn parse_py_string_prefix(prefix: &str) -> Option<bool> {
-    match prefix.as_bytes() {
-        [b'r' | b'R'] | [b'r' | b'R', b'u' | b'U'] | [b'u' | b'U', b'r' | b'R'] => Some(true),
-        [b'u' | b'U'] => Some(false),
-        _ => None,
-    }
-}
-
-fn push_py_escaped_char(out: &mut String, c: char) {
-    match c {
-        '\\' => out.push_str("\\\\"),
-        '"' => out.push_str("\\\""),
-        '\n' => out.push_str("\\n"),
-        '\r' => out.push_str("\\r"),
-        _ => out.push(c),
-    }
-}
-
-fn is_py_token_boundary(ch: Option<char>) -> bool {
-    ch.is_none_or(|c| {
-        c.is_whitespace() || matches!(c, '#' | ',' | ')' | ']' | '}' | ':' | ';' | '+')
-    })
-}
-
-fn triple_quote_close_len(run_len: usize, after_run: Option<char>) -> usize {
-    if matches!(run_len, 4 | 5) && is_py_token_boundary(after_run) {
-        run_len
-    } else {
-        3
-    }
-}
-
-fn skip_double_quoted(bytes: &[u8], start: usize) -> usize {
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-        } else if bytes[i] == b'"' {
-            return i + 1;
-        } else {
-            i += 1;
-        }
-    }
-    bytes.len()
-}
-
-fn skip_py_ws_and_comments(mut rest: &str) -> &str {
-    loop {
-        rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
-        if rest.starts_with('#') {
-            rest = rest.find('\n').map_or("", |idx| &rest[idx + 1..]);
-            continue;
-        }
-        if let Some(after_slash) = rest.strip_prefix('\\')
-            && let Some(after_nl) = after_slash
-                .strip_prefix("\r\n")
-                .or_else(|| after_slash.strip_prefix('\n'))
-        {
-            rest = after_nl;
-            continue;
-        }
-        return rest;
-    }
-}
-
-fn try_start_py_string(rest: &str) -> Option<std::result::Result<(bool, &str), ()>> {
-    let c = rest.chars().next()?;
-    if matches!(c, '\'' | '"') {
-        Some(Ok((false, rest)))
-    } else if c.is_ascii_alphabetic() || c == '_' {
-        let ident_end = rest
-            .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-            .unwrap_or(rest.len());
-        let after = &rest[ident_end..];
-        if after.starts_with(['\'', '"']) {
-            match parse_py_string_prefix(&rest[..ident_end]) {
-                Some(is_raw) => Some(Ok((is_raw, after))),
-                None => Some(Err(())),
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-fn consume_py_string_body<'a>(
-    after_prefix: &'a str,
-    is_raw: bool,
-    out: &mut String,
-) -> Option<&'a str> {
-    let quote = char::from(after_prefix.as_bytes()[0]);
-    let delim = if quote == '\'' { "'''" } else { "\"\"\"" };
-    let (triple, mut body) = if let Some(after_triple) = after_prefix.strip_prefix(delim) {
-        (true, after_triple)
-    } else {
-        (false, &after_prefix[1..])
-    };
-
-    let mut closed = false;
-    while let Some(ch) = body.chars().next() {
-        if triple && ch == quote {
-            let run_len = body.bytes().take_while(|&b| b == quote as u8).count();
-            if run_len >= 3 {
-                let after_run = body[run_len..].chars().next();
-                let consume = triple_quote_close_len(run_len, after_run);
-                for _ in 0..(consume - 3) {
-                    push_py_escaped_char(out, quote);
-                }
-                body = &body[consume..];
-                closed = true;
-                break;
-            }
-            for _ in 0..run_len {
-                push_py_escaped_char(out, quote);
-            }
-            body = &body[run_len..];
-            continue;
-        } else if !triple && ch == quote {
-            body = &body[1..];
-            closed = true;
-            break;
-        } else if !triple && matches!(ch, '\n' | '\r') {
-            return None;
-        }
-
-        if ch == '\\' {
-            body = &body[1..];
-            let next = body.chars().next()?;
-            body = &body[next.len_utf8()..];
-            if is_raw {
-                if !triple && matches!(next, '\n' | '\r') {
-                    return None;
-                }
-                push_py_escaped_char(out, '\\');
-                push_py_escaped_char(out, next);
-            } else if next == '\n' {
-                // Line continuation in a non-raw Python string literal.
-            } else if next == '\r' {
-                body = body.strip_prefix('\n').unwrap_or(body);
-            } else {
-                out.push('\\');
-                out.push(next);
-            }
-        } else {
-            body = &body[ch.len_utf8()..];
-            push_py_escaped_char(out, ch);
-        }
-    }
-    closed.then_some(body)
-}
-
-fn normalize_py_tokens(src: &str) -> Option<String> {
-    let mut rest = src.strip_prefix('\u{feff}').unwrap_or(src);
-    let mut out = String::with_capacity(rest.len() + 8);
-
-    while let Some(c) = rest.chars().next() {
-        if let Some(start) = try_start_py_string(rest) {
-            let (mut is_raw, mut after_prefix) = start.ok()?;
-            out.push('"');
-            loop {
-                rest = consume_py_string_body(after_prefix, is_raw, &mut out)?;
-                let peek = skip_py_ws_and_comments(rest);
-                if let Some(next_start) = try_start_py_string(peek) {
-                    let (next_raw, next_after) = next_start.ok()?;
-                    is_raw = next_raw;
-                    after_prefix = next_after;
-                    continue;
-                }
-                break;
-            }
-            out.push('"');
-            continue;
-        }
-        match c {
-            '#' => {
-                rest = rest.find('\n').map_or("", |idx| &rest[idx + 1..]);
-                out.push(' ');
-            }
-            '\\' if rest[1..].starts_with('\n') || rest[1..].starts_with("\r\n") => {
-                rest = rest[1..]
-                    .strip_prefix("\r\n")
-                    .or_else(|| rest[1..].strip_prefix('\n'))
-                    .unwrap_or("");
-                out.push(' ');
-            }
-            '\n' | '\r' => {
-                rest = &rest[1..];
-                out.push(' ');
-            }
-            ch if ch.is_ascii_alphabetic() || ch == '_' => {
-                let ident_end = rest
-                    .find(|x: char| !x.is_ascii_alphanumeric() && x != '_')
-                    .unwrap_or(rest.len());
-                out.push_str(&rest[..ident_end]);
-                rest = &rest[ident_end..];
-            }
-            _ => {
-                out.push(c);
-                rest = &rest[c.len_utf8()..];
-            }
-        }
-    }
-
-    Some(out)
-}
-
-fn find_matching_delim(bytes: &[u8], start: usize) -> Option<usize> {
-    let close = match bytes.get(start).copied()? {
-        b'(' => b')',
-        b'[' => b']',
-        b'{' => b'}',
-        _ => return None,
-    };
-    let mut stack = vec![close];
-    let mut i = start + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => i = skip_double_quoted(bytes, i),
-            b'(' => {
-                stack.push(b')');
-                i += 1;
-            }
-            b'[' => {
-                stack.push(b']');
-                i += 1;
-            }
-            b'{' => {
-                stack.push(b'}');
-                i += 1;
-            }
-            b')' | b']' | b'}' => {
-                if stack.pop() != Some(bytes[i]) {
-                    return None;
-                }
-                if stack.is_empty() {
-                    return Some(i);
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-fn is_single_balanced_bracket(s: &str, open: u8) -> bool {
-    let bytes = s.as_bytes();
-    bytes.first() == Some(&open) && find_matching_delim(bytes, 0) == Some(bytes.len() - 1)
-}
-
-fn has_top_level_byte(s: &str, target: u8) -> bool {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    let mut depth = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => i = skip_double_quoted(bytes, i),
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' | b']' | b'}' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            b if depth == 0 && b == target => return true,
-            _ => i += 1,
-        }
-    }
-    false
-}
-
-fn normalize_py_structure(src: &str) -> Option<String> {
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                let start = i;
-                i = skip_double_quoted(bytes, i);
-                out.push_str(&src[start..i]);
-            }
-            b if b.is_ascii_alphabetic() || b == b'_' => {
-                let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                let ident = &src[start..i];
-                if matches!(ident, "set" | "frozenset") {
-                    let mut look = i;
-                    while look < bytes.len() && bytes[look].is_ascii_whitespace() {
-                        look += 1;
-                    }
-                    if bytes.get(look) == Some(&b'(') {
-                        let close = find_matching_delim(bytes, look)?;
-                        let inner_raw = src[look + 1..close].trim();
-                        if inner_raw.is_empty() {
-                            out.push_str("[]");
-                        } else {
-                            let inner = normalize_py_structure(inner_raw)?;
-                            let inner_t = inner.trim();
-                            if matches!(inner_t, "[]" | "()" | "{}") {
-                                out.push_str("[]");
-                            } else if is_single_balanced_bracket(inner_t, b'[')
-                                || is_single_balanced_bracket(inner_t, b'(')
-                                || (is_single_balanced_bracket(inner_t, b'{')
-                                    && !has_top_level_byte(&inner_t[1..inner_t.len() - 1], b':'))
-                            {
-                                out.push_str(inner_t);
-                            } else {
-                                out.push_str(ident);
-                                out.push('(');
-                                out.push_str(&inner);
-                                out.push(')');
-                            }
-                        }
-                        i = close + 1;
-                        continue;
-                    }
-                }
-                out.push_str(ident);
-            }
-            b'(' => {
-                let after_ident = out
-                    .trim_end()
-                    .as_bytes()
-                    .last()
-                    .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_');
-                let close = find_matching_delim(bytes, i)?;
-                let inner = normalize_py_structure(&src[i + 1..close])?;
-                let inner_t = inner.trim();
-                if !after_ident && !inner_t.is_empty() && !has_top_level_byte(inner_t, b',') {
-                    out.push_str(inner_t);
-                } else {
-                    out.push('(');
-                    out.push_str(&inner);
-                    out.push(')');
-                }
-                i = close + 1;
-            }
-            _ => {
-                let ch = src[i..].chars().next()?;
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-
-    Some(out)
-}
-
-/// Normalize and parse a legacy Python literal expression (including Python 2 `u`/`r`
-/// prefixes, `#` comments, multiline triple-quoted strings, implicit adjacent string
-/// concatenation, grouping parentheses, and `set(...)` / `{...}` literals) into JSON.
+/// Parse a legacy Python literal expression into JSON.
 pub(crate) fn parse_py_literal(src: &str) -> crate::Result<serde_json::Value> {
-    let normalized = normalize_py_tokens(src)
-        .and_then(|s| normalize_py_structure(&s))
-        .ok_or("Invalid Python literal syntax")?;
-    let lit = normalized.trim().parse::<py_literal::Value>()?;
-    crate::conversion_preferences::json_value(lit)
+    bindery_shared::py_config::parse_py_literal(src, SetEncoding::Array)
+        .ok_or_else(|| "Invalid Python literal syntax".into())
 }
 
+#[cfg(test)]
 fn parse_py_literal_value(src: &str) -> Option<serde_json::Value> {
     parse_py_literal(src).ok()
 }
 
+#[cfg(test)]
 fn parse_tweaks_py(source: &str) -> ParsedPyConfig {
-    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let mut out = serde_json::Map::new();
-    let mut had_unparsed_assignments = false;
-    let mut current = String::new();
-    let mut quote: Option<(char, bool)> = None;
-    let mut depth = 0usize;
-
-    let mut flush = |buf: &mut String| {
-        let stmt = buf.trim();
-        if let Some((lhs, rhs)) = stmt.split_once('=') {
-            let key = lhs.trim();
-            let val_src = rhs.trim();
-            if is_py_ident(key) && !val_src.is_empty() && !val_src.starts_with('=') {
-                if let Some(val) = parse_py_literal_value(val_src) {
-                    out.insert(key.to_owned(), val);
-                } else {
-                    had_unparsed_assignments = true;
-                }
-            } else if !val_src.starts_with('=') && !key.ends_with(['!', '<', '>']) {
-                had_unparsed_assignments = true;
-            }
-        }
-        buf.clear();
-    };
-
-    for line in source.lines() {
-        let chars: Vec<char> = line.chars().collect();
-        let mut i = 0;
-        let mut escaped = false;
-        while i < chars.len() {
-            let c = chars[i];
-            if let Some((q, triple)) = quote {
-                if escaped {
-                    current.push(c);
-                    escaped = false;
-                    i += 1;
-                    continue;
-                }
-                if c == '\\' {
-                    current.push(c);
-                    escaped = true;
-                    i += 1;
-                    continue;
-                }
-                if triple && c == q {
-                    let mut run_len = 1;
-                    while i + run_len < chars.len() && chars[i + run_len] == q {
-                        run_len += 1;
-                    }
-                    if run_len >= 3 {
-                        let after = chars.get(i + run_len).copied();
-                        let consume = triple_quote_close_len(run_len, after);
-                        for _ in 0..consume {
-                            current.push(q);
-                        }
-                        i += consume;
-                        quote = None;
-                        continue;
-                    }
-                    for _ in 0..run_len {
-                        current.push(q);
-                    }
-                    i += run_len;
-                    continue;
-                }
-                current.push(c);
-                if !triple && c == q {
-                    quote = None;
-                }
-                i += 1;
-            } else {
-                match c {
-                    '#' => break,
-                    '\'' | '"' => {
-                        current.push(c);
-                        if i + 2 < chars.len() && chars[i + 1] == c && chars[i + 2] == c {
-                            current.push(c);
-                            current.push(c);
-                            i += 3;
-                            quote = Some((c, true));
-                        } else {
-                            i += 1;
-                            quote = Some((c, false));
-                        }
-                    }
-                    '(' | '[' | '{' => {
-                        depth += 1;
-                        current.push(c);
-                        i += 1;
-                    }
-                    ')' | ']' | '}' => {
-                        depth = depth.saturating_sub(1);
-                        current.push(c);
-                        i += 1;
-                    }
-                    _ => {
-                        current.push(c);
-                        i += 1;
-                    }
-                }
-            }
-        }
-        if let Some((_, true)) = quote {
-            current.push('\n');
-            continue;
-        }
-        if let Some((_, false)) = quote {
-            if escaped {
-                current.push('\n');
-                continue;
-            }
-            quote = None;
-            depth = 0;
-            flush(&mut current);
-            continue;
-        }
-        let trimmed_end = current.trim_end();
-        if let Some(without_slash) = trimmed_end.strip_suffix('\\') {
-            let new_len = without_slash.len();
-            current.truncate(new_len);
-            current.push(' ');
-            continue;
-        }
-        if depth > 0 {
-            current.push(' ');
-            continue;
-        }
-        flush(&mut current);
-    }
-    flush(&mut current);
-    ParsedPyConfig {
-        values: out,
-        had_unparsed_assignments,
-    }
+    bindery_shared::py_config::parse_py_config(source, SetEncoding::Array)
 }
 
 fn library_path_from(val: &serde_json::Value) -> Option<PathBuf> {
@@ -891,13 +387,7 @@ pub(crate) fn edit_config(
 
 fn settings_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match fs::read(path) {
-        Ok(bytes)
-            if strip_utf8_bom_bytes(&bytes)
-                .iter()
-                .all(u8::is_ascii_whitespace) =>
-        {
-            Ok(None)
-        }
+        Ok(bytes) if strip_utf8_bom(&bytes).iter().all(u8::is_ascii_whitespace) => Ok(None),
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -914,8 +404,7 @@ fn invalid_settings(path: &Path, error: impl std::fmt::Display) -> io::Error {
 fn read_json_map(path: &Path) -> io::Result<Option<serde_json::Map<String, serde_json::Value>>> {
     settings_bytes(path)?
         .map(|bytes| {
-            serde_json::from_slice(strip_utf8_bom_bytes(&bytes))
-                .map_err(|e| invalid_settings(path, e))
+            serde_json::from_slice(strip_utf8_bom(&bytes)).map_err(|e| invalid_settings(path, e))
         })
         .transpose()
 }

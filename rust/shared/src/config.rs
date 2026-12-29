@@ -12,7 +12,7 @@ pub fn file_manager_metadata(name: &OsStr) -> bool {
             .any(|ignored| name.eq_ignore_ascii_case(ignored))
 }
 
-pub(crate) fn platform_config_base() -> Option<PathBuf> {
+pub fn platform_config_base() -> Option<PathBuf> {
     let non_empty = |k: &str| env::var_os(k).filter(|v| !v.is_empty());
     if cfg!(target_os = "macos") {
         non_empty("HOME").map(|path| PathBuf::from(path).join("Library/Preferences"))
@@ -25,7 +25,7 @@ pub(crate) fn platform_config_base() -> Option<PathBuf> {
     }
 }
 
-pub(crate) fn resolve_config_dir(
+pub fn resolve_config_dir(
     bindery_env: Option<OsString>,
     calibre_env: Option<OsString>,
     default_base: Option<PathBuf>,

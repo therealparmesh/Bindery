@@ -1011,11 +1011,11 @@ mod tests {
                 &Value::Null,
                 None,
                 &mut cache,
-                Some(Incoming {
+                Incoming {
                     cached: &book.metadata,
                     library: &book.metadata,
                     device_db: &book.metadata,
-                }),
+                },
             )
             .unwrap();
             xml_send(
