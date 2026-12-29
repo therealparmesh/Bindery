@@ -977,16 +977,27 @@ impl RebuiltNotes {
             .open(&self.staged_db)?
             .sync_all()?;
         fs::rename(&self.staged_db, &dest)?;
+        let mut rewritten_paths = Vec::with_capacity(self.backup_rewrites.len());
         for (path, data) in self.backup_rewrites {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
                 let mut temp = tempfile::NamedTempFile::new_in(parent)?;
                 temp.write_all(&data)?;
                 temp.as_file().sync_all()?;
-                temp.persist(path)?;
+                temp.persist(&path)?;
+                rewritten_paths.push(path);
             }
         }
         for stale in self.stale_backups {
+            // On case-insensitive filesystems (macOS/Windows), a backup discovered
+            // under different directory casing (e.g. `Tags/1` vs `tags/1`) can alias
+            // a freshly written backup path. Never unlink an active rewritten file.
+            if rewritten_paths
+                .iter()
+                .any(|kept| same_file::is_same_file(kept, &stale).unwrap_or(false))
+            {
+                continue;
+            }
             if let Err(e) = fs::remove_file(&stale)
                 && e.kind() != std::io::ErrorKind::NotFound
             {

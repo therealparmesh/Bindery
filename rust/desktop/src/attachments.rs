@@ -2,7 +2,7 @@
 use crate::{
     State, Update, dialog,
     theme::Palette,
-    ui::{
+    theme::{
         button, danger_button, filled_button, heading, muted, section, text_field, title_sm,
         tonal_button,
     },

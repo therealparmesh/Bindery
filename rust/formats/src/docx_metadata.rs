@@ -632,7 +632,7 @@ pub(crate) fn edit(
                     }
                     _ => return Err("Choose a JPEG, PNG, GIF, or WebP document thumbnail".into()),
                 };
-            let p = (0..)
+            let mut p = (0..)
                 .map(|i| {
                     if i == 0 {
                         format!("docProps/calibre-cover.{ext}")
@@ -647,6 +647,11 @@ pub(crate) fn edit(
                             .is_some_and(|prev| prev.eq_ignore_ascii_case(n))
                 })
                 .unwrap();
+            if let Some(prev_zip) = previous_zip.as_ref()
+                && prev_zip.eq_ignore_ascii_case(&p)
+            {
+                p = prev_zip.clone();
+            }
             set_content_type(&mut types, &p, Some(mime))?;
             changes.insert(p.clone(), payload);
             Some(p)
@@ -1157,5 +1162,49 @@ mod tests {
             ),
         );
         assert!(read(&all_invalid).unwrap().languages.is_empty());
+    }
+
+    #[test]
+    fn docx_cover_replace_preserves_existing_thumbnail_casing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cased.docx");
+        let jpg1 = crate::cover::encode_jpeg(
+            &image::DynamicImage::ImageRgb8(crate::cover::generate("One", "Author").unwrap()),
+            85,
+        )
+        .unwrap();
+        let jpg2 = crate::cover::encode_jpeg(
+            &image::DynamicImage::ImageRgb8(crate::cover::generate("Two", "Author").unwrap()),
+            85,
+        )
+        .unwrap();
+        {
+            let mut z = ZipWriter::new(File::create(&path).unwrap());
+            let o = SimpleFileOptions::default();
+            z.start_file(TYPES, o).unwrap();
+            z.write_all(
+                br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="jpeg" ContentType="image/jpeg"/></Types>"#,
+            )
+            .unwrap();
+            z.start_file(RELS, o).unwrap();
+            z.write_all(
+                br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail" Target="docProps/Calibre-Cover.JPG"/></Relationships>"#,
+            )
+            .unwrap();
+            z.start_file("docProps/Calibre-Cover.JPG", o).unwrap();
+            z.write_all(&jpg1).unwrap();
+            z.finish().unwrap();
+        }
+        edit(&path, &BTreeMap::new(), Some(Some(&jpg2))).unwrap();
+        let mut z = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let names: Vec<String> = (0..z.len())
+            .map(|i| z.by_index(i).unwrap().name().unwrap().into_owned())
+            .collect();
+        let thumb_entries: Vec<&String> = names
+            .iter()
+            .filter(|n| n.eq_ignore_ascii_case("docProps/calibre-cover.jpg"))
+            .collect();
+        assert_eq!(thumb_entries, vec!["docProps/Calibre-Cover.JPG"]);
+        assert_eq!(read(&path).unwrap().cover.as_deref(), Some(jpg2.as_slice()));
     }
 }

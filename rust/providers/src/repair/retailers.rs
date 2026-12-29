@@ -28,7 +28,7 @@ fn router<'a>(table: &'a [Value], obj: &'a Value, name: &str) -> Option<&'a Valu
 }
 fn bn_product(doc: &Html, key: &str) -> Option<Edition> {
     for script in doc.select(&sel("script")) {
-        let s = script.inner_html();
+        let s: String = script.text().collect();
         for cap in BN_STREAM_ARG.captures_iter(&s) {
             let Ok(payload) = serde_json::from_str::<String>(&cap[1]) else {
                 continue;

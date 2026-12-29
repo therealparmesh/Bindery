@@ -390,7 +390,16 @@ fn skip_control_word_tail(bytes: &[u8], word_end: usize) -> usize {
     k
 }
 
+const MAX_RTF_DECODE_DEPTH: usize = 64;
+
 fn decode_bytes(bytes: &[u8], codec: RtfCodec, initial_uc: usize) -> String {
+    decode_bytes_depth(bytes, codec, initial_uc, 0)
+}
+
+fn decode_bytes_depth(bytes: &[u8], codec: RtfCodec, initial_uc: usize, depth: usize) -> String {
+    if depth >= MAX_RTF_DECODE_DEPTH {
+        return String::new();
+    }
     let mut out = String::with_capacity(bytes.len());
     let mut i = 0;
     let mut uc_stack = vec![initial_uc];
@@ -410,7 +419,12 @@ fn decode_bytes(bytes: &[u8], codec: RtfCodec, initial_uc: usize) -> String {
                 if let Some((end, ud_range)) = match_inline_upr(bytes, i, codec) {
                     flush_surrogate(&mut pending_surrogate, &mut out);
                     let cur_uc = *uc_stack.last().unwrap_or(&1);
-                    out.push_str(&decode_bytes(&bytes[ud_range], codec, cur_uc));
+                    out.push_str(&decode_bytes_depth(
+                        &bytes[ud_range],
+                        codec,
+                        cur_uc,
+                        depth + 1,
+                    ));
                     i = end;
                     continue;
                 }
@@ -1318,5 +1332,15 @@ mod tests {
         assert_eq!(meta.title, "Complete Title");
         assert_eq!(meta.authors, vec!["Jane Doe"]);
         assert_eq!(meta.comments, None);
+
+        // 4. Deeply nested {\upr{\ud ...}} groups do not stack-overflow.
+        let deep = dir.path().join("deep_upr.rtf");
+        let payload = format!(
+            "{{\\rtf1\\ansi{{\\info{{\\title {}safe{}}}}}}}",
+            "{\\upr{\\ud ".repeat(200),
+            "}}".repeat(200)
+        );
+        fs::write(&deep, payload).unwrap();
+        let _ = read(&deep).unwrap();
     }
 }

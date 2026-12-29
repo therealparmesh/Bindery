@@ -245,6 +245,27 @@ pub fn trim(img: &image::DynamicImage) -> Option<image::DynamicImage> {
     trim_with_fuzz(img, fuzz)
 }
 
+/// Normalize Unicode Bidi paragraph separators (`BidiClass::B`) other than `\r`/`\n`
+/// to `\n` so `cosmic-text` 0.19 never panics on mixed LTR/RTL text split inside one line.
+pub(crate) fn sanitize_bidi_separators(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(|c| {
+        matches!(
+            c,
+            '\u{001C}' | '\u{001D}' | '\u{001E}' | '\u{0085}' | '\u{2029}'
+        )
+    }) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(
+        text.chars()
+            .map(|c| match c {
+                '\u{001C}' | '\u{001D}' | '\u{001E}' | '\u{0085}' | '\u{2029}' => '\n',
+                other => other,
+            })
+            .collect(),
+    )
+}
+
 fn draw_text(
     image: &mut RgbImage,
     fonts: &mut FontSystem,
@@ -254,14 +275,15 @@ fn draw_text(
     mut size: f32,
     ink: Color,
 ) {
-    if text.trim().is_empty() {
+    let clean = sanitize_bidi_separators(text);
+    if clean.trim().is_empty() {
         return;
     }
     let mut buffer = Buffer::new(fonts, Metrics::new(size, size * 1.25));
     buffer.set_size(Some(996.), None);
     buffer.set_wrap(Wrap::WordOrGlyph);
     let attrs = Attrs::new().family(Family::Name("Inter"));
-    buffer.set_text(text.trim(), &attrs, Shaping::Advanced, Some(Align::Center));
+    buffer.set_text(clean.trim(), &attrs, Shaping::Advanced, Some(Align::Center));
     let mut height;
     loop {
         buffer.shape_until_scroll(fonts, false);
@@ -491,5 +513,11 @@ mod tests {
         );
         let decoded = image::load_from_memory(&jpeg).unwrap();
         assert_eq!(decoded.color(), image::ColorType::L8);
+    }
+
+    #[test]
+    fn generate_handles_unicode_paragraph_separators_with_mixed_bidi_without_panicking() {
+        let img = super::generate("Hello\u{2029}مرحبا", "Author\u{0085}עברית").unwrap();
+        assert_eq!(img.dimensions(), (1200, 1600));
     }
 }

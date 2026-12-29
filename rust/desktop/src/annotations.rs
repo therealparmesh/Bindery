@@ -3,7 +3,7 @@
 use crate::{
     State, Update, dialog,
     theme::{self, Palette},
-    ui::{
+    theme::{
         BadgeTone, badge, button, card, danger_button, filled_button, heading, headline, muted,
         segmented_control, text_field, title_sm, tonal_button,
     },

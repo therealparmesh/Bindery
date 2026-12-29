@@ -472,7 +472,7 @@ fn scan_usb(_allow_mount: bool) -> io::Result<Vec<UsbReader>> {
                     #[cfg(not(target_os = "macos"))]
                     None,
                 );
-                if (p.config == "PRS505" || kindle::newer(&p.config))
+                if (matches!(p.config.as_str(), "PRS505" | "PRST1") || kindle::newer(&p.config))
                     && let Some(i) = reader
                         .slots
                         .iter()

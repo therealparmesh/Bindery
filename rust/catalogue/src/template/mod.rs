@@ -4784,4 +4784,39 @@ mod tests {
         assert_eq!(data2["#sorted_by_label"], format!("{b2}, {b3}, {b1}"));
         assert_eq!(data2["#self_sort"], format!("{b1}, {b2}, {b3}"));
     }
+
+    #[test]
+    fn list_count_field_rejects_non_multiple_custom_column() {
+        let book = serde_json::json!({
+            "title": "Dune",
+            "authors": ["Frank Herbert"],
+            "#single": "One, Two",
+            "#multi": ["Alpha", "Beta", "Gamma"],
+            "user_metadata": {
+                "#single": {
+                    "datatype": "text",
+                    "is_multiple": {},
+                    "#value#": "One, Two"
+                },
+                "#multi": {
+                    "datatype": "text",
+                    "is_multiple": {"ui_to_list": ",", "list_to_ui": ", ", "cache_to_list": ","},
+                    "#value#": ["Alpha", "Beta", "Gamma"]
+                }
+            }
+        });
+        let ctx = Context {
+            metadata: &book,
+            stored: None,
+            field: &|_| Ok(String::new()),
+        };
+        assert_eq!(
+            ctx.render("program: list_count_field('#multi')").unwrap(),
+            "3"
+        );
+        assert!(
+            ctx.render("program: list_count_field('#single')").is_err(),
+            "single-value custom column with empty is_multiple must be rejected"
+        );
+    }
 }

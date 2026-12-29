@@ -4,7 +4,7 @@
 use crate::{
     State, Update,
     theme::{self, Palette},
-    ui::{filled_button, heading, muted, section, segmented_control, tonal_button},
+    theme::{filled_button, heading, muted, section, segmented_control, tonal_button},
 };
 use bindery_catalogue::{
     conversion_preferences::{Defaults as ConversionDefaults, PdfPageSize},

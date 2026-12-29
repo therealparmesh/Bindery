@@ -1,7 +1,7 @@
 use super::{State, Tab, Update};
 use crate::{
     theme::Palette,
-    ui::{
+    theme::{
         BadgeTone, badge, button, danger_button, filled_button, heading, muted, section,
         segmented_control, text_field, tonal_button,
     },
@@ -74,6 +74,9 @@ impl Default for RepairTools {
     }
 }
 impl RepairTools {
+    pub(super) fn has_active_session(&self) -> bool {
+        !self.previews.is_empty() || self.settings.is_some() || self.cancel.is_some()
+    }
     pub(super) fn take_progress_dirty(&self) -> bool {
         self.progress_dirty.swap(false, Ordering::AcqRel)
     }

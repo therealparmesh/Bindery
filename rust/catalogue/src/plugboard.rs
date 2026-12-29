@@ -147,14 +147,14 @@ pub fn apply_with_stored<'a>(
             };
             if let Some(base) = key.strip_suffix("_index")
                 && base.starts_with('#')
-                && book.get(&key).is_none()
                 && let Some(meta) = book["user_metadata"].get(base)
                 && meta["datatype"] == "series"
             {
                 if meta["#value#"].as_str().is_none_or(|s| s.trim().is_empty()) {
                     return Ok(String::new());
                 }
-                return Ok(fmt_sidx(&meta["#extra#"]));
+                let raw_idx = book.get(&key).unwrap_or(&meta["#extra#"]);
+                return Ok(fmt_sidx(raw_idx));
             }
             let v = book
                 .get(&key)
@@ -595,5 +595,40 @@ mod tests {
             out["user_metadata"]["#single_editor"]["#value#"],
             json!("Alice & Carol & Sons")
         );
+    }
+
+    #[test]
+    fn custom_series_index_formats_via_fmt_sidx_and_blanks_when_series_empty() {
+        let boards = json!({
+            "epub": {
+                "any device": [
+                    ["{#arc_index}", "title"],
+                    ["{#empty_arc_index}", "publisher"]
+                ]
+            }
+        });
+        let book = json!({
+            "title": "Orig",
+            "authors": ["Author"],
+            "#arc": "Arrakis",
+            "#arc_index": 3.0,
+            "#empty_arc": "",
+            "#empty_arc_index": 2.0,
+            "user_metadata": {
+                "#arc": {
+                    "datatype": "series",
+                    "#value#": "Arrakis",
+                    "#extra#": 3.0
+                },
+                "#empty_arc": {
+                    "datatype": "series",
+                    "#value#": null,
+                    "#extra#": 2.0
+                }
+            }
+        });
+        let out = apply(&book, &boards, "epub", "any device").unwrap();
+        assert_eq!(out["title"], "3");
+        assert_eq!(out["publisher"], "");
     }
 }

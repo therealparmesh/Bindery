@@ -1,7 +1,7 @@
 use super::{Mounted, State, Update, dialog};
 use crate::{
     theme::Palette,
-    ui::{button, text_field, tonal_button},
+    theme::{button, text_field, tonal_button},
 };
 use bindery_devices::{
     folder::{self, Storage},

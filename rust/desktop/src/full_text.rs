@@ -2,7 +2,7 @@
 use crate::{
     State, Update,
     theme::{self, Palette},
-    ui::{BadgeTone, badge, button, card, filled_button, headline, muted, title_sm},
+    theme::{BadgeTone, badge, button, card, filled_button, headline, muted, title_sm},
 };
 use bindery_catalogue::full_text::Results;
 use rune::{El, ScrollSpec, TextEdit, col, row};

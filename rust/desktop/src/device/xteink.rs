@@ -645,7 +645,7 @@ fn xteink_action_bar(s: &State, x: &Panel, p: Palette) -> El {
         .child(button("xteink-refresh", "Refresh", p, !s.busy, |s, _| {
             s.xteink_work("Reading X4…", None, |_| Ok("X4 refreshed.".into()))
         }))
-        .child(crate::ui::segmented_control(
+        .child(crate::theme::segmented_control(
             "xteink-browse",
             "X4 view",
             &["Books", "Files"],

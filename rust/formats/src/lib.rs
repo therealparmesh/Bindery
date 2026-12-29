@@ -945,20 +945,36 @@ fn sanitize_for_export(book: &mut Book, output: &str) {
                 trimmed
             };
             if after_xml.len() >= 9 && !after_xml.is_char_boundary(9) {
-                let lower = after_xml.to_ascii_lowercase();
-                if let Some(dt_start) = lower.find("<!doctype") {
-                    if let Some(dt_rel_end) = find_doctype_end(&after_xml[dt_start..]) {
-                        let dt_end = dt_start + dt_rel_end;
-                        let doctype = &after_xml[dt_start..dt_end];
-                        let before = &after_xml[..dt_start];
-                        let rest = &after_xml[dt_end..];
-                        sec.raw_html = format!("{doctype}\n{before}{rest}");
-                        sec.processed_html = sec.raw_html.clone();
+                // Only inspect a real leading DOCTYPE after whitespace/comments — never
+                // rewrite `<!doctype` appearing inside comments or chapter prose.
+                let mut pos = 0usize;
+                loop {
+                    let rest = &after_xml[pos..];
+                    let ws = rest.len() - rest.trim_start().len();
+                    pos += ws;
+                    if let Some(after_open) = after_xml[pos..].strip_prefix("<!--")
+                        && let Some(end_comment) = after_open.find("-->")
+                    {
+                        pos += 4 + end_comment + 3;
+                        continue;
                     }
+                    break;
+                }
+                let leading_dt = after_xml[pos..]
+                    .get(..9)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("<!doctype"))
+                    .then(|| find_doctype_end(&after_xml[pos..]))
+                    .flatten();
+                if let Some(dt_rel_end) = leading_dt {
+                    let dt_end = pos + dt_rel_end;
+                    let doctype = &after_xml[pos..dt_end];
+                    let before = &after_xml[..pos];
+                    let rest = &after_xml[dt_end..];
+                    sec.raw_html = format!("{doctype}\n{before}{rest}");
                 } else {
                     sec.raw_html = format!("<!DOCTYPE html>\n{after_xml}");
-                    sec.processed_html = sec.raw_html.clone();
                 }
+                sec.processed_html = sec.raw_html.clone();
             }
         }
     }
@@ -3327,5 +3343,31 @@ mod tests {
                 "{label}: Library target must write goodreads"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_for_export_handles_unclosed_and_prose_doctype() {
+        let mut book = Book::from_bytes(include_bytes!("../tests/fixtures/harbour.epub")).unwrap();
+        // Byte 9 falls inside multi-byte UTF-8 'é' (2 bytes at offsets 8..10), and an unclosed
+        // `<!doctype` appears in chapter prose (must neither panic nor be hoisted to the front).
+        let prose = "<p>helloé Example <!doctype html without closing bracket</p>";
+        assert!(!prose.is_char_boundary(9));
+        book.sections_mut()[0].raw_html = prose.to_owned();
+        sanitize_for_export(&mut book, "epub");
+        assert_eq!(
+            book.sections()[0].raw_html,
+            format!("<!DOCTYPE html>\n{prose}")
+        );
+
+        // Leading comment whose byte 9 is non-UTF-8-boundary followed by an unclosed `<!doctype`
+        // must also not panic on UTF-8 boundary slicing.
+        let unclosed_leading = "<!-- abcé -->\n<!doctype html";
+        assert!(!unclosed_leading.is_char_boundary(9));
+        book.sections_mut()[0].raw_html = unclosed_leading.to_owned();
+        sanitize_for_export(&mut book, "epub");
+        assert_eq!(
+            book.sections()[0].raw_html,
+            format!("<!DOCTYPE html>\n{unclosed_leading}")
+        );
     }
 }

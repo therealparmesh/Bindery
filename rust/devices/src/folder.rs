@@ -1,3 +1,11 @@
+mod naming;
+use naming::TEMPLATE;
+#[cfg(test)]
+use naming::sanitize_windows_reserved;
+pub(crate) use naming::{
+    device_component, fit_name, fit_path, is_windows_reserved_stem, shorten_components_to,
+};
+
 use crate::{DeviceBook, EXTENSIONS, transfer_formats};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -808,196 +816,6 @@ impl TransferBook {
             return Err(io::Error::other("Device template produced an empty path"));
         }
         Ok(parts)
-    }
-}
-
-pub(crate) fn device_component(v: &str) -> String {
-    // Calibre preserves the separator following each transliterated Han
-    // character, including before whitespace already present in the title.
-    let ascii = if v.chars().any(|c| matches!(c, '\u{3400}'..='\u{9fff}')) {
-        v.chars()
-            .map(|c| deunicode::deunicode_char(c).unwrap_or("_"))
-            .collect()
-    } else {
-        deunicode::deunicode(v)
-    };
-    sanitize_windows_reserved(&bindery_catalogue::export::sanitize_filename(&ascii))
-}
-
-const TEMPLATE: &str = "{author_sort}/{title} - {authors}";
-
-pub(crate) fn is_windows_reserved_stem(stem: &str) -> bool {
-    let upper = stem.trim_end_matches(' ').to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
-}
-
-/// Guard Windows / FAT32 reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
-/// `COM1`..`COM9`, `LPT1`..`LPT9`) so transfers to FAT32/exFAT readers never fail.
-pub(crate) fn sanitize_windows_reserved(component: &str) -> String {
-    let (stem, rest) = match component.find('.') {
-        Some(idx) => (&component[..idx], &component[idx..]),
-        None => (component, ""),
-    };
-    let trimmed_stem = stem.trim_end_matches(' ');
-    if is_windows_reserved_stem(trimmed_stem) {
-        format!("{trimmed_stem}_{rest}")
-    } else {
-        component.to_owned()
-    }
-}
-
-// A deeply nested tag can exceed the limit even with one character per
-// component. Reject it before creating directories on the reader.
-pub(crate) fn fit_name(name: &str, budget: usize) -> io::Result<String> {
-    if budget < 8 {
-        return Err(io::Error::other(
-            "The reader folder leaves too little room for a book filename.",
-        ));
-    }
-    let parts: Vec<_> = name.split('/').map(str::to_owned).collect();
-    Ok(fit_path(budget, &parts)?.join("/"))
-}
-
-pub(crate) fn fit_path(budget: usize, parts: &[String]) -> io::Result<Vec<String>> {
-    let too_long = || io::Error::other("The book path is too long for this reader.");
-    if parts.len() > budget.div_ceil(2) {
-        return Err(too_long());
-    }
-    let fitted = shorten_components_to(budget, parts, true);
-    if fitted
-        .iter()
-        .map(|part| part.chars().count())
-        .sum::<usize>()
-        + fitted.len().saturating_sub(1)
-        > budget
-    {
-        return Err(too_long());
-    }
-    Ok(fitted)
-}
-
-/// Faithful port of `calibre.utils.filenames.shorten_component`.
-fn shorten_component(s: &str, by_what: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() < by_what {
-        return s.to_owned();
-    }
-    let half = (chars.len() - by_what) / 2;
-    if half == 0 {
-        return s.to_owned();
-    }
-    let mut out = String::with_capacity(s.len());
-    out.extend(&chars[..half]);
-    out.extend(&chars[chars.len() - half..]);
-    out
-}
-
-/// Faithful port of `calibre.utils.filenames.limit_component`.
-fn limit_component(x: &str, limit: usize) -> String {
-    fn encoded_len(s: &str) -> usize {
-        if cfg!(any(target_os = "windows", target_os = "macos")) {
-            // Python's `s.encode('utf-16')` includes a 2-byte BOM plus 2 bytes per UTF-16 code unit.
-            2 + s.encode_utf16().count() * 2
-        } else {
-            s.len()
-        }
-    }
-    let mut cur = x.to_owned();
-    while encoded_len(&cur) > limit {
-        let delta = encoded_len(&cur) - limit;
-        let next = shorten_component(&cur, (delta / 2).max(2));
-        if next == cur {
-            break;
-        }
-        cur = next;
-    }
-    cur
-}
-
-/// Faithful port of `calibre.utils.filenames.shorten_components_to` keeping
-/// device paths within Calibre's `MAX_PATH_LEN = 250` budget.
-pub(crate) fn shorten_components_to(
-    length: usize,
-    components: &[String],
-    last_has_extension: bool,
-) -> Vec<String> {
-    let components: Vec<_> = components.iter().map(|c| limit_component(c, 254)).collect();
-    let total = components.iter().map(|x| x.chars().count()).sum::<usize>()
-        + components.len().saturating_sub(1);
-    if total <= length {
-        return components;
-    }
-
-    // Like Calibre, shorten the middle of each component proportionally.
-    // A one- or two-character ID must survive if other components can shrink.
-    // Bound retries so even an impossibly small client budget terminates.
-    let mut result = Vec::with_capacity(components.len());
-    for extra in (total - length..=total).step_by(2) {
-        result.clear();
-        let mut size = components.len().saturating_sub(1);
-        for (i, part) in components.iter().enumerate() {
-            let delta = (part.chars().count() as f64 / total as f64 * extra as f64).ceil() as usize;
-            let (base, suffix) = if last_has_extension && i + 1 == components.len() {
-                split_ext_keep_kepub(part)
-            } else {
-                (part.as_str(), "")
-            };
-            let shortened = shorten_component(base, delta);
-            let mut text = shortened.trim_matches([' ', '.']).to_owned();
-            if text.is_empty() || extra + 2 > total {
-                text = base
-                    .trim_matches([' ', '.'])
-                    .chars()
-                    .next()
-                    .unwrap_or('x')
-                    .to_string();
-            }
-            text.push_str(suffix);
-            let name = sanitize_windows_reserved(&text);
-            size += name.chars().count();
-            result.push(name);
-        }
-        if size <= length {
-            break;
-        }
-    }
-    result
-}
-
-fn split_ext_keep_kepub(name: &str) -> (&str, &str) {
-    const KEPUB_EXT: &[u8] = b".kepub.epub";
-    if name.len() > KEPUB_EXT.len()
-        && name.as_bytes()[name.len() - KEPUB_EXT.len()..].eq_ignore_ascii_case(KEPUB_EXT)
-    {
-        return name.split_at(name.len() - KEPUB_EXT.len());
-    }
-    match name.rsplit_once('.') {
-        Some((base, ext)) if !base.is_empty() && !ext.is_empty() => name.split_at(base.len()),
-        _ => (name, ""),
     }
 }
 
@@ -1897,35 +1715,30 @@ pub fn open_mounted_for_library(
         {
             current_books = mounted_books(root, profile, storage)?;
         }
-        if profile.kobo() {
-            let kobo_root = if storage == Storage::Main {
-                Some(checked.as_path())
-            } else {
-                profile.main_storage.as_deref()
-            };
-            if let Some(kobo_root) = kobo_root {
-                let meta_changed = crate::kobo_metadata::sync_for_device(
-                    kobo_root,
-                    lib,
-                    &current_books,
-                    &profile.config,
-                    Some(storage),
-                )?
-                .updated
-                    > 0;
-                let shelves_changed = crate::kobo_shelves::sync_all_for_device(
-                    kobo_root,
-                    profile.usb_product,
-                    lib,
-                    &current_books,
-                    &profile.config,
-                    Some(storage),
-                )
-                .map_err(io::Error::other)?
-                    > 0;
-                if meta_changed || shelves_changed {
-                    return mounted_books(root, profile, storage);
-                }
+        if profile.kobo()
+            && let Some(kobo_root) = crate::kobo_db::main_root(&checked, profile, storage)
+        {
+            let meta_changed = crate::kobo_metadata::sync_for_device(
+                kobo_root,
+                lib,
+                &current_books,
+                &profile.config,
+                Some(storage),
+            )?
+            .updated
+                > 0;
+            let shelves_changed = crate::kobo_shelves::sync_all_for_device(
+                kobo_root,
+                profile.usb_product,
+                lib,
+                &current_books,
+                &profile.config,
+                Some(storage),
+            )
+            .map_err(io::Error::other)?
+                > 0;
+            if meta_changed || shelves_changed {
+                return mounted_books(root, profile, storage);
             }
         }
         return Ok(current_books);
@@ -2145,6 +1958,20 @@ fn sync_mounted_cache_from_library(
 }
 
 fn infer_sony_storage(root: &Path, profile: &Profile) -> Storage {
+    if let Ok(bytes) = fs::read(root.join("driveinfo.calibre"))
+        && let Ok(info) = serde_json::from_slice::<Value>(strip_utf8_bom(&bytes))
+        && let Some(loc) = info["location_code"].as_str()
+    {
+        if loc.eq_ignore_ascii_case("A") || loc.eq_ignore_ascii_case("card_a") {
+            return Storage::CardA;
+        }
+        if loc.eq_ignore_ascii_case("B") || loc.eq_ignore_ascii_case("card_b") {
+            return Storage::CardB;
+        }
+        if loc.eq_ignore_ascii_case("main") {
+            return Storage::Main;
+        }
+    }
     if let Some(main) = &profile.main_storage
         && main.canonicalize().ok().as_deref() != Some(root)
     {
@@ -4824,5 +4651,42 @@ mod driver_prefs_tests {
                 assert_eq!(cache[0]["publisher"], "Ace Books");
             },
         );
+    }
+
+    #[test]
+    fn infer_sony_storage_reads_driveinfo_location_code() {
+        let tmp = tempfile::tempdir().unwrap();
+        let card = tmp.path().join("SonySD");
+        fs::create_dir_all(&card).unwrap();
+        let mut base = Profile::folder();
+        base.config = "PRST1".into();
+        let mut with_main = base.clone();
+        with_main.main_storage = Some(tmp.path().join("OtherMain"));
+
+        // Without driveinfo, falls back to CardA when main_storage points elsewhere.
+        assert_eq!(infer_sony_storage(&card, &with_main), Storage::CardA);
+
+        // driveinfo.calibre explicitly reporting location_code "A" classifies as CardA even
+        // when main_storage is None.
+        fs::write(
+            card.join("driveinfo.calibre"),
+            br#"{"location_code":"A","device_name":"PRS-T1"}"#,
+        )
+        .unwrap();
+        assert_eq!(infer_sony_storage(&card, &base), Storage::CardA);
+
+        fs::write(
+            card.join("driveinfo.calibre"),
+            br#"{"location_code":"B","device_name":"PRS-T1"}"#,
+        )
+        .unwrap();
+        assert_eq!(infer_sony_storage(&card, &base), Storage::CardB);
+
+        fs::write(
+            card.join("driveinfo.calibre"),
+            br#"{"location_code":"main","device_name":"PRS-T1"}"#,
+        )
+        .unwrap();
+        assert_eq!(infer_sony_storage(&card, &base), Storage::Main);
     }
 }

@@ -36,7 +36,10 @@ fn product(s: &str) -> Option<Url> {
 
 pub(crate) fn groups(doc: &scraper::Html) -> Vec<Value> {
     doc.select(&sel("script[type='application/ld+json']"))
-        .filter_map(|script| serde_json::from_str::<Value>(&script.inner_html()).ok())
+        .filter_map(|script| {
+            let raw: String = script.text().collect();
+            serde_json::from_str::<Value>(&raw).ok()
+        })
         .flat_map(|mut data| match data.get_mut("@graph").map(Value::take) {
             Some(Value::Array(groups)) => groups,
             _ => vec![data],
@@ -49,6 +52,22 @@ pub(crate) fn is_ebook(variant: &Value) -> bool {
         .as_str()
         .and_then(|s| s.rsplit('/').next())
         .is_some_and(|s| s.eq_ignore_ascii_case("ebook"))
+}
+
+fn bn_product_url(url: &Url) -> bool {
+    product(url.as_str()).is_some()
+}
+
+fn bn_cover_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && public_web_url(url)
+        && url.domain().is_some_and(|d| {
+            d == "cdn.shopify.com"
+                || ["barnesandnoble.com", "bn.com"]
+                    .iter()
+                    .any(|host| host_matches(d, host))
+        })
 }
 
 pub(crate) fn image(base: &Url, value: &Value) -> Option<Url> {
@@ -68,16 +87,7 @@ pub(crate) fn image(base: &Url, value: &Value) -> Option<Url> {
         if url.scheme() == "http" {
             url.set_scheme("https").ok()?;
         }
-        (url.scheme() == "https"
-            && url.port().is_none()
-            && public_web_url(&url)
-            && url.domain().is_some_and(|d| {
-                d == "cdn.shopify.com"
-                    || ["barnesandnoble.com", "bn.com"]
-                        .iter()
-                        .any(|host| host_matches(d, host))
-            }))
-        .then_some(url)
+        bn_cover_url(&url).then_some(url)
     })
 }
 
@@ -168,11 +178,13 @@ impl Providers {
         cover: bool,
     ) -> Result<crate::BookMetadata, FetchError> {
         let url = product(link).ok_or("Enter a Barnes & Noble ebook product URL".to_owned())?;
-        let doc = parse_page(&self.get(url.clone())?, SITE)?;
-        let (cover_url, mut m) = edition(&url, &doc)?;
+        let (final_url, body) = self.request_final(url.clone(), None, Some(bn_product_url))?;
+        let resolved_url = product(final_url.as_str()).unwrap_or(url);
+        let doc = parse_page(&body, SITE)?;
+        let (cover_url, mut m) = edition(&resolved_url, &doc)?;
         if cover && let Some(image) = cover_url {
-            match self.get(image) {
-                Ok(data) if crate::metadata::image_dimensions(&data).is_some() => {
+            match self.request_final(image, None, Some(bn_cover_url)) {
+                Ok((_, data)) if crate::metadata::image_dimensions(&data).is_some() => {
                     m.cover = Some(data)
                 }
                 Ok(_) => (),
@@ -180,5 +192,23 @@ impl Providers {
             }
         }
         Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_ld_script_text_does_not_html_escape_ampersands() {
+        let html = r#"<html><head><script type="application/ld+json">{"publisher":{"name":"Simon & Schuster"},"url":"https://www.barnesandnoble.com/w/test/111?foo=1&ean=9780743273565"}</script></head></html>"#;
+        let doc = scraper::Html::parse_document(html);
+        let parsed = groups(&doc);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["publisher"]["name"], "Simon & Schuster");
+        assert_eq!(
+            parsed[0]["url"],
+            "https://www.barnesandnoble.com/w/test/111?foo=1&ean=9780743273565"
+        );
     }
 }

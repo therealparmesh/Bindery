@@ -10,6 +10,28 @@ use tempfile::TempDir;
 
 const DATABASE: &str = ".kobo/KoboReader.sqlite";
 
+pub(crate) fn main_root<'a>(
+    root: &'a Path,
+    profile: &'a folder::Profile,
+    storage: folder::Storage,
+) -> Option<&'a Path> {
+    if storage == folder::Storage::Main {
+        Some(root)
+    } else {
+        profile.main_storage.as_deref()
+    }
+}
+
+pub(crate) fn content_id(storage: folder::Storage, rel: &str) -> String {
+    let volume = if storage == folder::Storage::Main {
+        "onboard"
+    } else {
+        "sd"
+    };
+    let clean = rel.replace('\\', "/");
+    format!("file:///mnt/{volume}/{}", clean.trim_start_matches('/'))
+}
+
 pub(crate) fn present(root: &Path) -> io::Result<bool> {
     match root.join(DATABASE).symlink_metadata() {
         Ok(meta) if meta.is_symlink() => Err(io::Error::other(

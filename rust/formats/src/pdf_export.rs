@@ -512,14 +512,15 @@ fn shape_text(
     line_height: f32,
     weight: Weight,
 ) -> Vec<ShapedLine> {
-    if text.trim().is_empty() {
+    let clean = crate::cover::sanitize_bidi_separators(text);
+    if clean.trim().is_empty() {
         return Vec::new();
     }
     let mut buffer = Buffer::new(fonts, Metrics::new(font_size, line_height));
     buffer.set_size(Some(max_width), None);
     buffer.set_wrap(Wrap::WordOrGlyph);
     let attrs = Attrs::new().family(Family::Name("Inter")).weight(weight);
-    buffer.set_text(text.trim(), &attrs, Shaping::Advanced, Some(Align::Left));
+    buffer.set_text(clean.trim(), &attrs, Shaping::Advanced, Some(Align::Left));
     buffer.shape_until_scroll(fonts, false);
 
     let mut out = Vec::new();

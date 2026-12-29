@@ -5,7 +5,7 @@ pub(crate) mod xteink;
 use crate::{
     State, Update, dialog,
     theme::Palette,
-    ui::{
+    theme::{
         BadgeTone, badge, button, card, danger_button, filled_button, heading, headline, muted,
         text_field, tonal_button,
     },
@@ -1009,7 +1009,7 @@ impl State {
                     self.devices.sync_marks = marks.into_iter().collect();
                 }
                 if changed {
-                    if self.busy || self.editor.is_some() {
+                    if self.should_defer_background_refresh() {
                         self.pending_refresh = true;
                     } else {
                         self.refresh();
@@ -2197,7 +2197,7 @@ fn folder_driver_settings(s: &State, p: Palette) -> El {
     } else {
         &["Title - Author", "Custom"]
     };
-    let layout_control = crate::ui::segmented_control(
+    let layout_control = crate::theme::segmented_control(
         "driver-layout",
         "Folder layout",
         layout_labels,
@@ -2297,7 +2297,7 @@ fn folder_driver_settings(s: &State, p: Palette) -> El {
             },
         ));
         box_el = box_el
-            .child(crate::ui::section("Kobo options", p).key("driver-kobo-section"))
+            .child(crate::theme::section("Kobo options", p).key("driver-kobo-section"))
             .child(kobo_row.key("driver-kobo-row"));
     }
 
@@ -2762,7 +2762,7 @@ fn reading_app_presets(s: &State, p: Palette) -> El {
         ),
     ] {
         let selected = usize::from(current == ReadingApp::Kindle);
-        let control = crate::ui::segmented_control(
+        let control = crate::theme::segmented_control(
             format!("reading-app-{key}"),
             format!("{label} reading app"),
             &["EPUB", "Kindle"],

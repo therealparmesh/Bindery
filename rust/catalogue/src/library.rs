@@ -357,9 +357,9 @@ impl Library {
                 .get("rating")
                 .and_then(|v| v.first())
                 .and_then(|s| s.parse::<f64>().ok())
-                .filter(|&v| v > 0.0)
+                .filter(|&v| v >= 1.0)
             {
-                let stars = (r.round() as usize).clamp(1, 5);
+                let stars = (r.floor() as usize).clamp(1, 5);
                 *ratings.entry(stars.to_string()).or_default() += 1;
             }
             for col in &self.custom_columns {
@@ -417,10 +417,26 @@ impl Library {
         let mut rating_items: Vec<_> = ratings.into_iter().collect();
         rating_items.sort_by(|(a, _), (b, _)| b.cmp(a));
 
+        let rating_custom_keys: std::collections::HashSet<&str> = self
+            .custom_columns
+            .iter()
+            .filter(|c| c.kind == "rating")
+            .map(|c| c.key.as_str())
+            .collect();
+
         let sorted_custom: BTreeMap<String, Vec<(String, usize)>> = custom
             .into_iter()
             .map(|(k, m)| {
-                let sorted = if let Some(ref rules) = author_order
+                let sorted = if rating_custom_keys.contains(k.as_str()) {
+                    let mut items: Vec<_> = m.into_iter().collect();
+                    items.sort_by(|(a, _), (b, _)| {
+                        b.parse::<i64>()
+                            .unwrap_or(0)
+                            .cmp(&a.parse::<i64>().unwrap_or(0))
+                            .then_with(|| b.cmp(a))
+                    });
+                    items
+                } else if let Some(ref rules) = author_order
                     && self.is_names_columns.contains(&k)
                 {
                     let mut col_map = HashMap::with_capacity(m.len());

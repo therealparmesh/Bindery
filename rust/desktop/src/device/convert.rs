@@ -211,6 +211,7 @@ impl State {
             return;
         }
         self.devices.conversion = Some(prompt);
+        self.close_cover_lightbox();
         self.load_device_settings();
         if !self.devices.visible {
             self.close_tools();

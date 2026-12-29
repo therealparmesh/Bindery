@@ -380,17 +380,17 @@ pub(crate) fn find_content_id(
     let rel = rel.trim_start_matches('/');
     if !rel.is_empty() {
         match storage {
-            Some(folder::Storage::Main) => {
-                candidates.push(format!("file:///mnt/onboard/{rel}"));
+            Some(slot @ folder::Storage::Main) => {
+                candidates.push(crate::kobo_db::content_id(slot, rel));
                 candidates.push(format!("/mnt/onboard/{rel}"));
             }
-            Some(folder::Storage::CardA | folder::Storage::CardB) => {
-                candidates.push(format!("file:///mnt/sd/{rel}"));
+            Some(slot @ (folder::Storage::CardA | folder::Storage::CardB)) => {
+                candidates.push(crate::kobo_db::content_id(slot, rel));
                 candidates.push(format!("/mnt/sd/{rel}"));
             }
             None => {
-                candidates.push(format!("file:///mnt/onboard/{rel}"));
-                candidates.push(format!("file:///mnt/sd/{rel}"));
+                candidates.push(crate::kobo_db::content_id(folder::Storage::Main, rel));
+                candidates.push(crate::kobo_db::content_id(folder::Storage::CardA, rel));
                 candidates.push(format!("/mnt/onboard/{rel}"));
                 candidates.push(format!("/mnt/sd/{rel}"));
             }

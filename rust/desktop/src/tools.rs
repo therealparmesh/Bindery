@@ -2,7 +2,7 @@
 use crate::{
     BulkPanel, State, Update,
     theme::{self, Palette},
-    ui::{
+    theme::{
         BadgeTone, badge, button, danger_button, filled_button, heading, headline, muted, section,
         segmented_control, text_field, title_sm, tonal_button,
     },
@@ -122,6 +122,13 @@ impl Tools {
         self.recover_folder = None;
         self.bulk.confirm = None;
         self.repair.close_settings();
+    }
+    pub(crate) fn has_active_results(&self) -> bool {
+        self.check_report.is_some()
+            || self.duplicate_groups.is_some()
+            || !self.bulk.sr_preview.is_empty()
+            || !self.bulk.sr_step_preview.is_empty()
+            || self.repair.has_active_session()
     }
     pub(super) fn set_tab(&mut self, tab: Tab) {
         self.close_popovers();

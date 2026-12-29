@@ -5,7 +5,7 @@ use crate::{
     actions::{self, Result},
     cover, dialog,
     theme::{self, Palette},
-    ui::{BadgeTone, badge, button, danger_button, muted, section, text_field, tonal_button},
+    theme::{BadgeTone, badge, button, danger_button, muted, section, text_field, tonal_button},
 };
 use rune::{El, Tx, col, el, row};
 use rune_kit::{Collapsible, Divider, Field};

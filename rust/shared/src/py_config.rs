@@ -768,18 +768,48 @@ pub fn parse_calibre_config_bytes(
     bytes: &[u8],
     set_encoding: SetEncoding,
 ) -> Option<Map<String, Value>> {
-    let trimmed = strip_utf8_bom(bytes).trim_ascii();
+    let raw = strip_utf8_bom(bytes);
+    let trimmed = raw.trim_ascii();
     if trimmed.is_empty() {
         return Some(Map::new());
     }
-    let json_slice = trimmed.strip_prefix(b"json:").unwrap_or(trimmed);
-    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(json_slice) {
+    if let Some(json_slice) = trimmed.strip_prefix(b"json:") {
+        return serde_json::from_slice::<Value>(json_slice)
+            .ok()
+            .and_then(|v| v.as_object().cloned());
+    }
+    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(trimmed) {
         return Some(map);
     }
-    let text = std::str::from_utf8(trimmed).ok()?;
+    let text = std::str::from_utf8(raw).ok()?;
     if let Some(Value::Object(map)) = parse_py_literal(text, set_encoding) {
         return Some(map);
     }
     let parsed = parse_py_config(text, set_encoding);
-    (!parsed.values.is_empty() || !parsed.had_unparsed_assignments).then_some(parsed.values)
+    if !parsed.values.is_empty() {
+        return Some(parsed.values);
+    }
+    let comments_only = text.lines().all(|line| {
+        let t = line.trim();
+        t.is_empty() || t.starts_with('#')
+    });
+    comments_only.then_some(parsed.values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calibre_config_bytes_rejects_malformed_json_and_indented_first_lines() {
+        assert!(parse_calibre_config_bytes(b"json:{broken", SetEncoding::Array).is_none());
+        assert!(parse_calibre_config_bytes(b"json:[1,2]", SetEncoding::Array).is_none());
+        assert!(parse_calibre_config_bytes(b"    key = True\n", SetEncoding::Array).is_none());
+        assert_eq!(
+            parse_calibre_config_bytes(b"# comment only\n", SetEncoding::Array),
+            Some(Map::new())
+        );
+        let ok = parse_calibre_config_bytes(b"json:{\"a\": 1}", SetEncoding::Array).unwrap();
+        assert_eq!(ok.get("a"), Some(&Value::from(1)));
+    }
 }

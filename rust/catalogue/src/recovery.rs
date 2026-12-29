@@ -459,6 +459,9 @@ fn lock_original(live: &Path) -> Result<Option<Connection>> {
     }
     let db = Connection::open_with_flags(live, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(std::time::Duration::ZERO)?;
+    // Flush any pending WAL frames into the main database file before taking
+    // the pre-restore backup copy so uncheckpointed writes are not lost.
+    let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
     match db.execute_batch("BEGIN EXCLUSIVE") {
         Ok(()) => Ok(Some(db)),
         Err(rusqlite::Error::SqliteFailure(e, _))

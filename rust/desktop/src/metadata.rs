@@ -4,7 +4,7 @@ use crate::{
     actions::{self, Result},
     cover,
     theme::{self, Palette},
-    ui::{
+    theme::{
         button, danger_button, field_label, filled_button, headline, muted, section,
         segmented_control, text_field, title_sm,
     },

@@ -3828,6 +3828,33 @@ fn cover_lightbox_clears_when_cover_disappears_on_refresh() {
 }
 
 #[test]
+fn desktop_modal_and_background_refresh_guards_prevent_lockout_and_state_wipe() {
+    let (_dir, lib_path) = make_library(1);
+    let mut state = State::default();
+    state.set_library(Library::open(&lib_path).unwrap());
+
+    // Opening cover lightbox is ignored while a background job is running.
+    state.busy = true;
+    state.open_cover_lightbox();
+    assert!(!state.cover_lightbox);
+    state.busy = false;
+
+    // Stale wireless rename clears the in-progress status banner.
+    state.set_info("Renaming wireless device…");
+    state.apply_update(
+        Ok(crate::Update::WirelessRenamed(999, "Ghost".into())),
+        None,
+    );
+    assert!(state.message.is_empty());
+
+    // Active Tools check report defers background wireless refresh instead of wiping it.
+    state.tools.check_report = Some(bindery_catalogue::check::Report::default());
+    assert!(state.should_defer_background_refresh());
+    state.tools.check_report = None;
+    assert!(!state.should_defer_background_refresh());
+}
+
+#[test]
 fn round3_cmd_shift_d_with_open_convert_combo_does_not_lock_library_keys() {
     let (_dir, lib_path) = make_library(2);
     let mut rt = test_runtime((1200., 820.));

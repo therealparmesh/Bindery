@@ -411,15 +411,7 @@ pub(super) fn after_send(
     if !ctx.supports_touch_writes(config, false) {
         return Ok(());
     }
-    let id = format!(
-        "file:///mnt/{}/{}",
-        if slot == Storage::Main {
-            "onboard"
-        } else {
-            "sd"
-        },
-        rel.to_string_lossy().replace('\\', "/")
-    );
+    let id = crate::kobo_db::content_id(slot, &rel.to_string_lossy());
     let size = i64::try_from(size).map_err(io::Error::other)?;
     if crate::device_db::has(&tx, "content", "ContentID").map_err(crate::kobo_db::map_error)?
         && crate::device_db::has(&tx, "content", "Accessibility")

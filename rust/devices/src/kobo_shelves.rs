@@ -995,15 +995,12 @@ fn sync(
             continue;
         };
         let content_id = if sending {
-            let volume = match storage {
-                Some(Storage::Main) => "onboard",
-                Some(Storage::CardA) => "sd",
+            match storage {
+                Some(slot @ (Storage::Main | Storage::CardA)) => {
+                    crate::kobo_db::content_id(slot, &crate::normalize_lpath(&book.path))
+                }
                 _ => continue,
-            };
-            format!(
-                "file:///mnt/{volume}/{}",
-                crate::normalize_lpath(&book.path)
-            )
+            }
         } else if let Some(id) =
             kobo_metadata::find_content_id(&tx, book, storage).map_err(crate::kobo_db::map_error)?
         {

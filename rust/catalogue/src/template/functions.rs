@@ -1685,7 +1685,11 @@ fn is_multiple_custom(ctx: &Context<'_>, key: &str) -> bool {
     if um.get("datatype").and_then(serde_json::Value::as_str) == Some("composite") {
         return false;
     }
-    crate::custom::is_multiple_value(um)
+    um.get("is_multiple")
+        .is_some_and(crate::custom::is_multiple_value)
+        || um
+            .get("is_multiple2")
+            .is_some_and(crate::custom::is_multiple_value)
 }
 
 pub(super) fn field_list_items(ctx: &Context<'_>, field_name: &str) -> Result<Vec<String>> {

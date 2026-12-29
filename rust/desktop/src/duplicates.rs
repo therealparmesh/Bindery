@@ -2,7 +2,7 @@
 use crate::{
     Library, State, Update,
     theme::{self, Palette},
-    ui::{
+    theme::{
         BadgeTone, badge, button, card, elevated_card, filled_button, heading, headline, muted,
         tonal_button,
     },

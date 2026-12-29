@@ -5,12 +5,13 @@ use rune::Tx;
 impl State {
     fn has_non_shortcuts_modal(&self) -> bool {
         self.cover_lightbox
+            || self.has_open_popup_menu()
             || self.devices.has_conversion()
             || self.tools.bulk.confirm.is_some()
             || self.category_meta_dialog.is_some()
     }
 
-    fn has_blocking_modal(&self) -> bool {
+    pub(crate) fn has_blocking_modal(&self) -> bool {
         self.shortcuts_open || self.has_non_shortcuts_modal()
     }
 

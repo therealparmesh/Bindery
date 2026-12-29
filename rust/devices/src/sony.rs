@@ -423,6 +423,67 @@ fn source_id_for(
     }
 }
 
+struct XmlVolume {
+    target: PathBuf,
+    raw: String,
+    _main_lock: Option<std::fs::File>,
+    master: Option<(PathBuf, String)>,
+}
+
+fn open_xml_volume(
+    root: &Path,
+    main: Option<&Path>,
+    storage: Storage,
+    require_main: bool,
+) -> io::Result<XmlVolume> {
+    let (target, raw) = source(root, storage)?;
+    let main = if storage == Storage::Main {
+        None
+    } else if require_main {
+        Some(
+            main.ok_or_else(|| {
+                io::Error::other("Select the Sony main volume to allocate storage-card record IDs")
+            })?
+            .canonicalize()?,
+        )
+    } else {
+        main.map(fs::canonicalize).transpose()?
+    };
+    let main_lock = lock_main(root, main.as_deref())?;
+    let master = main
+        .as_deref()
+        .map(|p| source(p, Storage::Main))
+        .transpose()?;
+    Ok(XmlVolume {
+        target,
+        raw,
+        _main_lock: main_lock,
+        master,
+    })
+}
+
+fn max_xml_next_id(doc: &Document<'_>, master: Option<&(PathBuf, String)>) -> io::Result<u64> {
+    let mut next = next_id(doc);
+    if let Some((_, raw)) = master {
+        next = next.max(next_id(&Document::parse(raw).map_err(io::Error::other)?));
+    }
+    Ok(next)
+}
+
+fn render_master_next_id(master: (PathBuf, String), next: u64) -> io::Result<(PathBuf, String)> {
+    let (path, raw) = master;
+    let doc = Document::parse(&raw).map_err(io::Error::other)?;
+    let mut bump = Edits::new();
+    set_attr(
+        &raw,
+        &mut bump,
+        doc.root_element(),
+        "nextID",
+        &next.to_string(),
+    );
+    Ok((path, finish(raw, bump)?))
+}
+
 pub(crate) fn xml_send(
     root: &Path,
     main: Option<&Path>,
@@ -432,28 +493,11 @@ pub(crate) fn xml_send(
     settings: &Value,
     plan: &Plan,
 ) -> io::Result<()> {
-    let (target, raw) = source(root, storage)?;
-    let doc = Document::parse(&raw).map_err(io::Error::other)?;
+    let vol = open_xml_volume(root, main, storage, true)?;
+    let doc = Document::parse(&vol.raw).map_err(io::Error::other)?;
     let parent = records(&doc, storage)?;
-    let main = if storage == Storage::Main {
-        None
-    } else {
-        Some(
-            main.ok_or_else(|| {
-                io::Error::other("Select the Sony main volume to allocate storage-card record IDs")
-            })?
-            .canonicalize()?,
-        )
-    };
-    let _main_lock = lock_main(root, main.as_deref())?;
-    let master = main
-        .as_deref()
-        .map(|p| source(p, Storage::Main))
-        .transpose()?;
-    let mut next = next_id(&doc);
-    if let Some((_, s)) = &master {
-        next = next.max(next_id(&Document::parse(s).map_err(io::Error::other)?))
-    }
+    let mut next = max_xml_next_id(&doc, vol.master.as_ref())?;
+    let raw = &vol.raw;
     let ns = xml_namespace(parent);
     let path = rel.to_string_lossy().replace('\\', "/");
     let existing = parent
@@ -506,13 +550,13 @@ pub(crate) fn xml_send(
     let mut added_texts = String::new();
     if let Some(node) = existing {
         for (k, v) in attrs {
-            set_attr(&raw, &mut edits, node, k, v)
+            set_attr(raw, &mut edits, node, k, v)
         }
     } else {
         added_texts = index::text_record(&ns, &id, sid, &path, &attrs);
     }
     let mut lists = index::Xml {
-        raw: &raw,
+        raw,
         parent,
         ns: &ns,
         source: if storage == Storage::Main { 0 } else { sid },
@@ -520,28 +564,20 @@ pub(crate) fn xml_send(
     };
     let (extra_texts, extra_playlists) = lists.reconcile(plan, Some((&path, &id)), &mut edits)?;
     added_texts.push_str(&extra_texts);
-    insert_before_playlists(&raw, &mut edits, parent, added_texts, extra_playlists)?;
-    if let Some((path, master)) = master {
-        let master_doc = Document::parse(&master).map_err(io::Error::other)?;
-        let mut bump = Edits::new();
-        set_attr(
-            &master,
-            &mut bump,
-            master_doc.root_element(),
-            "nextID",
-            &next.to_string(),
-        );
-        write_at(&path, finish(master, bump)?.as_bytes())?;
+    insert_before_playlists(raw, &mut edits, parent, added_texts, extra_playlists)?;
+    let master_bump = if let Some(master) = vol.master {
+        Some(render_master_next_id(master, next)?)
     } else {
         set_attr(
-            &raw,
+            raw,
             &mut edits,
             doc.root_element(),
             "nextID",
             &next.to_string(),
-        )
-    }
-    let xml = finish(raw, edits)?;
+        );
+        None
+    };
+    let xml = finish(vol.raw, edits)?;
     let opts = &settings["extra_customization"];
     let cover = book
         .file
@@ -558,7 +594,10 @@ pub(crate) fn xml_send(
     if storage != Storage::Main {
         subdir(root, Path::new(CARD).parent().unwrap(), true)?;
     }
-    write_at(&target, xml.as_bytes())
+    if let Some((path, master_xml)) = master_bump {
+        write_at(&path, master_xml.as_bytes())?;
+    }
+    write_at(&vol.target, xml.as_bytes())
 }
 
 // Batch reconnect updates so cacheExt.xml is parsed and written once per volume.
@@ -718,45 +757,29 @@ fn reconnect_xml(
     storage: Storage,
     plan: &Plan,
 ) -> io::Result<()> {
-    let (target, raw) = source(root, storage)?;
-    let doc = Document::parse(&raw).map_err(io::Error::other)?;
+    let vol = open_xml_volume(root, profile.main_storage.as_deref(), storage, false)?;
+    let doc = Document::parse(&vol.raw).map_err(io::Error::other)?;
     let parent = records(&doc, storage)?;
-    let main = if storage == Storage::Main {
-        None
-    } else {
-        profile
-            .main_storage
-            .as_ref()
-            .map(fs::canonicalize)
-            .transpose()?
-    };
-    let _main_lock = lock_main(root, main.as_deref())?;
-    let master = main
-        .as_deref()
-        .map(|p| source(p, Storage::Main))
-        .transpose()?;
-    let mut next = next_id(&doc);
-    if let Some((_, raw)) = &master {
-        next = next.max(next_id(&Document::parse(raw).map_err(io::Error::other)?));
-    }
+    let mut next = max_xml_next_id(&doc, vol.master.as_ref())?;
     let before = next;
+    let raw = &vol.raw;
     let ns = xml_namespace(parent);
     let sid = source_id_for(parent, storage, 0, &mut next)?;
     let mut edits = Edits::new();
     let mut lists = index::Xml {
-        raw: &raw,
+        raw,
         parent,
         ns: &ns,
         source: sid,
         next: &mut next,
     };
     let (extra_texts, extra_playlists) = lists.reconcile(plan, None, &mut edits)?;
-    insert_before_playlists(&raw, &mut edits, parent, extra_texts, extra_playlists)?;
+    insert_before_playlists(raw, &mut edits, parent, extra_texts, extra_playlists)?;
     if !edits.is_empty() {
         let master_bump = if next != before {
             if storage == Storage::Main {
                 set_attr(
-                    &raw,
+                    raw,
                     &mut edits,
                     doc.root_element(),
                     "nextID",
@@ -764,27 +787,24 @@ fn reconnect_xml(
                 );
                 None
             } else {
-                let (path, s) = master.ok_or_else(|| {
+                let master = vol.master.ok_or_else(|| {
                     io::Error::other(
                         "Select the Sony main volume to allocate storage-card record IDs",
                     )
                 })?;
-                let d = Document::parse(&s).map_err(io::Error::other)?;
-                let mut bump = Edits::new();
-                set_attr(&s, &mut bump, d.root_element(), "nextID", &next.to_string());
-                Some((path, finish(s, bump)?))
+                Some(render_master_next_id(master, next)?)
             }
         } else {
             None
         };
-        let xml = finish(raw, edits)?;
+        let xml = finish(vol.raw, edits)?;
         if storage != Storage::Main {
             subdir(root, Path::new(CARD).parent().unwrap(), true)?;
         }
         if let Some((path, master_xml)) = master_bump {
             write_at(&path, master_xml.as_bytes())?;
         }
-        write_at(&target, xml.as_bytes())?;
+        write_at(&vol.target, xml.as_bytes())?;
     }
     Ok(())
 }

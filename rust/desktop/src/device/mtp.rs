@@ -1,10 +1,10 @@
 use crate::{
     State, Update,
-    theme::{Palette, StatusLevel},
-    ui::{
+    theme::{
         BadgeTone, badge, button, card, danger_button, filled_button, heading, muted,
         segmented_control, title_sm, tonal_button,
     },
+    theme::{Palette, StatusLevel},
 };
 use bindery_devices::mtp::{self, CatalogueBook, Entry, Reader, ReaderInfo, Volume};
 use rune::{El, TextEdit, Tx, col, row};
