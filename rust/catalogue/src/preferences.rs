@@ -1353,8 +1353,8 @@ b''']}"#
         let src = concat!(
             "\u{feff}",
             "bom_first = 'ok'\n",
-            "quoted = \"\"\"say \"hi\"\"\"\"\n",
-            "single_quoted = '''it's 'ok''''\n",
+            "quoted = \"\"\"say \"hi\\\"\"\"\"\n",
+            "single_quoted = '''it's 'ok\\''''\n",
             "cont_in_container = (\n",
             "    'hello \\\n",
             "world',\n",

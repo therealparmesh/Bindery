@@ -495,7 +495,7 @@ mod tests {
              a = {u'Google', 'Open Library'}\n\
              b = set()\n\
              c = r'C:\\Users\\test'\n\
-             d = \"\"\"say \"hi\"\"\"\"\n\
+             d = \"\"\"say \"hi\\\"\"\"\"\n\
              e = (u'hello ' 'world')\n\
              f = {'k': [1, True, None, -2.5]}\n\
              ignored = foo.bar(\n  1, 2\n)\n\

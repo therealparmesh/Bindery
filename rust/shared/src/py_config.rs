@@ -40,20 +40,6 @@ fn parse_py_string_prefix(prefix: &str) -> Option<bool> {
     }
 }
 
-fn is_py_token_boundary(ch: Option<char>) -> bool {
-    ch.is_none_or(|c| {
-        c.is_whitespace() || matches!(c, '#' | ',' | ')' | ']' | '}' | ':' | ';' | '+')
-    })
-}
-
-fn triple_quote_close_len(run_len: usize, after_run: Option<char>) -> usize {
-    if matches!(run_len, 4 | 5) && is_py_token_boundary(after_run) {
-        run_len
-    } else {
-        3
-    }
-}
-
 struct PyParser<'a> {
     src: &'a str,
     pos: usize,
@@ -199,8 +185,7 @@ impl<'a> PyParser<'a> {
                         .take_while(|&b| b == quote as u8)
                         .count();
                     if count >= 3 {
-                        let after_run = self.rest()[count..].chars().next();
-                        self.pos += triple_quote_close_len(count, after_run);
+                        self.pos += 3;
                         return;
                     }
                 }
@@ -212,7 +197,10 @@ impl<'a> PyParser<'a> {
             }
             if c == '\\' {
                 self.bump();
-                self.bump();
+                let next = self.bump();
+                if next == Some('\r') && self.peek() == Some('\n') {
+                    self.bump();
+                }
             } else {
                 self.bump();
             }
@@ -314,12 +302,7 @@ impl<'a> PyParser<'a> {
                         .take_while(|&b| b == quote as u8)
                         .count();
                     if count >= 3 {
-                        let after_run = self.rest()[count..].chars().next();
-                        let consume = triple_quote_close_len(count, after_run);
-                        for _ in 0..(consume - 3) {
-                            out.push(quote);
-                        }
-                        self.pos += consume;
+                        self.pos += 3;
                         return Some(out);
                     }
                     for _ in 0..count {
@@ -342,7 +325,14 @@ impl<'a> PyParser<'a> {
                         return None;
                     }
                     out.push('\\');
-                    out.push(next);
+                    if next == '\r' {
+                        if self.peek() == Some('\n') {
+                            self.bump();
+                        }
+                        out.push('\n');
+                    } else {
+                        out.push(next);
+                    }
                 } else {
                     match next {
                         '\\' => out.push('\\'),
@@ -382,6 +372,12 @@ impl<'a> PyParser<'a> {
                         }
                     }
                 }
+            } else if c == '\r' {
+                self.bump();
+                if self.peek() == Some('\n') {
+                    self.bump();
+                }
+                out.push('\n');
             } else {
                 self.bump();
                 out.push(c);
@@ -706,10 +702,50 @@ pub fn parse_py_config(source: &str, set_encoding: SetEncoding) -> ParsedPyConfi
             parser.skip_ws(false);
             if parser.peek() == Some('=') && !parser.starts_with("==") {
                 parser.bump();
-                if let Some(val) = parser.parse_expr(false) {
+                let mut targets = vec![key];
+                loop {
+                    let saved = parser.pos;
                     parser.skip_ws(false);
-                    if matches!(parser.peek(), None | Some('\n' | ';')) {
-                        values.insert(key.to_owned(), val);
+                    if let Some(next_key) = parser.read_ident() {
+                        parser.skip_ws(false);
+                        if parser.peek() == Some('=') && !parser.starts_with("==") {
+                            parser.bump();
+                            targets.push(next_key);
+                            continue;
+                        }
+                    }
+                    parser.pos = saved;
+                    break;
+                }
+                if let Some(first_val) = parser.parse_expr(false) {
+                    parser.skip_ws(false);
+                    let val = if parser.peek() == Some(',') {
+                        let mut items = vec![first_val];
+                        let mut ok = true;
+                        while parser.peek() == Some(',') {
+                            parser.bump();
+                            parser.skip_ws(false);
+                            if matches!(parser.peek(), None | Some('\n' | ';')) {
+                                break;
+                            }
+                            if let Some(next_val) = parser.parse_expr(false) {
+                                items.push(next_val);
+                                parser.skip_ws(false);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        ok.then_some(Value::Array(items))
+                    } else {
+                        Some(first_val)
+                    };
+                    if let Some(val) = val
+                        && matches!(parser.peek(), None | Some('\n' | ';'))
+                    {
+                        for target in targets {
+                            values.insert(target.to_owned(), val.clone());
+                        }
                         match parser.peek() {
                             Some('\n') => {
                                 parser.bump();
@@ -811,5 +847,43 @@ mod tests {
         );
         let ok = parse_calibre_config_bytes(b"json:{\"a\": 1}", SetEncoding::Array).unwrap();
         assert_eq!(ok.get("a"), Some(&Value::from(1)));
+    }
+
+    #[test]
+    fn py_config_handles_crlf_continuations_triple_quotes_tuples_and_chained_assigns() {
+        let src = concat!(
+            "x = \"line1 \\\r\n(line2\" + \"!\"\r\n",
+            "flag = True\r\n",
+            "tmpl = \"\"\"line1\r\nline2\"\"\"\r\n",
+            "raw = r\"\"\"a\r\nb\"\"\"\r\n",
+            "five = \"\"\"a\"\"\"\"\"\r\n",
+            "bad_four = \"\"\"a\"\"\"\"\r\n",
+            "maximum_cover_size = 1650, 2200\r\n",
+            "c1 = c2 = 'comma'\r\n",
+        );
+        let parsed = parse_py_config(src, SetEncoding::Array);
+        assert_eq!(parsed.values.get("flag"), Some(&Value::Bool(true)));
+        assert_eq!(
+            parsed.values.get("tmpl"),
+            Some(&Value::String("line1\nline2".into()))
+        );
+        assert_eq!(
+            parsed.values.get("raw"),
+            Some(&Value::String("a\nb".into()))
+        );
+        assert_eq!(parsed.values.get("five"), Some(&Value::String("a".into())));
+        assert!(!parsed.values.contains_key("bad_four"));
+        assert_eq!(
+            parsed.values.get("maximum_cover_size"),
+            Some(&serde_json::json!([1650, 2200]))
+        );
+        assert_eq!(
+            parsed.values.get("c1"),
+            Some(&Value::String("comma".into()))
+        );
+        assert_eq!(
+            parsed.values.get("c2"),
+            Some(&Value::String("comma".into()))
+        );
     }
 }
