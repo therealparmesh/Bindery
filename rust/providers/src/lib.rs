@@ -53,7 +53,7 @@ pub(crate) fn canonical_language(s: &str, split_on: &[char]) -> Option<&'static 
             isolang::Language::from_639_1(&code)
                 .or_else(|| isolang::Language::from_639_3(&code))
                 .or_else(|| isolang::Language::from_name_lowercase(&code))
-                .or_else(|| isolang::Language::from_name_lowercase(&trimmed.to_ascii_lowercase()))
+                .or_else(|| isolang::Language::from_name_lowercase(&trimmed_lower))
                 .map(|l| l.to_639_3())
         })
 }
@@ -65,11 +65,11 @@ pub(crate) fn canonical_languages(s: &str) -> String {
         if trimmed.is_empty() {
             continue;
         }
-        let norm = canonical_language(trimmed, &['_', '-', '.'])
+        let norm = canonical_language(trimmed, &['_', '-', '.', '@'])
             .map(str::to_owned)
             .unwrap_or_else(|| {
                 trimmed
-                    .split(['_', '-', '.'])
+                    .split(['_', '-', '.', '@'])
                     .next()
                     .unwrap_or("")
                     .trim()
@@ -299,6 +299,16 @@ mod date_tests {
         assert_eq!(
             super::canonical_language("English_US", &['-', '_']),
             Some("eng")
+        );
+        assert_eq!(super::canonical_languages("sr@latin"), "srp");
+        assert_eq!(super::canonical_languages("de@euro"), "deu");
+        assert_eq!(
+            super::canonical_language("VOLAPÜK", &['-', '_', '@']),
+            Some("vol")
+        );
+        assert_eq!(
+            super::canonical_language("NORWEGIAN BOKMÅL", &['-', '_', '@']),
+            Some("nob")
         );
     }
 }

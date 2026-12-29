@@ -68,11 +68,11 @@ fn parts(b: &BookMetadata, key: &str) -> Vec<String> {
 }
 
 fn lang(s: &str) -> String {
-    crate::canonical_language(s, &['_', '-', '.', ','])
+    crate::canonical_language(s, &['_', '-', '.', ',', '@'])
         .map(str::to_owned)
         .unwrap_or_else(|| {
             s.trim()
-                .split(['_', '-', '.', ','])
+                .split(['_', '-', '.', ',', '@'])
                 .next()
                 .unwrap_or("")
                 .trim()

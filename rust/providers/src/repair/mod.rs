@@ -90,7 +90,7 @@ fn trusted(url: &Url) -> bool {
             .is_some_and(|h| DOMAINS.iter().any(|d| host_matches(h, d)))
 }
 fn language(s: &str) -> String {
-    crate::canonical_language(s, &['-', '_', ','])
+    crate::canonical_language(s, &['-', '_', ',', '@'])
         .unwrap_or_default()
         .to_owned()
 }

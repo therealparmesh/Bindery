@@ -258,7 +258,7 @@ fn map(input: Vec<String>, rules: &Value, separator: Option<char>, authors: bool
                 let kind = rule["match_type"].as_str().unwrap_or("");
                 if matches!(kind, "matches" | "not_matches") {
                     let query = rule["query"].as_str().unwrap_or("");
-                    Regex::new(&format!("(?i:{query})")).ok()
+                    Regex::new(&format!("(?i){query}")).ok()
                 } else {
                     None
                 }
@@ -707,6 +707,20 @@ mod tests {
                 false
             ),
             vec!["Space Agency", "nasa"]
+        );
+
+        // Verbose (?x) regex ending in a # comment without trailing newline must still compile.
+        let verbose_comment = json!([
+            {
+                "match_type": "matches",
+                "query": "(?x)sci-fi # match genre",
+                "action": "replace",
+                "replace": "Science Fiction"
+            }
+        ]);
+        assert_eq!(
+            map(vec!["Sci-Fi".into()], &verbose_comment, Some(','), false),
+            vec!["Science Fiction"]
         );
     }
 }

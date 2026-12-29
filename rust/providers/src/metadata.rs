@@ -1143,12 +1143,15 @@ impl Providers {
                 let Some((w, h)) = image_dimensions(&data) else {
                     return;
                 };
-                let priority = prefs["cover_priorities"][source]
-                    .as_i64()
-                    .unwrap_or(match source {
-                        "Google" | "Google Images" | "Big Book Search" => 2,
-                        _ => 1,
-                    });
+                let priority =
+                    if let Some(cp) = prefs.get("cover_priorities").and_then(Value::as_object) {
+                        cp.get(source).and_then(Value::as_i64).unwrap_or(1)
+                    } else {
+                        match source {
+                            "Google" | "Google Images" | "Big Book Search" => 2,
+                            _ => 1,
+                        }
+                    };
                 let area = u64::from(w) * u64::from(h);
                 let rank = (priority, std::cmp::Reverse(area));
                 if selected.as_ref().is_none_or(|(p, a, _)| rank < (*p, *a)) {
