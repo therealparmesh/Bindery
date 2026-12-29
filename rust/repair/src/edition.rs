@@ -321,16 +321,55 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
             pages.push(p.clone());
         }
     }
-    static BLOCKS: LazyLock<Selector> =
-        LazyLock::new(|| Selector::parse("p,li,td,tr,dd,div,pre,blockquote,body").unwrap());
-    static NESTED_DIV: LazyLock<Selector> =
-        LazyLock::new(|| Selector::parse(":scope > div, :scope > p").unwrap());
-    static NESTED_BODY: LazyLock<Selector> = LazyLock::new(|| {
+    static BLOCKS: LazyLock<Selector> = LazyLock::new(|| {
         Selector::parse(
-            ":scope > p, :scope > li, :scope > td, :scope > tr, :scope > dd, :scope > div, :scope > pre, :scope > blockquote, :scope > ul, :scope > ol, :scope > dl, :scope > table, :scope > section, :scope > article",
+            "p,li,td,tr,dd,div,pre,blockquote,section,article,h1,h2,h3,h4,h5,h6,header,footer,main,aside,body",
         )
         .unwrap()
     });
+    static NESTED_CONTAINER: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse(
+            ":scope > p, :scope > li, :scope > td, :scope > tr, :scope > dd, :scope > div, :scope > pre, :scope > blockquote, :scope > ul, :scope > ol, :scope > dl, :scope > table, :scope > section, :scope > article, :scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6, :scope > header, :scope > footer, :scope > main, :scope > aside",
+        )
+        .unwrap()
+    });
+    fn is_block_tag(name: &str) -> bool {
+        matches!(
+            name,
+            "p" | "li"
+                | "td"
+                | "tr"
+                | "dd"
+                | "div"
+                | "pre"
+                | "blockquote"
+                | "ul"
+                | "ol"
+                | "dl"
+                | "table"
+                | "section"
+                | "article"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "header"
+                | "footer"
+                | "main"
+                | "aside"
+        )
+    }
+    fn has_direct_inline_text(el: scraper::ElementRef<'_>) -> bool {
+        el.children().any(|c| match c.value() {
+            scraper::Node::Text(t) => !t.trim().is_empty(),
+            scraper::Node::Element(tag) if !is_block_tag(tag.name()) => {
+                scraper::ElementRef::wrap(c).is_some_and(has_direct_inline_text)
+            }
+            _ => false,
+        })
+    }
     let mut seen = BTreeSet::new();
     let html_pages = pages
         .iter()
@@ -352,13 +391,13 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
             .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned());
         let html = Html::parse_document(&text);
         for block in html.select(&BLOCKS) {
-            let has_direct_text = block.children().any(|c| match c.value() {
-                scraper::Node::Text(t) => !t.trim().is_empty(),
-                _ => false,
-            });
-            if !has_direct_text
-                && (block.value().name() == "body" && block.select(&NESTED_BODY).next().is_some()
-                    || block.value().name() == "div" && block.select(&NESTED_DIV).next().is_some())
+            let is_container = matches!(
+                block.value().name(),
+                "body" | "div" | "section" | "article" | "header" | "footer" | "main" | "aside"
+            );
+            if is_container
+                && !has_direct_inline_text(block)
+                && block.select(&NESTED_CONTAINER).next().is_some()
             {
                 continue;
             }
@@ -397,4 +436,70 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
         }
     }
     Ok(e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    fn write_test_epub(path: &Path, copyright_xhtml: &str) {
+        let mut z = ZipWriter::new(File::create(path).unwrap());
+        let o = SimpleFileOptions::default();
+        z.start_file("META-INF/container.xml", o).unwrap();
+        z.write_all(
+            br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+        )
+        .unwrap();
+        z.start_file("OEBPS/content.opf", o).unwrap();
+        z.write_all(
+            br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Test</dc:title></metadata><manifest><item id="cp" href="copyright.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="cp"/></spine></package>"#,
+        )
+        .unwrap();
+        z.start_file("OEBPS/copyright.xhtml", o).unwrap();
+        z.write_all(copyright_xhtml.as_bytes()).unwrap();
+        z.finish().unwrap();
+    }
+
+    #[test]
+    fn copyright_page_scans_section_headings_and_inline_spans() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let p1 = dir.path().join("section.epub");
+        write_test_epub(
+            &p1,
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><section epub:type="copyright-page">eBook ISBN: 978-0-15-603030-4</section></body></html>"#,
+        );
+        let e1 = read(&p1).unwrap();
+        assert!(
+            e1.labelled.contains("9780156030304"),
+            "section copyright ISBN dropped: {:?}",
+            e1.labelled
+        );
+
+        let p2 = dir.path().join("heading.epub");
+        write_test_epub(
+            &p2,
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><section><h6>eBook ISBN: 978-0-15-603030-4</h6></section></body></html>"#,
+        );
+        let e2 = read(&p2).unwrap();
+        assert!(
+            e2.labelled.contains("9780156030304"),
+            "heading copyright ISBN dropped: {:?}",
+            e2.labelled
+        );
+
+        let p3 = dir.path().join("inline_span.epub");
+        write_test_epub(
+            &p3,
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><div class="copyright"><span class="isbn">eBook ISBN: 978-0-306-40615-7</span><p>Copyright 2024</p></div></body></html>"#,
+        );
+        let e3 = read(&p3).unwrap();
+        assert!(
+            e3.labelled.contains("9780306406157"),
+            "inline span copyright ISBN dropped: {:?}",
+            e3.labelled
+        );
+    }
 }
