@@ -32,21 +32,6 @@ struct HierarchyNode {
 }
 
 fn hierarchy_split<'a>(item: &'a str, sep: &str) -> Vec<&'a str> {
-    if sep == "." {
-        // Match Calibre's `hierarchy_parts`: only a single period between
-        // non-whitespace, non-period characters starts a new hierarchy level.
-        let adjacent = |c: char| c != '.' && !c.is_whitespace();
-        let mut parts = Vec::new();
-        let mut start = 0;
-        for (dot, _) in item.match_indices('.') {
-            if item[..dot].ends_with(adjacent) && item[dot + 1..].starts_with(adjacent) {
-                parts.push(&item[start..dot]);
-                start = dot + 1;
-            }
-        }
-        parts.push(&item[start..]);
-        return parts;
-    }
     if sep.is_empty() || !item.contains(sep) {
         return vec![item];
     }
@@ -724,11 +709,8 @@ pub(crate) fn tag_query(lib: &Library, field: &str, value: &str) -> String {
         }
         return exact_match(field, value);
     }
-    let kind = lib
-        .custom_columns
-        .iter()
-        .find(|c| c.key == field)
-        .map(|c| c.kind.as_str());
+    let col = lib.custom_columns.iter().find(|c| c.key == field);
+    let kind = col.map(|c| c.kind.as_str());
     match kind {
         Some("bool") => match value {
             "1" | "true" | "True" => format!("{field}:yes"),
@@ -736,6 +718,13 @@ pub(crate) fn tag_query(lib: &Library, field: &str, value: &str) -> String {
             _ => format!("{field}:blank"),
         },
         Some("int" | "float") => format!("{field}:={value}"),
+        Some("composite")
+            if col
+                .and_then(|c| c.composite_sort.as_deref())
+                .is_some_and(|s| s == "number") =>
+        {
+            format!("{field}:={value}")
+        }
         Some("rating") => match value.parse::<f64>() {
             Ok(n) if n.is_finite() => {
                 let stars = n / 2.0;

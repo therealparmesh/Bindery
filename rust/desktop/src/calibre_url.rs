@@ -350,7 +350,14 @@ pub(crate) fn parse_calibre_url(raw: &str) -> std::result::Result<CalibreUrlActi
         }
         "switch-library-by-path" => {
             let raw_path = if !rest_raw.is_empty() {
-                decode_calibre_segment(rest_raw)
+                let non_empty: Vec<&str> = rest_raw.split('/').filter(|s| !s.is_empty()).collect();
+                if non_empty.len() == 1
+                    && let Some(decoded) = decode_calibre_hex_prefixed(non_empty[0])
+                {
+                    decoded
+                } else {
+                    decode_calibre_segment(rest_raw)
+                }
             } else {
                 params
                     .iter()

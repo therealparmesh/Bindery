@@ -210,6 +210,9 @@ impl State {
         self.tools_visible = false;
         self.tools.close_popovers();
         self.tools.clear_confirmations();
+        self.tools.check_report = None;
+        self.tools.duplicate_groups = None;
+        self.tools.bulk.clear_sr_preview();
         self.reset_repair();
     }
 

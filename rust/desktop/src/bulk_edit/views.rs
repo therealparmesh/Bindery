@@ -323,6 +323,19 @@ pub(super) fn remove_list_item<T>(items: &mut Vec<T>, idx: usize) -> bool {
     }
 }
 
+fn sr_case_select_options(
+    none_id: &'static str,
+    none_label: &'static str,
+) -> [rune_kit::SelectOption; 5] {
+    [
+        rune_kit::SelectOption::new(none_id, none_label),
+        rune_kit::SelectOption::new("title", "Title case"),
+        rune_kit::SelectOption::new("sentence", "Capitalize"),
+        rune_kit::SelectOption::new("upper", "Upper case"),
+        rune_kit::SelectOption::new("lower", "Lower case"),
+    ]
+}
+
 fn title_case_select_options(
     none_id: &'static str,
     none_label: &'static str,
@@ -1442,7 +1455,7 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
         overlays,
     );
 
-    let func_options = title_case_select_options("none", "None");
+    let func_options = sr_case_select_options("none", "None");
     let func_current = title_case_option_id("none", bulk.sr_replace_func);
     let func_ctrl = row().child(theme::field_select(
         theme::FieldSelectSpec {

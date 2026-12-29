@@ -3674,6 +3674,7 @@ fn round2_bulk_summary_uses_human_field_names() {
         separator: ", ".into(),
         editable: true,
         enum_values: Vec::new(),
+        composite_sort: None,
     }];
     let mut bulk = crate::bulk_edit::BulkState::default();
     bulk.custom_values
@@ -3847,11 +3848,14 @@ fn desktop_modal_and_background_refresh_guards_prevent_lockout_and_state_wipe() 
     );
     assert!(state.message.is_empty());
 
-    // Active Tools check report defers background wireless refresh instead of wiping it.
+    // Active Tools check report defers background wireless refresh while Tools is open,
+    // and closing Tools clears it so pending refreshes are never permanently blocked.
+    state.tools_visible = true;
     state.tools.check_report = Some(bindery_catalogue::check::Report::default());
     assert!(state.should_defer_background_refresh());
-    state.tools.check_report = None;
+    state.close_tools();
     assert!(!state.should_defer_background_refresh());
+    assert!(state.tools.check_report.is_none());
 }
 
 #[test]
@@ -3919,6 +3923,33 @@ fn background_device_filter_and_page_scan_defer_during_editor_and_modals() {
     state.confirming_removal = false;
     assert!(state.flush_pending_page_scan());
     assert_eq!(state.selected, Some(book_b));
+
+    // Hiding Book Details while attachments is open must not permanently block background flushes.
+    state.details_visible = true;
+    state.open_attachments();
+    drain_job(&mut state);
+    assert!(state.attachments.is_some());
+    assert!(state.should_defer_background_filter());
+    state.toggle_details_pane();
+    assert!(!state.details_visible);
+    assert!(!state.should_defer_background_filter());
+
+    // calibre://switch-library-by-path/_hex_-.../ with trailing or extra leading slash decodes cleanly.
+    let parsed_trail = crate::calibre_url::parse_calibre_url(
+        "calibre://switch-library-by-path/_hex_-2f746d702f6c6962/",
+    )
+    .unwrap();
+    assert_eq!(
+        parsed_trail,
+        crate::calibre_url::CalibreUrlAction::SwitchLibraryByPath {
+            path: std::path::PathBuf::from("/tmp/lib")
+        }
+    );
+    let parsed_lead = crate::calibre_url::parse_calibre_url(
+        "calibre://switch-library-by-path//_hex_-2f746d702f6c6962",
+    )
+    .unwrap();
+    assert_eq!(parsed_lead, parsed_trail);
 }
 
 #[test]

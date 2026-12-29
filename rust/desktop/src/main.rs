@@ -1663,17 +1663,20 @@ impl State {
     }
 
     pub(crate) fn should_defer_background_filter(&self) -> bool {
+        let details_active = self.details_visible && !self.tools_visible && !self.devices.visible;
         self.busy
             || self.editor.is_some()
-            || self.attachments.is_some()
             || self.duplicate_review.is_some()
             || self.has_blocking_modal()
-            || self.format_change.is_some()
-            || self.confirming_removal
+            || (details_active
+                && (self.attachments.is_some()
+                    || self.format_change.is_some()
+                    || self.confirming_removal))
     }
 
     pub(crate) fn should_defer_background_refresh(&self) -> bool {
-        self.should_defer_background_filter() || self.tools.has_active_results()
+        self.should_defer_background_filter()
+            || (self.tools_visible && self.tools.has_active_results())
     }
 
     pub(crate) fn flush_pending_on_device_sync(&mut self) -> bool {

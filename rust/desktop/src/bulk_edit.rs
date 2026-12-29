@@ -1284,6 +1284,38 @@ impl State {
             self.set_error(err);
             return;
         }
+        // Keep shared Calibre `search_replace_queries.json` presets compatible with Calibre v9.21.0.
+        if step.replace_func == Some(TitleCase::SwapCase) {
+            self.set_error(
+                "Calibre search & replace presets do not support Swap case; choose another case transform.",
+            );
+            return;
+        }
+        if !step.regex {
+            let eff_dest = step
+                .destination
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .unwrap_or(step.field.as_str());
+            let readonly_src = step.field == SR_TEMPLATE_FIELD
+                || custom_cols
+                    .iter()
+                    .find(|c| c.key == step.field)
+                    .is_some_and(|c| !c.editable);
+            if step.search.is_empty() {
+                self.set_error(
+                    "Enter a Search for pattern (or enable Regular expression) to save a Calibre-compatible preset.",
+                );
+                return;
+            }
+            if readonly_src || eff_dest != step.field || step.mode != ReplaceMode::Replace {
+                self.set_error(
+                    "Enable Regular expression mode to save a preset using templates, composite sources, separate destinations, or Prepend/Append.",
+                );
+                return;
+            }
+        }
         if !self.tools.bulk.sr_saved_loaded {
             self.tools.bulk.reload_sr_presets();
         }
