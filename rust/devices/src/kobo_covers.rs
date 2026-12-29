@@ -541,7 +541,7 @@ impl Options {
             aspect: config.keep_cover_aspect,
             letterbox: config.letterbox_fs_covers,
             background: Rgb([(n >> 16) as u8, (n >> 8) as u8, n as u8]),
-            png: config.png_covers,
+            png: gray && config.png_covers,
         }
     }
     fn render(&self, img: &RgbImage, bounds: Size, full: bool) -> Result<Vec<u8>> {
@@ -1195,7 +1195,11 @@ mod tests {
             ),
             (
                 "color",
-                serde_json::json!({"upload_covers": true, "upload_grayscale": false}),
+                serde_json::json!({
+                    "upload_covers": true,
+                    "upload_grayscale": false,
+                    "png_covers": true
+                }),
                 3u8,
                 image::ColorType::Rgb8,
             ),

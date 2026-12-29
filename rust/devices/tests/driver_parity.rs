@@ -1210,15 +1210,19 @@ fn kobo_elipsa_2e_dimensions_and_color_png_covers_and_kepub_modify_css() {
             }
             let full_cover = full_cover.expect("Elipsa 2E N3_FULL.parsed cover uploaded");
             let raw = fs::read(&full_cover).unwrap();
-            // Must be PNG (not JPEG) even though upload_grayscale is false!
-            assert!(raw.starts_with(b"\x89PNG\r\n\x1a\n"), "expected PNG cover");
+            // Calibre KOBOTOUCH.png_covers requires upload_grayscale=True; with upload_grayscale=False
+            // covers are encoded as color JPEG (not uncompressed 24-bit PNG).
+            assert!(
+                raw.starts_with(&[0xFF, 0xD8, 0xFF]),
+                "expected color JPEG cover when upload_grayscale is false"
+            );
             let decoded = image::load_from_memory(&raw).unwrap();
             // Elipsa 2E full-screen cover must be 1404x1872
             assert_eq!((decoded.width(), decoded.height()), (1404, 1872));
             // Must retain color (R != G)
             let rgb = decoded.to_rgb8();
             let px = rgb.get_pixel(500, 500);
-            assert!(px[0] > px[1] + 50, "expected color PNG, got {px:?}");
+            assert!(px[0] > px[1] + 50, "expected color JPEG, got {px:?}");
         },
     );
 }
