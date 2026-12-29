@@ -204,8 +204,8 @@ fn flatten_block_text(el: scraper::ElementRef<'_>, in_pre: bool, out: &mut Strin
                 let sep = match tag.name() {
                     "td" | "th" => Some(' '),
                     "br" | "p" | "div" | "li" | "tr" | "dt" | "dd" | "h1" | "h2" | "h3" | "h4"
-                    | "h5" | "h6" | "section" | "article" | "header" | "footer" | "blockquote"
-                    | "pre" | "hr" => Some('\n'),
+                    | "h5" | "h6" | "section" | "article" | "header" | "footer" | "main"
+                    | "aside" | "caption" | "blockquote" | "pre" | "hr" => Some('\n'),
                     _ => None,
                 };
                 if let Some(ch) = sep {
@@ -323,13 +323,13 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
     }
     static BLOCKS: LazyLock<Selector> = LazyLock::new(|| {
         Selector::parse(
-            "p,li,td,tr,dd,div,pre,blockquote,section,article,h1,h2,h3,h4,h5,h6,header,footer,main,aside,body",
+            "p,li,td,tr,dt,dd,caption,div,pre,blockquote,section,article,h1,h2,h3,h4,h5,h6,header,footer,main,aside,body",
         )
         .unwrap()
     });
     static NESTED_CONTAINER: LazyLock<Selector> = LazyLock::new(|| {
         Selector::parse(
-            ":scope > p, :scope > li, :scope > td, :scope > tr, :scope > dd, :scope > div, :scope > pre, :scope > blockquote, :scope > ul, :scope > ol, :scope > dl, :scope > table, :scope > section, :scope > article, :scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6, :scope > header, :scope > footer, :scope > main, :scope > aside",
+            ":scope > p, :scope > li, :scope > td, :scope > tr, :scope > dt, :scope > dd, :scope > caption, :scope > div, :scope > pre, :scope > blockquote, :scope > ul, :scope > ol, :scope > dl, :scope > table, :scope > section, :scope > article, :scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6, :scope > header, :scope > footer, :scope > main, :scope > aside",
         )
         .unwrap()
     });
@@ -339,7 +339,9 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
             "p" | "li"
                 | "td"
                 | "tr"
+                | "dt"
                 | "dd"
+                | "caption"
                 | "div"
                 | "pre"
                 | "blockquote"
@@ -500,6 +502,30 @@ mod tests {
             e3.labelled.contains("9780306406157"),
             "inline span copyright ISBN dropped: {:?}",
             e3.labelled
+        );
+
+        let p4 = dir.path().join("aside_sep.epub");
+        write_test_epub(
+            &p4,
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><div><span>eBook ISBN: 978-0-15-603030-4</span><aside>Copyright 2024</aside></div></body></html>"#,
+        );
+        let e4 = read(&p4).unwrap();
+        assert!(
+            e4.labelled.contains("9780156030304"),
+            "aside boundary merged with preceding ISBN: {:?}",
+            e4.labelled
+        );
+
+        let p5 = dir.path().join("dl_dt.epub");
+        write_test_epub(
+            &p5,
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><div><dl><dt>eBook ISBN: 978-0-15-603030-4</dt><dd>First edition</dd></dl></div></body></html>"#,
+        );
+        let e5 = read(&p5).unwrap();
+        assert!(
+            e5.labelled.contains("9780156030304"),
+            "dt inside dl dropped: {:?}",
+            e5.labelled
         );
     }
 }
