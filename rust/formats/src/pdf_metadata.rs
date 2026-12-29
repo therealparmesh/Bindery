@@ -105,8 +105,11 @@ pub(crate) fn parse_pdf_date_fixed(raw: &str) -> Option<chrono::DateTime<chrono:
         .or_else(|| s.strip_prefix("d:"))
         .unwrap_or(s)
         .trim();
-    if body.len() >= 5 && body.as_bytes()[4] == b'-' {
-        return xmp::parse_xmp_date_fixed(body);
+    if body.len() >= 5
+        && body.as_bytes()[4] == b'-'
+        && let Some(dt) = xmp::parse_xmp_date_fixed(body)
+    {
+        return Some(dt);
     }
     let digits_end = body
         .bytes()
@@ -658,5 +661,18 @@ mod tests {
             !raw_xmp.contains(r"\376\377"),
             "repaired XMP packet must not contain Nitro BOM escapes: {raw_xmp}"
         );
+    }
+
+    #[test]
+    fn parse_pdf_date_fixed_accepts_year_only_negative_offsets() {
+        for raw in [
+            "D:2024-05'00'",
+            "2024-05'00'",
+            "D:2024-0500",
+            "D:2024-05:00",
+        ] {
+            let dt = parse_pdf_date_fixed(raw).unwrap_or_else(|| panic!("failed to parse {raw}"));
+            assert_eq!(dt.to_rfc3339(), "2024-01-01T00:00:00-05:00");
+        }
     }
 }

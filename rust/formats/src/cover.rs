@@ -135,20 +135,20 @@ fn strip_is_border(pixels: impl Iterator<Item = [u8; 4]>, bg: [u8; 4], tol: u8, 
 
 /// Crop near-uniform margins from each edge independently using each edge's median color,
 /// tolerating corner speckles and differing per-edge colors.
-/// `fuzz_percent` is a percentage in `0.0..=100.0` (matching Calibre's `cover_trim_fuzz_value`).
+/// `fuzz_value` is in `0.0..=255.0` absolute intensity units (matching Calibre's
+/// `cover_trim_fuzz_value` tweak, default `10`).
 /// Returns `None` when there is no meaningful crop.
-fn trim_with_fuzz(img: &image::DynamicImage, fuzz_percent: f32) -> Option<image::DynamicImage> {
+fn trim_with_fuzz(img: &image::DynamicImage, fuzz_value: f32) -> Option<image::DynamicImage> {
     use image::GenericImageView;
     let (w, h) = img.dimensions();
     if w < 3 || h < 3 {
         return None;
     }
-    let fuzz = if fuzz_percent.is_finite() {
-        fuzz_percent.clamp(0.0, 100.0)
+    let tol = if fuzz_value.is_finite() {
+        fuzz_value.clamp(0.0, 255.0).round() as u8
     } else {
-        10.0
+        10
     };
-    let tol = ((fuzz / 100.0) * 255.0).round() as u8;
 
     let trim_row_top = |top: &mut u32, bottom: u32, left: u32, right: u32| {
         let span = right - left + 1;
@@ -238,7 +238,8 @@ fn trim_with_fuzz(img: &image::DynamicImage, fuzz_percent: f32) -> Option<image:
     Some(img.crop_imm(left, top, nw, nh))
 }
 
-/// Crop near-uniform margins using Calibre's `cover_trim_fuzz_value` tweak (default 10%).
+/// Crop near-uniform margins using Calibre's `cover_trim_fuzz_value` tweak
+/// (default `10`, in 0..=255 absolute intensity units).
 /// Return None when there is no meaningful crop, so callers can avoid rewriting the cover.
 pub fn trim(img: &image::DynamicImage) -> Option<image::DynamicImage> {
     let fuzz = crate::kindle_authors::read_tweak_f32("cover_trim_fuzz_value").unwrap_or(10.0);
@@ -519,5 +520,31 @@ mod tests {
     fn generate_handles_unicode_paragraph_separators_with_mixed_bidi_without_panicking() {
         let img = super::generate("Hello\u{2029}مرحبا", "Author\u{0085}עברית").unwrap();
         assert_eq!(img.dimensions(), (1200, 1600));
+    }
+
+    #[test]
+    fn trim_with_fuzz_uses_calibre_0_to_255_intensity_units() {
+        // White border (255) around artwork with intensity 240 (delta 15):
+        // Calibre default fuzz=10 (<=10) must preserve artwork; fuzz=120 still crops white
+        // border around black (0) artwork without collapsing the whole image.
+        let mut img = image::RgbImage::from_pixel(40, 40, image::Rgb([255, 255, 255]));
+        for y in 8..32 {
+            for x in 8..32 {
+                img.put_pixel(x, y, image::Rgb([240, 240, 240]));
+            }
+        }
+        let cropped = trim_with_fuzz(&DynamicImage::ImageRgb8(img), 10.0).unwrap();
+        assert_eq!(cropped.width(), 24);
+        assert_eq!(cropped.height(), 24);
+
+        let mut high_contrast = image::RgbImage::from_pixel(40, 40, image::Rgb([255, 255, 255]));
+        for y in 8..32 {
+            for x in 8..32 {
+                high_contrast.put_pixel(x, y, image::Rgb([0, 0, 0]));
+            }
+        }
+        let cropped_120 = trim_with_fuzz(&DynamicImage::ImageRgb8(high_contrast), 120.0).unwrap();
+        assert_eq!(cropped_120.width(), 24);
+        assert_eq!(cropped_120.height(), 24);
     }
 }

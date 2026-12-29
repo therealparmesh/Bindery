@@ -24,27 +24,24 @@ pub fn split_authors(s: &str) -> Vec<String> {
     bindery_shared::text::split_authors_escaped(s)
 }
 
+const DEFAULT_AUTHORS_SPLIT_REGEX: &str = r"(?i),?\s+(?:and|with)\s+";
+
 fn split_authors_with_regex(s: &str, pattern: &str) -> Vec<String> {
-    let base = split_authors(s);
-    let Ok(re) = regex::Regex::new(pattern) else {
-        return base;
-    };
-    let mut out = Vec::with_capacity(base.len());
-    for chunk in base {
-        for part in re.split(&chunk) {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_owned());
-            }
-        }
-    }
-    out
+    let re = regex::Regex::new(pattern)
+        .or_else(|_| regex::Regex::new(DEFAULT_AUTHORS_SPLIT_REGEX))
+        .expect("default authors_split_regex must compile");
+    let raw = s.replace("&&", "\u{ffff}");
+    let replaced = re.replace_all(&raw, "&");
+    replaced
+        .split('&')
+        .map(|part| part.trim().replace('\u{ffff}', "&"))
+        .filter(|part| !part.is_empty())
+        .collect()
 }
 
 /// Split an author string using `&` (with `&&` escaping) plus Calibre's
 /// `authors_split_regex` tweak (default `(?i),?\s+(?:and|with)\s+`).
 pub fn split_authors_with_tweak(s: &str) -> Vec<String> {
-    const DEFAULT_AUTHORS_SPLIT_REGEX: &str = r"(?i),?\s+(?:and|with)\s+";
     let pat = crate::kindle_authors::read_tweak_string("authors_split_regex");
     split_authors_with_regex(s, pat.as_deref().unwrap_or(DEFAULT_AUTHORS_SPLIT_REGEX))
 }
@@ -102,11 +99,7 @@ pub(crate) fn normalize_user_metadata_is_multiple(column: &mut serde_json::Value
 }
 
 pub fn join_authors<S: AsRef<str>>(authors: impl IntoIterator<Item = S>) -> String {
-    authors
-        .into_iter()
-        .map(|a| a.as_ref().replace('&', "&&"))
-        .collect::<Vec<_>>()
-        .join(" & ")
+    bindery_shared::text::join_authors(authors)
 }
 
 #[derive(Default)]
@@ -1252,4 +1245,28 @@ pub(crate) fn edit_epub(
             Ok(())
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_authors_falls_back_on_invalid_regex_and_preserves_escaped_ampersands() {
+        // Unsupported lookbehind falls back to Calibre's default regex.
+        assert_eq!(
+            split_authors_with_regex("Alice and Bob", r"(?i)(?<!Dr\.)\s+and\s+"),
+            vec!["Alice", "Bob"]
+        );
+        // Escaped && is protected before regex splitting even if the regex matches `&`.
+        assert_eq!(
+            split_authors_with_regex("Barnes && Noble & Jane Doe", r"(?i)\s+(?:and|with|&)\s+"),
+            vec!["Barnes & Noble", "Jane Doe"]
+        );
+        // join_authors filters empty entries like Calibre's authors_to_string.
+        assert_eq!(
+            join_authors(["", "Alice", "", "Bob & Co"]),
+            "Alice & Bob && Co"
+        );
+    }
 }
