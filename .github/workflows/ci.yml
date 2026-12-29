@@ -76,7 +76,7 @@ jobs:
     # Share dependency artifacts across manifests on the same runner.
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
-    name: Test (${{ matrix.os }})
+    name: ${{ matrix.os == 'macos-latest' && 'Test & Package (macos-latest)' || format('Test ({0})', matrix.os) }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -147,6 +147,21 @@ jobs:
             exit 1
           fi
 
+      - name: Build and verify macOS Bindery.app (arm64 and Intel)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            echo "=== Package & Verify ($target) ==="
+            rustup target add "$target"
+            rm -rf dist/Bindery.app
+            cargo run --locked --manifest-path rust/packager/Cargo.toml -- \
+              macos --target "$target" --output dist/Bindery.app
+            plutil -lint dist/Bindery.app/Contents/Info.plist
+            codesign --verify --deep --strict dist/Bindery.app
+          done
+
   package-verify:
     name: Package & Verify (${{ matrix.label || matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -154,11 +169,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            label: macos-intel
           - os: ubuntu-latest
           - os: windows-latest
     steps:
@@ -168,18 +178,6 @@ jobs:
 
       - name: Install pinned Rust toolchain
         run: rustup toolchain install --profile minimal --no-self-update
-
-      - name: Build and verify macOS Bindery.app
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          rustup target add "${{ matrix.target }}"
-          cargo fetch --locked --manifest-path rust/desktop/Cargo.toml
-          cargo run --locked --manifest-path rust/packager/Cargo.toml -- \
-            macos --target "${{ matrix.target }}" --output dist/Bindery.app
-          plutil -lint dist/Bindery.app/Contents/Info.plist
-          codesign --verify --deep --strict dist/Bindery.app
 
       - name: Build and verify Linux standalone tarball in Docker Xvfb
         if: runner.os == 'Linux'
