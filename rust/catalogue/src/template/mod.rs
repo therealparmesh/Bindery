@@ -4899,5 +4899,113 @@ mod tests {
         let report = crate::bulk::apply(&root, &[id], &edit).unwrap();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(crate::metadata(&root, id).unwrap()["publisher"], "SciFi");
+
+        // Virtual library referencing another composite column works in both #vls composite and bulk S&R.
+        crate::custom::create(
+            &root,
+            "shelf",
+            "Shelf",
+            "composite",
+            false,
+            serde_json::json!({"composite_template": "{series:ifempty(Standalone)}"}),
+        )
+        .unwrap();
+        crate::saved::update_virtual_library(&root, "Standalone", Some("#shelf:=Standalone"))
+            .unwrap();
+        let meta = crate::metadata(&root, id).unwrap();
+        assert!(
+            meta["#vls"].as_str().unwrap_or("").contains("Standalone"),
+            "#vls composite should match VL querying #shelf, got {:?}",
+            meta["#vls"]
+        );
+        let bulk_vl_comp = crate::bulk::BulkEdit {
+            add_tags: vec!["Read".into()],
+            search_replace_steps: vec![crate::bulk::SearchReplaceStep {
+                field: "{template}".into(),
+                template: Some("{:'virtual_libraries()'}".into()),
+                destination: Some("publisher".into()),
+                search: ".*".into(),
+                replace: r"\0".into(),
+                regex: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let preview_comp =
+            crate::bulk::preview_search_replace_for_edit(&root, &[id], &bulk_vl_comp, 10).unwrap();
+        assert!(
+            preview_comp[0].2.contains("Standalone"),
+            "bulk S&R virtual_libraries() must evaluate #shelf composite, got {:?}",
+            preview_comp
+        );
+
+        // Bulk S&R pending overlay canonicalizes languages and defaults cleared authors to "Unknown".
+        crate::saved::update_virtual_library(&root, "EnglishVL", Some("languages:=eng")).unwrap();
+        crate::saved::update_virtual_library(&root, "NoAuthorVL", Some("authors:=Unknown"))
+            .unwrap();
+        let bulk_lang_author = crate::bulk::BulkEdit {
+            languages: Some("English".into()),
+            authors: Some(String::new()),
+            search_replace_steps: vec![crate::bulk::SearchReplaceStep {
+                field: "{template}".into(),
+                template: Some("{authors}|{author_sort}|{:'virtual_libraries()'}".into()),
+                destination: Some("publisher".into()),
+                search: ".*".into(),
+                replace: r"\0".into(),
+                regex: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let preview_la =
+            crate::bulk::preview_search_replace_for_edit(&root, &[id], &bulk_lang_author, 10)
+                .unwrap();
+        assert!(
+            preview_la[0].2.starts_with("Unknown|Unknown|")
+                && preview_la[0].2.contains("EnglishVL")
+                && preview_la[0].2.contains("NoAuthorVL"),
+            "pending overlay must canonicalize languages and default cleared authors: {:?}",
+            preview_la
+        );
+
+        // book_values rejects unknown column names like Calibre v9.21.0.
+        let stored = Stored::for_library(&root).unwrap();
+        let ctx = Context {
+            metadata: &meta,
+            stored: Some(&stored),
+            field: &|_| Ok(String::new()),
+        };
+        assert!(
+            ctx.render("program: book_values('no_such_col', 'all', ',', 0)")
+                .is_err()
+        );
+
+        // categories_hierarchy_separators is ignored when field is not in categories_using_hierarchy.
+        let db = crate::connect(&root).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES ('categories_hierarchy_separators', '{\"tags\":\"/\"}')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO preferences(key, val) VALUES ('categories_using_hierarchy', '[]')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        crate::edit(
+            &root,
+            id,
+            &BTreeMap::from([("tags".into(), "Fiction.SciFi".into())]),
+            None,
+        )
+        .unwrap();
+        let lib = crate::library::Library::open(&root).unwrap();
+        assert_eq!(lib.hierarchy_separator("tags"), ".");
+        let search = lib.search_checked("tags:=.Fiction").unwrap();
+        assert!(
+            search.matches(&lib.books[0]),
+            "non-hierarchical field must fall back to '.' separator in hierarchical search"
+        );
     }
 }

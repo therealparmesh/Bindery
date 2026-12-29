@@ -85,12 +85,18 @@ pub(crate) fn load_hierarchy_separators(
     db: &Connection,
     backup: Option<&serde_json::Value>,
 ) -> crate::Result<HashMap<String, String>> {
+    let using: BTreeSet<String> =
+        load_db_pref::<Vec<String>>(db, backup, "categories_using_hierarchy")?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.to_lowercase())
+            .collect();
     let raw: HashMap<String, String> =
         load_db_pref(db, backup, "categories_hierarchy_separators")?.unwrap_or_default();
     Ok(raw
         .into_iter()
-        .filter(|(_, v)| HIERARCHY_SEPARATORS.contains(&v.as_str()))
         .map(|(k, v)| (k.to_lowercase(), v))
+        .filter(|(k, v)| using.contains(k) && HIERARCHY_SEPARATORS.contains(&v.as_str()))
         .collect())
 }
 
@@ -198,6 +204,7 @@ pub struct CustomColumnSummary {
     pub editable: bool,
     pub separator: String,
     pub enum_values: Vec<String>,
+    pub composite_sort: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -244,7 +251,7 @@ pub struct Library {
     /// `Some(vec![])` means an explicit empty override in `metadata.db`.
     pub tag_browser_dont_collapse: Option<Vec<String>>,
     author_sorts: HashMap<String, String>,
-    is_names_columns: BTreeSet<String>,
+    pub(crate) is_names_columns: BTreeSet<String>,
     category_custom_columns: BTreeSet<String>,
 }
 
@@ -290,6 +297,9 @@ impl Library {
 
     /// Return the configured hierarchy separator for `field` (defaulting to `"."`).
     pub fn hierarchy_separator(&self, field: &str) -> &str {
+        if !self.is_hierarchical(field) {
+            return ".";
+        }
         self.categories_hierarchy_separators
             .get(&field.to_lowercase())
             .map_or(".", String::as_str)
@@ -744,6 +754,7 @@ impl Library {
                     .filter_map(serde_json::Value::as_str)
                     .map(str::to_owned)
                     .collect(),
+                composite_sort: c.display["composite_sort"].as_str().map(str::to_owned),
             })
             .collect();
         let mut books: Vec<_> = books.into_values().collect();
@@ -759,7 +770,7 @@ impl Library {
             }
         }
         if calculate {
-            crate::composite::book_fields_batch(&mut books, &columns, &stored);
+            crate::composite::book_fields_batch(&mut books, &columns, &stored, Some(tx));
         }
         books.sort_by_cached_key(|b| b.title.to_lowercase());
         Ok(Self {

@@ -426,6 +426,7 @@ pub(crate) fn book_fields_batch(
     books: &mut [crate::library::Book],
     columns: &[Column],
     stored: &crate::template::Stored,
+    db: Option<&rusqlite::Connection>,
 ) {
     if !columns.iter().any(|c| c.kind == "composite") {
         return;
@@ -433,7 +434,7 @@ pub(crate) fn book_fields_batch(
     let date_formats = DateFormats::load();
     for book in books {
         let mut data = book_value(book, columns, false);
-        evaluate_with_formats(&mut data, columns, stored, None, &date_formats);
+        evaluate_with_formats(&mut data, columns, stored, db, &date_formats);
         for c in columns.iter().filter(|c| c.kind == "composite") {
             let text = data[&c.key].as_str().unwrap_or_default();
             let values = if c.multiple {

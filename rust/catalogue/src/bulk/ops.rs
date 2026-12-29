@@ -1039,6 +1039,19 @@ pub fn rename_category(
                 .optional()?
             }
         {
+            // When merging into an existing item, keep its canonical spelling from SQLite.
+            let canonical_rep = target
+                .and_then(|tid| {
+                    tx.query_row(
+                        &format!("SELECT {} FROM {} WHERE id = ?1", cat.value_col, cat.table),
+                        [tid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                })
+                .unwrap_or_else(|| rep.to_owned());
+            let old_lower = old.to_lowercase();
+            let rep_lower = canonical_rep.to_lowercase();
             let mut display: serde_json::Value =
                 serde_json::from_str(&display_raw).unwrap_or_else(|_| serde_json::json!({}));
             if let Some(enum_values) = display
@@ -1048,15 +1061,15 @@ pub fn rename_category(
             {
                 let has_rep = enum_values
                     .iter()
-                    .any(|v| v.as_str().is_some_and(|s| s == rep));
+                    .any(|v| v.as_str().is_some_and(|s| s.to_lowercase() == rep_lower));
                 if !has_rep {
                     if let Some(slot) = enum_values
                         .iter_mut()
-                        .find(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(old)))
+                        .find(|v| v.as_str().is_some_and(|s| s.to_lowercase() == old_lower))
                     {
-                        *slot = serde_json::Value::String(rep.to_owned());
+                        *slot = serde_json::Value::String(canonical_rep);
                     } else {
-                        enum_values.push(serde_json::Value::String(rep.to_owned()));
+                        enum_values.push(serde_json::Value::String(canonical_rep));
                     }
                     let encoded = serde_json::to_string(&display)?;
                     tx.execute(

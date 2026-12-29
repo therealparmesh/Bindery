@@ -461,7 +461,35 @@ fn lock_original(live: &Path) -> Result<Option<Connection>> {
     db.busy_timeout(std::time::Duration::ZERO)?;
     // Flush any pending WAL frames into the main database file before taking
     // the pre-restore backup copy so uncheckpointed writes are not lost.
-    let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+    match db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    }) {
+        Ok((busy, log, checkpointed)) if busy != 0 || (log > 0 && checkpointed < log) => {
+            return Err(
+                "Cannot checkpoint the library database WAL for recovery while another reader or writer is active."
+                    .into(),
+            );
+        }
+        Ok(_) => {}
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => {
+            return Err(format!(
+                "Cannot checkpoint the existing library database for recovery: {e}"
+            )
+            .into());
+        }
+    }
     match db.execute_batch("BEGIN EXCLUSIVE") {
         Ok(()) => Ok(Some(db)),
         Err(rusqlite::Error::SqliteFailure(e, _))

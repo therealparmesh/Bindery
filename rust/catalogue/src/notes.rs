@@ -1032,7 +1032,9 @@ pub(crate) fn rebuild_from_backups(
         tx.execute_batch(&NOTES_SCHEMA_SQL.replace("notes_db.", ""))?;
         tx.execute_batch(&NOTES_FTS_SQL.replace("notes_db.", ""))?;
 
-        // Populate resources from `.calnotes/resources/<prefix>/<alg>-<hex>.metadata`.
+        // Populate resources from `.calnotes/resources/<prefix>/<alg>-<hex>` (matching Calibre's
+        // `Notes.restore`, which iterates resource data files directly and falls back to "unnamed"
+        // when the optional `.metadata` sidecar is missing).
         let mut known_resources = BTreeSet::new();
         let mut used_names = BTreeSet::new();
         let res_root = calnotes.join("resources");
@@ -1054,25 +1056,26 @@ pub(crate) fn rebuild_from_backups(
                     let Some(fname_str) = entry_path.file_name().and_then(|f| f.to_str()) else {
                         continue;
                     };
-                    let Some(stem) = fname_str.strip_suffix(".metadata") else {
+                    if fname_str.ends_with(".metadata") {
+                        continue;
+                    }
+                    let Some((alg, digest)) = fname_str.split_once('-') else {
                         continue;
                     };
-                    let Some((alg, digest)) = stem.split_once('-') else {
-                        continue;
-                    };
-                    if !sub_path.join(stem).is_file() {
+                    if alg.is_empty() || digest.is_empty() {
                         continue;
                     }
                     let hash = format!("{alg}:{digest}");
                     if known_resources.contains(&hash) {
                         continue;
                     }
-                    let raw_name = fs::read(&entry_path)
+                    let meta_path = sub_path.join(format!("{fname_str}.metadata"));
+                    let raw_name = fs::read(&meta_path)
                         .ok()
                         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
                         .and_then(|v| v.get("name")?.as_str().map(str::to_owned))
                         .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| stem.to_owned());
+                        .unwrap_or_else(|| "unnamed".to_owned());
                     let unique_name = if used_names.insert(raw_name.clone()) {
                         raw_name
                     } else {
@@ -1934,12 +1937,16 @@ mod tests {
 
         let h1 = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
         let h2 = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+        let h3 = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
         let res_dir = lib.join(".calnotes/resources/11");
         let res_dir2 = lib.join(".calnotes/resources/22");
+        let res_dir3 = lib.join(".calnotes/resources/33");
         fs::create_dir_all(&res_dir).unwrap();
         fs::create_dir_all(&res_dir2).unwrap();
+        fs::create_dir_all(&res_dir3).unwrap();
         let stem1 = "sha256-1111111111111111111111111111111111111111111111111111111111111111";
         let stem2 = "sha256-2222222222222222222222222222222222222222222222222222222222222222";
+        let stem3 = "sha256-3333333333333333333333333333333333333333333333333333333333333333";
         fs::write(res_dir.join(stem1), b"png-one").unwrap();
         fs::write(
             res_dir.join(format!("{stem1}.metadata")),
@@ -1952,14 +1959,17 @@ mod tests {
             br#"{"name":"diagram.png"}"#,
         )
         .unwrap();
+        // Resource without .metadata sidecar must still be recovered with fallback name "unnamed".
+        fs::write(res_dir3.join(stem3), b"png-three").unwrap();
 
         let html = format!(
-            r#"<p><img src="calres://sha256/{}"> <img src="calres://sha256/{}"></p>"#,
+            r#"<p><img src="calres://sha256/{}"> <img src="calres://sha256/{}"> <img src="calres://sha256/{}"></p>"#,
             &h1[7..],
-            &h2[7..]
+            &h2[7..],
+            &h3[7..]
         );
         assert!(set(&lib, "tags", "SciFi", &html, None).unwrap());
-        // Write backup referencing both hashes and rebuild via recovery::restore.
+        // Write backup referencing all three hashes and rebuild via recovery::restore.
         let stage = dir.path().join("stage");
         fs::create_dir_all(&stage).unwrap();
         let meta_db = crate::connect_read(&lib).unwrap();
@@ -1983,8 +1993,8 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM resources", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            res_count, 2,
-            "both colliding-name resources must be preserved"
+            res_count, 3,
+            "both colliding-name resources and metadata-less resource must be preserved"
         );
         let link_count: i64 = notes_conn
             .query_row("SELECT COUNT(*) FROM notes_resources_link", [], |r| {
@@ -1992,8 +2002,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            link_count, 2,
-            "both resources must remain linked to the note"
+            link_count, 3,
+            "all three resources must remain linked to the note"
         );
     }
 }

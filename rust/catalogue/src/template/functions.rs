@@ -494,6 +494,44 @@ fn search_library(
         return Ok(books.count().to_string());
     };
     let column = column.trim().to_lowercase();
+    let known_builtin = matches!(
+        column.as_str(),
+        "title"
+            | "id"
+            | "authors"
+            | "tags"
+            | "series"
+            | "series_index"
+            | "rating"
+            | "formats"
+            | "pages"
+            | "last_modified"
+            | "timestamp"
+            | "date"
+            | "cover"
+            | "size"
+            | "sort"
+            | "title_sort"
+            | "series_sort"
+            | "path"
+            | "publisher"
+            | "languages"
+            | "identifiers"
+            | "isbn"
+            | "comments"
+            | "pubdate"
+            | "author_sort"
+            | "uuid"
+            | "annotations"
+            | "annotation_count"
+    );
+    let known_custom = library
+        .custom_columns
+        .iter()
+        .any(|c| c.key == column || (c.kind == "series" && format!("{}_index", c.key) == column));
+    if !known_builtin && !known_custom {
+        return Err(format!("Unknown column '{column}' in book_values()").into());
+    }
     let is_custom_bool = library
         .custom_columns
         .iter()
@@ -585,9 +623,37 @@ fn current_book_snapshot(
     find_current_book(&library, ctx).cloned()
 }
 
+fn split_composite_search_values(
+    text: &str,
+    col: &crate::library::CustomColumnSummary,
+    is_names: bool,
+) -> Vec<String> {
+    if col.multiple {
+        if is_names {
+            crate::split_authors(text)
+        } else {
+            let sep = if col.separator.trim().is_empty() {
+                ","
+            } else {
+                col.separator.trim()
+            };
+            text.split(sep)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect()
+        }
+    } else if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![text.to_owned()]
+    }
+}
+
 fn overlay_book_metadata(
     base: &crate::library::Book,
     meta: &serde_json::Value,
+    library: &crate::library::Library,
 ) -> crate::library::Book {
     let mut book = base.clone();
     let Some(obj) = meta.as_object() else {
@@ -695,6 +761,25 @@ fn overlay_book_metadata(
         if !key.starts_with('#') {
             continue;
         }
+        if let Some(col) = library
+            .custom_columns
+            .iter()
+            .find(|c| c.key == *key && c.kind == "composite")
+        {
+            if let Some(text) = val.as_str() {
+                let values = split_composite_search_values(
+                    text,
+                    col,
+                    library.is_names_columns.contains(key),
+                );
+                if values.is_empty() {
+                    book.extra.remove(key);
+                } else {
+                    book.extra.insert(key.clone(), values);
+                }
+            }
+            continue;
+        }
         let values: Vec<String> = match val {
             serde_json::Value::Null => Vec::new(),
             serde_json::Value::Bool(b) => vec![if *b { "1" } else { "0" }.into()],
@@ -765,7 +850,30 @@ fn virtual_libraries(ctx: &Context<'_>, db: Option<&Connection>) -> String {
     let Some(base_book) = find_current_book(&library, ctx) else {
         return String::new();
     };
-    let book = overlay_book_metadata(base_book, ctx.metadata);
+    let mut book = overlay_book_metadata(base_book, ctx.metadata, &library);
+    for col in library
+        .custom_columns
+        .iter()
+        .filter(|c| c.kind == "composite")
+    {
+        let key_lower = col.key.to_lowercase();
+        let referenced = library.virtual_libraries.values().any(|q| {
+            let ql = q.to_lowercase();
+            !ql.contains("virtual_libraries") && ql.contains(&key_lower)
+        });
+        if referenced && let Ok(rendered) = (ctx.field)(&col.key) {
+            let values = split_composite_search_values(
+                &rendered,
+                col,
+                library.is_names_columns.contains(&col.key),
+            );
+            if values.is_empty() {
+                book.extra.remove(&col.key);
+            } else {
+                book.extra.insert(col.key.clone(), values);
+            }
+        }
+    }
     let mut names = Vec::new();
     for (name, query) in &library.virtual_libraries {
         if !query.trim().is_empty()

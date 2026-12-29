@@ -891,14 +891,13 @@ fn metadata_with_pending_fields(meta: &Value, fields: &BTreeMap<String, String>)
     for (k, v) in fields {
         match k.as_str() {
             "authors" => {
-                updated["authors"] = Value::Array(
-                    bindery_formats::split_authors(v)
-                        .into_iter()
-                        .map(Value::String)
-                        .collect(),
-                );
+                let mut authors = bindery_formats::split_authors(v);
+                if authors.is_empty() {
+                    authors.push("Unknown".into());
+                }
+                updated["authors"] = Value::Array(authors.into_iter().map(Value::String).collect());
             }
-            "tags" | "languages" => {
+            "tags" => {
                 updated[k] = Value::Array(
                     v.split(',')
                         .map(str::trim)
@@ -906,6 +905,17 @@ fn metadata_with_pending_fields(meta: &Value, fields: &BTreeMap<String, String>)
                         .map(|s| Value::String(s.to_owned()))
                         .collect(),
                 );
+            }
+            "languages" => {
+                let mut seen = BTreeSet::new();
+                let langs: Vec<Value> = v
+                    .split(',')
+                    .filter_map(crate::languages::canonical)
+                    .filter(|code| !matches!(*code, "und" | "zxx" | "mis" | "mul"))
+                    .filter(|code| seen.insert(*code))
+                    .map(|code| Value::String(code.to_owned()))
+                    .collect();
+                updated["languages"] = Value::Array(langs);
             }
             "identifiers" => {
                 let obj: serde_json::Map<String, Value> = parse_identifiers_map(meta, fields)
@@ -2167,15 +2177,16 @@ pub fn apply(root: &Path, ids: &[i64], spec: &BulkEdit) -> Result<BulkReport> {
                         }
                         None
                     });
-                extracted
+                match extracted
                     .map(|bytes| bindery_formats::cover::decode_oriented(&bytes))
                     .transpose()
-                    .map_err(|e| {
+                {
+                    Ok(image) => image.map(crate::metadata::CoverInput::Image),
+                    Err(e) => {
                         report.errors.push(format!("Book #{id}: {e}"));
-                    })
-                    .ok()
-                    .flatten()
-                    .map(crate::metadata::CoverInput::Image)
+                        continue;
+                    }
+                }
             }
             Some(CoverAction::Trim) => {
                 let trimmed = lib
@@ -4798,6 +4809,55 @@ mod tests {
         assert_eq!(
             status_col.display["enum_values"],
             serde_json::json!(["Archived", "Published"])
+        );
+
+        // Case-differing merge into existing enum value keeps canonical spelling without duplicates.
+        let id2 = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "Book 2".into(),
+                authors: vec!["Author".into()],
+                fields: BTreeMap::from([("#status".into(), "Published".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        rename_category(&lib, "#status", "Archived", Some("published")).unwrap();
+        assert_eq!(crate::metadata(&lib, id).unwrap()["#status"], "Published");
+        assert_eq!(crate::metadata(&lib, id2).unwrap()["#status"], "Published");
+        let db2 = crate::connect_read(&lib).unwrap();
+        let cols2 = crate::custom::columns(&db2).unwrap();
+        let status_col2 = cols2.iter().find(|c| c.key == "#status").unwrap();
+        assert_eq!(
+            status_col2.display["enum_values"],
+            serde_json::json!(["Archived", "Published"])
+        );
+
+        // Non-ASCII case-insensitive rename replaces the existing entry rather than appending.
+        crate::custom::create(
+            &lib,
+            "etat",
+            "État",
+            "enumeration",
+            false,
+            serde_json::json!({"enum_values": ["Ébauche", "Publié"]}),
+        )
+        .unwrap();
+        crate::edit(
+            &lib,
+            id,
+            &BTreeMap::from([("#etat".into(), "Ébauche".into())]),
+            None,
+        )
+        .unwrap();
+        rename_category(&lib, "#etat", "ébauche", Some("Fini")).unwrap();
+        let db3 = crate::connect_read(&lib).unwrap();
+        let cols3 = crate::custom::columns(&db3).unwrap();
+        let etat_col = cols3.iter().find(|c| c.key == "#etat").unwrap();
+        assert_eq!(
+            etat_col.display["enum_values"],
+            serde_json::json!(["Fini", "Publié"])
         );
     }
 }
