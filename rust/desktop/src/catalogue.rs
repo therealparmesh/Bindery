@@ -521,31 +521,29 @@ pub(crate) fn collect_extra_categories(lib: &Library, indices: &[usize]) -> Extr
             }
         }
     }
-    if lib.is_hierarchical("user_categories") {
-        let sep = lib.hierarchy_separator("user_categories");
-        let mut parent_prefixes = BTreeSet::new();
-        for (name, _) in &user_categories {
-            let parts = hierarchy_split(name, sep);
-            if parts.len() > 1 {
-                let mut prefix = String::new();
-                for (idx, seg) in parts.iter().take(parts.len() - 1).enumerate() {
-                    if idx > 0 {
-                        prefix.push_str(sep);
-                    }
-                    prefix.push_str(seg);
-                    parent_prefixes.insert(prefix.clone());
+    let user_cat_sep = lib.hierarchy_separator("user_categories");
+    let mut parent_prefixes = BTreeSet::new();
+    for (name, _) in &user_categories {
+        let parts = hierarchy_split(name, user_cat_sep);
+        if parts.len() > 1 {
+            let mut prefix = String::new();
+            for (idx, seg) in parts.iter().take(parts.len() - 1).enumerate() {
+                if idx > 0 {
+                    prefix.push_str(user_cat_sep);
                 }
+                prefix.push_str(seg);
+                parent_prefixes.insert(prefix.clone());
             }
         }
-        for prefix in parent_prefixes {
-            let query = lib.search(&user_category_hierarchical_query(&prefix));
-            let count = indices
-                .iter()
-                .filter_map(|&i| lib.books.get(i))
-                .filter(|b| query.matches(b))
-                .count();
-            hierarchical_counts.insert(("user_categories".into(), prefix.to_lowercase()), count);
-        }
+    }
+    for prefix in parent_prefixes {
+        let query = lib.search(&user_category_hierarchical_query(&prefix));
+        let count = indices
+            .iter()
+            .filter_map(|&i| lib.books.get(i))
+            .filter(|b| query.matches(b))
+            .count();
+        hierarchical_counts.insert(("user_categories".into(), prefix.to_lowercase()), count);
     }
 
     ExtraCategories {
@@ -689,12 +687,16 @@ fn escape_regex(value: &str) -> String {
     out
 }
 
+fn exact_regex_match(field: &str, value: &str) -> String {
+    let escaped = escape_regex(value)
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!("{field}:\"~^{escaped}$\"")
+}
+
 pub(crate) fn exact_match(field: &str, value: &str) -> String {
     if value.starts_with('.') {
-        let escaped = escape_regex(value)
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        return format!("{field}:\"~^{escaped}$\"");
+        return exact_regex_match(field, value);
     }
     let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
     format!("{field}:\"={escaped}\"")
@@ -749,10 +751,7 @@ pub(crate) fn tag_query(lib: &Library, field: &str, value: &str) -> String {
         {
             let trimmed = value.trim();
             let trimmed_lower = trimmed.to_lowercase();
-            if !trimmed.is_empty()
-                && !trimmed.chars().any(char::is_whitespace)
-                && trimmed.parse::<f64>().is_ok_and(f64::is_finite)
-            {
+            if trimmed.parse::<f64>().is_ok_and(f64::is_finite) {
                 format!("{field}:={trimmed}")
             } else if trimmed_lower.len() > 1
                 && trimmed_lower
@@ -766,10 +765,7 @@ pub(crate) fn tag_query(lib: &Library, field: &str, value: &str) -> String {
             {
                 // Avoid `Number::parse` interpreting `k`/`m`/`g` (including Unicode Kelvin `K`)
                 // as KiB/MiB/GiB multipliers.
-                let escaped = format!("~^{}$", escape_regex(value))
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"");
-                format!("{field}:\"{escaped}\"")
+                exact_regex_match(field, value)
             } else {
                 exact_match(field, value)
             }
@@ -784,10 +780,7 @@ pub(crate) fn tag_query(lib: &Library, field: &str, value: &str) -> String {
             } else {
                 // Anchor literal non-date or date-keyword values (e.g. `today`, `05-2024`, `TBD`)
                 // as a regex so `Date::parse` does not hijack them as relative/calendar dates.
-                let escaped = format!("~^{}$", escape_regex(value))
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"");
-                format!("{field}:\"{escaped}\"")
+                exact_regex_match(field, value)
             }
         }
         Some("rating") => match value.parse::<f64>() {

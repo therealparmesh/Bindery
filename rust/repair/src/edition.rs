@@ -104,9 +104,9 @@ fn non_isbn_label_before(text: &str, start: usize) -> bool {
     }
     false
 }
-fn bounded_span(text: &str, start: usize, end: usize) -> bool {
-    let before = &text[..start];
-    let after = &text[end..];
+fn bounded_match(text: &str, m: regex::Match<'_>) -> bool {
+    let before = &text[..m.start()];
+    let after = &text[m.end()..];
     if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '/')
         || after.starts_with(|c: char| c.is_ascii_alphanumeric())
         || after
@@ -125,9 +125,6 @@ fn bounded_span(text: &str, start: usize, end: usize) -> bool {
         }
     }
     true
-}
-fn bounded_match(text: &str, m: regex::Match<'_>) -> bool {
-    bounded_span(text, m.start(), m.end())
 }
 pub fn norm(s: &str) -> String {
     normalized(s, false)
@@ -414,6 +411,18 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
             .collect::<Vec<_>>()
             .join("\n")
     }
+    fn scan_unlabelled_isbns(text: &str, e: &mut Evidence) {
+        for c in ANY_ISBN.captures_iter(text) {
+            let m = c.get(1).unwrap();
+            if !bounded_match(text, m) {
+                continue;
+            }
+            let v = isbn(m.as_str());
+            if !v.is_empty() && !e.labelled.contains(&v) {
+                e.isbns.insert(v);
+            }
+        }
+    }
     fn scan_text(text: &str, e: &mut Evidence) {
         for line in text.lines() {
             for pat in PATTERNS.iter() {
@@ -429,16 +438,7 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
                 }
             }
         }
-        for c in ANY_ISBN.captures_iter(text) {
-            let m = c.get(1).unwrap();
-            if !bounded_match(text, m) {
-                continue;
-            }
-            let v = isbn(m.as_str());
-            if !v.is_empty() && !e.labelled.contains(&v) {
-                e.isbns.insert(v);
-            }
-        }
+        scan_unlabelled_isbns(text, e);
     }
     static PRINT_PHRASE_EXCLUSION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:(?:not[\s-]+in|out[\s-]+of)[\s-]+print|(?:non|e)-print)\b").unwrap()
@@ -478,16 +478,16 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
                     }
                     let mut raw = String::new();
                     flatten_block_text(el, false, &mut raw);
-                    if has_non_ebook_qualifier(&raw) {
+                    let term = normalize_block_lines(&raw);
+                    if has_non_ebook_qualifier(&term) {
                         terms_disqualified = true;
                     }
-                    if raw.to_ascii_lowercase().contains("isbn") {
+                    if term.to_ascii_lowercase().contains("isbn") {
                         terms_mention_isbn = true;
                     }
                     if el.select(&NESTED_CONTAINER).next().is_some() {
                         continue;
                     }
-                    let term = normalize_block_lines(&raw);
                     if !term.is_empty() && !term.contains('\n') {
                         terms.push(term);
                     }
@@ -504,62 +504,36 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
                         continue;
                     }
                     if terms_mention_isbn {
-                        let prefixed = format!("ISBN {dd_text}");
-                        for c in ANY_ISBN.captures_iter(&prefixed) {
-                            let m = c.get(1).unwrap();
-                            if !bounded_match(&prefixed, m) {
-                                continue;
-                            }
-                            let v = isbn(m.as_str());
-                            if !v.is_empty() && !e.labelled.contains(&v) {
-                                e.isbns.insert(v);
-                            }
-                        }
+                        scan_unlabelled_isbns(&format!("ISBN {dd_text}"), e);
                     }
-                    if terms.is_empty() {
+                    if terms.is_empty() || terms_disqualified || has_non_ebook_qualifier(&dd_text) {
                         continue;
                     }
-                    let allow_label = !terms_disqualified
-                        && terms.iter().all(|t| !has_non_ebook_qualifier(t))
-                        && !has_non_ebook_qualifier(&dd_text);
                     for term in &terms {
-                        let combined = format!("{term} {dd_text}");
-                        if allow_label {
-                            let dd_body = if TRAILING_ISBN.is_match(term) {
-                                LEADING_ISBN
-                                    .find(&dd_text)
-                                    .map_or(dd_text.as_str(), |m| &dd_text[m.end()..])
-                            } else {
-                                dd_text.as_str()
-                            };
-                            let label_combined = format!("{term} {dd_body}");
-                            let dd_offset = term.len() + 1;
-                            for pat in PATTERNS.iter() {
-                                for c in pat.captures_iter(&label_combined) {
-                                    let m = c.get(1).unwrap();
-                                    // ISBNs inside `<dt>` are already scanned by `BLOCKS`; only
-                                    // pair a `<dt>` label with an ISBN inside `<dd>`.
-                                    if m.start() < dd_offset
-                                        || non_isbn_label_before(&label_combined, m.start())
-                                        || !bounded_match(&label_combined, m)
-                                    {
-                                        continue;
-                                    }
-                                    let v = isbn(m.as_str());
-                                    if !v.is_empty() {
-                                        e.labelled.insert(v);
-                                    }
+                        let dd_body = if TRAILING_ISBN.is_match(term) {
+                            LEADING_ISBN
+                                .find(&dd_text)
+                                .map_or(dd_text.as_str(), |m| &dd_text[m.end()..])
+                        } else {
+                            dd_text.as_str()
+                        };
+                        let label_combined = format!("{term} {dd_body}");
+                        let dd_offset = term.len() + 1;
+                        for pat in PATTERNS.iter() {
+                            for c in pat.captures_iter(&label_combined) {
+                                let m = c.get(1).unwrap();
+                                // ISBNs inside `<dt>` are already scanned by `BLOCKS`; only
+                                // pair a `<dt>` label with an ISBN inside `<dd>`.
+                                if m.start() < dd_offset
+                                    || non_isbn_label_before(&label_combined, m.start())
+                                    || !bounded_match(&label_combined, m)
+                                {
+                                    continue;
                                 }
-                            }
-                        }
-                        for c in ANY_ISBN.captures_iter(&combined) {
-                            let m = c.get(1).unwrap();
-                            if !bounded_match(&combined, m) {
-                                continue;
-                            }
-                            let v = isbn(m.as_str());
-                            if !v.is_empty() && !e.labelled.contains(&v) {
-                                e.isbns.insert(v);
+                                let v = isbn(m.as_str());
+                                if !v.is_empty() {
+                                    e.labelled.insert(v);
+                                }
                             }
                         }
                     }

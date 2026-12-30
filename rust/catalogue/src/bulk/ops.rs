@@ -1062,27 +1062,12 @@ pub fn rename_category(
                     .get_mut("enum_values")
                     .and_then(serde_json::Value::as_array_mut)
                 {
-                    if old_lower == rep_lower {
-                        if let Some(slot) = enum_values
-                            .iter_mut()
-                            .find(|v| v.as_str().is_some_and(|s| s.to_lowercase() == old_lower))
-                        {
-                            if slot.as_str() != Some(canonical_rep.as_str()) {
-                                *slot = serde_json::Value::String(canonical_rep);
-                                changed = true;
-                            }
-                        } else {
-                            enum_values.push(serde_json::Value::String(canonical_rep));
-                            changed = true;
-                            appended = true;
-                        }
-                    } else if let Some(slot) = enum_values
+                    if let Some(slot) = enum_values
                         .iter_mut()
                         .find(|v| v.as_str().is_some_and(|s| s.to_lowercase() == rep_lower))
                     {
-                        // When no book held the target in SQLite, `canonical_rep` carries the
-                        // newly written casing; keep `enum_values` synced with it so future
-                        // case-sensitive enum edits stay valid.
+                        // Keep `enum_values` synced with `canonical_rep` on case-only renames or
+                        // when no book previously held the target in SQLite.
                         if slot.as_str() != Some(canonical_rep.as_str()) {
                             *slot = serde_json::Value::String(canonical_rep);
                             changed = true;

@@ -28,7 +28,7 @@ fn is_posix_locale(candidate: &str) -> bool {
 
 fn is_valid_locale_env(candidate: &str) -> bool {
     let base = candidate.split(['.', '@']).next().unwrap_or("").trim();
-    if base.is_empty() || is_posix_locale(candidate) {
+    if base.is_empty() {
         return false;
     }
     // Accept standard POSIX full language names (e.g. `LANG=german`, `LANG=french`)
@@ -155,9 +155,6 @@ fn parts(b: &BookMetadata, key: &str) -> Vec<String> {
 }
 
 fn lang(s: &str) -> String {
-    if is_posix_locale(s) {
-        return "eng".to_owned();
-    }
     crate::canonical_language(s, &['_', '-', '.', ',', '@'])
         .unwrap_or("eng")
         .to_owned()
