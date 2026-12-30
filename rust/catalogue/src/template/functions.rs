@@ -507,7 +507,6 @@ fn search_library(
             | "pages"
             | "last_modified"
             | "timestamp"
-            | "date"
             | "cover"
             | "size"
             | "sort"
@@ -517,13 +516,15 @@ fn search_library(
             | "publisher"
             | "languages"
             | "identifiers"
-            | "isbn"
             | "comments"
             | "pubdate"
             | "author_sort"
             | "uuid"
-            | "annotations"
-            | "annotation_count"
+            | "news"
+            | "au_map"
+            | "ondevice"
+            | "marked"
+            | "in_tag_browser"
     );
     let known_custom = library
         .custom_columns
@@ -766,17 +767,23 @@ fn overlay_book_metadata(
             .iter()
             .find(|c| c.key == *key && c.kind == "composite")
         {
-            if let Some(text) = val.as_str() {
-                let values = split_composite_search_values(
-                    text,
-                    col,
-                    library.is_names_columns.contains(key),
-                );
-                if values.is_empty() {
-                    book.extra.remove(key);
-                } else {
-                    book.extra.insert(key.clone(), values);
+            match val {
+                serde_json::Value::String(text) => {
+                    let values = split_composite_search_values(
+                        text,
+                        col,
+                        library.is_names_columns.contains(key),
+                    );
+                    if values.is_empty() {
+                        book.extra.remove(key);
+                    } else {
+                        book.extra.insert(key.clone(), values);
+                    }
                 }
+                serde_json::Value::Null => {
+                    book.extra.remove(key);
+                }
+                _ => {}
             }
             continue;
         }
@@ -851,17 +858,29 @@ fn virtual_libraries(ctx: &Context<'_>, db: Option<&Connection>) -> String {
         return String::new();
     };
     let mut book = overlay_book_metadata(base_book, ctx.metadata, &library);
+    let mut compiled_vls = Vec::new();
+    let mut referenced_fields = BTreeSet::new();
+    let mut has_template = false;
+    for (name, query) in &library.virtual_libraries {
+        if !query.trim().is_empty()
+            && !query.to_ascii_lowercase().contains("virtual_libraries")
+            && let Ok(search) = library.search_checked(query)
+        {
+            search.referenced_fields(&mut referenced_fields, &mut has_template);
+            compiled_vls.push((name.as_str(), search));
+        }
+    }
     for col in library
         .custom_columns
         .iter()
         .filter(|c| c.kind == "composite")
     {
         let key_lower = col.key.to_lowercase();
-        let referenced = library.virtual_libraries.values().any(|q| {
-            let ql = q.to_lowercase();
-            !ql.contains("virtual_libraries") && ql.contains(&key_lower)
-        });
-        if referenced && let Ok(rendered) = (ctx.field)(&col.key) {
+        let referenced = has_template || referenced_fields.contains(&key_lower);
+        if referenced
+            && !crate::composite::is_active_composite(&key_lower)
+            && let Ok(rendered) = (ctx.field)(&col.key)
+        {
             let values = split_composite_search_values(
                 &rendered,
                 col,
@@ -875,13 +894,9 @@ fn virtual_libraries(ctx: &Context<'_>, db: Option<&Connection>) -> String {
         }
     }
     let mut names = Vec::new();
-    for (name, query) in &library.virtual_libraries {
-        if !query.trim().is_empty()
-            && !query.to_ascii_lowercase().contains("virtual_libraries")
-            && let Ok(search) = library.search_checked(query)
-            && search.matches(&book)
-        {
-            names.push(name.as_str());
+    for (name, search) in &compiled_vls {
+        if search.matches(&book) {
+            names.push(*name);
         }
     }
     names.join(", ")

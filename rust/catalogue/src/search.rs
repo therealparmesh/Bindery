@@ -42,6 +42,7 @@ enum Kind {
     Number(NumberKind),
     Date,
     CompositeDate,
+    CompositeNumber,
     Bool,
     Identifiers,
 }
@@ -181,9 +182,7 @@ impl Fields {
                 "datetime" => Kind::Date,
                 "bool" => Kind::Bool,
                 "composite" if c.display["composite_sort"] == "date" => Kind::CompositeDate,
-                "composite" if c.display["composite_sort"] == "number" => {
-                    Kind::Number(NumberKind::Float)
-                }
+                "composite" if c.display["composite_sort"] == "number" => Kind::CompositeNumber,
                 _ if c.multiple => Kind::Multiple,
                 _ => Kind::Text,
             };
@@ -308,7 +307,7 @@ impl Term {
             Test::Number(n) => match field {
                 "id" => n.test(book.id as f64),
                 "cover" => n.test(if v.len() > 0 { 1. } else { 0. }),
-                _ => v.any(|s| s.parse::<f64>().is_ok_and(|x| n.test(x))),
+                _ => v.any(|s| s.trim().parse::<f64>().is_ok_and(|x| n.test(x))),
             },
             Test::Presence(wanted, kind) => {
                 *wanted
@@ -412,6 +411,28 @@ fn bool_word(q: &str) -> Option<bool> {
 }
 
 impl Search {
+    pub(crate) fn referenced_fields(&self, fields: &mut BTreeSet<String>, has_template: &mut bool) {
+        match self {
+            Self::All | Self::None => {}
+            Self::Term(term) => {
+                if matches!(term.test, Test::Template(_)) {
+                    *has_template = true;
+                } else {
+                    fields.insert(term.field.to_lowercase());
+                }
+            }
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.referenced_fields(fields, has_template);
+                b.referenced_fields(fields, has_template);
+            }
+            Self::Not(inner) => inner.referenced_fields(fields, has_template),
+            Self::Any(items) => {
+                for item in items {
+                    item.referenced_fields(fields, has_template);
+                }
+            }
+        }
+    }
     #[cfg(test)]
     fn parse(query: &str) -> Self {
         Self::checked(query, &Fields::default(), &BTreeMap::new()).unwrap_or(Self::None)
@@ -774,7 +795,10 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
                     Some(pattern) => text(&pattern)?,
                     None => matcher.clone(),
                 })
-            } else if matches!(kind, Kind::Text | Kind::Multiple) {
+            } else if matches!(
+                kind,
+                Kind::Text | Kind::Multiple | Kind::CompositeNumber | Kind::CompositeDate
+            ) {
                 Test::Text(matcher.clone())
             } else if let Kind::Number(ty) = kind
                 && let Ok(n) = literal.trim_start_matches('=').parse::<f64>()
@@ -859,8 +883,29 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
     } else {
         match kind {
             Kind::Number(k) => Test::Number(Number::parse(&normalized, k)?),
+            Kind::CompositeNumber => match Number::parse(&normalized, NumberKind::Float) {
+                Ok(num) => Test::Number(num),
+                Err(err) => {
+                    let numeric_op =
+                        normalized.starts_with(['<', '>']) || normalized.starts_with("!=");
+                    if numeric_op {
+                        return Err(err);
+                    }
+                    Test::Text(Text::new(raw, f.sensitive, f.primary)?)
+                }
+            },
             Kind::Date => Test::Date(Date::parse(&normalized)?),
-            Kind::CompositeDate => Test::CompositeDate(Date::parse(&normalized)?),
+            Kind::CompositeDate => match Date::parse(&normalized) {
+                Ok(d) => Test::CompositeDate(d),
+                Err(err) => {
+                    let date_op =
+                        normalized.starts_with(['<', '>']) || normalized.starts_with("!=");
+                    if date_op {
+                        return Err(err);
+                    }
+                    Test::Text(Text::new(raw, f.sensitive, f.primary)?)
+                }
+            },
             _ => {
                 let lang = (canonical == "languages")
                     .then(|| language_pattern(raw))

@@ -610,15 +610,17 @@ fn compile_sr_step(step: &SearchReplaceStep) -> Result<Option<Regex>> {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if dst_ident == Some("*") {
-            return Err("Destination identifier type cannot be '*'.".into());
+        if step.field == "identifiers" && dst_ident == Some("*") {
+            return Err(
+                "Destination identifier type cannot be '*' when searching identifiers.".into(),
+            );
         }
         let src_ident_set = step.field == "identifiers"
             && step
                 .src_ident
                 .as_deref()
                 .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
+                .is_some_and(|s| !s.is_empty() && s != "*");
         if src_ident_set && dst_ident.is_none() {
             return Err("Enter a destination identifier type.".into());
         }
@@ -1284,9 +1286,10 @@ fn evaluate_sr_step(
             step.dst_ident
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && *s != "*")
         })
         .flatten();
+    let effective_split = !step.regex || step.split_result;
 
     let update_dst_ident = |dk: &str, produced: &str| -> String {
         let mut ident_map = parse_identifiers_map(meta, fields);
@@ -1316,7 +1319,7 @@ fn evaluate_sr_step(
             return update_dst_ident(dk, produced);
         }
         if dest_sep.is_some() && dest != "identifiers" {
-            let items = split_produced_items(meta, dest, produced, step.split_result);
+            let items = split_produced_items(meta, dest, produced, effective_split);
             let formatted = join_field_items(meta, dest, &items);
             return if dest == step.field && step.mode == ReplaceMode::Replace {
                 formatted
@@ -1386,7 +1389,7 @@ fn evaluate_sr_step(
                             meta,
                             dest,
                             &replaced,
-                            step.split_result,
+                            effective_split,
                         ));
                     }
                 }
@@ -1440,12 +1443,7 @@ fn evaluate_sr_step(
                 if should_apply(item) {
                     any_matched = true;
                     let replaced = apply_sr_step_value(re, item, step);
-                    next_items.extend(split_produced_items(
-                        meta,
-                        dest,
-                        &replaced,
-                        step.split_result,
-                    ));
+                    next_items.extend(split_produced_items(meta, dest, &replaced, effective_split));
                 } else {
                     next_items.push(item.clone());
                 }
@@ -1472,7 +1470,7 @@ fn evaluate_sr_step(
                         meta,
                         dest,
                         &replaced,
-                        step.split_result,
+                        effective_split,
                     ));
                 }
             }
@@ -1552,13 +1550,24 @@ pub fn load_search_replace_queries() -> Vec<SavedSearchReplace> {
                 .map(str::to_owned)
         };
         let field = str_key("search_field");
-        let dest = opt_str("destination_field");
-        let mode = match str_key("replace_mode").as_str() {
-            "Prepend to field" => ReplaceMode::Prepend,
-            "Append to field" => ReplaceMode::Append,
-            _ => ReplaceMode::Replace,
-        };
         let regex = str_key("search_mode") == "Regular expression";
+        let (dest, mode, split_result) = if regex {
+            let dest = opt_str("destination_field");
+            let mode = match str_key("replace_mode").as_str() {
+                "Prepend to field" => ReplaceMode::Prepend,
+                "Append to field" => ReplaceMode::Append,
+                _ => ReplaceMode::Replace,
+            };
+            let split_result = obj
+                .get("comma_separated")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            (dest, mode, split_result)
+        } else {
+            // Calibre ignores residual destination_field/replace_mode and always splits
+            // in Character match mode (bulk_search_replace.py:160-163, 219-234).
+            (None, ReplaceMode::Replace, true)
+        };
         let step = SearchReplaceStep {
             field,
             destination: dest,
@@ -1574,10 +1583,7 @@ pub fn load_search_replace_queries() -> Vec<SavedSearchReplace> {
             replace_func: replace_func_from_calibre(&str_key("replace_func")),
             src_ident: opt_str("s_r_src_ident"),
             dst_ident: opt_str("s_r_dst_ident"),
-            split_result: obj
-                .get("comma_separated")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            split_result,
         };
         out.push(SavedSearchReplace {
             name: name.clone(),
@@ -1657,10 +1663,13 @@ pub fn save_search_replace_queries(queries: &[SavedSearchReplace]) -> Result<()>
             "s_r_template".into(),
             Value::String(s.template.as_deref().unwrap_or("").into()),
         );
-        entry.insert(
-            "s_r_src_ident".into(),
-            Value::String(s.src_ident.as_deref().unwrap_or("").into()),
-        );
+        let src_ident = s
+            .src_ident
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && *v != "*")
+            .unwrap_or("");
+        entry.insert("s_r_src_ident".into(), Value::String(src_ident.into()));
         entry.insert("case_sensitive".into(), Value::Bool(s.case_sensitive));
         entry.insert("replace_with".into(), Value::String(s.replace.clone()));
         entry.insert(
@@ -4859,5 +4868,207 @@ mod tests {
             etat_col.display["enum_values"],
             serde_json::json!(["Fini", "Publié"])
         );
+
+        // Case-only enum rename updates enum_values spelling so subsequent edits remain valid.
+        rename_category(&lib, "#etat", "Fini", Some("FINI")).unwrap();
+        assert_eq!(crate::metadata(&lib, id).unwrap()["#etat"], "FINI");
+        crate::edit(
+            &lib,
+            id,
+            &BTreeMap::from([("#etat".into(), "FINI".into())]),
+            None,
+        )
+        .unwrap();
+        let db4 = crate::connect_read(&lib).unwrap();
+        let cols4 = crate::custom::columns(&db4).unwrap();
+        let etat_col2 = cols4.iter().find(|c| c.key == "#etat").unwrap();
+        assert_eq!(
+            etat_col2.display["enum_values"],
+            serde_json::json!(["FINI", "Publié"])
+        );
+
+        // Appending a new value to an enum column with enum_colors keeps enum_colors aligned.
+        crate::custom::create(
+            &lib,
+            "priority",
+            "Priority",
+            "enumeration",
+            false,
+            serde_json::json!({
+                "enum_values": ["Low", "High"],
+                "enum_colors": ["green", "red"]
+            }),
+        )
+        .unwrap();
+        let db_raw = crate::connect(&lib).unwrap();
+        let prio_col_id: i64 = db_raw
+            .query_row(
+                "SELECT id FROM custom_columns WHERE label = 'priority'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db_raw
+            .execute(
+                &format!("INSERT INTO custom_column_{prio_col_id}(value) VALUES ('Legacy')"),
+                [],
+            )
+            .unwrap();
+        let legacy_val_id = db_raw.last_insert_rowid();
+        db_raw
+            .execute(
+                &format!("INSERT INTO books_custom_column_{prio_col_id}_link(book, value) VALUES (?1, ?2)"),
+                rusqlite::params![id, legacy_val_id],
+            )
+            .unwrap();
+        drop(db_raw);
+        rename_category(&lib, "#priority", "Legacy", Some("Medium")).unwrap();
+        let db5 = crate::connect_read(&lib).unwrap();
+        let cols5 = crate::custom::columns(&db5).unwrap();
+        let prio_col = cols5.iter().find(|c| c.key == "#priority").unwrap();
+        assert_eq!(
+            prio_col.display["enum_values"],
+            serde_json::json!(["Low", "High", "Medium"])
+        );
+        assert_eq!(
+            prio_col.display["enum_colors"],
+            serde_json::json!(["green", "red", ""])
+        );
+
+        // Renaming to a different-cased existing enum value with no DB row keeps enum_values
+        // aligned with the newly written SQLite casing so subsequent edits remain valid.
+        rename_category(&lib, "#priority", "Medium", Some("HIGH")).unwrap();
+        assert_eq!(crate::metadata(&lib, id).unwrap()["#priority"], "HIGH");
+        crate::edit(
+            &lib,
+            id,
+            &BTreeMap::from([("#priority".into(), "HIGH".into())]),
+            None,
+        )
+        .unwrap();
+        let db6 = crate::connect_read(&lib).unwrap();
+        let cols6 = crate::custom::columns(&db6).unwrap();
+        let prio_col2 = cols6.iter().find(|c| c.key == "#priority").unwrap();
+        assert_eq!(
+            prio_col2.display["enum_values"],
+            serde_json::json!(["Low", "HIGH", "Medium"])
+        );
+    }
+
+    #[test]
+    fn convergence_sr_dst_star_character_match_and_src_ident_star() {
+        if !crate::run_with_isolated_config(
+            "bulk::tests::convergence_sr_dst_star_character_match_and_src_ident_star",
+            "BINDERY_CONVERGENCE_SR_CHILD",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Lib");
+        crate::create(&lib).unwrap();
+        let src = dir.path().join("book.txt");
+        std::fs::write(&src, b"body").unwrap();
+        let id = crate::add(
+            &lib,
+            &src,
+            &crate::Import {
+                title: "isbn:9780143127741, doi:10.1000/xyz".into(),
+                authors: vec!["Author".into()],
+                fields: BTreeMap::from([("tags".into(), "Old".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // dst_ident == "*" from a non-identifiers field replaces the full identifier map like Calibre.
+        apply(
+            &lib,
+            &[id],
+            &BulkEdit {
+                search_replace_steps: vec![SearchReplaceStep {
+                    field: "title".into(),
+                    destination: Some("identifiers".into()),
+                    dst_ident: Some("*".into()),
+                    search: r"^(.*)$".into(),
+                    replace: r"\1".into(),
+                    regex: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let m = metadata(&lib, id).unwrap();
+        assert_eq!(m["identifiers"]["isbn"], "9780143127741");
+        assert_eq!(m["identifiers"]["doi"], "10.1000/xyz");
+
+        // dst_ident == "*" when source is identifiers is still rejected.
+        let err = validate_sr_step(&SearchReplaceStep {
+            field: "identifiers".into(),
+            destination: Some("identifiers".into()),
+            dst_ident: Some("*".into()),
+            search: "a".into(),
+            regex: true,
+            ..Default::default()
+        });
+        assert!(err.is_err());
+
+        // Character match splits results even when split_result is false, and saved queries default
+        // comma_separated=true and ignore residual destination_field/replace_mode in Character match.
+        let cfg = crate::preferences::config_dir().unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            cfg.join("search_replace_queries.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "CharMode": {
+                    "search_field": "tags",
+                    "search_mode": "Character match",
+                    "search_for": "Old",
+                    "replace_with": "One, Two",
+                    "destination_field": "publisher",
+                    "replace_mode": "Append to field",
+                    "comma_separated": false
+                },
+                "RegexDefaultSplit": {
+                    "search_field": "tags",
+                    "search_mode": "Regular expression",
+                    "search_for": ".*",
+                    "replace_with": "A, B"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let loaded = load_search_replace_queries();
+        let cm = loaded.iter().find(|q| q.name == "CharMode").unwrap();
+        assert!(cm.step.destination.is_none());
+        assert_eq!(cm.step.mode, ReplaceMode::Replace);
+        assert!(cm.step.split_result);
+        let rs = loaded
+            .iter()
+            .find(|q| q.name == "RegexDefaultSplit")
+            .unwrap();
+        assert!(rs.step.split_result);
+
+        // Saving a preset with src_ident="*" normalizes s_r_src_ident to "".
+        save_search_replace_queries(&[SavedSearchReplace {
+            name: "StarSrc".into(),
+            step: SearchReplaceStep {
+                field: "identifiers".into(),
+                destination: Some("identifiers".into()),
+                src_ident: Some("*".into()),
+                dst_ident: Some("isbn".into()),
+                search: "a".into(),
+                replace: "b".into(),
+                regex: true,
+                ..Default::default()
+            },
+        }])
+        .unwrap();
+        let raw_json: Value = serde_json::from_slice(
+            &std::fs::read(cfg.join("search_replace_queries.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw_json["StarSrc"]["s_r_src_ident"], "");
     }
 }

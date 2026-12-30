@@ -5002,10 +5002,163 @@ mod tests {
         .unwrap();
         let lib = crate::library::Library::open(&root).unwrap();
         assert_eq!(lib.hierarchy_separator("tags"), ".");
+        assert!(lib.is_hierarchical("user_categories"));
         let search = lib.search_checked("tags:=.Fiction").unwrap();
         assert!(
             search.matches(&lib.books[0]),
             "non-hierarchical field must fall back to '.' separator in hierarchical search"
+        );
+
+        // book_values matches Calibre FieldMetadata keys (accepting ondevice/marked/au_map,
+        // rejecting non-FieldMetadata aliases like date/isbn/annotations).
+        let stored2 = Stored::for_library(&root).unwrap();
+        let ctx2 = Context {
+            metadata: &meta,
+            stored: Some(&stored2),
+            field: &|_| Ok(String::new()),
+        };
+        assert_eq!(
+            ctx2.render("program: book_values('au_map', 'all', ',', 0)")
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            ctx2.render("program: book_values('ondevice', 'all', ',', 0)")
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            ctx2.render("program: book_values('marked', 'all', ',', 0)")
+                .unwrap(),
+            ""
+        );
+        assert!(
+            ctx2.render("program: book_values('date', 'all', ',', 0)")
+                .is_err()
+        );
+        assert!(
+            ctx2.render("program: book_values('isbn', 'all', ',', 0)")
+                .is_err()
+        );
+
+        // virtual_libraries() sees composite columns referenced indirectly through a saved search.
+        crate::saved::update(&root, "SavedComp", Some("#shelf:=Standalone")).unwrap();
+        crate::saved::update_virtual_library(&root, "IndirectVL", Some("search:\"=SavedComp\""))
+            .unwrap();
+        let lib_ind = crate::library::Library::open(&root).unwrap();
+        let book_ind = lib_ind.books.iter().find(|b| b.id == id).unwrap();
+        assert!(
+            book_ind
+                .extra
+                .get("#vls")
+                .is_some_and(|v| v.iter().any(|s| s.contains("IndirectVL"))),
+            "virtual_libraries() must evaluate composites referenced via saved searches: {:?}",
+            book_ind.extra.get("#vls")
+        );
+
+        // composite_sort == "number" and "date" search edge cases: non-numeric text + space-separated datetime.
+        crate::custom::create(
+            &root,
+            "est",
+            "Estimate",
+            "composite",
+            false,
+            serde_json::json!({
+                "composite_template": "100 pages",
+                "composite_sort": "number",
+                "make_category": true
+            }),
+        )
+        .unwrap();
+        crate::custom::create(
+            &root,
+            "dtcomp",
+            "DateComp",
+            "composite",
+            false,
+            serde_json::json!({
+                "composite_template": "2024-05-10 14:30:00",
+                "composite_sort": "date",
+                "make_category": true
+            }),
+        )
+        .unwrap();
+        let lib_comp = crate::library::Library::open(&root).unwrap();
+        let b_comp = lib_comp.books.iter().find(|b| b.id == id).unwrap();
+        assert!(
+            lib_comp
+                .search_checked("#est:\"100 pages\"")
+                .unwrap()
+                .matches(b_comp)
+        );
+        assert!(
+            lib_comp.search_checked("100").unwrap().matches(b_comp),
+            "unqualified numeric search must text-match composite_sort=number like Calibre"
+        );
+        assert!(
+            lib_comp
+                .search_checked("#dtcomp:=\"2024-05-10 14:30:00\"")
+                .unwrap()
+                .matches(b_comp)
+        );
+        // Whitespace-padded year/month date queries keep year/month precision (not day precision).
+        assert!(
+            lib_comp
+                .search_checked("#dtcomp:\"= 2024\"")
+                .unwrap()
+                .matches(b_comp)
+        );
+        assert!(
+            !lib_comp
+                .search_checked("#dtcomp:\"> 2024\"")
+                .unwrap()
+                .matches(b_comp)
+        );
+        assert!(
+            lib_comp
+                .search_checked("#dtcomp:\"= 2024-05\"")
+                .unwrap()
+                .matches(b_comp)
+        );
+        // Unqualified `all:` search matches composite_sort == "date" text like Calibre.
+        assert!(
+            lib_comp
+                .search_checked("2024-05-10")
+                .unwrap()
+                .matches(b_comp)
+        );
+        // Leading `_` is not globally stripped on arbitrary years/whitespace-padded keywords.
+        assert!(lib_comp.search_checked("pubdate:\"= _2024\"").is_err());
+        assert!(lib_comp.search_checked("pubdate:\" _today \"").is_err());
+        assert!(lib_comp.search_checked("pubdate:\"= _10daysago\"").is_err());
+        // Number::parse trims whitespace after operators like Calibre (including `10 k`, not `10k `).
+        assert!(lib_comp.search_checked("id:\"= 1\"").is_ok());
+        assert!(
+            lib_comp
+                .search_checked("id:\"> 0\"")
+                .unwrap()
+                .matches(b_comp)
+        );
+        assert!(lib_comp.search_checked("size:\"> 10 k\"").is_ok());
+        assert!(lib_comp.search_checked("size:\"10k \"").is_err());
+        // Naive ISO `T` datetimes parse even after search lowercasing (`t`).
+        assert!(
+            lib_comp
+                .search_checked("#dtcomp:\"=2024-05-10T14:30:00\"")
+                .unwrap()
+                .matches(b_comp)
+        );
+        assert!(
+            lib_comp
+                .search_checked("pubdate:\">2024-05-10T14:30:00\"")
+                .is_ok()
+        );
+        // Trailing space after *ago unit is rejected like Calibre; lowercase 'z' normalizes to 'Z'.
+        assert!(lib_comp.search_checked("pubdate:\"10daysago \"").is_err());
+        assert!(lib_comp.search_checked("pubdate:\"= 10daysago\"").is_ok());
+        assert_eq!(
+            crate::metadata::iso_with_tz("2024-05-10t14:30:00z"),
+            "2024-05-10T14:30:00Z"
         );
     }
 }

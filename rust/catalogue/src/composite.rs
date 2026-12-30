@@ -31,6 +31,10 @@ impl Drop for ActiveCompositeGuard {
     }
 }
 
+pub(crate) fn is_active_composite(key: &str) -> bool {
+    ACTIVE_COMPOSITE_KEYS.with(|active| active.borrow().iter().any(|existing| existing == key))
+}
+
 #[derive(Clone, Debug)]
 struct DateFormats {
     pubdate: String,

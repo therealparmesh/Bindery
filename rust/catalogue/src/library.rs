@@ -306,11 +306,19 @@ impl Library {
     }
 
     /// Return whether `field` is enabled in `categories_using_hierarchy`.
+    /// Calibre always treats `user_categories` as hierarchical on `.`.
     pub fn is_hierarchical(&self, field: &str) -> bool {
         let lower = field.to_lowercase();
-        self.categories_using_hierarchy
-            .iter()
-            .any(|c| c.to_lowercase() == lower)
+        lower == "user_categories"
+            || self
+                .categories_using_hierarchy
+                .iter()
+                .any(|c| c.to_lowercase() == lower)
+    }
+
+    /// Return whether custom column `key` has `display.is_names = true`.
+    pub fn is_names_column(&self, key: &str) -> bool {
+        self.is_names_columns.contains(key)
     }
 
     /// Collect sorted `(value, book_count)` categories across the given book indices (Tag Browser).
@@ -770,7 +778,8 @@ impl Library {
             }
         }
         if calculate {
-            crate::composite::book_fields_batch(&mut books, &columns, &stored, Some(tx));
+            let batch_stored = stored.for_batch();
+            crate::composite::book_fields_batch(&mut books, &columns, &batch_stored, Some(tx));
         }
         books.sort_by_cached_key(|b| b.title.to_lowercase());
         Ok(Self {

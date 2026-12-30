@@ -32,6 +32,9 @@ pub mod search;
 pub mod wireless_sync;
 pub use config::file_manager_metadata;
 pub use library::scan_pages;
+pub fn is_valid_composite_date(raw: &str) -> bool {
+    composite::parse_calibre_datetime(raw).is_some()
+}
 pub use metadata::{
     Import, UNDEFINED_DATE, add, add_checked, add_unless_same_title, attach_format,
     attach_format_archived, display_date, edit, edit_checked, import_file, is_undefined_datetime,

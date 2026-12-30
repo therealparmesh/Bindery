@@ -1041,7 +1041,11 @@ pub(crate) fn rebuild_from_backups(
         if res_root.is_dir() {
             let mut subdirs: Vec<PathBuf> = fs::read_dir(&res_root)?
                 .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+                .filter(|e| {
+                    e.file_type().is_ok_and(|ft| ft.is_dir())
+                        && !crate::config::file_manager_metadata(&e.file_name())
+                        && e.file_name().to_str().is_some_and(|n| !n.starts_with('.'))
+                })
                 .map(|e| e.path())
                 .collect();
             subdirs.sort();
@@ -1056,7 +1060,10 @@ pub(crate) fn rebuild_from_backups(
                     let Some(fname_str) = entry_path.file_name().and_then(|f| f.to_str()) else {
                         continue;
                     };
-                    if fname_str.ends_with(".metadata") {
+                    if fname_str.starts_with('.')
+                        || crate::config::file_manager_metadata(std::ffi::OsStr::new(fname_str))
+                        || fname_str.ends_with(".metadata")
+                    {
                         continue;
                     }
                     let Some((alg, digest)) = fname_str.split_once('-') else {
@@ -1120,11 +1127,13 @@ pub(crate) fn rebuild_from_backups(
             let mut col_dirs: Vec<(String, PathBuf)> = Vec::new();
             for entry in fs::read_dir(&backup_dir)? {
                 let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    col_dirs.push((
-                        entry.file_name().to_string_lossy().into_owned(),
-                        entry.path(),
-                    ));
+                let os_name = entry.file_name();
+                let name = os_name.to_string_lossy().into_owned();
+                if entry.file_type()?.is_dir()
+                    && !name.starts_with('.')
+                    && !crate::config::file_manager_metadata(&os_name)
+                {
+                    col_dirs.push((name, entry.path()));
                 }
             }
             col_dirs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1133,7 +1142,12 @@ pub(crate) fn rebuild_from_backups(
                 let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
                 for entry in fs::read_dir(&col_path)? {
                     let entry = entry?;
-                    if entry.file_type()?.is_file() {
+                    let os_name = entry.file_name();
+                    let name = os_name.to_string_lossy();
+                    if entry.file_type()?.is_file()
+                        && !name.starts_with('.')
+                        && !crate::config::file_manager_metadata(&os_name)
+                    {
                         let mtime = entry
                             .metadata()
                             .ok()
@@ -1959,8 +1973,18 @@ mod tests {
             br#"{"name":"diagram.png"}"#,
         )
         .unwrap();
-        // Resource without .metadata sidecar must still be recovered with fallback name "unnamed".
+        // Resource without .metadata sidecar must still be recovered with fallback name "unnamed",
+        // while macOS AppleDouble `._*` and `.DS_Store` files must be ignored.
         fs::write(res_dir3.join(stem3), b"png-three").unwrap();
+        fs::write(
+            res_dir3.join(format!("._sha256-{}", &h3[7..])),
+            b"appledouble",
+        )
+        .unwrap();
+        fs::write(res_dir3.join(".DS_Store"), b"finder").unwrap();
+        let backup_tags_dir = lib.join(".calnotes").join("backup").join("tags");
+        fs::create_dir_all(&backup_tags_dir).unwrap();
+        fs::write(backup_tags_dir.join("._1"), [0xffu8, 0xfe, 0x00]).unwrap();
 
         let html = format!(
             r#"<p><img src="calres://sha256/{}"> <img src="calres://sha256/{}"> <img src="calres://sha256/{}"></p>"#,

@@ -1798,11 +1798,15 @@ pub(crate) fn local_naive_to_utc(naive: chrono::NaiveDateTime) -> chrono::DateTi
 }
 
 pub(crate) fn normalize_iso_string(s: &str) -> String {
-    let mut iso = if s.len() > 10 && s.as_bytes()[10] == b' ' {
+    let mut iso = if s.len() > 10 && matches!(s.as_bytes()[10], b' ' | b't') {
         format!("{}T{}", &s[..10], &s[11..])
     } else {
         s.to_owned()
     };
+    if iso.ends_with('z') {
+        iso.pop();
+        iso.push('Z');
+    }
     let bytes = iso.as_bytes();
     if bytes.len() >= 5
         && matches!(bytes[bytes.len() - 5], b'+' | b'-')
@@ -1926,11 +1930,13 @@ pub(crate) fn parse_utc_preserving_midnight(
         let utc_midnight = dt.offset().local_minus_utc() == 0
             && utc.hour() == 0
             && utc.minute() == 0
-            && utc.second() == 0;
+            && utc.second() == 0
+            && utc.nanosecond() == 0;
         return Some((utc, utc_midnight));
     }
     if let Ok(dt) = NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f") {
-        let utc_midnight = dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0;
+        let utc_midnight =
+            dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0 && dt.nanosecond() == 0;
         return Some((dt.and_utc(), utc_midnight));
     }
     NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")

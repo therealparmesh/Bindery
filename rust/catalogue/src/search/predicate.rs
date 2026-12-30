@@ -59,7 +59,7 @@ pub(super) struct Number {
 impl Number {
     pub(super) fn parse(s: &str, kind: NumberKind) -> Result<Self, String> {
         let (op, s) = Comparison::split(s);
-        let (s, mult) = if matches!(kind, NumberKind::Integer | NumberKind::Float) {
+        let (s, mult) = if matches!(kind, NumberKind::Integer | NumberKind::Float) && s.len() > 1 {
             match s.as_bytes().last().map(u8::to_ascii_lowercase) {
                 Some(k @ (b'k' | b'm' | b'g')) => (
                     &s[..s.len() - 1],
@@ -74,6 +74,7 @@ impl Number {
         } else {
             (s, 1.)
         };
+        let s = s.trim();
         let wanted = if mult > 1.
             || !matches!(
                 kind,
@@ -151,19 +152,19 @@ fn shifted_month(date: NaiveDate, delta: i64) -> Option<NaiveDate> {
 }
 fn parse_date_query(input: &str) -> Option<(NaiveDate, u8)> {
     let now = Local::now().date_naive();
-    let q = input.trim_start_matches('_');
-    match q {
-        "today" => return Some((now, 3)),
-        "yesterday" => return Some((now.pred_opt()?, 3)),
-        "thismonth" => return Some((now, 2)),
-        "lastmonth" => return Some((shifted_month(now, 1)?, 2)),
-        "thisyear" => return Some((now, 1)),
-        "lastyear" => return Some((shifted_month(now, 12)?, 1)),
+    match input {
+        "today" | "_today" => return Some((now, 3)),
+        "yesterday" | "_yesterday" => return Some((now.pred_opt()?, 3)),
+        "thismonth" | "_thismonth" => return Some((now, 2)),
+        "lastmonth" | "_lastmonth" => return Some((shifted_month(now, 1)?, 2)),
+        "thisyear" | "_thisyear" => return Some((now, 1)),
+        "lastyear" | "_lastyear" => return Some((shifted_month(now, 12)?, 1)),
         _ => (),
     }
     for (unit, precision) in [("daysago", 3), ("monthsago", 2), ("yearsago", 1)] {
-        if let Some(n) = q.strip_suffix(unit) {
-            let n = n.trim_end_matches('_').parse::<i64>().ok()?;
+        if let Some(n) = input.strip_suffix(unit) {
+            let n = n.strip_suffix('_').unwrap_or(n).trim();
+            let n = n.parse::<i64>().ok()?;
             return Some((
                 match precision {
                     3 => now.checked_sub_signed(TimeDelta::try_days(n)?)?,
@@ -174,6 +175,7 @@ fn parse_date_query(input: &str) -> Option<(NaiveDate, u8)> {
             ));
         }
     }
+    let q = input.trim();
     if q.len() == 4
         && let Ok(year) = q.parse()
     {
@@ -205,13 +207,28 @@ fn parse_date_query(input: &str) -> Option<(NaiveDate, u8)> {
             return Some((date, 2));
         }
     }
-    DateTime::parse_from_rfc3339(input)
+    DateTime::parse_from_rfc3339(q)
         .ok()
-        .and_then(|_| stored_date(input))
+        .and_then(|_| stored_date(q))
+        .or_else(|| template_date(q))
         .map(|d| (d, 3))
 }
 fn template_date(s: &str) -> Option<NaiveDate> {
-    crate::composite::parse_calibre_datetime(s).map(|(dt, _)| dt.date())
+    use chrono::TimeZone;
+    let (naive, offset) = crate::composite::parse_calibre_datetime(s)?;
+    let Some(offset) = offset else {
+        return Some(naive.date());
+    };
+    let utc = offset
+        .from_local_datetime(&naive)
+        .single()?
+        .with_timezone(&chrono::Utc);
+    let utc_midnight = offset.local_minus_utc() == 0 && naive.time() == chrono::NaiveTime::MIN;
+    if utc_midnight {
+        Some(utc.date_naive())
+    } else {
+        Some(utc.with_timezone(&Local).date_naive())
+    }
 }
 impl Date {
     pub(super) fn parse(s: &str) -> Result<Self, String> {

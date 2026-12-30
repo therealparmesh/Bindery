@@ -33,6 +33,7 @@ pub struct Stored {
     composite_snapshot: Arc<OnceLock<std::result::Result<crate::library::Library, String>>>,
     allow_database_in_composite: bool,
     pub(super) in_composite: bool,
+    cache_in_tx: bool,
 }
 impl Stored {
     pub fn read(db: &Connection) -> Result<Self> {
@@ -70,6 +71,7 @@ impl Stored {
                 .get("allow_template_database_functions_in_composites")
                 == Some(&Value::Bool(true)),
             in_composite: false,
+            cache_in_tx: false,
         })
     }
     pub fn for_library(root: &Path) -> Result<Self> {
@@ -79,6 +81,17 @@ impl Stored {
         let mut copy = self.clone();
         copy.in_composite = true;
         copy
+    }
+    pub(crate) fn for_batch(&self) -> Self {
+        Self {
+            programs: Arc::clone(&self.programs),
+            root: self.root.clone(),
+            full_snapshot: Default::default(),
+            composite_snapshot: Default::default(),
+            allow_database_in_composite: self.allow_database_in_composite,
+            in_composite: self.in_composite,
+            cache_in_tx: true,
+        }
     }
     #[cfg(test)]
     pub(super) fn allow_db_in_composite(&mut self) {
@@ -107,6 +120,11 @@ impl Stored {
         self.library_snapshot(db)
     }
     fn library_snapshot(&self, db: Option<&Connection>) -> Result<LibrarySnapshot<'_>> {
+        let snapshot = if self.in_composite {
+            &self.composite_snapshot
+        } else {
+            &self.full_snapshot
+        };
         if let Some(conn) = db
             && !conn.is_autocommit()
         {
@@ -119,15 +137,21 @@ impl Stored {
                 .as_deref()
                 .or(conn_root.as_deref())
                 .ok_or("No open library")?;
+            let read_only = conn.is_readonly(rusqlite::MAIN_DB).unwrap_or(false);
+            if self.cache_in_tx || read_only {
+                return snapshot
+                    .get_or_init(|| {
+                        crate::library::Library::read_from_conn(conn, root, !self.in_composite)
+                            .map_err(|e| e.to_string())
+                    })
+                    .as_ref()
+                    .map(LibrarySnapshot::Borrowed)
+                    .map_err(|e| e.clone().into());
+            }
             let live = crate::library::Library::read_from_conn(conn, root, !self.in_composite)?;
             return Ok(LibrarySnapshot::Owned(Box::new(live)));
         }
         let root = self.root.as_deref().ok_or("No open library")?;
-        let snapshot = if self.in_composite {
-            &self.composite_snapshot
-        } else {
-            &self.full_snapshot
-        };
         snapshot
             .get_or_init(|| {
                 crate::library::Library::read(root, !self.in_composite).map_err(|e| e.to_string())

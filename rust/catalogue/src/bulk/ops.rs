@@ -1054,23 +1054,64 @@ pub fn rename_category(
             let rep_lower = canonical_rep.to_lowercase();
             let mut display: serde_json::Value =
                 serde_json::from_str(&display_raw).unwrap_or_else(|_| serde_json::json!({}));
-            if let Some(enum_values) = display
-                .as_object_mut()
-                .and_then(|obj| obj.get_mut("enum_values"))
-                .and_then(serde_json::Value::as_array_mut)
-            {
-                let has_rep = enum_values
-                    .iter()
-                    .any(|v| v.as_str().is_some_and(|s| s.to_lowercase() == rep_lower));
-                if !has_rep {
-                    if let Some(slot) = enum_values
+            if let Some(obj) = display.as_object_mut() {
+                let mut changed = false;
+                let mut appended = false;
+                let mut new_len = 0usize;
+                if let Some(enum_values) = obj
+                    .get_mut("enum_values")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    if old_lower == rep_lower {
+                        if let Some(slot) = enum_values
+                            .iter_mut()
+                            .find(|v| v.as_str().is_some_and(|s| s.to_lowercase() == old_lower))
+                        {
+                            if slot.as_str() != Some(canonical_rep.as_str()) {
+                                *slot = serde_json::Value::String(canonical_rep);
+                                changed = true;
+                            }
+                        } else {
+                            enum_values.push(serde_json::Value::String(canonical_rep));
+                            changed = true;
+                            appended = true;
+                        }
+                    } else if let Some(slot) = enum_values
                         .iter_mut()
-                        .find(|v| v.as_str().is_some_and(|s| s.to_lowercase() == old_lower))
+                        .find(|v| v.as_str().is_some_and(|s| s.to_lowercase() == rep_lower))
                     {
-                        *slot = serde_json::Value::String(canonical_rep);
+                        // When no book held the target in SQLite, `canonical_rep` carries the
+                        // newly written casing; keep `enum_values` synced with it so future
+                        // case-sensitive enum edits stay valid.
+                        if slot.as_str() != Some(canonical_rep.as_str()) {
+                            *slot = serde_json::Value::String(canonical_rep);
+                            changed = true;
+                        }
                     } else {
-                        enum_values.push(serde_json::Value::String(canonical_rep));
+                        if let Some(slot) = enum_values
+                            .iter_mut()
+                            .find(|v| v.as_str().is_some_and(|s| s.to_lowercase() == old_lower))
+                        {
+                            *slot = serde_json::Value::String(canonical_rep);
+                        } else {
+                            enum_values.push(serde_json::Value::String(canonical_rep));
+                            appended = true;
+                        }
+                        changed = true;
                     }
+                    new_len = enum_values.len();
+                }
+                if appended
+                    && let Some(enum_colors) = obj
+                        .get_mut("enum_colors")
+                        .and_then(serde_json::Value::as_array_mut)
+                    && !enum_colors.is_empty()
+                {
+                    while enum_colors.len() < new_len {
+                        enum_colors.push(serde_json::Value::String(String::new()));
+                    }
+                }
+                if changed {
                     let encoded = serde_json::to_string(&display)?;
                     tx.execute(
                         "UPDATE custom_columns SET display = ?1 WHERE id = ?2",
