@@ -1455,7 +1455,12 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
         overlays,
     );
 
-    let func_options = sr_case_select_options("none", "None");
+    let func_options: Vec<rune_kit::SelectOption> =
+        if bulk.sr_replace_func == Some(TitleCase::SwapCase) {
+            title_case_select_options("none", "None").into()
+        } else {
+            sr_case_select_options("none", "None").into()
+        };
     let func_current = title_case_option_id("none", bulk.sr_replace_func);
     let func_ctrl = row().child(theme::field_select(
         theme::FieldSelectSpec {
@@ -1523,7 +1528,7 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
                         theme::text_input_control(
                             &bulk.sr_src_ident,
                             "Source identifier type",
-                            "All (*), or e.g. isbn, doi",
+                            "All identifiers (blank), or e.g. isbn, doi",
                             p,
                             ready,
                             |s| &mut s.tools.bulk.sr_src_ident,
@@ -1546,7 +1551,11 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
                         theme::text_input_control(
                             &bulk.sr_dst_ident,
                             "Destination identifier type",
-                            "e.g. isbn, doi, url",
+                            if bulk.sr_field == "identifiers" {
+                                "e.g. isbn, doi, url"
+                            } else {
+                                "e.g. isbn, doi, or * for key:value"
+                            },
                             p,
                             ready,
                             |s| &mut s.tools.bulk.sr_dst_ident,
@@ -1648,8 +1657,9 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
                 s.tools.bulk.sr_case_sensitive = !s.tools.bulk.sr_case_sensitive;
                 s.tools.bulk.clear_sr_preview();
             },
-        ))
-        .child(theme::switch_control(
+        ));
+    if bulk.sr_regex {
+        options_row = options_row.child(theme::switch_control(
             "bulk-sr-split",
             "Split result",
             bulk.sr_split_result,
@@ -1659,18 +1669,19 @@ fn search_replace_tab_view(s: &State, has_targets: bool, p: Palette, overlays: &
                 s.tools.bulk.sr_split_result = !s.tools.bulk.sr_split_result;
                 s.tools.bulk.clear_sr_preview();
             },
-        ))
-        .child(button(
-            "bulk-sr-add-step",
-            if editing_step.is_some() {
-                "Update step"
-            } else {
-                "Add to sequence"
-            },
-            p,
-            ready && bulk.has_active_sr_input(),
-            |s, _| s.add_sr_step(),
         ));
+    }
+    options_row = options_row.child(button(
+        "bulk-sr-add-step",
+        if editing_step.is_some() {
+            "Update step"
+        } else {
+            "Add to sequence"
+        },
+        p,
+        ready && bulk.has_active_sr_input(),
+        |s, _| s.add_sr_step(),
+    ));
     if editing_step.is_some() {
         options_row = options_row.child(button(
             "bulk-sr-cancel-edit",

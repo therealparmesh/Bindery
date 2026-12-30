@@ -173,9 +173,7 @@ fn tag_browser_section(
         .starts_with('#')
         .then(|| lib.custom_columns.iter().find(|c| c.key == field))
         .flatten();
-    let hierarchical = lib.is_hierarchical(field)
-        && !matches!(field, "rating" | "formats" | "identifiers")
-        && custom_col.is_none_or(|c| !matches!(c.kind.as_str(), "bool" | "rating" | "datetime"));
+    let hierarchical = crate::catalogue::is_category_hierarchical(lib, field, custom_col);
 
     let manageable = matches!(field, "tags" | "authors" | "series" | "publisher");
     let custom_normalized = custom_col.is_some_and(|c| {

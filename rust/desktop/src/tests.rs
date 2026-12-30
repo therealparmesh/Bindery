@@ -12516,3 +12516,231 @@ fn pass6_bulk_transform_whitespace_sr_languages_composite_series_and_step_valida
     assert!(state.tools.bulk.sr_steps.is_empty());
     assert_eq!(state.message_level, crate::theme::StatusLevel::Error);
 }
+
+#[test]
+fn convergence_desktop_sr_presets_calibre_url_tag_browser_and_attachments() {
+    let (_dir, lib_path) = make_library(1);
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "est",
+        "Estimate",
+        "composite",
+        false,
+        serde_json::json!({
+            "composite_template": "100 pages",
+            "composite_sort": "number",
+            "make_category": true
+        }),
+    )
+    .unwrap();
+    bindery_catalogue::custom::create(
+        &lib_path,
+        "dtcomp",
+        "DateComp",
+        "composite",
+        false,
+        serde_json::json!({
+            "composite_template": "2024-05-10 14:30:00",
+            "composite_sort": "date",
+            "make_category": true
+        }),
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(lib_path.join("metadata.db")).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO preferences(key, val) VALUES ('categories_using_hierarchy', '[\"#est\",\"#dtcomp\"]')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    let lib = Library::open(&lib_path).unwrap();
+    // 1. user_categories is always hierarchical even without categories_using_hierarchy.
+    assert!(lib.is_hierarchical("user_categories"));
+    assert!(crate::catalogue::is_category_hierarchical(
+        &lib,
+        "user_categories",
+        None
+    ));
+    // 2. composite_sort == "number" / "date" are not split hierarchically and quote non-numeric/date values.
+    let est_col = lib.custom_columns.iter().find(|c| c.key == "#est").unwrap();
+    let dt_col = lib
+        .custom_columns
+        .iter()
+        .find(|c| c.key == "#dtcomp")
+        .unwrap();
+    assert!(!crate::catalogue::is_category_hierarchical(
+        &lib,
+        "#est",
+        Some(est_col)
+    ));
+    assert!(!crate::catalogue::is_category_hierarchical(
+        &lib,
+        "#dtcomp",
+        Some(dt_col)
+    ));
+    assert_eq!(crate::catalogue::tag_query(&lib, "#est", "42"), "#est:=42");
+    assert_eq!(
+        crate::catalogue::tag_query(&lib, "#est", "100 pages"),
+        "#est:\"=100 pages\""
+    );
+    assert!(
+        lib.search_checked(&crate::catalogue::tag_query(&lib, "#est", "100 pages"))
+            .unwrap()
+            .matches(&lib.books[0])
+    );
+    let dt_q = crate::catalogue::tag_query(&lib, "#dtcomp", "2024-05-10 14:30:00");
+    assert!(
+        lib.search_checked(&dt_q).unwrap().matches(&lib.books[0]),
+        "date composite query must match: {dt_q}"
+    );
+
+    // 3. calibre://switch-library-by-path decodes percent-encoded _hex_%2D, double-slash, and multi-segment hex.
+    assert_eq!(
+        crate::calibre_url::parse_calibre_url(
+            "calibre://switch-library-by-path/_hex_%2D2f746d702f6c6962/"
+        )
+        .unwrap(),
+        crate::calibre_url::CalibreUrlAction::SwitchLibraryByPath {
+            path: std::path::PathBuf::from("/tmp/lib")
+        }
+    );
+    assert_eq!(
+        crate::calibre_url::parse_calibre_url(
+            "calibre://switch-library-by-path/foo/_hex_-2f746d702f6c6962"
+        )
+        .unwrap(),
+        crate::calibre_url::CalibreUrlAction::SwitchLibraryByPath {
+            path: std::path::PathBuf::from("/tmp/lib")
+        }
+    );
+    assert_eq!(
+        crate::calibre_url::parse_calibre_url(
+            "calibre://switch-library-by-path//C%3A%2FUsers%2FLib"
+        )
+        .unwrap(),
+        crate::calibre_url::CalibreUrlAction::SwitchLibraryByPath {
+            path: std::path::PathBuf::from("C:/Users/Lib")
+        }
+    );
+    assert_eq!(
+        crate::calibre_url::parse_calibre_url(
+            "calibre://switch-library-by-path///server/share/Lib"
+        )
+        .unwrap(),
+        crate::calibre_url::CalibreUrlAction::SwitchLibraryByPath {
+            path: std::path::PathBuf::from("//server/share/Lib")
+        }
+    );
+    assert_eq!(
+        crate::calibre_url::parse_calibre_url("calibre://switch-library-by-path//Calibre").unwrap(),
+        crate::calibre_url::CalibreUrlAction::SwitchLibraryByPath {
+            path: std::path::PathBuf::from("/Calibre")
+        }
+    );
+    assert_eq!(
+        crate::calibre_url::parse_calibre_url("calibre://switch-library-by-path/foo/%2Ftmp%2Flib")
+            .unwrap(),
+        crate::calibre_url::CalibreUrlAction::SwitchLibraryByPath {
+            path: std::path::PathBuf::from("/tmp/lib")
+        }
+    );
+    assert_eq!(
+        crate::calibre_url::parse_calibre_url("calibre://switch-library-by-path//?path=/tmp/lib")
+            .unwrap(),
+        crate::calibre_url::CalibreUrlAction::SwitchLibraryByPath {
+            path: std::path::PathBuf::from("/tmp/lib")
+        }
+    );
+    assert_eq!(
+        crate::calibre_url::parse_calibre_url("calibre://switch-library-by-path//tmp/a:b").unwrap(),
+        crate::calibre_url::CalibreUrlAction::SwitchLibraryByPath {
+            path: std::path::PathBuf::from("/tmp/a:b")
+        }
+    );
+    assert_eq!(
+        crate::calibre_url::parse_calibre_url("calibre://switch-library-by-path//a:b/lib").unwrap(),
+        crate::calibre_url::CalibreUrlAction::SwitchLibraryByPath {
+            path: std::path::PathBuf::from("/a:b/lib")
+        }
+    );
+    assert_eq!(
+        crate::calibre_url::parse_calibre_url("calibre://switch-library-by-path//C:/").unwrap(),
+        crate::calibre_url::CalibreUrlAction::SwitchLibraryByPath {
+            path: std::path::PathBuf::from("C:/")
+        }
+    );
+    assert_eq!(
+        crate::calibre_url::parse_calibre_url("calibre://switch-library-by-path/C:/").unwrap(),
+        crate::calibre_url::CalibreUrlAction::SwitchLibraryByPath {
+            path: std::path::PathBuf::from("C:/")
+        }
+    );
+    assert_eq!(
+        crate::calibre_url::parse_calibre_url("calibre://switch-library-by-path//C:").unwrap(),
+        crate::calibre_url::CalibreUrlAction::SwitchLibraryByPath {
+            path: std::path::PathBuf::from("C:")
+        }
+    );
+    assert_eq!(
+        crate::calibre_url::parse_calibre_url("calibre://switch-library-by-path/foo/C%3A").unwrap(),
+        crate::calibre_url::CalibreUrlAction::SwitchLibraryByPath {
+            path: std::path::PathBuf::from("C:")
+        }
+    );
+
+    // Non-date composite_sort=="date" values and k/m/g-suffixed composite_sort=="number" values
+    // match cleanly from Tag Browser queries, and authors/publisher/languages/is_names stay flat.
+    assert!(!crate::catalogue::is_category_hierarchical(
+        &lib, "authors", None
+    ));
+    assert!(!crate::catalogue::is_category_hierarchical(
+        &lib,
+        "publisher",
+        None
+    ));
+    assert!(!crate::catalogue::is_category_hierarchical(
+        &lib,
+        "languages",
+        None
+    ));
+    let k_q = crate::catalogue::tag_query(&lib, "#est", "10k");
+    assert_eq!(k_q, "#est:\"~^10k$\"");
+    assert!(lib.search_checked(&k_q).is_ok());
+    let k_space_q = crate::catalogue::tag_query(&lib, "#est", "10 k");
+    assert_eq!(k_space_q, "#est:\"~^10 k$\"");
+    assert!(lib.search_checked(&k_space_q).is_ok());
+    let kelvin_q = crate::catalogue::tag_query(&lib, "#est", "10\u{212A}");
+    assert_eq!(kelvin_q, "#est:\"~^10\u{212A}$\"");
+    assert!(lib.search_checked(&kelvin_q).is_ok());
+    let tbd_q = crate::catalogue::tag_query(&lib, "#dtcomp", "TBD");
+    assert_eq!(tbd_q, "#dtcomp:\"~^TBD$\"");
+    assert!(lib.search_checked(&tbd_q).is_ok());
+    let today_q = crate::catalogue::tag_query(&lib, "#dtcomp", "today");
+    assert_eq!(today_q, "#dtcomp:\"~^today$\"");
+    assert!(lib.search_checked(&today_q).is_ok());
+    let mm_yyyy_q = crate::catalogue::tag_query(&lib, "#dtcomp", "05-2024");
+    assert_eq!(mm_yyyy_q, "#dtcomp:\"~^05-2024$\"");
+    assert!(lib.search_checked(&mm_yyyy_q).is_ok());
+
+    // 4. save_sr_preset rejects empty dst_ident for identifiers destination, and current_sr_step normalizes "*".
+    let mut state = State::default();
+    state.set_library(lib);
+    state.tools.bulk.sr_preset_name = TextEdit::new("BadIdent");
+    state.tools.bulk.sr_field = "identifiers".into();
+    state.tools.bulk.sr_dest = None;
+    state.tools.bulk.sr_src_ident = TextEdit::new("*");
+    state.tools.bulk.sr_dst_ident = TextEdit::new("");
+    state.tools.bulk.sr_search = TextEdit::new("a");
+    state.tools.bulk.sr_regex = true;
+    assert!(state.tools.bulk.current_sr_step().src_ident.is_none());
+    state.save_sr_preset();
+    assert_eq!(state.message_level, crate::theme::StatusLevel::Error);
+
+    // 5. set_library clears stale attachments when reloading while Details is hidden.
+    state.details_visible = false;
+    state.attachments = Some(crate::attachments::Pane::default());
+    assert!(!state.should_defer_background_filter());
+    state.set_library(Library::open(&lib_path).unwrap());
+    assert!(state.attachments.is_none());
+}

@@ -89,8 +89,33 @@ fn book_field_values<'a>(book: &'a Book, field: &str) -> Vec<&'a str> {
     }
 }
 
+pub(crate) fn is_category_hierarchical(
+    lib: &Library,
+    field: &str,
+    custom_col: Option<&bindery_catalogue::library::CustomColumnSummary>,
+) -> bool {
+    lib.is_hierarchical(field)
+        && !matches!(
+            field,
+            "authors" | "publisher" | "languages" | "rating" | "formats" | "identifiers" | "news"
+        )
+        && custom_col.is_none_or(|c| {
+            !lib.is_names_column(&c.key)
+                && !matches!(
+                    c.kind.as_str(),
+                    "bool" | "rating" | "datetime" | "int" | "float"
+                )
+                && !(c.kind == "composite"
+                    && matches!(c.composite_sort.as_deref(), Some("number" | "date")))
+        })
+}
+
 fn is_hierarchical_parent(lib: &Library, field: &str, value: &str) -> bool {
-    if !lib.is_hierarchical(field) {
+    let custom_col = field
+        .starts_with('#')
+        .then(|| lib.custom_columns.iter().find(|c| c.key == field))
+        .flatten();
+    if !is_category_hierarchical(lib, field, custom_col) {
         return false;
     }
     let sep = lib.hierarchy_separator(field);
@@ -458,14 +483,13 @@ pub(crate) fn collect_extra_categories(lib: &Library, indices: &[usize]) -> Extr
         .sort_by(|(a, _), (b, _)| a.to_lowercase().cmp(&b.to_lowercase()).then(a.cmp(b)));
 
     let mut hierarchical_counts = BTreeMap::<(String, String), usize>::new();
-    let mut hierarchical_fields: Vec<String> =
-        ["authors", "series", "tags", "publisher", "languages"]
-            .into_iter()
-            .filter(|f| lib.is_hierarchical(f))
-            .map(str::to_owned)
-            .collect();
+    let mut hierarchical_fields: Vec<String> = ["series", "tags"]
+        .into_iter()
+        .filter(|f| is_category_hierarchical(lib, f, None))
+        .map(str::to_owned)
+        .collect();
     for col in &lib.custom_columns {
-        if lib.is_hierarchical(&col.key) {
+        if is_category_hierarchical(lib, &col.key, Some(col)) {
             hierarchical_fields.push(col.key.clone());
         }
     }
@@ -723,7 +747,48 @@ pub(crate) fn tag_query(lib: &Library, field: &str, value: &str) -> String {
                 .and_then(|c| c.composite_sort.as_deref())
                 .is_some_and(|s| s == "number") =>
         {
-            format!("{field}:={value}")
+            let trimmed = value.trim();
+            let trimmed_lower = trimmed.to_lowercase();
+            if !trimmed.is_empty()
+                && !trimmed.chars().any(char::is_whitespace)
+                && trimmed.parse::<f64>().is_ok_and(f64::is_finite)
+            {
+                format!("{field}:={trimmed}")
+            } else if trimmed_lower.len() > 1
+                && trimmed_lower
+                    .as_bytes()
+                    .last()
+                    .is_some_and(|b| matches!(b, b'k' | b'm' | b'g'))
+                && trimmed_lower[..trimmed_lower.len() - 1]
+                    .trim()
+                    .parse::<f64>()
+                    .is_ok_and(f64::is_finite)
+            {
+                // Avoid `Number::parse` interpreting `k`/`m`/`g` (including Unicode Kelvin `K`)
+                // as KiB/MiB/GiB multipliers.
+                let escaped = format!("~^{}$", escape_regex(value))
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
+                format!("{field}:\"{escaped}\"")
+            } else {
+                exact_match(field, value)
+            }
+        }
+        Some("composite")
+            if col
+                .and_then(|c| c.composite_sort.as_deref())
+                .is_some_and(|s| s == "date") =>
+        {
+            if bindery_catalogue::is_valid_composite_date(value) {
+                exact_match(field, value)
+            } else {
+                // Anchor literal non-date or date-keyword values (e.g. `today`, `05-2024`, `TBD`)
+                // as a regex so `Date::parse` does not hijack them as relative/calendar dates.
+                let escaped = format!("~^{}$", escape_regex(value))
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
+                format!("{field}:\"{escaped}\"")
+            }
         }
         Some("rating") => match value.parse::<f64>() {
             Ok(n) if n.is_finite() => {

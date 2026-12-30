@@ -338,7 +338,7 @@ pub(crate) fn parse_calibre_url(raw: &str) -> std::result::Result<CalibreUrlActi
         "switch-library" => {
             let lib_seg = rest_raw
                 .split('/')
-                .find(|s| !s.is_empty())
+                .rfind(|s| !s.is_empty())
                 .map(decode_calibre_segment)
                 .unwrap_or_default();
             if lib_seg.trim().is_empty() {
@@ -349,21 +349,49 @@ pub(crate) fn parse_calibre_url(raw: &str) -> std::result::Result<CalibreUrlActi
             })
         }
         "switch-library-by-path" => {
-            let raw_path = if !rest_raw.is_empty() {
-                let non_empty: Vec<&str> = rest_raw.split('/').filter(|s| !s.is_empty()).collect();
-                if non_empty.len() == 1
-                    && let Some(decoded) = decode_calibre_hex_prefixed(non_empty[0])
-                {
-                    decoded
-                } else {
-                    decode_calibre_segment(rest_raw)
-                }
-            } else {
+            let is_win_drive = |s: &str| {
+                s.as_bytes().get(1) == Some(&b':')
+                    && s.as_bytes()[0].is_ascii_alphabetic()
+                    && s.as_bytes()
+                        .get(2)
+                        .is_none_or(|b| matches!(b, b'/' | b'\\'))
+            };
+            let decoded_parts: Vec<String> = rest_raw
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(|s| percent_decode(s, false))
+                .collect();
+            let raw_path = if decoded_parts.is_empty() {
                 params
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case("path"))
                     .map(|(_, v)| decode_calibre_hex_prefixed(v).unwrap_or_else(|| v.clone()))
                     .unwrap_or_default()
+            } else if let Some(last) = decoded_parts.last()
+                && let Some(hex_decoded) = decode_calibre_hex_prefixed(last)
+            {
+                hex_decoded
+            } else if decoded_parts.len() > 1
+                && let Some(last) = decoded_parts.last()
+                && (last.starts_with('/') || last.starts_with('\\') || is_win_drive(last))
+            {
+                last.clone()
+            } else {
+                let mut joined = decoded_parts.join("/");
+                if joined.len() == 2 && is_win_drive(&joined) && rest_raw.ends_with('/') {
+                    joined.push('/');
+                }
+                if !joined.starts_with('/') && !joined.starts_with('\\') && !is_win_drive(&joined) {
+                    if rest_raw.starts_with("//") {
+                        format!("//{joined}")
+                    } else if rest_raw.starts_with('/') {
+                        format!("/{joined}")
+                    } else {
+                        joined
+                    }
+                } else {
+                    joined
+                }
             };
             let cleaned = raw_path.trim();
             if cleaned.is_empty() {

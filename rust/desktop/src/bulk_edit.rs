@@ -230,7 +230,7 @@ impl Default for BulkState {
             sr_replace_func_select: rune_kit::SelectState::new(),
             sr_src_ident: TextEdit::new(""),
             sr_dst_ident: TextEdit::new(""),
-            sr_split_result: false,
+            sr_split_result: true,
             sr_steps: Vec::new(),
             sr_editing_step: None,
             sr_preview: Vec::new(),
@@ -413,7 +413,8 @@ impl BulkState {
         let effective_dest = dest.as_deref().unwrap_or(self.sr_field.as_str());
         let src_ident = (self.sr_field == "identifiers")
             .then(|| opt_trimmed(&self.sr_src_ident))
-            .flatten();
+            .flatten()
+            .filter(|s| s != "*");
         let dst_ident = (effective_dest == "identifiers")
             .then(|| opt_trimmed(&self.sr_dst_ident))
             .flatten();
@@ -429,7 +430,7 @@ impl BulkState {
             replace_func: self.sr_replace_func,
             src_ident,
             dst_ident,
-            split_result: self.sr_split_result,
+            split_result: !self.sr_regex || self.sr_split_result,
         }
     }
 
@@ -1021,7 +1022,7 @@ fn describe_sr_step(
     if let Some(ident) = step.dst_ident.as_deref().filter(|s| !s.is_empty()) {
         extras.push(format!("dst:{ident}"));
     }
-    if step.split_result {
+    if step.regex && step.split_result {
         extras.push("split".into());
     }
     if !extras.is_empty() {
@@ -1291,13 +1292,25 @@ impl State {
             );
             return;
         }
-        if !step.regex {
-            let eff_dest = step
-                .destination
+        let eff_dest = step
+            .destination
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .unwrap_or(step.field.as_str());
+        if eff_dest == "identifiers"
+            && step
+                .dst_ident
                 .as_deref()
                 .map(str::trim)
-                .filter(|d| !d.is_empty())
-                .unwrap_or(step.field.as_str());
+                .is_none_or(str::is_empty)
+        {
+            self.set_error(
+                "Enter a destination identifier type (or '*' when searching another field) to save a Calibre-compatible preset.",
+            );
+            return;
+        }
+        if !step.regex {
             let readonly_src = step.field == SR_TEMPLATE_FIELD
                 || custom_cols
                     .iter()

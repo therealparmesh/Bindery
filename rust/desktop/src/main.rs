@@ -1149,9 +1149,13 @@ impl State {
                     k if k.starts_with('#') => cats.custom.get(k).map(Vec::as_slice),
                     _ => None,
                 };
+                let custom_col = field
+                    .starts_with('#')
+                    .then(|| lib.custom_columns.iter().find(|c| c.key == *field))
+                    .flatten();
                 items.is_some_and(|list| {
                     list.iter().any(|(v, _)| v == value)
-                        || (lib.is_hierarchical(field)
+                        || (catalogue::is_category_hierarchical(&lib, field, custom_col)
                             && catalogue::has_hierarchical_descendant(
                                 list,
                                 value,
@@ -1225,6 +1229,7 @@ impl State {
         self.tools.duplicate_groups = None;
         self.tools.bulk.clear_sr_preview();
         self.tools.bulk.confirm = None;
+        self.attachments = None;
         self.format_change = None;
         self.confirming_removal = false;
         if switching_root
