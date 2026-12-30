@@ -41,10 +41,44 @@ fn prefixed_kindle_value(raw: &str) -> Option<&str> {
         .map(|(_, val)| val)
 }
 fn non_isbn_label_before(text: &str, start: usize) -> bool {
-    let mut prefix = text[..start]
-        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '#' | '-' | '.'));
+    fn trim_punct(s: &str) -> &str {
+        s.trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ':' | '#' | '-' | '.' | '(' | '[')
+        })
+    }
+    let raw_before = &text[..start];
+    let mut prefix = trim_punct(raw_before);
     let mut saw_control_or_num = false;
-    for _ in 0..4 {
+    let mut first_iter = true;
+    for _ in 0..5 {
+        // Handle trailing label/qualifier parentheticals such as
+        // `Library of Congress Control Number (LCCN):` or `LCCN (print):` before the number,
+        // without stripping past a sentence-ending `). ` or a parenthetical that already holds
+        // a numeric identifier value like `(ISSN 0172-7397)` or `LCCN (2024000002)`.
+        let ends_after_paren_dot = first_iter
+            && raw_before
+                .trim_end()
+                .strip_suffix('.')
+                .is_some_and(|s| s.trim_end().ends_with(')'));
+        first_iter = false;
+        if !ends_after_paren_dot
+            && let Some(without_close) = prefix.strip_suffix(')')
+            && let Some(open) = without_close.rfind('(')
+        {
+            let inside = &without_close[open + 1..];
+            if !inside.bytes().any(|b| b.is_ascii_digit()) {
+                if inside.split(|c: char| !c.is_ascii_alphabetic()).any(|w| {
+                    w.eq_ignore_ascii_case("lccn")
+                        || w.eq_ignore_ascii_case("issn")
+                        || w.eq_ignore_ascii_case("oclc")
+                        || w.eq_ignore_ascii_case("doi")
+                }) {
+                    return true;
+                }
+                prefix = trim_punct(&without_close[..open]);
+                continue;
+            }
+        }
         let word = prefix
             .rsplit(|c: char| !c.is_ascii_alphabetic())
             .next()
@@ -63,18 +97,16 @@ fn non_isbn_label_before(text: &str, start: usize) -> bool {
             || word.eq_ignore_ascii_case("control")
         {
             saw_control_or_num = true;
-            prefix = prefix[..prefix.len() - word.len()].trim_end_matches(|c: char| {
-                c.is_whitespace() || matches!(c, ':' | '#' | '-' | '.')
-            });
+            prefix = trim_punct(&prefix[..prefix.len() - word.len()]);
             continue;
         }
         break;
     }
     false
 }
-fn bounded_match(text: &str, m: regex::Match<'_>) -> bool {
-    let before = &text[..m.start()];
-    let after = &text[m.end()..];
+fn bounded_span(text: &str, start: usize, end: usize) -> bool {
+    let before = &text[..start];
+    let after = &text[end..];
     if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '/')
         || after.starts_with(|c: char| c.is_ascii_alphanumeric())
         || after
@@ -93,6 +125,9 @@ fn bounded_match(text: &str, m: regex::Match<'_>) -> bool {
         }
     }
     true
+}
+fn bounded_match(text: &str, m: regex::Match<'_>) -> bool {
+    bounded_span(text, m.start(), m.end())
 }
 pub fn norm(s: &str) -> String {
     normalized(s, false)
@@ -205,7 +240,8 @@ fn flatten_block_text(el: scraper::ElementRef<'_>, in_pre: bool, out: &mut Strin
                     "td" | "th" => Some(' '),
                     "br" | "p" | "div" | "li" | "tr" | "dt" | "dd" | "h1" | "h2" | "h3" | "h4"
                     | "h5" | "h6" | "section" | "article" | "header" | "footer" | "main"
-                    | "aside" | "caption" | "blockquote" | "pre" | "hr" => Some('\n'),
+                    | "aside" | "caption" | "blockquote" | "pre" | "hr" | "address" | "figure"
+                    | "figcaption" | "nav" | "details" | "summary" => Some('\n'),
                     _ => None,
                 };
                 if let Some(ch) = sep {
@@ -323,16 +359,17 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
     }
     static BLOCKS: LazyLock<Selector> = LazyLock::new(|| {
         Selector::parse(
-            "p,li,td,tr,dt,dd,caption,div,pre,blockquote,section,article,h1,h2,h3,h4,h5,h6,header,footer,main,aside,body",
+            "p,li,td,tr,dt,dd,caption,div,pre,blockquote,section,article,h1,h2,h3,h4,h5,h6,header,footer,main,aside,address,figure,figcaption,nav,details,summary,body",
         )
         .unwrap()
     });
     static NESTED_CONTAINER: LazyLock<Selector> = LazyLock::new(|| {
         Selector::parse(
-            ":scope > p, :scope > li, :scope > td, :scope > tr, :scope > dt, :scope > dd, :scope > caption, :scope > div, :scope > pre, :scope > blockquote, :scope > ul, :scope > ol, :scope > dl, :scope > table, :scope > section, :scope > article, :scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6, :scope > header, :scope > footer, :scope > main, :scope > aside",
+            ":scope > p, :scope > li, :scope > td, :scope > tr, :scope > dt, :scope > dd, :scope > caption, :scope > div, :scope > pre, :scope > blockquote, :scope > ul, :scope > ol, :scope > dl, :scope > table, :scope > section, :scope > article, :scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6, :scope > header, :scope > footer, :scope > main, :scope > aside, :scope > address, :scope > figure, :scope > figcaption, :scope > nav, :scope > details, :scope > summary",
         )
         .unwrap()
     });
+    static DL_SELECTOR: LazyLock<Selector> = LazyLock::new(|| Selector::parse("dl").unwrap());
     fn is_block_tag(name: &str) -> bool {
         matches!(
             name,
@@ -361,7 +398,175 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
                 | "footer"
                 | "main"
                 | "aside"
+                | "address"
+                | "figure"
+                | "figcaption"
+                | "nav"
+                | "details"
+                | "summary"
         )
+    }
+    fn normalize_block_lines(raw_text: &str) -> String {
+        raw_text
+            .split('\n')
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    fn scan_text(text: &str, e: &mut Evidence) {
+        for line in text.lines() {
+            for pat in PATTERNS.iter() {
+                for c in pat.captures_iter(line) {
+                    let m = c.get(1).unwrap();
+                    if non_isbn_label_before(line, m.start()) || !bounded_match(line, m) {
+                        continue;
+                    }
+                    let v = isbn(m.as_str());
+                    if !v.is_empty() {
+                        e.labelled.insert(v);
+                    }
+                }
+            }
+        }
+        for c in ANY_ISBN.captures_iter(text) {
+            let m = c.get(1).unwrap();
+            if !bounded_match(text, m) {
+                continue;
+            }
+            let v = isbn(m.as_str());
+            if !v.is_empty() && !e.labelled.contains(&v) {
+                e.isbns.insert(v);
+            }
+        }
+    }
+    static PRINT_PHRASE_EXCLUSION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:(?:not[\s-]+in|out[\s-]+of)[\s-]+print|(?:non|e)-print)\b").unwrap()
+    });
+    static NON_EBOOK_QUALIFIER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(?:hard[- ]?(?:cover|back|bound)|soft[- ]?(?:cover|back|bound)|paper(?:[- ]?(?:back|bound))?|cloth(?:[- ]?bound)?|mass[\s-]+market|print|library\s+binding|audio(?:book|\s+cd)?|pbk|hbk|tpb|pb|hb|hc|lccn|issn|oclc|doi|library\s+of\s+congress)\b",
+        )
+        .unwrap()
+    });
+    static TRAILING_ISBN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:e[- ]?)?ISBN(?:-1[03])?\s*\)?\s*[:#]?\s*$").unwrap()
+    });
+    static LEADING_ISBN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^ISBN(?:-1[03])?\b\s*[:#]?\s*").unwrap());
+    fn has_non_ebook_qualifier(text: &str) -> bool {
+        let cleaned = PRINT_PHRASE_EXCLUSION.replace_all(text, " ");
+        NON_EBOOK_QUALIFIER.is_match(&cleaned)
+    }
+    fn scan_dl_group(group: scraper::ElementRef<'_>, e: &mut Evidence) {
+        let mut terms: Vec<String> = Vec::new();
+        let mut terms_disqualified = false;
+        let mut terms_mention_isbn = false;
+        let mut saw_dd = false;
+        for child in group.children() {
+            let Some(el) = scraper::ElementRef::wrap(child) else {
+                continue;
+            };
+            match el.value().name() {
+                "div" => scan_dl_group(el, e),
+                "dt" => {
+                    if saw_dd {
+                        terms.clear();
+                        terms_disqualified = false;
+                        terms_mention_isbn = false;
+                        saw_dd = false;
+                    }
+                    let mut raw = String::new();
+                    flatten_block_text(el, false, &mut raw);
+                    if has_non_ebook_qualifier(&raw) {
+                        terms_disqualified = true;
+                    }
+                    if raw.to_ascii_lowercase().contains("isbn") {
+                        terms_mention_isbn = true;
+                    }
+                    if el.select(&NESTED_CONTAINER).next().is_some() {
+                        continue;
+                    }
+                    let term = normalize_block_lines(&raw);
+                    if !term.is_empty() && !term.contains('\n') {
+                        terms.push(term);
+                    }
+                }
+                "dd" => {
+                    saw_dd = true;
+                    if el.select(&NESTED_CONTAINER).next().is_some() {
+                        continue;
+                    }
+                    let mut raw = String::new();
+                    flatten_block_text(el, false, &mut raw);
+                    let dd_text = normalize_block_lines(&raw);
+                    if dd_text.is_empty() || dd_text.contains('\n') {
+                        continue;
+                    }
+                    if terms_mention_isbn {
+                        let prefixed = format!("ISBN {dd_text}");
+                        for c in ANY_ISBN.captures_iter(&prefixed) {
+                            let m = c.get(1).unwrap();
+                            if !bounded_match(&prefixed, m) {
+                                continue;
+                            }
+                            let v = isbn(m.as_str());
+                            if !v.is_empty() && !e.labelled.contains(&v) {
+                                e.isbns.insert(v);
+                            }
+                        }
+                    }
+                    if terms.is_empty() {
+                        continue;
+                    }
+                    let allow_label = !terms_disqualified
+                        && terms.iter().all(|t| !has_non_ebook_qualifier(t))
+                        && !has_non_ebook_qualifier(&dd_text);
+                    for term in &terms {
+                        let combined = format!("{term} {dd_text}");
+                        if allow_label {
+                            let dd_body = if TRAILING_ISBN.is_match(term) {
+                                LEADING_ISBN
+                                    .find(&dd_text)
+                                    .map_or(dd_text.as_str(), |m| &dd_text[m.end()..])
+                            } else {
+                                dd_text.as_str()
+                            };
+                            let label_combined = format!("{term} {dd_body}");
+                            let dd_offset = term.len() + 1;
+                            for pat in PATTERNS.iter() {
+                                for c in pat.captures_iter(&label_combined) {
+                                    let m = c.get(1).unwrap();
+                                    // ISBNs inside `<dt>` are already scanned by `BLOCKS`; only
+                                    // pair a `<dt>` label with an ISBN inside `<dd>`.
+                                    if m.start() < dd_offset
+                                        || non_isbn_label_before(&label_combined, m.start())
+                                        || !bounded_match(&label_combined, m)
+                                    {
+                                        continue;
+                                    }
+                                    let v = isbn(m.as_str());
+                                    if !v.is_empty() {
+                                        e.labelled.insert(v);
+                                    }
+                                }
+                            }
+                        }
+                        for c in ANY_ISBN.captures_iter(&combined) {
+                            let m = c.get(1).unwrap();
+                            if !bounded_match(&combined, m) {
+                                continue;
+                            }
+                            let v = isbn(m.as_str());
+                            if !v.is_empty() && !e.labelled.contains(&v) {
+                                e.isbns.insert(v);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     fn has_direct_inline_text(el: scraper::ElementRef<'_>) -> bool {
         el.children().any(|c| match c.value() {
@@ -395,7 +600,20 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
         for block in html.select(&BLOCKS) {
             let is_container = matches!(
                 block.value().name(),
-                "body" | "div" | "section" | "article" | "header" | "footer" | "main" | "aside"
+                "body"
+                    | "div"
+                    | "section"
+                    | "article"
+                    | "header"
+                    | "footer"
+                    | "main"
+                    | "aside"
+                    | "address"
+                    | "figure"
+                    | "figcaption"
+                    | "nav"
+                    | "details"
+                    | "summary"
             );
             if is_container
                 && !has_direct_inline_text(block)
@@ -405,38 +623,14 @@ pub fn read(path: &Path) -> Result<Evidence, String> {
             }
             let mut raw_text = String::new();
             flatten_block_text(block, false, &mut raw_text);
-            let text = raw_text
-                .split('\n')
-                .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-                .filter(|line| !line.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            for line in text.lines() {
-                for pat in PATTERNS.iter() {
-                    for c in pat.captures_iter(line) {
-                        let m = c.get(1).unwrap();
-                        if non_isbn_label_before(line, m.start()) || !bounded_match(line, m) {
-                            continue;
-                        }
-                        let v = isbn(m.as_str());
-                        if !v.is_empty() {
-                            e.labelled.insert(v);
-                        }
-                    }
-                }
-            }
-            for c in ANY_ISBN.captures_iter(&text) {
-                let m = c.get(1).unwrap();
-                if !bounded_match(&text, m) {
-                    continue;
-                }
-                let v = isbn(m.as_str());
-                if !v.is_empty() && !e.labelled.contains(&v) {
-                    e.isbns.insert(v);
-                }
-            }
+            let text = normalize_block_lines(&raw_text);
+            scan_text(&text, &mut e);
+        }
+        for dl in html.select(&DL_SELECTOR) {
+            scan_dl_group(dl, &mut e);
         }
     }
+    e.isbns.retain(|v| !e.labelled.contains(v));
     Ok(e)
 }
 
@@ -527,5 +721,140 @@ mod tests {
             "dt inside dl dropped: {:?}",
             e5.labelled
         );
+
+        let p6 = dir.path().join("dl_pair.epub");
+        write_test_epub(
+            &p6,
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><dl><dt>eBook ISBN</dt><dd>978-0-15-603030-4</dd></dl></body></html>"#,
+        );
+        let e6 = read(&p6).unwrap();
+        assert!(
+            e6.labelled.contains("9780156030304"),
+            "dl dt/dd pair dropped: {:?}",
+            e6.labelled
+        );
+        assert!(
+            !e6.isbns.contains("9780156030304"),
+            "labelled ISBN should not duplicate in unlabelled set: {:?}",
+            e6.isbns
+        );
+
+        let p7 = dir.path().join("html5_blocks.epub");
+        write_test_epub(
+            &p7,
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+                <div><span>eBook ISBN: 978-0-15-603030-4</span>
+                <address>123 Main St, New York</address></div>
+                <div><span>Hardcover ISBN: 978-0-306-40615-7</span><figure><figcaption>(eBook)</figcaption></figure></div>
+            </body></html>"#,
+        );
+        let e7 = read(&p7).unwrap();
+        assert!(
+            e7.labelled.contains("9780156030304"),
+            "address boundary merged with preceding ISBN: {:?}",
+            e7.labelled
+        );
+        assert!(
+            !e7.labelled.contains("9780306406157"),
+            "figure/figcaption leaked (eBook) onto hardcover ISBN: {:?}",
+            e7.labelled
+        );
+
+        let p8 = dir.path().join("nested_and_multiline_dl.epub");
+        write_test_epub(
+            &p8,
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+                <dl>
+                    <dt>eBook Edition</dt>
+                    <dd>
+                        <dl>
+                            <dt>Hardcover ISBN</dt>
+                            <dd>978-0-306-40615-7</dd>
+                            <dt>eBook ISBN</dt>
+                            <dd>978-0-15-603030-4</dd>
+                        </dl>
+                    </dd>
+                </dl>
+                <dl>
+                    <dt>eBook Edition</dt>
+                    <dd>
+                        <p>ISBN 978-0-14-044913-6 (hardcover)</p>
+                    </dd>
+                </dl>
+                <dl>
+                    <dt>eBook Edition</dt>
+                    <dd>Hardcover ISBN:<br/>978-0-14-143951-8</dd>
+                </dl>
+            </body></html>"#,
+        );
+        let e8 = read(&p8).unwrap();
+        assert_eq!(e8.labelled, BTreeSet::from(["9780156030304".to_owned()]));
+        assert!(e8.isbns.contains("9780306406157"));
+        assert!(e8.isbns.contains("9780140449136"));
+        assert!(e8.isbns.contains("9780141439518"));
+
+        let p9 = dir.path().join("dl_qualifiers.epub");
+        write_test_epub(
+            &p9,
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+                <dl><div><dt>eBook ISBN</dt><dd>978-0-15-603030-4 (not in print)</dd></div></dl>
+                <dl><dt>eBook ISBN</dt><dd>978-0-7432-7356-5 (out-of-print)</dd></dl>
+                <dl><dt>eBook ISBN</dt><dd>978-0-14-312774-1 (print ISBN: 978-0-306-40615-7)</dd></dl>
+                <dl><dt>ISBN</dt><dd>978-0-14-044913-6 (hardcover)</dd></dl>
+                <dl><dt>eBook Edition</dt><dt>Hardcover<br/>ISBN</dt><dd>978-0-14-143951-8</dd></dl>
+                <dl><dt>Print / eBook ISBN</dt><dd>978-0-679-78326-8</dd></dl>
+                <dl><dt>eBook Edition</dt><dd>ISBN 978-0-553-21311-9 (alk. paper)</dd></dl>
+                <dl><dt>eBook Edition</dt><dd>ISBN 978-0-316-76948-8 (ISBN-10: 0-316-76948-7), hardcover</dd></dl>
+                <dl><dt>eBook Edition</dt><dd>ISBN 978-0-451-52493-5, pbk. ISBN 978-0-06-112008-4 (eBook)</dd></dl>
+                <dl><dt>eBook Edition<br/>ISBN 978-0-374-52837-9</dt><dd>Hardcover</dd></dl>
+                <dl><dt>In Print / eBook ISBN</dt><dd>978-0-452-28423-4</dd></dl>
+                <dl><dt>eBook Edition</dt><dd>ISBN 978-0-262-53305-8 (paper)</dd></dl>
+                <dl><dt>eBook Edition</dt><dd>ISBN 978-0-385-50420-1 (hard-cover)</dd></dl>
+                <dl><dt>eBook Edition</dt><dd>ISBN 978-0-345-39180-3 (audio)</dd></dl>
+                <dl><dt>eBook Edition</dt><dd>ISBN 978-0-393-31848-7 (softback)</dd></dl>
+                <dl><dt>eBook Edition</dt><dd>ISBN 978-0-14-243723-0 (paperbound)</dd></dl>
+                <dl><dt>eBook Edition</dt><dd>ISBN 978-0-312-42227-1 (mass-market)</dd></dl>
+                <dl><dt>eBook ISBN</dt><dd>ISBN-13: 978-0-679-72020-1</dd></dl>
+                <dl><dt>e-ISBN</dt><dd>ISBN-13: 978-0-679-73276-1</dd></dl>
+                <dl><dt>eBook Edition</dt><dt>LCCN</dt><dd>2024000002</dd></dl>
+                <dl><dt>eBook Edition</dt><dd>2024000002 (LCCN)</dd></dl>
+                <dl><dt>LCCN, eBook</dt><dd>2024000002</dd></dl>
+            </body></html>"#,
+        );
+        let e9 = read(&p9).unwrap();
+        assert_eq!(
+            e9.labelled,
+            BTreeSet::from([
+                "9780156030304".to_owned(),
+                "9780743273565".to_owned(),
+                "9780061120084".to_owned(),
+                "9780679720201".to_owned(),
+                "9780679732761".to_owned(),
+            ])
+        );
+        for unlabelled in [
+            "9780143127741",
+            "9780306406157",
+            "9780140449136",
+            "9780141439518",
+            "9780679783268",
+            "9780553213119",
+            "9780316769488",
+            "9780451524935",
+            "9780374528379",
+            "9780452284234",
+            "9780262533058",
+            "9780385504201",
+            "9780345391803",
+            "9780393318487",
+            "9780142437230",
+            "9780312422271",
+        ] {
+            assert!(
+                e9.isbns.contains(unlabelled),
+                "expected {unlabelled} in unlabelled isbns: {:?}",
+                e9.isbns
+            );
+        }
     }
 }
