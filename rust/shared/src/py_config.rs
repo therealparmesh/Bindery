@@ -321,9 +321,6 @@ impl<'a> PyParser<'a> {
                 self.bump();
                 let next = self.bump()?;
                 if is_raw {
-                    if !triple && matches!(next, '\n' | '\r') {
-                        return None;
-                    }
                     out.push('\\');
                     if next == '\r' {
                         if self.peek() == Some('\n') {
@@ -884,6 +881,17 @@ mod tests {
         assert_eq!(
             parsed.values.get("c2"),
             Some(&Value::String("comma".into()))
+        );
+        // Single-quoted raw strings with backslash-newline continuations match Python 3 / Calibre.
+        let raw_cont = parse_py_config("p1 = r\"a\\\nb\"\np2 = r'c\\\r\nd'\n", SetEncoding::Array);
+        assert!(!raw_cont.had_unparsed_assignments);
+        assert_eq!(
+            raw_cont.values.get("p1"),
+            Some(&Value::String("a\\\nb".into()))
+        );
+        assert_eq!(
+            raw_cont.values.get("p2"),
+            Some(&Value::String("c\\\nd".into()))
         );
     }
 }
