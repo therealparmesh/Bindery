@@ -46,7 +46,15 @@ pub(crate) fn canonical_language(s: &str, split_on: &[char]) -> Option<&'static 
         .trim()
         .to_lowercase();
     let trimmed_lower = trimmed.to_lowercase();
-    bindery_shared::text::iso_639_2b(&code)
+    let legacy_iso_639_1 = match code.as_str() {
+        "iw" => Some("heb"),
+        "in" => Some("ind"),
+        "ji" => Some("yid"),
+        "mo" => Some("ron"),
+        _ => None,
+    };
+    legacy_iso_639_1
+        .or_else(|| bindery_shared::text::iso_639_2b(&code))
         .or_else(|| localized_language_name(&code))
         .or_else(|| localized_language_name(&trimmed_lower))
         .or_else(|| {

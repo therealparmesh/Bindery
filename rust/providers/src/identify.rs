@@ -21,6 +21,97 @@ pub(crate) struct Candidate {
     pub cached_cover: bool,
 }
 
+fn is_posix_locale(candidate: &str) -> bool {
+    let base = candidate.split(['.', '@']).next().unwrap_or("").trim();
+    base.eq_ignore_ascii_case("c") || base.eq_ignore_ascii_case("posix")
+}
+
+fn is_valid_locale_env(candidate: &str) -> bool {
+    let base = candidate.split(['.', '@']).next().unwrap_or("").trim();
+    if base.is_empty() || is_posix_locale(candidate) {
+        return false;
+    }
+    // Accept standard POSIX full language names (e.g. `LANG=german`, `LANG=french`)
+    // when there are no subtags.
+    if !base.contains(['_', '-'])
+        && base.len() >= 4
+        && base.bytes().all(|b| b.is_ascii_alphabetic())
+        && isolang::Language::from_name_lowercase(&base.to_ascii_lowercase()).is_some()
+    {
+        return true;
+    }
+    // Require a strictly lowercase 2- or 3-letter ISO-639-1/3 primary tag (plus legacy
+    // `iw`/`in`/`ji`/`mo`) and valid BCP-47/POSIX subtags so encoding-only `LC_CTYPE`
+    // values (`UTF-8`, `ISO-8859-1`, `Mac`, `mac`, `PT-154`, `MS-ANSI`, `HZ-GB`) never
+    // shadow `LANG`.
+    let mut parts = base.split(['_', '-']);
+    let primary = parts.next().unwrap_or("");
+    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    let primary_ok = matches!(primary, "iw" | "in" | "ji" | "mo")
+        || isolang::Language::from_639_1(primary).is_some()
+        || isolang::Language::from_639_3(primary).is_some();
+    if !primary_ok {
+        return false;
+    }
+    for subtag in parts {
+        let bytes = subtag.as_bytes();
+        let valid_subtag = match bytes.len() {
+            2..=4 if bytes.iter().all(u8::is_ascii_alphabetic) => true,
+            3 if bytes.iter().all(u8::is_ascii_digit) => true,
+            4 if bytes[0].is_ascii_digit() && bytes.iter().all(u8::is_ascii_alphanumeric) => true,
+            5..=8 if bytes.iter().all(u8::is_ascii_alphanumeric) => true,
+            _ => false,
+        };
+        if !valid_subtag {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_ui_language(
+    override_lang: Option<&str>,
+    pref_lang: Option<&str>,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> String {
+    override_lang
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            pref_lang
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            ["LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LANG"]
+                .iter()
+                .find_map(|k| {
+                    let val = env_lookup(k)?;
+                    let trimmed = val.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let candidate = if *k == "LANGUAGE" {
+                        trimmed.split(':').next()?.trim()
+                    } else {
+                        trimmed
+                    };
+                    // Explicit POSIX/C overrides (e.g. `LC_ALL=C`, `LC_ALL=C.UTF-8`,
+                    // `LC_MESSAGES=POSIX`) must stop the lookup and select English rather
+                    // than falling through to `LANG`.
+                    if is_posix_locale(candidate) {
+                        return Some("en".to_owned());
+                    }
+                    is_valid_locale_env(candidate).then(|| candidate.to_owned())
+                })
+        })
+        .unwrap_or_else(|| "en".into())
+}
+
 impl Providers {
     pub(crate) fn identify_preferences(&self) -> IdentifyPreferences {
         let sources = ["Google", "Amazon.com", "Edelweiss"]
@@ -33,16 +124,12 @@ impl Providers {
             })
             .collect();
         let preferences = self.prefs(Path::new("global.py.json"));
-        let ui_language = std::env::var("CALIBRE_OVERRIDE_LANG")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| preferences["language"].as_str().map(str::to_owned))
-            .or_else(|| {
-                ["LC_ALL", "LC_MESSAGES", "LANG"]
-                    .iter()
-                    .find_map(|k| std::env::var(k).ok().filter(|s| !s.is_empty()))
-            })
-            .unwrap_or_else(|| "en".into());
+        let override_lang = std::env::var("CALIBRE_OVERRIDE_LANG").ok();
+        let ui_language = resolve_ui_language(
+            override_lang.as_deref(),
+            preferences["language"].as_str(),
+            |k| std::env::var(k).ok(),
+        );
         IdentifyPreferences {
             sources,
             global: self.prefs(Path::new("metadata_sources/global.json")),
@@ -68,16 +155,12 @@ fn parts(b: &BookMetadata, key: &str) -> Vec<String> {
 }
 
 fn lang(s: &str) -> String {
+    if is_posix_locale(s) {
+        return "eng".to_owned();
+    }
     crate::canonical_language(s, &['_', '-', '.', ',', '@'])
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            s.trim()
-                .split(['_', '-', '.', ',', '@'])
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_lowercase()
-        })
+        .unwrap_or("eng")
+        .to_owned()
 }
 
 fn cleaned_title(title: &str) -> String {
@@ -348,10 +431,7 @@ pub(crate) fn identify_editions(
 ) -> Vec<BookMetadata> {
     let mut pools: Vec<(String, Vec<Edition>)> = vec![];
     let mut without = Vec::new();
-    let mut ui_lang = lang(&prefs.ui_language);
-    if ui_lang.is_empty() || ui_lang == "c" || ui_lang == "posix" {
-        ui_lang = "eng".to_string();
-    }
+    let ui_lang = lang(&prefs.ui_language);
     for (source, books) in results {
         let ignored_for_source = prefs
             .sources
@@ -1607,5 +1687,120 @@ mod tests {
         assert_eq!(solo.len(), 1);
         assert_eq!(solo[0].values["languages"], "eng, deu");
         assert!(!solo[0].values.contains_key("rating"));
+    }
+
+    #[test]
+    fn identify_preferences_ignores_empty_language_and_reads_language_env() {
+        assert_eq!(
+            resolve_ui_language(None, Some(""), |k| (k == "LANG")
+                .then(|| "de_DE.UTF-8".into())),
+            "de_DE.UTF-8"
+        );
+        assert_eq!(
+            resolve_ui_language(None, Some(""), |k| match k {
+                "LANGUAGE" => Some("fr:de:en".into()),
+                "LANG" => Some("C".into()),
+                _ => None,
+            }),
+            "fr"
+        );
+        assert_eq!(
+            resolve_ui_language(None, Some("   "), |k| (k == "LC_CTYPE")
+                .then(|| "ja_JP.UTF-8".into())),
+            "ja_JP.UTF-8"
+        );
+        assert_eq!(
+            resolve_ui_language(Some("es"), Some("de"), |_| Some("fr".into())),
+            "es"
+        );
+        assert_eq!(
+            resolve_ui_language(None, Some(""), |k| match k {
+                "LC_CTYPE" => Some("UTF-8".into()),
+                "LANG" => Some("de_DE.UTF-8".into()),
+                _ => None,
+            }),
+            "de_DE.UTF-8"
+        );
+        assert_eq!(
+            resolve_ui_language(None, Some(""), |k| (k == "LC_CTYPE")
+                .then(|| "UTF-8".into())),
+            "en"
+        );
+        for encoding in [
+            "ISO-8859-1",
+            "ISO-8859-15",
+            "ISO_8859_1",
+            "MAC",
+            "Mac",
+            "mac",
+            "PT-154",
+            "MS-ANSI",
+            "HZ",
+            "HZ-GB",
+        ] {
+            assert_eq!(
+                resolve_ui_language(None, None, |k| match k {
+                    "LC_CTYPE" => Some(encoding.into()),
+                    "LANG" => Some("de_DE.UTF-8".into()),
+                    _ => None,
+                }),
+                "de_DE.UTF-8",
+                "encoding-only LC_CTYPE={encoding} must fall through to LANG"
+            );
+        }
+        // Full language names and BCP-47 variant/extlang locales are accepted.
+        for valid in ["german", "ca-ES-valencia", "de-DE-1901", "zh-cmn-Hans-CN"] {
+            assert_eq!(
+                resolve_ui_language(None, None, |k| (k == "LANG").then(|| valid.into())),
+                valid,
+                "valid locale {valid} must be accepted"
+            );
+        }
+        assert_eq!(
+            crate::canonical_language("DEU", &['_', '-', '.', '@']),
+            Some("deu")
+        );
+        assert_eq!(
+            crate::canonical_language("German", &['_', '-', '.', '@']),
+            Some("deu")
+        );
+        // Explicit POSIX/C overrides stop env fallback rather than falling through to LANG.
+        for posix in ["C", "C.UTF-8", "POSIX"] {
+            assert_eq!(
+                resolve_ui_language(None, None, |k| match k {
+                    "LC_ALL" => Some(posix.into()),
+                    "LANG" => Some("de_DE.UTF-8".into()),
+                    _ => None,
+                }),
+                "en",
+                "LC_ALL={posix} must override LANG"
+            );
+        }
+        assert_eq!(
+            resolve_ui_language(None, None, |k| match k {
+                "LC_MESSAGES" => Some("C".into()),
+                "LANG" => Some("de_DE.UTF-8".into()),
+                _ => None,
+            }),
+            "en"
+        );
+        // Legacy ISO-639-1 codes `iw` (Hebrew) and `in` (Indonesian) are accepted.
+        assert_eq!(
+            resolve_ui_language(None, None, |k| (k == "LANG").then(|| "iw_IL".into())),
+            "iw_IL"
+        );
+        assert_eq!(
+            crate::canonical_language("iw_IL", &['_', '-', '.', '@']),
+            Some("heb")
+        );
+        assert_eq!(
+            resolve_ui_language(None, None, |k| (k == "LANG").then(|| "in_ID.UTF-8".into())),
+            "in_ID.UTF-8"
+        );
+        assert_eq!(
+            crate::canonical_language("in_ID.UTF-8", &['_', '-', '.', '@']),
+            Some("ind")
+        );
+        assert_eq!(resolve_ui_language(None, Some(""), |_| None), "en");
     }
 }
