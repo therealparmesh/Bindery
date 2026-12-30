@@ -135,6 +135,13 @@ pub(crate) fn parse_pdf_date_fixed(raw: &str) -> Option<chrono::DateTime<chrono:
         ) {
         0
     } else {
+        if digits.len() == 4
+            && tz.starts_with('-')
+            && !tz.contains(['\'', ':'])
+            && !(tz.len() == 5 && tz[1..].bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
         let rest = tz.strip_prefix('+').or_else(|| tz.strip_prefix('-'))?;
         let sign = if tz.starts_with('-') { -1 } else { 1 };
         let rest_clean = rest.trim_end_matches('\'');
@@ -145,6 +152,14 @@ pub(crate) fn parse_pdf_date_fixed(raw: &str) -> Option<chrono::DateTime<chrono:
         } else {
             (rest_clean, "")
         };
+        if hh_str.is_empty()
+            || hh_str.len() > 2
+            || !hh_str.bytes().all(|b| b.is_ascii_digit())
+            || mm_str.len() > 2
+            || !mm_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
         let tz_h: i32 = hh_str.parse().ok()?;
         let tz_m: i32 = if mm_str.is_empty() {
             0
@@ -664,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_pdf_date_fixed_accepts_year_only_negative_offsets() {
+    fn parse_pdf_date_fixed_accepts_year_only_negative_offsets_and_rejects_invalid_iso_months() {
         for raw in [
             "D:2024-05'00'",
             "2024-05'00'",
@@ -673,6 +688,23 @@ mod tests {
         ] {
             let dt = parse_pdf_date_fixed(raw).unwrap_or_else(|| panic!("failed to parse {raw}"));
             assert_eq!(dt.to_rfc3339(), "2024-01-01T00:00:00-05:00");
+        }
+        for invalid in [
+            "2024-13",
+            "2024-00",
+            "2024-23",
+            "2024-0",
+            "D:2024-13",
+            "D:2024-00",
+            "D:2024-+05'00'",
+            "D:20240510++05'00'",
+            "D:20240510-05'+30'",
+            "2024-+05",
+        ] {
+            assert!(
+                parse_pdf_date_fixed(invalid).is_none(),
+                "invalid PDF date must be rejected: {invalid}"
+            );
         }
     }
 }

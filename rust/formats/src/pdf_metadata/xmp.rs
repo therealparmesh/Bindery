@@ -150,14 +150,20 @@ pub(super) fn parse_xmp_date_fixed(raw: &str) -> Option<chrono::DateTime<chrono:
         Some(idx) => (&s[..idx], Some(s[idx + 1..].trim())),
         None => (s, None),
     };
+    let parse_digits = |part: &str, max_len: usize| -> Option<u32> {
+        if part.is_empty() || part.len() > max_len || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
     let mut date_segs = date_part.split('-');
-    let year: i32 = date_segs.next()?.parse().ok()?;
+    let year: i32 = parse_digits(date_segs.next()?, 4)? as i32;
     let month: u32 = match date_segs.next() {
-        Some(m) => m.parse().ok()?,
+        Some(m) => parse_digits(m, 2)?,
         None => 1,
     };
     let day: u32 = match date_segs.next() {
-        Some(d) => d.parse().ok()?,
+        Some(d) => parse_digits(d, 2)?,
         None => 1,
     };
     if date_segs.next().is_some() {
@@ -189,11 +195,11 @@ pub(super) fn parse_xmp_date_fixed(raw: &str) -> Option<chrono::DateTime<chrono:
         } else {
             (tz, "")
         };
-        let tz_h: i32 = hh_str.parse().ok()?;
+        let tz_h: i32 = parse_digits(hh_str, 2)? as i32;
         let tz_m: i32 = if mm_str.is_empty() {
             0
         } else {
-            mm_str.parse().ok()?
+            parse_digits(mm_str, 2)? as i32
         };
         if !(0..=23).contains(&tz_h) || !(0..=59).contains(&tz_m) {
             return None;
@@ -207,9 +213,15 @@ pub(super) fn parse_xmp_date_fixed(raw: &str) -> Option<chrono::DateTime<chrono:
         None => (time_part, None),
     };
     let mut t_segs = hms.split(':');
-    let hour: u32 = t_segs.next()?.parse().ok()?;
-    let min: u32 = t_segs.next().map_or(Ok(0), str::parse).ok()?;
-    let sec: u32 = t_segs.next().map_or(Ok(0), str::parse).ok()?;
+    let hour: u32 = parse_digits(t_segs.next()?, 2)?;
+    let min: u32 = match t_segs.next() {
+        Some(m) => parse_digits(m, 2)?,
+        None => 0,
+    };
+    let sec: u32 = match t_segs.next() {
+        Some(sec) => parse_digits(sec, 2)?,
+        None => 0,
+    };
     if t_segs.next().is_some() {
         return None;
     }
