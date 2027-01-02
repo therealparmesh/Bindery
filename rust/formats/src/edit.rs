@@ -217,28 +217,18 @@ fn write_dc(key: &str, value: &str, attributes: &str) -> String {
     )
 }
 fn unique_id(doc: &Document<'_>, prefix: &str) -> String {
-    let mut allocated = BTreeSet::new();
-    unique_id_avoiding(doc, prefix, &mut allocated)
-}
-fn unique_id_avoiding(
-    doc: &Document<'_>,
-    prefix: &str,
-    allocated: &mut BTreeSet<String>,
-) -> String {
     let used: BTreeSet<_> = doc
         .descendants()
         .filter_map(|n| n.attribute("id"))
         .collect();
-    let candidate = if !used.contains(prefix) && !allocated.contains(prefix) {
+    if !used.contains(prefix) {
         prefix.to_owned()
     } else {
         (1..)
             .map(|i| format!("{prefix}-{i}"))
-            .find(|s| !used.contains(s.as_str()) && !allocated.contains(s.as_str()))
+            .find(|s| !used.contains(s.as_str()))
             .unwrap()
-    };
-    allocated.insert(candidate.clone());
-    candidate
+    }
 }
 fn write_epub3_authors(
     metadata: Node<'_, '_>,

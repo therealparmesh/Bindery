@@ -1,8 +1,8 @@
 use super::{
     Edits, MetadataAdded, OPF, attribute, clear_file_as, insert_before_close, meta_node, meta_prop,
     metadata_items, opf_attr, opf_element_prefix, remove, replace_element_text, select_main_title,
-    split_identifier_pairs, unique_id, unique_id_avoiding, update_package_prefix, write_dc,
-    write_epub2_authors, write_epub3_authors, xml_escape,
+    split_identifier_pairs, unique_id, update_package_prefix, write_dc, write_epub2_authors,
+    write_epub3_authors, xml_escape,
 };
 use crate::metadata::{
     canonical_identifier_scheme, is_dc_ns, is_epub3_version, is_series_collection,
@@ -218,7 +218,6 @@ impl<'a> FieldEditor<'a> {
             return;
         }
 
-        let mut allocated = BTreeSet::new();
         for (i, node) in series.into_iter().enumerate() {
             // A rename keeps one series. An index-only change applies to every series.
             if let Some(title) = name {
@@ -228,24 +227,18 @@ impl<'a> FieldEditor<'a> {
                 }
                 replace_element_text(&mut self.edits, doc.input_text(), node, title);
             }
-            let id = if let Some(id) = node.attribute("id") {
-                id.to_owned()
-            } else if name.is_some() || index.is_some_and(|v| !v.is_empty()) {
-                let id = unique_id_avoiding(doc, "id-series", &mut allocated);
-                attribute(&mut self.edits, doc.input_text(), node, "id", &id);
-                id
-            } else {
+            let Some(id) = node.attribute("id") else {
                 continue;
             };
             if let Some(value) = index {
-                self.clear_refinements(&id, "group-position");
+                self.clear_refinements(id, "group-position");
                 if !value.is_empty() {
-                    self.refine(&id, "group-position", value);
+                    self.refine(id, "group-position", value);
                 }
             } else if let Some(value) = legacy_index
-                && !items.iter().any(|n| refines(*n, &id, "group-position"))
+                && !items.iter().any(|n| refines(*n, id, "group-position"))
             {
-                self.refine(&id, "group-position", value);
+                self.refine(id, "group-position", value);
             }
         }
     }

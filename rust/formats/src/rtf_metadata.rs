@@ -629,6 +629,10 @@ fn decode_bytes_depth(bytes: &[u8], codec: RtfCodec, initial_uc: usize, depth: u
                                     && let Some(ch) = s.chars().next()
                                 {
                                     after += ch.len_utf8();
+                                } else if codec.is_dbcs_lead(bytes[after])
+                                    && after + 1 < bytes.len()
+                                {
+                                    after += 2;
                                 } else {
                                     after += 1;
                                 }
@@ -1342,5 +1346,17 @@ mod tests {
         );
         fs::write(&deep, payload).unwrap();
         let _ = read(&deep).unwrap();
+
+        // 5. \uN fallback skipping consumes raw 2-byte DBCS characters as a single character,
+        //    including Shift-JIS characters whose trail byte is `\` (0x5C, e.g. 表 = 0x95 0x5C).
+        let dbcs_fb = dir.path().join("dbcs_fallback.rtf");
+        let mut rtf = Vec::new();
+        rtf.extend_from_slice(br"{\rtf1\ansi\ansicpg932{\info{\title \uc1\u34920 ");
+        rtf.extend_from_slice(&[0x95, 0x5C]); // Shift-JIS 表 (trail byte is '\')
+        rtf.extend_from_slice(br"Title \u26085 ");
+        rtf.extend_from_slice(&[0x93, 0xFA]); // Shift-JIS 日
+        rtf.extend_from_slice(br" End}}Body}");
+        fs::write(&dbcs_fb, &rtf).unwrap();
+        assert_eq!(read(&dbcs_fb).unwrap().title, "表Title 日 End");
     }
 }
