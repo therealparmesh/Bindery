@@ -4453,8 +4453,46 @@ fn calibre_789_compat_lock_pages_custom_trash_annotations_opf_search_and_gpm() {
                 .is_err()
         );
         assert_eq!(
-            matching(r##"template:"program: $series#@#:t:true""##),
+            matching(r##"template:"program: $series#@#:b:true""##),
             vec![id1]
+        );
+        // `#@#:t:true` / `#@#:t:false` perform literal text matching, not presence checks.
+        assert!(matching(r##"template:"program: 'Dune'#@#:t:true""##).is_empty());
+        assert_eq!(
+            matching(r##"template:"program: if $series then 'true' else 'false' fi#@#:t:true""##),
+            vec![id1]
+        );
+        assert_eq!(
+            matching(r##"template:"program: if $series then 'true' else 'false' fi#@#:t:false""##),
+            vec![id2]
+        );
+        // Uppercase separators `#@#:[TDNB]:` are accepted like Calibre.
+        assert_eq!(
+            matching(r##"template:"program: $title"#@#:T:=Dune"##),
+            vec![id1]
+        );
+        assert_eq!(
+            matching(r##"template:"program: $rating"#@#:N:>3"##),
+            vec![id1]
+        );
+        assert_eq!(
+            matching(r##"template:"program: format_date($pubdate, 'yyyy-MM-dd')"#@#:D:>2020"##),
+            vec![id2]
+        );
+        assert_eq!(
+            matching(r##"template:"program: $series#@#:B:true""##),
+            vec![id1]
+        );
+        // Literal `#@#:` inside the template body does not confuse separator splitting,
+        // while multiple valid `#@#:[tdnb]:` separators error like Calibre.
+        assert_eq!(
+            matching(r##"template:"program: '#@#:foo'#@#:t:foo""##),
+            vec![id1, id2]
+        );
+        assert!(
+            opened
+                .search_checked(r##"template:"program: $title#@#:t:a#@#:t:b""##)
+                .is_err()
         );
         assert_eq!(
             matching(r##"template:"program: $rating"#@#:n:>3"##),
@@ -5903,19 +5941,19 @@ fn working_tree_fixes_template_globals_annotations_plugboard_bulk_and_wireless()
         ..Default::default()
     };
     assert_eq!(
-        annotations::add_many(&lib, std::slice::from_ref(&timeless)).unwrap(),
+        annotations::import_extracted_batch(&lib, vec![timeless.clone()]).unwrap(),
         1
     );
     let mut timeless_with_note = timeless;
     timeless_with_note.notes = "Added from reader".into();
     assert_eq!(
-        annotations::add_many(&lib, std::slice::from_ref(&timeless_with_note)).unwrap(),
+        annotations::import_extracted_batch(&lib, vec![timeless_with_note.clone()]).unwrap(),
         1
     );
     let saved_id = annotations::list(&lib, Some(id1), None, None).unwrap()[0].id;
     annotations::update_note(&lib, saved_id, "Local Bindery edit", Some("purple")).unwrap();
     assert_eq!(
-        annotations::add_many(&lib, std::slice::from_ref(&timeless_with_note)).unwrap(),
+        annotations::import_extracted_batch(&lib, vec![timeless_with_note]).unwrap(),
         0
     );
     let after = annotations::list(&lib, Some(id1), None, None).unwrap();
@@ -5970,7 +6008,7 @@ fn working_tree_fixes_template_globals_annotations_plugboard_bulk_and_wireless()
         ..Default::default()
     };
     assert_eq!(
-        annotations::add_many(&lib, std::slice::from_ref(&ts_item)).unwrap(),
+        annotations::import_extracted_batch(&lib, vec![ts_item.clone()]).unwrap(),
         1
     );
     {
@@ -5978,7 +6016,7 @@ fn working_tree_fixes_template_globals_annotations_plugboard_bulk_and_wireless()
         db.execute("DELETE FROM annotations_dirtied", []).unwrap();
     }
     assert_eq!(
-        annotations::add_many(&lib, std::slice::from_ref(&ts_item)).unwrap(),
+        annotations::import_extracted_batch(&lib, vec![ts_item]).unwrap(),
         0
     );
     {
@@ -7041,6 +7079,20 @@ fn calibre_921_gpm_builtins_behaviors_and_algorithm4_page_counts() {
     assert_eq!(
         eval("format_duration('-3605', 'Duration: [h:h ][m:m ][s:s]')"),
         "Duration: -1h 0m 5s"
+    );
+    assert_eq!(
+        eval("format_duration('3600', '[h: hours | hour ]') & 'remaining'"),
+        "1 hour remaining"
+    );
+    assert_eq!(eval("format_duration('0.5', '[s]')"), "0s");
+    assert_eq!(eval("format_duration('1.5', '[s]')"), "2s");
+    assert_eq!(eval("format_duration('2.5', '[s]')"), "2s");
+    assert_eq!(eval("format_duration('-0.5', '[s]')"), "0s");
+    assert_eq!(eval("format_duration('-1.5', '[s]')"), "-2s");
+    assert!(ctx.render("program: format_duration('60', '[x]')").is_err());
+    assert!(
+        ctx.render("program: format_duration('60', '[h:a|b|c|d]')")
+            .is_err()
     );
     // 2. lazy arguments / globals defaults
     assert_eq!(

@@ -250,7 +250,6 @@ fn values<'a>(book: &'a Book, field: &str) -> Values<'a> {
 
 #[derive(Debug)]
 enum TemplateMatch {
-    Presence(bool),
     NumberPresence(bool),
     DatePresence(bool),
     Text(Text),
@@ -369,7 +368,6 @@ impl Term {
                 };
                 let trimmed = rendered.trim();
                 match &t.matcher {
-                    TemplateMatch::Presence(wanted) => *wanted == !trimmed.is_empty(),
                     TemplateMatch::NumberPresence(wanted) => {
                         *wanted == trimmed.parse::<f64>().is_ok_and(f64::is_finite)
                     }
@@ -598,40 +596,54 @@ fn compile_field(field: &str, raw: &str, f: &Fields, expand: bool) -> Result<Sea
     if canonical == "template" {
         const INVALID_SEP: &str =
             "search template: missing or invalid separator. Valid separators are: #@#:[tdnb]:";
-        let (template_str, spec) = raw
-            .split_once("#@#:")
-            .ok_or_else(|| INVALID_SEP.to_owned())?;
-        let (ty, val) = spec.split_once(':').ok_or_else(|| INVALID_SEP.to_owned())?;
+        let mut found = None;
+        let mut offset = 0usize;
+        let raw_bytes = raw.as_bytes();
+        while let Some(rel) = raw[offset..].find("#@#:") {
+            let start = offset + rel;
+            if start + 6 <= raw_bytes.len()
+                && matches!(
+                    raw_bytes[start + 4],
+                    b't' | b'd' | b'n' | b'b' | b'T' | b'D' | b'N' | b'B'
+                )
+                && raw_bytes[start + 5] == b':'
+            {
+                if found.is_some() {
+                    return Err(INVALID_SEP.to_owned());
+                }
+                found = Some((start, raw_bytes[start + 4].to_ascii_lowercase()));
+                offset = start + 6;
+            } else {
+                offset = start + 4;
+            }
+        }
+        let (sep_start, ty) = found.ok_or_else(|| INVALID_SEP.to_owned())?;
+        let template_str = &raw[..sep_start];
+        let val = &raw[sep_start + 6..];
         let val_lower = val.to_lowercase();
         let matcher = match ty {
-            "n" => {
+            b'n' => {
                 if let Some(b) = bool_word(&val_lower) {
                     TemplateMatch::NumberPresence(b)
                 } else {
                     TemplateMatch::Number(Number::parse(&val_lower, NumberKind::Float)?)
                 }
             }
-            "d" => {
+            b'd' => {
                 if let Some(b) = bool_word(&val_lower) {
                     TemplateMatch::DatePresence(b)
                 } else {
                     TemplateMatch::Date(Date::parse(&val_lower)?)
                 }
             }
-            "b" => {
+            b'b' => {
                 let wanted = val_lower.trim_start_matches('_');
                 if !is_bool_query_word(wanted) {
                     return Err(format!("Invalid boolean template query: {val}"));
                 }
                 TemplateMatch::Bool(wanted.to_owned())
             }
-            "t" => {
-                if let Some(b) = bool_word(&val_lower) {
-                    TemplateMatch::Presence(b)
-                } else {
-                    TemplateMatch::Text(Text::new(val, f.sensitive, f.primary)?)
-                }
-            }
+            b't' => TemplateMatch::Text(Text::new(val, f.sensitive, f.primary)?),
             _ => return Err(INVALID_SEP.to_owned()),
         };
         if template_str.trim().is_empty() {

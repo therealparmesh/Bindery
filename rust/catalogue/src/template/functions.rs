@@ -1078,7 +1078,7 @@ fn format_duration(val: &str, template: &str, largest_unit: Option<&str>) -> Res
         }
         parsed
     };
-    let int_val = secs.abs().round() as u64;
+    let int_val = secs.abs().round_ties_even() as u64;
     let mut sign = if secs < 0.0 && int_val > 0 { "-" } else { "" };
     let mut rem = int_val;
     let rank = |c: char| match c.to_ascii_lowercase() {
@@ -1090,7 +1090,7 @@ fn format_duration(val: &str, template: &str, largest_unit: Option<&str>) -> Res
         _ => None,
     };
 
-    // Parse `[selector]` / `[selector:seg1|seg2|seg3]` tokens; arbitrary text outside brackets is literal.
+    // Match Calibre's `r'\[(.)(:(.*?))?\]'` specifier tokens; arbitrary text outside is literal.
     enum Piece<'a> {
         Literal(&'a str),
         Selector {
@@ -1119,13 +1119,22 @@ fn format_duration(val: &str, template: &str, largest_unit: Option<&str>) -> Res
         let inside = &after_open[..close_rel];
         let mut chars = inside.chars();
         if let Some(first) = chars.next()
-            && let Some(r) = rank(first)
+            && first != '\n'
+            && !inside.contains('\n')
             && matches!(chars.clone().next(), None | Some(':'))
         {
+            let r = rank(first).ok_or_else(|| {
+                format!("format_duration: The [{inside}] format specifier is not valid")
+            })?;
             template_max_rank = Some(template_max_rank.map_or(r, |cur| cur.max(r)));
             let segments = chars
                 .next()
                 .map(|_| chars.as_str().split('|').collect::<Vec<_>>());
+            if segments.as_ref().is_some_and(|s| s.len() > 3) {
+                return Err(
+                    format!("format_duration: The group {first} has too many suffixes").into(),
+                );
+            }
             pieces.push(Piece::Selector {
                 unit: first.to_ascii_lowercase(),
                 show_zero: first.is_ascii_uppercase(),
@@ -1133,10 +1142,8 @@ fn format_duration(val: &str, template: &str, largest_unit: Option<&str>) -> Res
             });
             pos += open_rel + 1 + close_rel + 1;
         } else {
-            pieces.push(Piece::Literal(
-                &rest[open_rel..open_rel + 1 + close_rel + 1],
-            ));
-            pos += open_rel + 1 + close_rel + 1;
+            pieces.push(Piece::Literal(&rest[open_rel..open_rel + 1]));
+            pos += open_rel + 1;
         }
     }
 
@@ -1211,17 +1218,17 @@ fn format_duration(val: &str, template: &str, largest_unit: Option<&str>) -> Res
                     }
                     Some([only]) => result.push_str(only),
                     Some([other, one]) => result.push_str(if v == 1 { one } else { other }),
-                    Some([zero, one, many, ..]) => result.push_str(match v {
+                    Some([zero, one, many]) => result.push_str(match v {
                         0 => zero,
                         1 => one,
                         _ => many,
                     }),
-                    Some([]) => {}
+                    Some(_) => {}
                 }
             }
         }
     }
-    Ok(result.trim_end().to_owned())
+    Ok(result)
 }
 
 fn encode_for_url(val: &str, use_plus: bool) -> String {

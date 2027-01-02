@@ -746,24 +746,6 @@ pub fn add(root: &Path, item: &NewAnnotation) -> Result<Annotation> {
     })
 }
 
-/// Insert or update a batch of imported annotations in a single journal check,
-/// library lock, and SQLite transaction, preserving newer local edits and
-/// respecting soft-delete tombstones.
-pub fn add_many(root: &Path, items: &[NewAnnotation]) -> Result<usize> {
-    if items.is_empty() {
-        return Ok(0);
-    }
-    with_write_tx(root, |tx| {
-        let mut written = 0usize;
-        for item in items {
-            if upsert_in_tx(tx, item, UpsertPolicy::Import)?.is_some() {
-                written += 1;
-            }
-        }
-        Ok(written)
-    })
-}
-
 /// Update an existing annotation's note and/or color.
 pub fn update_note(root: &Path, id: i64, notes: &str, color: Option<&str>) -> Result<()> {
     with_write_tx(root, |tx| {

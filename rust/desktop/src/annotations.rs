@@ -1208,7 +1208,7 @@ mod tests {
             });
         }
         assert_eq!(
-            bindery_catalogue::annotations::add_many(&lib, &batch).unwrap(),
+            bindery_catalogue::annotations::import_extracted_batch(&lib, batch).unwrap(),
             530
         );
 
@@ -1306,7 +1306,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            bindery_catalogue::annotations::add_many(&lib, &batch).unwrap(),
+            bindery_catalogue::annotations::import_extracted_batch(&lib, batch).unwrap(),
             5
         );
 
