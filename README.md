@@ -30,7 +30,7 @@
 Bindery opens your existing Calibre `metadata.db` library directly and manages books, metadata, covers, annotations, format conversions, bibliographic repair, and e-reader transfers in a single standalone native binary—no Python runtime, no Qt, no Electron, and no Calibre installation required.
 
 - **Drop-in Calibre compatibility:** Reads, writes, and creates [Calibre 9.21.0 SQLite libraries](rust/catalogue/assets/metadata_sqlite.sql) (schema 28) so Bindery and Calibre can share the same library folder.
-- **Native Rust architecture:** Built on the [Rune](https://github.com/anomalyco/rune) native desktop UI toolkit with `#![forbid(unsafe_code)]` enforced across all 7 workspace crates (minimal OS FFI for USB volume discovery is isolated to tiny macOS and Windows mount helpers).
+- **Native Rust architecture:** Built on the [Rune](https://github.com/anomalyco/rune) native desktop UI toolkit with `#![forbid(unsafe_code)]` enforced across all 8 workspace crates (minimal OS FFI for USB volume discovery is isolated to tiny macOS and Windows mount helpers).
 - **Local-first & zero DRM removal:** No accounts, no telemetry, and **zero DRM-removal code**. DRM-protected or encrypted EPUB, KFX, and Kindle files are cleanly refused for conversion and indexing and left untouched on disk.
 
 ---
@@ -102,7 +102,7 @@ cargo run --locked --manifest-path rust/desktop/Cargo.toml
 | `rust/repair/` | `bindery-repair` — 4-store edition verification, cover matching, optional local Qwen3 decision model | [Ebook Metadata Repair](rust/repair/README.md) |
 | `rust/packager/` | `bindery-packager` — Standalone macOS `.app`, Linux `.tar.gz`, and Windows `.zip` packager | [`.github/workflows/release.yml`](.github/workflows/release.yml) |
 | `rust/parity/` | Stock Calibre round-trip test harness & standalone Linux Xvfb container verification | [Calibre Compatibility & Verification](rust/parity/README.md) |
-| `rust/shared/` | Shared config-directory and advisory lock-path helpers included by workspace crates | — |
+| `rust/shared/` | `bindery-shared` — Shared config-directory, advisory lock-path, Calibre `.py`/JSON config parser, and text/ISBN/ISO-639 helpers | — |
 
 See also the [Security Policy](SECURITY.md) for vulnerability reporting, privacy posture, and network/filesystem safety guarantees.
 
@@ -115,7 +115,7 @@ See also the [Security Policy](SECURITY.md) for vulnerability reporting, privacy
 Run all workspace test suites from the repository root:
 
 ```sh
-for crate in formats catalogue providers repair devices packager desktop; do
+for crate in shared formats catalogue providers repair devices packager desktop; do
   cargo test --locked --manifest-path "rust/$crate/Cargo.toml" || exit 1
 done
 ```

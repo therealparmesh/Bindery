@@ -163,7 +163,7 @@ jobs:
           done
 
   package-verify:
-    name: Package & Verify (${{ matrix.label || matrix.os }})
+    name: Package & Verify (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

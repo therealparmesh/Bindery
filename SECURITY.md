@@ -18,7 +18,7 @@ Include the affected platform and build/commit, steps to reproduce (or a minimal
 
 ### Memory Safety & Build Purity
 
-- **`#![forbid(unsafe_code)]`** is enforced across all 7 workspace crates: `bindery` (desktop), `bindery-catalogue`, `bindery-formats`, `bindery-providers`, `bindery-repair`, `bindery-devices`, and `bindery-packager`.
+- **`#![forbid(unsafe_code)]`** is enforced across all 8 workspace crates: `bindery` (desktop), `bindery-shared`, `bindery-catalogue`, `bindery-formats`, `bindery-providers`, `bindery-repair`, `bindery-devices`, and `bindery-packager`.
 - **Minimal isolated OS FFI:** Platform `unsafe` FFI bindings are restricted to two small USB volume-matching helper crates (`rust/devices/src/mounts/mac` for macOS IOKit/`getfsstat` and `rust/devices/src/mounts/win32` for Windows SetupAPI/Win32) plus the vendored `mtp-rs` dependency.
 - **CI purity checks:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) enforces zero tracked Python files and zero `#[allow(...)]` / `#![allow(...)]` lint suppressions outside `vendor/`.
 
