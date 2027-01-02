@@ -84,7 +84,7 @@ fn render(template: &str, category: &str, value: &str) -> String {
 
 pub(crate) type Rank = (Value, String);
 impl Rules {
-    pub fn new(fields: &str, mode: &Value) -> io::Result<Self> {
+    pub(crate) fn new(fields: &str, mode: &Value) -> io::Result<Self> {
         let tweaks = Value::Object(bindery_catalogue::preferences::read_tweaks());
         let locale: icu_locale_core::Locale = tweaks["locale_for_sorting"]
             .as_str()
@@ -131,7 +131,12 @@ impl Rules {
         }
         None
     }
-    pub fn groups(&self, m: &Value, existing: &[String], derive: bool) -> BTreeMap<String, Rank> {
+    pub(crate) fn groups(
+        &self,
+        m: &Value,
+        existing: &[String],
+        derive: bool,
+    ) -> BTreeMap<String, Rank> {
         let title = m["_pb_title_sort"]
             .as_str()
             .or_else(|| m["title_sort"].as_str())
@@ -234,7 +239,7 @@ fn value_rank(v: &Value) -> u8 {
 }
 
 impl Rules {
-    pub fn compare(&self, a: &Rank, b: &Rank) -> Ordering {
+    pub(crate) fn compare(&self, a: &Rank, b: &Rank) -> Ordering {
         let order = value_rank(&a.0)
             .cmp(&value_rank(&b.0))
             .then_with(|| match (&a.0, &b.0) {
